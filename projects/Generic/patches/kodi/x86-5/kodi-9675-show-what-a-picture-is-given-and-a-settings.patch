@@ -1,0 +1,1784 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:51:56 +0000
+Subject: [PATCH] [Hades][Estuary] Show what a picture is given, and a
+ setting's help
+
+The Video page of the player information (key O) says whether the bands
+are smoothed, the edges of the colour cleaned, and the sharpness and the
+stretch that the picture has; or why not, where it was asked for. Each
+row is only there for the videos that it is for. Its files for other
+skins are made again from it.
+
+The dialog of the video, audio and subtitle settings of a video had no
+place for the help of a setting, which Kodi gives it: a text beside the
+settings says it.
+---
+ .../xml/DialogPlayerProcessInfo.xml           | 143 +++--
+ addons/skin.estuary/xml/DialogSettings.xml    |  13 +
+ addons/skin.estuary/xml/Variables.xml         |   3 +
+ system/hades/DialogHadesPlayerInfo.xml        | 492 +++++++++++++-----
+ system/hades/HadesIncludes.xml                |   3 +
+ tools/hades-playerinfo/explain-rows.py        |   2 +
+ 6 files changed, 478 insertions(+), 178 deletions(-)
+
+diff --git a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+index 6d158f4858dca8c46e55a42ecb2521ee538c7d3c..8a763940198badfdd40aeb83cac4a2cad9a271be 100644
+--- a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++++ b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+@@ -1320,7 +1320,7 @@
+ 						<param name="height" value="32"/>
+ 					</include>
+ 					<include content="HadesPanelRow">
+-						<param name="explained" value="true"/><param name="id" value="5628"/><param name="term" value="signalling"/><param name="up" value="5627"/><param name="down" value="5600"/><param name="before" value="5721"/><param name="after" value="5723"/>
++						<param name="explained" value="true"/><param name="id" value="5628"/><param name="term" value="signalling"/><param name="up" value="5627"/><param name="down" value="5629"/><param name="before" value="5721"/><param name="after" value="5723"/>
+ 						<param name="name" value="$ADDON[skin.estuary 52775]"/>
+ 						<param name="value" value="$VAR[HadesOvSignallingVar]"/>
+ 						<param name="visible" value="String.IsEqual(Window(Home).Property(hades.out.signal),dv)"/>
+@@ -1353,11 +1353,41 @@
+ 						<param name="ruletop" value="-2"/>
+ 						<param name="valuemax" value="73"/>
+ 					</include>
+-					<!-- Hades: the zoom to the active area (videoplayer.hadesactiveareazoom), where the setting is on: what it does now, or why it does nothing (ACTIVEAREA::Shown, read by the window system) -->
++					<!-- Hades: what else the picture is given besides being drawn as it is, or why not where it was asked for (VideoRenderers/PictureExtras.h, read by the window system): each only for the videos that it is for -->
++					<include content="HadesPanelRow">
++						<param name="explained" value="true"/><param name="id" value="5629"/><param name="term" value="edges"/><param name="up" value="5628"/><param name="down" value="5630"/><param name="before" value="5721"/><param name="after" value="5723"/>
++						<param name="name" value="$LOCALIZE[66529]"/>
++						<param name="value" value="$INFO[Window(Home).Property(hades.video.edges)]"/>
++						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.video.edges))"/>
++						<param name="namewidth" value="180"/>
++						<param name="valuewidth" value="350"/>
++						<param name="width" value="530"/>
++						<param name="height" value="32"/>
++					</include>
++					<include content="HadesPanelRow">
++						<param name="explained" value="true"/><param name="id" value="5630"/><param name="term" value="sharpness"/><param name="up" value="5629"/><param name="down" value="5600"/><param name="before" value="5721"/><param name="after" value="5723"/>
++						<param name="name" value="$LOCALIZE[66524]"/>
++						<param name="value" value="$INFO[Window(Home).Property(hades.video.sharpness)]"/>
++						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.video.sharpness))"/>
++						<param name="namewidth" value="180"/>
++						<param name="valuewidth" value="350"/>
++						<param name="width" value="530"/>
++						<param name="height" value="32"/>
++					</include>
++					<include content="HadesPanelRow">
++						<param name="name" value="$LOCALIZE[66530]"/>
++						<param name="value" value="$INFO[Window(Home).Property(hades.video.stretch)]"/>
++						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.video.stretch))"/>
++						<param name="namewidth" value="180"/>
++						<param name="valuewidth" value="350"/>
++						<param name="width" value="530"/>
++						<param name="height" value="32"/>
++					</include>
++					<!-- Hades: the zoom to the active area (videoplayer.hadesactiveareazoom), where the setting is on: what it does now, or why it does nothing (ACTIVEAREA::Shown, read by the window system). Not beside the row of the stretch, a view mode that never has it -->
+ 					<include content="HadesPanelRowText">
+ 						<param name="name" value="$ADDON[skin.estuary 54280]"/>
+ 						<param name="value" value="$INFO[Window(Home).Property(hades.video.zoom)]"/>
+-						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.video.zoom))"/>
++						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.video.zoom)) + String.IsEmpty(Window(Home).Property(hades.video.stretch))"/>
+ 						<param name="flash" value="video.zoom"/>
+ 						<param name="width" value="530"/>
+ 						<param name="namewidth" value="210"/>
+@@ -1423,6 +1453,17 @@
+ 						<param name="ruletop" value="-2"/>
+ 						<param name="valuemax" value="32"/>
+ 					</include>
++					<!-- Hades: the bands of an 8-bit SDR video, smoothed or why not (VideoRenderers/PictureExtras.h, read by the window system) -->
++					<include content="HadesPanelRow">
++						<param name="explained" value="true"/><param name="id" value="5631"/><param name="term" value="bands"/><param name="up" value="5557"/><param name="down" value="5632"/><param name="before" value="5722"/><param name="after" value="0"/>
++						<param name="name" value="$LOCALIZE[66528]"/>
++						<param name="value" value="$INFO[Window(Home).Property(hades.video.bands)]"/>
++						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.video.bands))"/>
++						<param name="namewidth" value="180"/>
++						<param name="valuewidth" value="350"/>
++						<param name="width" value="530"/>
++						<param name="height" value="32"/>
++					</include>
+ 					<control type="group">
+ 						<width>530</width>
+ 						<visible>String.IsEmpty(Window(Home).Property(hades.video.sdrwhite)) | String.IsEmpty(Window(Home).Property(hades.video.sdrgamma)) | !String.IsEmpty(Window(Home).Property(hades.out.hdr10plus))</visible>
+@@ -1455,7 +1496,7 @@
+ 						<param name="width" value="530"/>
+ 					</include>
+ 					<include content="HadesPanelRowFlash">
+-						<param name="explained" value="true"/><param name="id" value="5629"/><param name="term" value="mastering"/><param name="up" value="5557"/><param name="down" value="5630"/><param name="before" value="5722"/><param name="after" value="0"/>
++						<param name="explained" value="true"/><param name="id" value="5632"/><param name="term" value="mastering"/><param name="up" value="5631"/><param name="down" value="5633"/><param name="before" value="5722"/><param name="after" value="0"/>
+ 						<param name="name" value="$ADDON[skin.estuary 51833]"/>
+ 						<param name="valuewidth" value="235"/>
+ 						<param name="namewidth" value="295"/>
+@@ -1475,7 +1516,7 @@
+ 						<param name="height" value="32"/>
+ 					</include>
+ 					<include content="HadesPanelRowFlash">
+-						<param name="explained" value="true"/><param name="id" value="5630"/><param name="term" value="light"/><param name="up" value="5629"/><param name="down" value="5631"/><param name="before" value="5722"/><param name="after" value="0"/>
++						<param name="explained" value="true"/><param name="id" value="5633"/><param name="term" value="light"/><param name="up" value="5632"/><param name="down" value="5634"/><param name="before" value="5722"/><param name="after" value="0"/>
+ 						<param name="name" value="MaxCLL / MaxFALL"/>
+ 						<param name="valuewidth" value="330"/>
+ 						<param name="namewidth" value="200"/>
+@@ -1516,7 +1557,7 @@
+ 						<param name="height" value="32"/>
+ 					</include>
+ 					<include content="HadesPanelRowWide">
+-						<param name="explained" value="true"/><param name="id" value="5631"/><param name="term" value="mapped"/><param name="up" value="5630"/><param name="down" value="5600"/><param name="before" value="5722"/><param name="after" value="0"/>
++						<param name="explained" value="true"/><param name="id" value="5634"/><param name="term" value="mapped"/><param name="up" value="5633"/><param name="down" value="5600"/><param name="before" value="5722"/><param name="after" value="0"/>
+ 						<param name="name" value="$ADDON[skin.estuary 61889]"/>
+ 						<param name="value" value="$VAR[HadesOutAdaptVar]"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.out.adapt))"/>
+@@ -2140,7 +2181,7 @@
+ 						<param name="valuemax" value="73"/>
+ 					</include>
+ 					<include content="HadesPanelRow">
+-						<param name="explained" value="true"/><param name="id" value="5632"/><param name="term" value="profile"/><param name="up" value="5555"/><param name="down" value="5633"/><param name="before" value="0"/><param name="after" value="5732"/>
++						<param name="explained" value="true"/><param name="id" value="5635"/><param name="term" value="profile"/><param name="up" value="5555"/><param name="down" value="5636"/><param name="before" value="0"/><param name="after" value="5732"/>
+ 						<param name="name" value="$ADDON[skin.estuary 51661]"/>
+ 						<param name="value" value="$INFO[VideoPlayer.HdrDetail,P]"/>
+ 						<param name="visible" value="String.IsEqual(VideoPlayer.HdrType,dolbyvision) + !String.IsEmpty(VideoPlayer.HdrDetail)"/>
+@@ -2150,7 +2191,7 @@
+ 						<param name="width" value="530"/>
+ 					</include>
+ 					<include content="HadesPanelRowFlash">
+-						<param name="explained" value="true"/><param name="id" value="5633"/><param name="term" value="layers"/><param name="up" value="5632"/><param name="down" value="5634"/><param name="before" value="0"/><param name="after" value="5732"/>
++						<param name="explained" value="true"/><param name="id" value="5636"/><param name="term" value="layers"/><param name="up" value="5635"/><param name="down" value="5637"/><param name="before" value="0"/><param name="after" value="5732"/>
+ 						<param name="name" value="$ADDON[skin.estuary 51660]"/>
+ 						<param name="value" value="$VAR[HadesDVLayersShortVar]"/>
+ 						<param name="visible" value="[String.IsEqual(Window(Home).Property(hades.dv.state),native) | String.IsEqual(Window(Home).Property(hades.dv.state),hdr10) | String.IsEqual(Window(Home).Property(hades.dv.state),sdr)] + !String.IsEmpty(Window(Home).Property(hades.dv.layers))"/>
+@@ -2161,7 +2202,7 @@
+ 						<param name="width" value="530"/>
+ 					</include>
+ 					<include content="HadesPanelRow">
+-						<param name="explained" value="true"/><param name="id" value="5634"/><param name="term" value="layers"/><param name="up" value="5633"/><param name="down" value="5635"/><param name="before" value="0"/><param name="after" value="5732"/>
++						<param name="explained" value="true"/><param name="id" value="5637"/><param name="term" value="layers"/><param name="up" value="5636"/><param name="down" value="5638"/><param name="before" value="0"/><param name="after" value="5732"/>
+ 						<param name="name" value="$ADDON[skin.estuary 51835]"/>
+ 						<param name="value" value="$INFO[Window(Home).Property(hades.dv.fel),, (10 s)]"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.dv.fel))"/>
+@@ -2171,7 +2212,7 @@
+ 						<param name="width" value="530"/>
+ 					</include>
+ 					<include content="HadesPanelRow">
+-						<param name="explained" value="true"/><param name="id" value="5635"/><param name="term" value="layers"/><param name="up" value="5634"/><param name="down" value="5636"/><param name="before" value="0"/><param name="after" value="5732"/>
++						<param name="explained" value="true"/><param name="id" value="5638"/><param name="term" value="layers"/><param name="up" value="5637"/><param name="down" value="5639"/><param name="before" value="0"/><param name="after" value="5732"/>
+ 						<param name="name" value="$ADDON[skin.estuary 61884]"/>
+ 						<param name="value" value="$INFO[Window(Home).Property(hades.dv.composebits)]$INFO[Window(Home).Property(hades.dv.composeout),$COMMA $ADDON[skin.estuary 61893] ,]"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.dv.composebits))"/>
+@@ -2181,7 +2222,7 @@
+ 						<param name="height" value="30"/>
+ 					</include>
+ 					<include content="HadesPanelRowWide">
+-						<param name="explained" value="true"/><param name="id" value="5636"/><param name="term" value="layers"/><param name="up" value="5635"/><param name="down" value="5637"/><param name="before" value="0"/><param name="after" value="5732"/>
++						<param name="explained" value="true"/><param name="id" value="5639"/><param name="term" value="layers"/><param name="up" value="5638"/><param name="down" value="5640"/><param name="before" value="0"/><param name="after" value="5732"/>
+ 						<param name="name" value="$ADDON[skin.estuary 61885]"/>
+ 						<param name="value" value="$INFO[Window(Home).Property(hades.dv.composemaps)]"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.dv.composemaps))"/>
+@@ -2227,7 +2268,7 @@
+ 						<param name="width" value="530"/>
+ 					</include>
+ 					<include content="HadesPanelRow">
+-						<param name="explained" value="true"/><param name="id" value="5637"/><param name="term" value="signalling"/><param name="up" value="5636"/><param name="down" value="5600"/><param name="before" value="0"/><param name="after" value="5732"/>
++						<param name="explained" value="true"/><param name="id" value="5640"/><param name="term" value="signalling"/><param name="up" value="5639"/><param name="down" value="5600"/><param name="before" value="0"/><param name="after" value="5732"/>
+ 						<param name="name" value="$ADDON[skin.estuary 51928]"/>
+ 						<param name="value" value="$ADDON[skin.estuary 51929]"/>
+ 						<param name="visible" value="String.IsEqual(Window(Home).Property(hades.dv.vsif),hdmi14b)"/>
+@@ -2261,7 +2302,7 @@
+ 					<itemgap>0</itemgap>
+ 					<usecontrolcoords>true</usecontrolcoords>
+ 					<include content="HadesPanelRowFlash">
+-						<param name="explained" value="true"/><param name="id" value="5638"/><param name="term" value="mastering"/><param name="up" value="5555"/><param name="down" value="5639"/><param name="before" value="5731"/><param name="after" value="5733"/>
++						<param name="explained" value="true"/><param name="id" value="5641"/><param name="term" value="mastering"/><param name="up" value="5555"/><param name="down" value="5642"/><param name="before" value="5731"/><param name="after" value="5733"/>
+ 						<param name="name" value="$ADDON[skin.estuary 51836]"/>
+ 						<param name="value" value="$INFO[Window(Home).Property(hades.dv.source),, nits]"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.dv.source))"/>
+@@ -2272,7 +2313,7 @@
+ 						<param name="width" value="530"/>
+ 					</include>
+ 					<include content="HadesPanelRowFlash">
+-						<param name="explained" value="true"/><param name="id" value="5639"/><param name="term" value="l1"/><param name="up" value="5638"/><param name="down" value="5640"/><param name="before" value="5731"/><param name="after" value="5733"/>
++						<param name="explained" value="true"/><param name="id" value="5642"/><param name="term" value="l1"/><param name="up" value="5641"/><param name="down" value="5643"/><param name="before" value="5731"/><param name="after" value="5733"/>
+ 						<param name="name" value="$ADDON[skin.estuary 51662]"/>
+ 						<param name="value" value="$INFO[Window(Home).Property(hades.dv.l1),, nits]"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.dv.l1))"/>
+@@ -2284,7 +2325,7 @@
+ 						<param name="width" value="530"/>
+ 					</include>
+ 					<include content="HadesPanelRowFlash">
+-						<param name="explained" value="true"/><param name="id" value="5640"/><param name="term" value="l1"/><param name="up" value="5639"/><param name="down" value="5641"/><param name="before" value="5731"/><param name="after" value="5733"/>
++						<param name="explained" value="true"/><param name="id" value="5643"/><param name="term" value="l1"/><param name="up" value="5642"/><param name="down" value="5644"/><param name="before" value="5731"/><param name="after" value="5733"/>
+ 						<param name="name" value="L1 PQ"/>
+ 						<param name="value" value="$INFO[Window(Home).Property(hades.dv.l1pq)]"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.dv.l1pq))"/>
+@@ -2295,7 +2336,7 @@
+ 						<param name="width" value="530"/>
+ 					</include>
+ 					<include content="HadesPanelRowFlash">
+-						<param name="explained" value="true"/><param name="id" value="5641"/><param name="term" value="trims"/><param name="up" value="5640"/><param name="down" value="5642"/><param name="before" value="5731"/><param name="after" value="5733"/>
++						<param name="explained" value="true"/><param name="id" value="5644"/><param name="term" value="trims"/><param name="up" value="5643"/><param name="down" value="5645"/><param name="before" value="5731"/><param name="after" value="5733"/>
+ 						<param name="name" value="$ADDON[skin.estuary 51837]"/>
+ 						<param name="value" value="$VAR[HadesDVL2Var]"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.dv.l2))"/>
+@@ -2327,7 +2368,7 @@
+ 						<param name="width" value="530"/>
+ 					</include>
+ 					<include content="HadesPanelRowFlash">
+-						<param name="explained" value="true"/><param name="id" value="5642"/><param name="term" value="area"/><param name="up" value="5641"/><param name="down" value="5643"/><param name="before" value="5731"/><param name="after" value="5733"/>
++						<param name="explained" value="true"/><param name="id" value="5645"/><param name="term" value="area"/><param name="up" value="5644"/><param name="down" value="5646"/><param name="before" value="5731"/><param name="after" value="5733"/>
+ 						<param name="name" value="$ADDON[skin.estuary 51839]"/>
+ 						<param name="value" value="$INFO[Window(Home).Property(hades.dv.l5)]"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.dv.l5))"/>
+@@ -2338,7 +2379,7 @@
+ 						<param name="width" value="530"/>
+ 					</include>
+ 					<include content="HadesPanelRowFlash">
+-						<param name="explained" value="true"/><param name="id" value="5643"/><param name="term" value="area"/><param name="up" value="5642"/><param name="down" value="5644"/><param name="before" value="5731"/><param name="after" value="5733"/>
++						<param name="explained" value="true"/><param name="id" value="5646"/><param name="term" value="area"/><param name="up" value="5645"/><param name="down" value="5647"/><param name="before" value="5731"/><param name="after" value="5733"/>
+ 						<param name="name" value="$ADDON[skin.estuary 51840]"/>
+ 						<param name="value" value="$INFO[Window(Home).Property(hades.dv.l5sent)]"/>
+ 						<param name="visible" value="String.IsEqual(Window(Home).Property(hades.dv.l5origin),rpu)"/>
+@@ -2349,7 +2390,7 @@
+ 						<param name="width" value="530"/>
+ 					</include>
+ 					<include content="HadesPanelRowFlash">
+-						<param name="explained" value="true"/><param name="id" value="5644"/><param name="term" value="area"/><param name="up" value="5643"/><param name="down" value="5645"/><param name="before" value="5731"/><param name="after" value="5733"/>
++						<param name="explained" value="true"/><param name="id" value="5647"/><param name="term" value="area"/><param name="up" value="5646"/><param name="down" value="5648"/><param name="before" value="5731"/><param name="after" value="5733"/>
+ 						<param name="name" value="$ADDON[skin.estuary 51841]"/>
+ 						<param name="value" value="$INFO[Window(Home).Property(hades.dv.l5sent)]"/>
+ 						<param name="visible" value="String.IsEqual(Window(Home).Property(hades.dv.l5origin),picture)"/>
+@@ -2360,7 +2401,7 @@
+ 						<param name="width" value="530"/>
+ 					</include>
+ 					<include content="HadesPanelRowFlash">
+-						<param name="explained" value="true"/><param name="id" value="5645"/><param name="term" value="area"/><param name="up" value="5644"/><param name="down" value="5646"/><param name="before" value="5731"/><param name="after" value="5733"/>
++						<param name="explained" value="true"/><param name="id" value="5648"/><param name="term" value="area"/><param name="up" value="5647"/><param name="down" value="5649"/><param name="before" value="5731"/><param name="after" value="5733"/>
+ 						<param name="name" value="$ADDON[skin.estuary 52005]"/>
+ 						<param name="value" value="$INFO[Window(Home).Property(hades.dv.l5sent)]"/>
+ 						<param name="visible" value="String.IsEqual(Window(Home).Property(hades.dv.l5origin),drawn)"/>
+@@ -2372,7 +2413,7 @@
+ 						<param name="width" value="530"/>
+ 					</include>
+ 					<include content="HadesPanelRowFlash">
+-						<param name="explained" value="true"/><param name="id" value="5646"/><param name="term" value="light"/><param name="up" value="5645"/><param name="down" value="5647"/><param name="before" value="5731"/><param name="after" value="5733"/>
++						<param name="explained" value="true"/><param name="id" value="5649"/><param name="term" value="light"/><param name="up" value="5648"/><param name="down" value="5650"/><param name="before" value="5731"/><param name="after" value="5733"/>
+ 						<param name="name" value="$ADDON[skin.estuary 51663]"/>
+ 						<param name="value" value="$VAR[HadesDVL6Var]"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.dv.l6))"/>
+@@ -2383,7 +2424,7 @@
+ 						<param name="width" value="530"/>
+ 					</include>
+ 					<include content="HadesPanelRowFlash">
+-						<param name="explained" value="true"/><param name="id" value="5647"/><param name="term" value="trims"/><param name="up" value="5646"/><param name="down" value="5648"/><param name="before" value="5731"/><param name="after" value="5733"/>
++						<param name="explained" value="true"/><param name="id" value="5650"/><param name="term" value="trims"/><param name="up" value="5649"/><param name="down" value="5651"/><param name="before" value="5731"/><param name="after" value="5733"/>
+ 						<param name="name" value="$ADDON[skin.estuary 52805]"/>
+ 						<param name="value" value="$INFO[Window(Home).Property(hades.dv.l8)]"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.dv.l8))"/>
+@@ -2423,7 +2464,7 @@
+ 						<param name="height" value="30"/>
+ 					</include>
+ 					<include content="HadesPanelRow">
+-						<param name="explained" value="true"/><param name="id" value="5648"/><param name="term" value="l1"/><param name="up" value="5647"/><param name="down" value="5600"/><param name="before" value="5731"/><param name="after" value="5733"/>
++						<param name="explained" value="true"/><param name="id" value="5651"/><param name="term" value="l1"/><param name="up" value="5650"/><param name="down" value="5600"/><param name="before" value="5731"/><param name="after" value="5733"/>
+ 						<param name="name" value="$ADDON[skin.estuary 51675]"/>
+ 						<param name="value" value="$INFO[Window(Home).Property(hades.dv.l1changes)]"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.dv.l1changes))"/>
+@@ -2487,7 +2528,7 @@
+ 						<param name="width" value="530"/>
+ 					</include>
+ 					<include content="HadesPanelRowWide">
+-						<param name="explained" value="true"/><param name="id" value="5649"/><param name="term" value="rpu"/><param name="up" value="5555"/><param name="down" value="5650"/><param name="before" value="5732"/><param name="after" value="0"/>
++						<param name="explained" value="true"/><param name="id" value="5652"/><param name="term" value="rpu"/><param name="up" value="5555"/><param name="down" value="5653"/><param name="before" value="5732"/><param name="after" value="0"/>
+ 						<param name="name" value="$ADDON[skin.estuary 51842]"/>
+ 						<param name="value" value="$INFO[Window(Home).Property(hades.dv.blocks)]"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.dv.blocks))"/>
+@@ -2501,7 +2542,7 @@
+ 						<param name="valuemax" value="73"/>
+ 					</include>
+ 					<include content="HadesPanelRowText">
+-						<param name="explained" value="true"/><param name="id" value="5650"/><param name="term" value="rpu"/><param name="up" value="5649"/><param name="down" value="5651"/><param name="before" value="5732"/><param name="after" value="0"/>
++						<param name="explained" value="true"/><param name="id" value="5653"/><param name="term" value="rpu"/><param name="up" value="5652"/><param name="down" value="5654"/><param name="before" value="5732"/><param name="after" value="0"/>
+ 						<param name="name" value="$ADDON[skin.estuary 51843]"/>
+ 						<param name="value" value="$INFO[Window(Home).Property(hades.dv.sent)]"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.dv.sent))"/>
+@@ -2515,7 +2556,7 @@
+ 						<param name="valuemax" value="73"/>
+ 					</include>
+ 					<include content="HadesPanelRow">
+-						<param name="explained" value="true"/><param name="id" value="5651"/><param name="term" value="rpu"/><param name="up" value="5650"/><param name="down" value="5652"/><param name="before" value="5732"/><param name="after" value="0"/>
++						<param name="explained" value="true"/><param name="id" value="5654"/><param name="term" value="rpu"/><param name="up" value="5653"/><param name="down" value="5655"/><param name="before" value="5732"/><param name="after" value="0"/>
+ 						<param name="name" value="$ADDON[skin.estuary 51844]"/>
+ 						<param name="value" value="$VAR[HadesDVNotSentVar]"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.dv.notsent))"/>
+@@ -2526,7 +2567,7 @@
+ 						<param name="width" value="530"/>
+ 					</include>
+ 					<include content="HadesPanelRowText">
+-						<param name="explained" value="true"/><param name="id" value="5652"/><param name="term" value="rpu"/><param name="up" value="5651"/><param name="down" value="5653"/><param name="before" value="5732"/><param name="after" value="0"/>
++						<param name="explained" value="true"/><param name="id" value="5655"/><param name="term" value="rpu"/><param name="up" value="5654"/><param name="down" value="5656"/><param name="before" value="5732"/><param name="after" value="0"/>
+ 						<param name="name" value="$ADDON[skin.estuary 61891]"/>
+ 						<param name="value" value="$VAR[HadesDVCmSentVar]"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.dv.cmsent))"/>
+@@ -2540,7 +2581,7 @@
+ 						<param name="valuemax" value="73"/>
+ 					</include>
+ 					<include content="HadesPanelRow">
+-						<param name="explained" value="true"/><param name="id" value="5653"/><param name="term" value="trims"/><param name="up" value="5652"/><param name="down" value="5654"/><param name="before" value="5732"/><param name="after" value="0"/>
++						<param name="explained" value="true"/><param name="id" value="5656"/><param name="term" value="trims"/><param name="up" value="5655"/><param name="down" value="5657"/><param name="before" value="5732"/><param name="after" value="0"/>
+ 						<param name="name" value="$ADDON[skin.estuary 52090]"/>
+ 						<param name="value" value="$ADDON[skin.estuary 52091]"/>
+ 						<param name="visible" value="String.IsEqual(Window(Home).Property(hades.dv.trims),out) + String.IsEmpty(Window(Home).Property(hades.dv.brighter))"/>
+@@ -2563,7 +2604,7 @@
+ 						<param name="width" value="530"/>
+ 					</include>
+ 					<include content="HadesPanelRow">
+-						<param name="explained" value="true"/><param name="id" value="5654"/><param name="term" value="rpu"/><param name="up" value="5653"/><param name="down" value="5655"/><param name="before" value="5732"/><param name="after" value="0"/>
++						<param name="explained" value="true"/><param name="id" value="5657"/><param name="term" value="rpu"/><param name="up" value="5656"/><param name="down" value="5658"/><param name="before" value="5732"/><param name="after" value="0"/>
+ 						<param name="name" value="RPU"/>
+ 						<param name="value" value="$ADDON[skin.estuary 52092]"/>
+ 						<param name="visible" value="String.IsEqual(Window(Home).Property(hades.dv.origin),hdr10plus)"/>
+@@ -2574,7 +2615,7 @@
+ 						<param name="width" value="530"/>
+ 					</include>
+ 					<include content="HadesPanelRow">
+-						<param name="explained" value="true"/><param name="id" value="5655"/><param name="term" value="rpu"/><param name="up" value="5654"/><param name="down" value="5656"/><param name="before" value="5732"/><param name="after" value="0"/>
++						<param name="explained" value="true"/><param name="id" value="5658"/><param name="term" value="rpu"/><param name="up" value="5657"/><param name="down" value="5659"/><param name="before" value="5732"/><param name="after" value="0"/>
+ 						<param name="name" value="RPU"/>
+ 						<param name="value" value="$ADDON[skin.estuary 53130]"/>
+ 						<param name="visible" value="String.IsEqual(Window(Home).Property(hades.dv.origin),hdr10pluscurve)"/>
+@@ -2585,7 +2626,7 @@
+ 						<param name="width" value="530"/>
+ 					</include>
+ 					<include content="HadesPanelRow">
+-						<param name="explained" value="true"/><param name="id" value="5656"/><param name="term" value="rpu"/><param name="up" value="5655"/><param name="down" value="5657"/><param name="before" value="5732"/><param name="after" value="0"/>
++						<param name="explained" value="true"/><param name="id" value="5659"/><param name="term" value="rpu"/><param name="up" value="5658"/><param name="down" value="5660"/><param name="before" value="5732"/><param name="after" value="0"/>
+ 						<param name="name" value="RPU"/>
+ 						<param name="value" value="$ADDON[skin.estuary 60354]"/>
+ 						<param name="visible" value="String.IsEqual(Window(Home).Property(hades.dv.origin),hdr10plusfits)"/>
+@@ -2596,7 +2637,7 @@
+ 						<param name="width" value="530"/>
+ 					</include>
+ 					<include content="HadesPanelRow">
+-						<param name="explained" value="true"/><param name="id" value="5657"/><param name="term" value="rpu"/><param name="up" value="5656"/><param name="down" value="5658"/><param name="before" value="5732"/><param name="after" value="0"/>
++						<param name="explained" value="true"/><param name="id" value="5660"/><param name="term" value="rpu"/><param name="up" value="5659"/><param name="down" value="5661"/><param name="before" value="5732"/><param name="after" value="0"/>
+ 						<param name="name" value="RPU"/>
+ 						<param name="value" value="$ADDON[skin.estuary 52093]"/>
+ 						<param name="visible" value="String.IsEqual(Window(Home).Property(hades.dv.origin),measured)"/>
+@@ -2607,7 +2648,7 @@
+ 						<param name="width" value="530"/>
+ 					</include>
+ 					<include content="HadesPanelRow">
+-						<param name="explained" value="true"/><param name="id" value="5658"/><param name="term" value="rpu"/><param name="up" value="5657"/><param name="down" value="5659"/><param name="before" value="5732"/><param name="after" value="0"/>
++						<param name="explained" value="true"/><param name="id" value="5661"/><param name="term" value="rpu"/><param name="up" value="5660"/><param name="down" value="5662"/><param name="before" value="5732"/><param name="after" value="0"/>
+ 						<param name="name" value="RPU"/>
+ 						<param name="value" value="$ADDON[skin.estuary 52273]"/>
+ 						<param name="visible" value="String.IsEqual(Window(Home).Property(hades.dv.origin),measuredauto)"/>
+@@ -2618,7 +2659,7 @@
+ 						<param name="width" value="530"/>
+ 					</include>
+ 					<include content="HadesPanelRow">
+-						<param name="explained" value="true"/><param name="id" value="5659"/><param name="term" value="rpu"/><param name="up" value="5658"/><param name="down" value="5600"/><param name="before" value="5732"/><param name="after" value="0"/>
++						<param name="explained" value="true"/><param name="id" value="5662"/><param name="term" value="rpu"/><param name="up" value="5661"/><param name="down" value="5600"/><param name="before" value="5732"/><param name="after" value="0"/>
+ 						<param name="name" value="RPU"/>
+ 						<param name="value" value="$ADDON[skin.estuary 52632]"/>
+ 						<param name="visible" value="String.IsEqual(Window(Home).Property(hades.dv.origin),measuredhlg)"/>
+@@ -2769,7 +2810,7 @@
+ 						<param name="height" value="32"/>
+ 					</include>
+ 					<include content="HadesPanelRow">
+-						<param name="explained" value="true"/><param name="id" value="5660"/><param name="term" value="objects"/><param name="up" value="5558"/><param name="down" value="5661"/><param name="before" value="0"/><param name="after" value="5742"/>
++						<param name="explained" value="true"/><param name="id" value="5663"/><param name="term" value="objects"/><param name="up" value="5558"/><param name="down" value="5664"/><param name="before" value="0"/><param name="after" value="5742"/>
+ 						<param name="name" value="$ADDON[skin.estuary 52241]"/>
+ 						<param name="value" value="$VAR[HadesAudioObjectsVar]"/>
+ 						<param name="visible" value="!String.IsEmpty(Player.Process(audio.object.count))"/>
+@@ -2779,7 +2820,7 @@
+ 						<param name="height" value="32"/>
+ 					</include>
+ 					<include content="HadesPanelRow">
+-						<param name="explained" value="true"/><param name="id" value="5661"/><param name="term" value="dialogue"/><param name="up" value="5660"/><param name="down" value="5662"/><param name="before" value="0"/><param name="after" value="5742"/>
++						<param name="explained" value="true"/><param name="id" value="5664"/><param name="term" value="dialogue"/><param name="up" value="5663"/><param name="down" value="5665"/><param name="before" value="0"/><param name="after" value="5742"/>
+ 						<param name="name" value="$ADDON[skin.estuary 52244]"/>
+ 						<param name="value" value="$INFO[Player.Process(audiodialoguelevel)]$INFO[Player.Process(audiodialnormsent), ($ADDON[skin.estuary 52365] ,)]"/>
+ 						<param name="visible" value="!String.IsEmpty(Player.Process(audiodialoguelevel))"/>
+@@ -2790,7 +2831,7 @@
+ 						<param name="height" value="32"/>
+ 					</include>
+ 					<include content="HadesPanelRow">
+-						<param name="explained" value="true"/><param name="id" value="5662"/><param name="term" value="dialogue"/><param name="up" value="5661"/><param name="down" value="5600"/><param name="before" value="0"/><param name="after" value="5742"/>
++						<param name="explained" value="true"/><param name="id" value="5665"/><param name="term" value="dialogue"/><param name="up" value="5664"/><param name="down" value="5600"/><param name="before" value="0"/><param name="after" value="5742"/>
+ 						<param name="name" value="$ADDON[skin.estuary 52364]"/>
+ 						<param name="value" value="$INFO[Player.Process(audiodialnormgain)]$INFO[Player.Process(audiodialnormsent), ($ADDON[skin.estuary 52365] ,)]"/>
+ 						<param name="visible" value="!String.IsEmpty(Player.Process(audiodialnormgain))"/>
+@@ -2884,7 +2925,7 @@
+ 						<param name="height" value="32"/>
+ 					</include>
+ 					<include content="HadesPanelRowText">
+-						<param name="explained" value="true"/><param name="id" value="5663"/><param name="term" value="sent"/><param name="up" value="5558"/><param name="down" value="5664"/><param name="before" value="5741"/><param name="after" value="0"/>
++						<param name="explained" value="true"/><param name="id" value="5666"/><param name="term" value="sent"/><param name="up" value="5558"/><param name="down" value="5667"/><param name="before" value="5741"/><param name="after" value="0"/>
+ 						<param name="name" value="$ADDON[skin.estuary 51816]"/>
+ 						<param name="value" value="$VAR[HadesAudioOutVar]"/>
+ 						<param name="visible" value="!String.IsEmpty(VideoPlayer.AudioCodec)"/>
+@@ -2898,7 +2939,7 @@
+ 						<param name="valuemax" value="108"/>
+ 					</include>
+ 					<include content="HadesPanelRowWide">
+-						<param name="explained" value="true"/><param name="id" value="5664"/><param name="term" value="sent"/><param name="up" value="5663"/><param name="down" value="5665"/><param name="before" value="5741"/><param name="after" value="0"/>
++						<param name="explained" value="true"/><param name="id" value="5667"/><param name="term" value="sent"/><param name="up" value="5666"/><param name="down" value="5668"/><param name="before" value="5741"/><param name="after" value="0"/>
+ 						<param name="name" value="$ADDON[skin.estuary 51817]"/>
+ 						<param name="value" value="$VAR[HadesAudioSignalVar]"/>
+ 						<param name="visible" value="!String.IsEmpty(VideoPlayer.AudioCodec) + !String.IsEmpty(Window(Home).Property(hades.audio.channels))"/>
+@@ -2934,7 +2975,7 @@
+ 						<param name="valuemax" value="73"/>
+ 					</include>
+ 					<include content="HadesPanelRow">
+-						<param name="explained" value="true"/><param name="id" value="5665"/><param name="term" value="dialogue"/><param name="up" value="5664"/><param name="down" value="5600"/><param name="before" value="5741"/><param name="after" value="0"/>
++						<param name="explained" value="true"/><param name="id" value="5668"/><param name="term" value="dialogue"/><param name="up" value="5667"/><param name="down" value="5600"/><param name="before" value="5741"/><param name="after" value="0"/>
+ 						<param name="name" value="$ADDON[skin.estuary 52364]"/>
+ 						<param name="valuewidth" value="245"/>
+ 						<param name="namewidth" value="285"/>
+@@ -3297,7 +3338,7 @@
+ 						<param name="width" value="530"/>
+ 					</include>
+ 					<include content="HadesPanelRow">
+-						<param name="explained" value="true"/><param name="id" value="5666"/><param name="term" value="headroom"/><param name="up" value="5559"/><param name="down" value="5667"/><param name="before" value="0"/><param name="after" value="5752"/>
++						<param name="explained" value="true"/><param name="id" value="5669"/><param name="term" value="headroom"/><param name="up" value="5559"/><param name="down" value="5670"/><param name="before" value="0"/><param name="after" value="5752"/>
+ 						<param name="namewidth" value="270"/>
+ 						<param name="valuewidth" value="260"/>
+ 						<param name="name" value="$ADDON[skin.estuary 51740]"/>
+@@ -3307,7 +3348,7 @@
+ 						<param name="height" value="32"/>
+ 					</include>
+ 					<include content="HadesPanelRow">
+-						<param name="explained" value="true"/><param name="id" value="5667"/><param name="term" value="headroom"/><param name="up" value="5666"/><param name="down" value="5668"/><param name="before" value="0"/><param name="after" value="5752"/>
++						<param name="explained" value="true"/><param name="id" value="5670"/><param name="term" value="headroom"/><param name="up" value="5669"/><param name="down" value="5671"/><param name="before" value="0"/><param name="after" value="5752"/>
+ 						<param name="namewidth" value="270"/>
+ 						<param name="valuewidth" value="260"/>
+ 						<param name="name" value="$ADDON[skin.estuary 51741]"/>
+@@ -3348,7 +3389,7 @@
+ 						<param name="height" value="32"/>
+ 					</include>
+ 					<include content="HadesPanelRowText">
+-						<param name="explained" value="true"/><param name="id" value="5668"/><param name="term" value="stepdown"/><param name="up" value="5667"/><param name="down" value="5600"/><param name="before" value="0"/><param name="after" value="5752"/>
++						<param name="explained" value="true"/><param name="id" value="5671"/><param name="term" value="stepdown"/><param name="up" value="5670"/><param name="down" value="5600"/><param name="before" value="0"/><param name="after" value="5752"/>
+ 						<param name="name" value="$ADDON[skin.estuary 51851]"/>
+ 						<param name="value" value="$VAR[HadesInfoDVStepVar]"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.dv.step))"/>
+@@ -3418,7 +3459,7 @@
+ 						<param name="height" value="32"/>
+ 					</include>
+ 					<include content="HadesPanelRowWide">
+-						<param name="explained" value="true"/><param name="id" value="5669"/><param name="term" value="link"/><param name="up" value="5559"/><param name="down" value="5670"/><param name="before" value="5751"/><param name="after" value="5753"/>
++						<param name="explained" value="true"/><param name="id" value="5672"/><param name="term" value="link"/><param name="up" value="5559"/><param name="down" value="5673"/><param name="before" value="5751"/><param name="after" value="5753"/>
+ 						<param name="name" value="$ADDON[skin.estuary 61896]"/>
+ 						<param name="value" value="$VAR[HadesSysLinkVar]"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.out.link))"/>
+@@ -3431,7 +3472,7 @@
+ 						<param name="valuemax" value="73"/>
+ 					</include>
+ 					<include content="HadesPanelRowWide">
+-						<param name="explained" value="true"/><param name="id" value="5670"/><param name="term" value="depth"/><param name="up" value="5669"/><param name="down" value="5671"/><param name="before" value="5751"/><param name="after" value="5753"/>
++						<param name="explained" value="true"/><param name="id" value="5673"/><param name="term" value="depth"/><param name="up" value="5672"/><param name="down" value="5674"/><param name="before" value="5751"/><param name="after" value="5753"/>
+ 						<param name="name" value="$ADDON[skin.estuary 61900]"/>
+ 						<param name="value" value="$VAR[HadesSysFormatVar]"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.out.link))"/>
+@@ -3444,7 +3485,7 @@
+ 						<param name="valuemax" value="73"/>
+ 					</include>
+ 					<include content="HadesPanelRowWide">
+-						<param name="explained" value="true"/><param name="id" value="5671"/><param name="term" value="depth"/><param name="up" value="5670"/><param name="down" value="5672"/><param name="before" value="5751"/><param name="after" value="5753"/>
++						<param name="explained" value="true"/><param name="id" value="5674"/><param name="term" value="depth"/><param name="up" value="5673"/><param name="down" value="5675"/><param name="before" value="5751"/><param name="after" value="5753"/>
+ 						<param name="name" value="$ADDON[skin.estuary 51832]"/>
+ 						<param name="value" value="$VAR[HadesOutDepthVar]"/>
+ 						<param name="font" value="HadesPanel"/>
+@@ -3457,7 +3498,7 @@
+ 						<param name="valuemax" value="73"/>
+ 					</include>
+ 					<include content="HadesPanelRowWide">
+-						<param name="explained" value="true"/><param name="id" value="5672"/><param name="term" value="vrr"/><param name="up" value="5671"/><param name="down" value="5673"/><param name="before" value="5751"/><param name="after" value="5753"/>
++						<param name="explained" value="true"/><param name="id" value="5675"/><param name="term" value="vrr"/><param name="up" value="5674"/><param name="down" value="5676"/><param name="before" value="5751"/><param name="after" value="5753"/>
+ 						<param name="name" value="VRR"/>
+ 						<param name="value" value="$VAR[HadesSysVrrVar]"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.out.vrr))"/>
+@@ -3514,7 +3555,7 @@
+ 						<param name="height" value="32"/>
+ 					</include>
+ 					<include content="HadesPanelRow">
+-						<param name="explained" value="true"/><param name="id" value="5673"/><param name="term" value="ahead"/><param name="up" value="5672"/><param name="down" value="5600"/><param name="before" value="5751"/><param name="after" value="5753"/>
++						<param name="explained" value="true"/><param name="id" value="5676"/><param name="term" value="ahead"/><param name="up" value="5675"/><param name="down" value="5600"/><param name="before" value="5751"/><param name="after" value="5753"/>
+ 						<param name="namewidth" value="350"/>
+ 						<param name="valuewidth" value="180"/>
+ 						<param name="name" value="$ADDON[skin.estuary 51864]"/>
+@@ -3583,7 +3624,7 @@
+ 						<param name="valuemax" value="73"/>
+ 					</include>
+ 					<include content="HadesPanelRowWide">
+-						<param name="explained" value="true"/><param name="id" value="5674"/><param name="term" value="vrr"/><param name="up" value="5559"/><param name="down" value="5675"/><param name="before" value="5752"/><param name="after" value="0"/>
++						<param name="explained" value="true"/><param name="id" value="5677"/><param name="term" value="vrr"/><param name="up" value="5559"/><param name="down" value="5678"/><param name="before" value="5752"/><param name="after" value="0"/>
+ 						<param name="name" value="$ADDON[skin.estuary 61911]"/>
+ 						<param name="value" value="$VAR[HadesTvVrrVar]"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.tv.hdr))"/>
+@@ -3596,7 +3637,7 @@
+ 						<param name="valuemax" value="73"/>
+ 					</include>
+ 					<include content="HadesPanelRowWide">
+-						<param name="explained" value="true"/><param name="id" value="5675"/><param name="term" value="link"/><param name="up" value="5674"/><param name="down" value="5600"/><param name="before" value="5752"/><param name="after" value="0"/>
++						<param name="explained" value="true"/><param name="id" value="5678"/><param name="term" value="link"/><param name="up" value="5677"/><param name="down" value="5600"/><param name="before" value="5752"/><param name="after" value="0"/>
+ 						<param name="name" value="$ADDON[skin.estuary 61912]"/>
+ 						<param name="value" value="$VAR[HadesTvFrlVar]"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.tv.hdr))"/>
+@@ -4030,7 +4071,7 @@
+ 					<itemgap>0</itemgap>
+ 					<usecontrolcoords>true</usecontrolcoords>
+ 					<include content="HadesPanelRow">
+-						<param name="explained" value="true"/><param name="id" value="5676"/><param name="term" value="ahead"/><param name="up" value="5554"/><param name="down" value="5600"/><param name="before" value="0"/><param name="after" value="0"/>
++						<param name="explained" value="true"/><param name="id" value="5679"/><param name="term" value="ahead"/><param name="up" value="5554"/><param name="down" value="5600"/><param name="before" value="0"/><param name="after" value="0"/>
+ 						<param name="name" value="$LOCALIZE[66110]"/>
+ 						<param name="value" value="$INFO[Window(Home).Property(hades.conn.ahead)]"/>
+ 						<param name="width" value="540"/>
+diff --git a/addons/skin.estuary/xml/DialogSettings.xml b/addons/skin.estuary/xml/DialogSettings.xml
+index 8ecaaa2501433f1f750d88fce437f6219d47fc28..e824d25921cae09f6c1f07ed33d09fb3841fe546 100644
+--- a/addons/skin.estuary/xml/DialogSettings.xml
++++ b/addons/skin.estuary/xml/DialogSettings.xml
+@@ -96,6 +96,19 @@
+ 				<animation effect="fade" start="0" end="100" delay="300" time="320">WindowOpen</animation>
+ 				<animation effect="fade" start="100" end="0" time="150">WindowClose</animation>
+ 			</control>
++			<!-- Hades: the help of the setting that has the focus (CGUIDialogSettingsBase::SetDescription()), where it has one:
++			     the video, audio and subtitle settings of a video among others -->
++			<control type="textbox" id="6">
++				<description>description area</description>
++				<left>1228</left>
++				<top>384</top>
++				<width>266</width>
++				<height>462</height>
++				<font>font10</font>
++				<textcolor>button_focus</textcolor>
++				<autoscroll time="3000" delay="5000" repeat="5000">true</autoscroll>
++				<visible>!Control.IsVisible(100)</visible>
++			</control>
+ 			<control type="gamecontroller" id="100">
+ 				<top>550</top>
+ 				<right>20</right>
+diff --git a/addons/skin.estuary/xml/Variables.xml b/addons/skin.estuary/xml/Variables.xml
+index 0c00f9aebfa31dc7087b2d70a0f1dd4c5a0fc3c7..56553262b85da20c5c6af666a7447aec7c8233fb 100644
+--- a/addons/skin.estuary/xml/Variables.xml
++++ b/addons/skin.estuary/xml/Variables.xml
+@@ -1398,6 +1398,9 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(HadesPanelTerm),headroom)">$LOCALIZE[66167]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(HadesPanelTerm),stepdown)">$LOCALIZE[66168]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(HadesPanelTerm),ahead)">$LOCALIZE[66169]</value>
++		<value condition="String.IsEqual(Window(Home).Property(HadesPanelTerm),bands)">$LOCALIZE[66539]</value>
++		<value condition="String.IsEqual(Window(Home).Property(HadesPanelTerm),edges)">$LOCALIZE[66540]</value>
++		<value condition="String.IsEqual(Window(Home).Property(HadesPanelTerm),sharpness)">$LOCALIZE[66541]</value>
+ 	</variable>
+ 	<!-- Hades: the player information, key O. What its overview page says is decided by the window system
+ 	     (hades.sum.*: the sentence, hades.sum.vbadge and abadge: the badges of the formats) and drawn here -->
+diff --git a/system/hades/DialogHadesPlayerInfo.xml b/system/hades/DialogHadesPlayerInfo.xml
+index f91b636beb6cd680aade113ef05cb6de00862749..0d6060a2c5b2c70391e85cc96ad28706f7dca301 100644
+--- a/system/hades/DialogHadesPlayerInfo.xml
++++ b/system/hades/DialogHadesPlayerInfo.xml
+@@ -4420,7 +4420,7 @@
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,signalling,Home)</onfocus>
+ 							<onup>5627</onup>
+-							<ondown>5600</ondown>
++							<ondown>5629</ondown>
+ 							<onleft>5721</onleft>
+ 							<onright>5723</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -4518,13 +4518,186 @@
+ 						</control>
+ 						<align>left</align>
+ 					</control>
++					<control type="group">
++						<width>530</width>
++						<height>32</height>
++						<visible>!String.IsEmpty(Window(Home).Property(hades.video.edges))</visible>
++						<control type="label">
++							<left>0</left>
++							<top>0</top>
++							<width>180</width>
++							<height>32</height>
++							<aligny>center</aligny>
++							<font>HadesPanel</font>
++							<textcolor>FFA3A8B2</textcolor>
++							<label>$LOCALIZE[66529]</label>
++							<align>left</align>
++							<disabledcolor>40FFFFFF</disabledcolor>
++							<selectedcolor>FFFFB70F</selectedcolor>
++							<scroll estuary="false">true</scroll>
++							<scrollspeed>40</scrollspeed>
++						</control>
++						<control type="label">
++							<left>180</left>
++							<top>0</top>
++							<width>350</width>
++							<height>32</height>
++							<align>right</align>
++							<aligny>center</aligny>
++							<font>HadesPanelValue</font>
++							<textcolor>FFF7F6F2</textcolor>
++							<label>$INFO[Window(Home).Property(hades.video.edges)]</label>
++							<scroll estuary="false">true</scroll>
++							<disabledcolor>40FFFFFF</disabledcolor>
++							<selectedcolor>FFFFB70F</selectedcolor>
++							<scrollspeed>40</scrollspeed>
++						</control>
++						<control type="image">
++							<left>0</left>
++							<bottom>0</bottom>
++							<width>530</width>
++							<height>1</height>
++							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
++							<aspectratio>stretch</aspectratio>
++						</control>
++						<control type="button" id="5629">
++							<left>0</left>
++							<top>0</top>
++							<width min="60" max="400">auto</width>
++							<height>32</height>
++							<font>HadesPanel</font>
++							<textoffsetx>8</textoffsetx>
++							<align>left</align>
++							<aligny>center</aligny>
++							<textcolor>00FFFFFF</textcolor>
++							<focusedcolor>FF0B0B0D</focusedcolor>
++							<label>$LOCALIZE[66529]</label>
++							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
++							<texturenofocus />
++							<onfocus>SetProperty(HadesPanelTerm,edges,Home)</onfocus>
++							<onup>5628</onup>
++							<ondown>5630</ondown>
++							<onleft>5721</onleft>
++							<onright>5723</onright>
++							<disabledcolor>40FFFFFF</disabledcolor>
++							<pulseonselect>no</pulseonselect>
++						</control>
++					</control>
++					<control type="group">
++						<width>530</width>
++						<height>32</height>
++						<visible>!String.IsEmpty(Window(Home).Property(hades.video.sharpness))</visible>
++						<control type="label">
++							<left>0</left>
++							<top>0</top>
++							<width>180</width>
++							<height>32</height>
++							<aligny>center</aligny>
++							<font>HadesPanel</font>
++							<textcolor>FFA3A8B2</textcolor>
++							<label>$LOCALIZE[66524]</label>
++							<align>left</align>
++							<disabledcolor>40FFFFFF</disabledcolor>
++							<selectedcolor>FFFFB70F</selectedcolor>
++							<scroll estuary="false">true</scroll>
++							<scrollspeed>40</scrollspeed>
++						</control>
++						<control type="label">
++							<left>180</left>
++							<top>0</top>
++							<width>350</width>
++							<height>32</height>
++							<align>right</align>
++							<aligny>center</aligny>
++							<font>HadesPanelValue</font>
++							<textcolor>FFF7F6F2</textcolor>
++							<label>$INFO[Window(Home).Property(hades.video.sharpness)]</label>
++							<scroll estuary="false">true</scroll>
++							<disabledcolor>40FFFFFF</disabledcolor>
++							<selectedcolor>FFFFB70F</selectedcolor>
++							<scrollspeed>40</scrollspeed>
++						</control>
++						<control type="image">
++							<left>0</left>
++							<bottom>0</bottom>
++							<width>530</width>
++							<height>1</height>
++							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
++							<aspectratio>stretch</aspectratio>
++						</control>
++						<control type="button" id="5630">
++							<left>0</left>
++							<top>0</top>
++							<width min="60" max="400">auto</width>
++							<height>32</height>
++							<font>HadesPanel</font>
++							<textoffsetx>8</textoffsetx>
++							<align>left</align>
++							<aligny>center</aligny>
++							<textcolor>00FFFFFF</textcolor>
++							<focusedcolor>FF0B0B0D</focusedcolor>
++							<label>$LOCALIZE[66524]</label>
++							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
++							<texturenofocus />
++							<onfocus>SetProperty(HadesPanelTerm,sharpness,Home)</onfocus>
++							<onup>5629</onup>
++							<ondown>5600</ondown>
++							<onleft>5721</onleft>
++							<onright>5723</onright>
++							<disabledcolor>40FFFFFF</disabledcolor>
++							<pulseonselect>no</pulseonselect>
++						</control>
++					</control>
++					<control type="group">
++						<width>530</width>
++						<height>32</height>
++						<visible>!String.IsEmpty(Window(Home).Property(hades.video.stretch))</visible>
++						<control type="label">
++							<left>0</left>
++							<top>0</top>
++							<width>180</width>
++							<height>32</height>
++							<aligny>center</aligny>
++							<font>HadesPanel</font>
++							<textcolor>FFA3A8B2</textcolor>
++							<label>$LOCALIZE[66530]</label>
++							<align>left</align>
++							<disabledcolor>40FFFFFF</disabledcolor>
++							<selectedcolor>FFFFB70F</selectedcolor>
++							<scroll estuary="false">true</scroll>
++							<scrollspeed>40</scrollspeed>
++						</control>
++						<control type="label">
++							<left>180</left>
++							<top>0</top>
++							<width>350</width>
++							<height>32</height>
++							<align>right</align>
++							<aligny>center</aligny>
++							<font>HadesPanelValue</font>
++							<textcolor>FFF7F6F2</textcolor>
++							<label>$INFO[Window(Home).Property(hades.video.stretch)]</label>
++							<scroll estuary="false">true</scroll>
++							<disabledcolor>40FFFFFF</disabledcolor>
++							<selectedcolor>FFFFB70F</selectedcolor>
++							<scrollspeed>40</scrollspeed>
++						</control>
++						<control type="image">
++							<left>0</left>
++							<bottom>0</bottom>
++							<width>530</width>
++							<height>1</height>
++							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
++							<aspectratio>stretch</aspectratio>
++						</control>
++					</control>
+ 					<control type="grouplist">
+ 						<width>530</width>
+ 						<height min="32" max="400">auto</height>
+ 						<orientation>vertical</orientation>
+ 						<itemgap>0</itemgap>
+ 						<usecontrolcoords>true</usecontrolcoords>
+-						<visible>!String.IsEmpty(Window(Home).Property(hades.video.zoom))</visible>
++						<visible>!String.IsEmpty(Window(Home).Property(hades.video.zoom)) + String.IsEmpty(Window(Home).Property(hades.video.stretch))</visible>
+ 						<control type="group">
+ 							<left>0</left>
+ 							<top>0</top>
+@@ -4796,6 +4969,71 @@
+ 						</control>
+ 						<align>left</align>
+ 					</control>
++					<control type="group">
++						<width>530</width>
++						<height>32</height>
++						<visible>!String.IsEmpty(Window(Home).Property(hades.video.bands))</visible>
++						<control type="label">
++							<left>0</left>
++							<top>0</top>
++							<width>180</width>
++							<height>32</height>
++							<aligny>center</aligny>
++							<font>HadesPanel</font>
++							<textcolor>FFA3A8B2</textcolor>
++							<label>$LOCALIZE[66528]</label>
++							<align>left</align>
++							<disabledcolor>40FFFFFF</disabledcolor>
++							<selectedcolor>FFFFB70F</selectedcolor>
++							<scroll estuary="false">true</scroll>
++							<scrollspeed>40</scrollspeed>
++						</control>
++						<control type="label">
++							<left>180</left>
++							<top>0</top>
++							<width>350</width>
++							<height>32</height>
++							<align>right</align>
++							<aligny>center</aligny>
++							<font>HadesPanelValue</font>
++							<textcolor>FFF7F6F2</textcolor>
++							<label>$INFO[Window(Home).Property(hades.video.bands)]</label>
++							<scroll estuary="false">true</scroll>
++							<disabledcolor>40FFFFFF</disabledcolor>
++							<selectedcolor>FFFFB70F</selectedcolor>
++							<scrollspeed>40</scrollspeed>
++						</control>
++						<control type="image">
++							<left>0</left>
++							<bottom>0</bottom>
++							<width>530</width>
++							<height>1</height>
++							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
++							<aspectratio>stretch</aspectratio>
++						</control>
++						<control type="button" id="5631">
++							<left>0</left>
++							<top>0</top>
++							<width min="60" max="400">auto</width>
++							<height>32</height>
++							<font>HadesPanel</font>
++							<textoffsetx>8</textoffsetx>
++							<align>left</align>
++							<aligny>center</aligny>
++							<textcolor>00FFFFFF</textcolor>
++							<focusedcolor>FF0B0B0D</focusedcolor>
++							<label>$LOCALIZE[66528]</label>
++							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
++							<texturenofocus />
++							<onfocus>SetProperty(HadesPanelTerm,bands,Home)</onfocus>
++							<onup>5557</onup>
++							<ondown>5632</ondown>
++							<onleft>5722</onleft>
++							<onright>0</onright>
++							<disabledcolor>40FFFFFF</disabledcolor>
++							<pulseonselect>no</pulseonselect>
++						</control>
++					</control>
+ 					<control type="group">
+ 						<width>530</width>
+ 						<visible>String.IsEmpty(Window(Home).Property(hades.video.sdrwhite)) | String.IsEmpty(Window(Home).Property(hades.video.sdrgamma)) | !String.IsEmpty(Window(Home).Property(hades.out.hdr10plus))</visible>
+@@ -5002,7 +5240,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5629">
++						<control type="button" id="5632">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -5017,8 +5255,8 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,mastering,Home)</onfocus>
+-							<onup>5557</onup>
+-							<ondown>5630</ondown>
++							<onup>5631</onup>
++							<ondown>5633</ondown>
+ 							<onleft>5722</onleft>
+ 							<onright>0</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -5127,7 +5365,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5630">
++						<control type="button" id="5633">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -5142,8 +5380,8 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,light,Home)</onfocus>
+-							<onup>5629</onup>
+-							<ondown>5631</ondown>
++							<onup>5632</onup>
++							<ondown>5634</ondown>
+ 							<onleft>5722</onleft>
+ 							<onright>0</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -5357,7 +5595,7 @@
+ 								<scroll estuary="false">true</scroll>
+ 								<scrollspeed>40</scrollspeed>
+ 							</control>
+-							<control type="button" id="5631">
++							<control type="button" id="5634">
+ 								<left>0</left>
+ 								<top>0</top>
+ 								<width min="60" max="400">auto</width>
+@@ -5372,7 +5610,7 @@
+ 								<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 								<texturenofocus />
+ 								<onfocus>SetProperty(HadesPanelTerm,mapped,Home)</onfocus>
+-								<onup>5630</onup>
++								<onup>5633</onup>
+ 								<ondown>5600</ondown>
+ 								<onleft>5722</onleft>
+ 								<onright>0</onright>
+@@ -7204,7 +7442,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5632">
++						<control type="button" id="5635">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -7220,7 +7458,7 @@
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,profile,Home)</onfocus>
+ 							<onup>5555</onup>
+-							<ondown>5633</ondown>
++							<ondown>5636</ondown>
+ 							<onleft>0</onleft>
+ 							<onright>5732</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -7286,7 +7524,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5633">
++						<control type="button" id="5636">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -7301,8 +7539,8 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,layers,Home)</onfocus>
+-							<onup>5632</onup>
+-							<ondown>5634</ondown>
++							<onup>5635</onup>
++							<ondown>5637</ondown>
+ 							<onleft>0</onleft>
+ 							<onright>5732</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -7351,7 +7589,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5634">
++						<control type="button" id="5637">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -7366,8 +7604,8 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,layers,Home)</onfocus>
+-							<onup>5633</onup>
+-							<ondown>5635</ondown>
++							<onup>5636</onup>
++							<ondown>5638</ondown>
+ 							<onleft>0</onleft>
+ 							<onright>5732</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -7416,7 +7654,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5635">
++						<control type="button" id="5638">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -7431,8 +7669,8 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,layers,Home)</onfocus>
+-							<onup>5634</onup>
+-							<ondown>5636</ondown>
++							<onup>5637</onup>
++							<ondown>5639</ondown>
+ 							<onleft>0</onleft>
+ 							<onright>5732</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -7466,7 +7704,7 @@
+ 								<scroll estuary="false">true</scroll>
+ 								<scrollspeed>40</scrollspeed>
+ 							</control>
+-							<control type="button" id="5636">
++							<control type="button" id="5639">
+ 								<left>0</left>
+ 								<top>0</top>
+ 								<width min="60" max="400">auto</width>
+@@ -7481,8 +7719,8 @@
+ 								<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 								<texturenofocus />
+ 								<onfocus>SetProperty(HadesPanelTerm,layers,Home)</onfocus>
+-								<onup>5635</onup>
+-								<ondown>5637</ondown>
++								<onup>5638</onup>
++								<ondown>5640</ondown>
+ 								<onleft>0</onleft>
+ 								<onright>5732</onright>
+ 								<disabledcolor>40FFFFFF</disabledcolor>
+@@ -7685,7 +7923,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5637">
++						<control type="button" id="5640">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -7700,7 +7938,7 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,signalling,Home)</onfocus>
+-							<onup>5636</onup>
++							<onup>5639</onup>
+ 							<ondown>5600</ondown>
+ 							<onleft>0</onleft>
+ 							<onright>5732</onright>
+@@ -7828,7 +8066,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5638">
++						<control type="button" id="5641">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -7844,7 +8082,7 @@
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,mastering,Home)</onfocus>
+ 							<onup>5555</onup>
+-							<ondown>5639</ondown>
++							<ondown>5642</ondown>
+ 							<onleft>5731</onleft>
+ 							<onright>5733</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -7910,7 +8148,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5639">
++						<control type="button" id="5642">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -7925,8 +8163,8 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,l1,Home)</onfocus>
+-							<onup>5638</onup>
+-							<ondown>5640</ondown>
++							<onup>5641</onup>
++							<ondown>5643</ondown>
+ 							<onleft>5731</onleft>
+ 							<onright>5733</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -7992,7 +8230,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5640">
++						<control type="button" id="5643">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -8007,8 +8245,8 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,l1,Home)</onfocus>
+-							<onup>5639</onup>
+-							<ondown>5641</ondown>
++							<onup>5642</onup>
++							<ondown>5644</ondown>
+ 							<onleft>5731</onleft>
+ 							<onright>5733</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -8074,7 +8312,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5641">
++						<control type="button" id="5644">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -8089,8 +8327,8 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,trims,Home)</onfocus>
+-							<onup>5640</onup>
+-							<ondown>5642</ondown>
++							<onup>5643</onup>
++							<ondown>5645</ondown>
+ 							<onleft>5731</onleft>
+ 							<onright>5733</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -8276,7 +8514,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5642">
++						<control type="button" id="5645">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -8291,8 +8529,8 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,area,Home)</onfocus>
+-							<onup>5641</onup>
+-							<ondown>5643</ondown>
++							<onup>5644</onup>
++							<ondown>5646</ondown>
+ 							<onleft>5731</onleft>
+ 							<onright>5733</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -8358,7 +8596,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5643">
++						<control type="button" id="5646">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -8373,8 +8611,8 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,area,Home)</onfocus>
+-							<onup>5642</onup>
+-							<ondown>5644</ondown>
++							<onup>5645</onup>
++							<ondown>5647</ondown>
+ 							<onleft>5731</onleft>
+ 							<onright>5733</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -8440,7 +8678,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5644">
++						<control type="button" id="5647">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -8455,8 +8693,8 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,area,Home)</onfocus>
+-							<onup>5643</onup>
+-							<ondown>5645</ondown>
++							<onup>5646</onup>
++							<ondown>5648</ondown>
+ 							<onleft>5731</onleft>
+ 							<onright>5733</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -8522,7 +8760,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5645">
++						<control type="button" id="5648">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -8537,8 +8775,8 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,area,Home)</onfocus>
+-							<onup>5644</onup>
+-							<ondown>5646</ondown>
++							<onup>5647</onup>
++							<ondown>5649</ondown>
+ 							<onleft>5731</onleft>
+ 							<onright>5733</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -8604,7 +8842,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5646">
++						<control type="button" id="5649">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -8619,8 +8857,8 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,light,Home)</onfocus>
+-							<onup>5645</onup>
+-							<ondown>5647</ondown>
++							<onup>5648</onup>
++							<ondown>5650</ondown>
+ 							<onleft>5731</onleft>
+ 							<onright>5733</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -8686,7 +8924,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5647">
++						<control type="button" id="5650">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -8701,8 +8939,8 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,trims,Home)</onfocus>
+-							<onup>5646</onup>
+-							<ondown>5648</ondown>
++							<onup>5649</onup>
++							<ondown>5651</ondown>
+ 							<onleft>5731</onleft>
+ 							<onright>5733</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -8897,7 +9135,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5648">
++						<control type="button" id="5651">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -8912,7 +9150,7 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,l1,Home)</onfocus>
+-							<onup>5647</onup>
++							<onup>5650</onup>
+ 							<ondown>5600</ondown>
+ 							<onleft>5731</onleft>
+ 							<onright>5733</onright>
+@@ -9200,7 +9438,7 @@
+ 								<scroll estuary="false">true</scroll>
+ 								<scrollspeed>40</scrollspeed>
+ 							</control>
+-							<control type="button" id="5649">
++							<control type="button" id="5652">
+ 								<left>0</left>
+ 								<top>0</top>
+ 								<width min="60" max="400">auto</width>
+@@ -9216,7 +9454,7 @@
+ 								<texturenofocus />
+ 								<onfocus>SetProperty(HadesPanelTerm,rpu,Home)</onfocus>
+ 								<onup>5555</onup>
+-								<ondown>5650</ondown>
++								<ondown>5653</ondown>
+ 								<onleft>5732</onleft>
+ 								<onright>0</onright>
+ 								<disabledcolor>40FFFFFF</disabledcolor>
+@@ -9270,7 +9508,7 @@
+ 								<scroll estuary="false">true</scroll>
+ 								<scrollspeed>40</scrollspeed>
+ 							</control>
+-							<control type="button" id="5650">
++							<control type="button" id="5653">
+ 								<left>0</left>
+ 								<top>0</top>
+ 								<width min="60" max="400">auto</width>
+@@ -9285,8 +9523,8 @@
+ 								<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 								<texturenofocus />
+ 								<onfocus>SetProperty(HadesPanelTerm,rpu,Home)</onfocus>
+-								<onup>5649</onup>
+-								<ondown>5651</ondown>
++								<onup>5652</onup>
++								<ondown>5654</ondown>
+ 								<onleft>5732</onleft>
+ 								<onright>0</onright>
+ 								<disabledcolor>40FFFFFF</disabledcolor>
+@@ -9367,7 +9605,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5651">
++						<control type="button" id="5654">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -9382,8 +9620,8 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,rpu,Home)</onfocus>
+-							<onup>5650</onup>
+-							<ondown>5652</ondown>
++							<onup>5653</onup>
++							<ondown>5655</ondown>
+ 							<onleft>5732</onleft>
+ 							<onright>0</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -9417,7 +9655,7 @@
+ 								<scroll estuary="false">true</scroll>
+ 								<scrollspeed>40</scrollspeed>
+ 							</control>
+-							<control type="button" id="5652">
++							<control type="button" id="5655">
+ 								<left>0</left>
+ 								<top>0</top>
+ 								<width min="60" max="400">auto</width>
+@@ -9432,8 +9670,8 @@
+ 								<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 								<texturenofocus />
+ 								<onfocus>SetProperty(HadesPanelTerm,rpu,Home)</onfocus>
+-								<onup>5651</onup>
+-								<ondown>5653</ondown>
++								<onup>5654</onup>
++								<ondown>5656</ondown>
+ 								<onleft>5732</onleft>
+ 								<onright>0</onright>
+ 								<disabledcolor>40FFFFFF</disabledcolor>
+@@ -9514,7 +9752,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5653">
++						<control type="button" id="5656">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -9529,8 +9767,8 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,trims,Home)</onfocus>
+-							<onup>5652</onup>
+-							<ondown>5654</ondown>
++							<onup>5655</onup>
++							<ondown>5657</ondown>
+ 							<onleft>5732</onleft>
+ 							<onright>0</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -9622,7 +9860,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5654">
++						<control type="button" id="5657">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -9637,8 +9875,8 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,rpu,Home)</onfocus>
+-							<onup>5653</onup>
+-							<ondown>5655</ondown>
++							<onup>5656</onup>
++							<ondown>5658</ondown>
+ 							<onleft>5732</onleft>
+ 							<onright>0</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -9687,7 +9925,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5655">
++						<control type="button" id="5658">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -9702,8 +9940,8 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,rpu,Home)</onfocus>
+-							<onup>5654</onup>
+-							<ondown>5656</ondown>
++							<onup>5657</onup>
++							<ondown>5659</ondown>
+ 							<onleft>5732</onleft>
+ 							<onright>0</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -9752,7 +9990,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5656">
++						<control type="button" id="5659">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -9767,8 +10005,8 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,rpu,Home)</onfocus>
+-							<onup>5655</onup>
+-							<ondown>5657</ondown>
++							<onup>5658</onup>
++							<ondown>5660</ondown>
+ 							<onleft>5732</onleft>
+ 							<onright>0</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -9817,7 +10055,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5657">
++						<control type="button" id="5660">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -9832,8 +10070,8 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,rpu,Home)</onfocus>
+-							<onup>5656</onup>
+-							<ondown>5658</ondown>
++							<onup>5659</onup>
++							<ondown>5661</ondown>
+ 							<onleft>5732</onleft>
+ 							<onright>0</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -9882,7 +10120,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5658">
++						<control type="button" id="5661">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -9897,8 +10135,8 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,rpu,Home)</onfocus>
+-							<onup>5657</onup>
+-							<ondown>5659</ondown>
++							<onup>5660</onup>
++							<ondown>5662</ondown>
+ 							<onleft>5732</onleft>
+ 							<onright>0</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -9947,7 +10185,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5659">
++						<control type="button" id="5662">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -9962,7 +10200,7 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,rpu,Home)</onfocus>
+-							<onup>5658</onup>
++							<onup>5661</onup>
+ 							<ondown>5600</ondown>
+ 							<onleft>5732</onleft>
+ 							<onright>0</onright>
+@@ -10329,7 +10567,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5660">
++						<control type="button" id="5663">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -10345,7 +10583,7 @@
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,objects,Home)</onfocus>
+ 							<onup>5558</onup>
+-							<ondown>5661</ondown>
++							<ondown>5664</ondown>
+ 							<onleft>0</onleft>
+ 							<onright>5742</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -10394,7 +10632,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5661">
++						<control type="button" id="5664">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -10409,8 +10647,8 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,dialogue,Home)</onfocus>
+-							<onup>5660</onup>
+-							<ondown>5662</ondown>
++							<onup>5663</onup>
++							<ondown>5665</ondown>
+ 							<onleft>0</onleft>
+ 							<onright>5742</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -10459,7 +10697,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5662">
++						<control type="button" id="5665">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -10474,7 +10712,7 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,dialogue,Home)</onfocus>
+-							<onup>5661</onup>
++							<onup>5664</onup>
+ 							<ondown>5600</ondown>
+ 							<onleft>0</onleft>
+ 							<onright>5742</onright>
+@@ -10868,7 +11106,7 @@
+ 								<scroll estuary="false">true</scroll>
+ 								<scrollspeed>40</scrollspeed>
+ 							</control>
+-							<control type="button" id="5663">
++							<control type="button" id="5666">
+ 								<left>0</left>
+ 								<top>0</top>
+ 								<width min="60" max="400">auto</width>
+@@ -10884,7 +11122,7 @@
+ 								<texturenofocus />
+ 								<onfocus>SetProperty(HadesPanelTerm,sent,Home)</onfocus>
+ 								<onup>5558</onup>
+-								<ondown>5664</ondown>
++								<ondown>5667</ondown>
+ 								<onleft>5741</onleft>
+ 								<onright>0</onright>
+ 								<disabledcolor>40FFFFFF</disabledcolor>
+@@ -10950,7 +11188,7 @@
+ 								<scroll estuary="false">true</scroll>
+ 								<scrollspeed>40</scrollspeed>
+ 							</control>
+-							<control type="button" id="5664">
++							<control type="button" id="5667">
+ 								<left>0</left>
+ 								<top>0</top>
+ 								<width min="60" max="400">auto</width>
+@@ -10965,8 +11203,8 @@
+ 								<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 								<texturenofocus />
+ 								<onfocus>SetProperty(HadesPanelTerm,sent,Home)</onfocus>
+-								<onup>5663</onup>
+-								<ondown>5665</ondown>
++								<onup>5666</onup>
++								<ondown>5668</ondown>
+ 								<onleft>5741</onleft>
+ 								<onright>0</onright>
+ 								<disabledcolor>40FFFFFF</disabledcolor>
+@@ -11126,7 +11364,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5665">
++						<control type="button" id="5668">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -11141,7 +11379,7 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,dialogue,Home)</onfocus>
+-							<onup>5664</onup>
++							<onup>5667</onup>
+ 							<ondown>5600</ondown>
+ 							<onleft>5741</onleft>
+ 							<onright>0</onright>
+@@ -14175,7 +14413,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5666">
++						<control type="button" id="5669">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -14191,7 +14429,7 @@
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,headroom,Home)</onfocus>
+ 							<onup>5559</onup>
+-							<ondown>5667</ondown>
++							<ondown>5670</ondown>
+ 							<onleft>0</onleft>
+ 							<onright>5752</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -14240,7 +14478,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5667">
++						<control type="button" id="5670">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -14255,8 +14493,8 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,headroom,Home)</onfocus>
+-							<onup>5666</onup>
+-							<ondown>5668</ondown>
++							<onup>5669</onup>
++							<ondown>5671</ondown>
+ 							<onleft>0</onleft>
+ 							<onright>5752</onright>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -14436,7 +14674,7 @@
+ 								<scroll estuary="false">true</scroll>
+ 								<scrollspeed>40</scrollspeed>
+ 							</control>
+-							<control type="button" id="5668">
++							<control type="button" id="5671">
+ 								<left>0</left>
+ 								<top>0</top>
+ 								<width min="60" max="400">auto</width>
+@@ -14451,7 +14689,7 @@
+ 								<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 								<texturenofocus />
+ 								<onfocus>SetProperty(HadesPanelTerm,stepdown,Home)</onfocus>
+-								<onup>5667</onup>
++								<onup>5670</onup>
+ 								<ondown>5600</ondown>
+ 								<onleft>0</onleft>
+ 								<onright>5752</onright>
+@@ -14741,7 +14979,7 @@
+ 								<scroll estuary="false">true</scroll>
+ 								<scrollspeed>40</scrollspeed>
+ 							</control>
+-							<control type="button" id="5669">
++							<control type="button" id="5672">
+ 								<left>0</left>
+ 								<top>0</top>
+ 								<width min="60" max="400">auto</width>
+@@ -14757,7 +14995,7 @@
+ 								<texturenofocus />
+ 								<onfocus>SetProperty(HadesPanelTerm,link,Home)</onfocus>
+ 								<onup>5559</onup>
+-								<ondown>5670</ondown>
++								<ondown>5673</ondown>
+ 								<onleft>5751</onleft>
+ 								<onright>5753</onright>
+ 								<disabledcolor>40FFFFFF</disabledcolor>
+@@ -14811,7 +15049,7 @@
+ 								<scroll estuary="false">true</scroll>
+ 								<scrollspeed>40</scrollspeed>
+ 							</control>
+-							<control type="button" id="5670">
++							<control type="button" id="5673">
+ 								<left>0</left>
+ 								<top>0</top>
+ 								<width min="60" max="400">auto</width>
+@@ -14826,8 +15064,8 @@
+ 								<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 								<texturenofocus />
+ 								<onfocus>SetProperty(HadesPanelTerm,depth,Home)</onfocus>
+-								<onup>5669</onup>
+-								<ondown>5671</ondown>
++								<onup>5672</onup>
++								<ondown>5674</ondown>
+ 								<onleft>5751</onleft>
+ 								<onright>5753</onright>
+ 								<disabledcolor>40FFFFFF</disabledcolor>
+@@ -14881,7 +15119,7 @@
+ 								<scroll estuary="false">true</scroll>
+ 								<scrollspeed>40</scrollspeed>
+ 							</control>
+-							<control type="button" id="5671">
++							<control type="button" id="5674">
+ 								<left>0</left>
+ 								<top>0</top>
+ 								<width min="60" max="400">auto</width>
+@@ -14896,8 +15134,8 @@
+ 								<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 								<texturenofocus />
+ 								<onfocus>SetProperty(HadesPanelTerm,depth,Home)</onfocus>
+-								<onup>5670</onup>
+-								<ondown>5672</ondown>
++								<onup>5673</onup>
++								<ondown>5675</ondown>
+ 								<onleft>5751</onleft>
+ 								<onright>5753</onright>
+ 								<disabledcolor>40FFFFFF</disabledcolor>
+@@ -14951,7 +15189,7 @@
+ 								<scroll estuary="false">true</scroll>
+ 								<scrollspeed>40</scrollspeed>
+ 							</control>
+-							<control type="button" id="5672">
++							<control type="button" id="5675">
+ 								<left>0</left>
+ 								<top>0</top>
+ 								<width min="60" max="400">auto</width>
+@@ -14966,8 +15204,8 @@
+ 								<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 								<texturenofocus />
+ 								<onfocus>SetProperty(HadesPanelTerm,vrr,Home)</onfocus>
+-								<onup>5671</onup>
+-								<ondown>5673</ondown>
++								<onup>5674</onup>
++								<ondown>5676</ondown>
+ 								<onleft>5751</onleft>
+ 								<onright>5753</onright>
+ 								<disabledcolor>40FFFFFF</disabledcolor>
+@@ -15207,7 +15445,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5673">
++						<control type="button" id="5676">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+@@ -15222,7 +15460,7 @@
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,ahead,Home)</onfocus>
+-							<onup>5672</onup>
++							<onup>5675</onup>
+ 							<ondown>5600</ondown>
+ 							<onleft>5751</onleft>
+ 							<onright>5753</onright>
+@@ -15480,7 +15718,7 @@
+ 								<scroll estuary="false">true</scroll>
+ 								<scrollspeed>40</scrollspeed>
+ 							</control>
+-							<control type="button" id="5674">
++							<control type="button" id="5677">
+ 								<left>0</left>
+ 								<top>0</top>
+ 								<width min="60" max="400">auto</width>
+@@ -15496,7 +15734,7 @@
+ 								<texturenofocus />
+ 								<onfocus>SetProperty(HadesPanelTerm,vrr,Home)</onfocus>
+ 								<onup>5559</onup>
+-								<ondown>5675</ondown>
++								<ondown>5678</ondown>
+ 								<onleft>5752</onleft>
+ 								<onright>0</onright>
+ 								<disabledcolor>40FFFFFF</disabledcolor>
+@@ -15550,7 +15788,7 @@
+ 								<scroll estuary="false">true</scroll>
+ 								<scrollspeed>40</scrollspeed>
+ 							</control>
+-							<control type="button" id="5675">
++							<control type="button" id="5678">
+ 								<left>0</left>
+ 								<top>0</top>
+ 								<width min="60" max="400">auto</width>
+@@ -15565,7 +15803,7 @@
+ 								<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 								<texturenofocus />
+ 								<onfocus>SetProperty(HadesPanelTerm,link,Home)</onfocus>
+-								<onup>5674</onup>
++								<onup>5677</onup>
+ 								<ondown>5600</ondown>
+ 								<onleft>5752</onleft>
+ 								<onright>0</onright>
+@@ -16332,7 +16570,7 @@
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+-						<control type="button" id="5676">
++						<control type="button" id="5679">
+ 							<left>0</left>
+ 							<top>0</top>
+ 							<width min="60" max="400">auto</width>
+diff --git a/system/hades/HadesIncludes.xml b/system/hades/HadesIncludes.xml
+index b6c0aa58bdc72b5d69d906c09409e2cffe61bb85..c75b6c211da03e17329e712ed944516f4080c7d3 100644
+--- a/system/hades/HadesIncludes.xml
++++ b/system/hades/HadesIncludes.xml
+@@ -529,6 +529,9 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(HadesPanelTerm),headroom)">$LOCALIZE[66167]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(HadesPanelTerm),stepdown)">$LOCALIZE[66168]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(HadesPanelTerm),ahead)">$LOCALIZE[66169]</value>
++		<value condition="String.IsEqual(Window(Home).Property(HadesPanelTerm),bands)">$LOCALIZE[66539]</value>
++		<value condition="String.IsEqual(Window(Home).Property(HadesPanelTerm),edges)">$LOCALIZE[66540]</value>
++		<value condition="String.IsEqual(Window(Home).Property(HadesPanelTerm),sharpness)">$LOCALIZE[66541]</value>
+ 	</variable>
+ 	<variable name="HadesTvAudioVar">
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.tv.audio),none)">$ADDON[skin.estuary 61913]</value>
+diff --git a/tools/hades-playerinfo/explain-rows.py b/tools/hades-playerinfo/explain-rows.py
+index 555799fcd134829c45f5221718962ee0ad0a8ef0..9963f70da420acdb45958b237d0a8f16f6745e46 100644
+--- a/tools/hades-playerinfo/explain-rows.py
++++ b/tools/hades-playerinfo/explain-rows.py
+@@ -54,6 +54,8 @@ TERMS = {
+     # the work of the graphics card
+     E % 51741: "headroom", E % 51740: "headroom", E % 52769: "headroom",
+     E % 51851: "stepdown",
++    # what the picture is given besides being drawn as it is
++    "$LOCALIZE[66528]": "bands", "$LOCALIZE[66529]": "edges", "$LOCALIZE[66524]": "sharpness",
+     # what is saved ahead of the picture
+     E % 51864: "ahead", "$LOCALIZE[66110]": "ahead",
+ }
