@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 19:57:18 +0000
+Subject: [PATCH] [Hades][Skin] Start a new search each time it is chosen on
+ Home
+
+Leave a results folder with the Home key, choose Search again and the
+video window resumed those results, because the shortcut uses the
+same return flag as any other folder. The user could not search twice
+without first going back through the add-on.
+
+Mark the request as a search. The video window then opens the chosen
+plug-in folder and drops its cached listing, so the add-on asks for
+text again. Back still returns to Home. Other shortcuts keep
+resuming the last folder.
+
+Fixes: 52f01e0aaf28 ("[Hades][Skin] Let each profile choose its video sources on Home")
+---
+ xbmc/windows/GUIMediaWindow.cpp | 8 +++++++-
+ xbmc/windows/HomeSources.cpp    | 2 +-
+ 2 files changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/windows/GUIMediaWindow.cpp b/xbmc/windows/GUIMediaWindow.cpp
+index e84c2bc872bf36ea1d17a4358e533daf4ee136b4..a52b7f09e0005c20a7ab2b8caf64942de597f25a 100644
+--- a/xbmc/windows/GUIMediaWindow.cpp
++++ b/xbmc/windows/GUIMediaWindow.cpp
+@@ -721,8 +721,14 @@ bool CGUIMediaWindow::OnMessage(CGUIMessage& message)
+       {
+         // ensure our directory is valid
+         dir = GetStartFolder(dir);
++        // A new search asks the plug-in again, even after leaving one of its
++        // results for Home. Ordinary shortcuts still resume the last folder.
++        const bool newSearch =
++            message.GetParam1() == WINDOW_HOME && GetID() == WINDOW_VIDEO_NAV &&
++            message.GetNumStringParams() == 3 && message.GetStringParam(2) == "search" &&
++            URIUtils::IsProtocol(dir, "plugin");
+         bool resetHistory = false;
+-        if (!returning || !SameNavigationPath(dir, m_startDirectory))
++        if (!returning || newSearch || !SameNavigationPath(dir, m_startDirectory))
+         { // we're not returning to the same path, so set our directory to the requested path
+           m_vecItems->SetPath(dir);
+           resetHistory = true;
+diff --git a/xbmc/windows/HomeSources.cpp b/xbmc/windows/HomeSources.cpp
+index 4cca219d6eca2c26e1cc4bb861166d26a72c1321..fc3395b87b38252d4417fbeffce72dbb56d8fc2e 100644
+--- a/xbmc/windows/HomeSources.cpp
++++ b/xbmc/windows/HomeSources.cpp
+@@ -381,7 +381,7 @@ void OpenSearch(int profile, const Pins& saved)
+   auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+   if (profile == ActiveProfile() && manager.GetActiveWindow() == WINDOW_HOME)
+     manager.ActivateWindow(WINDOW_VIDEO_NAV,
+-                           std::vector<std::string>{available.front().url, "return"});
++                           std::vector<std::string>{available.front().url, "return", "search"});
+ }
+ } // namespace
+ 
