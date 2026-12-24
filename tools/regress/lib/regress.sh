@@ -137,10 +137,14 @@ rg_none() {
 # that must pass: it ended with status 0, no sanitizer report, no failed check, and the line is there and does not say
 # that nothing was run (rg_none)
 rg_pass() {
-  local L=$1 re=$2 fre=${3:-'^FAIL'} e s n p
+  local L=$1 re=$2 fre=${3-'^FAIL'} e s n p
   [ -f "$L" ] || { echo "FAILED no log"; return; }
-  e=$(rg_exit "$L"); s=$(rg_san "$L"); n=$(grep -a -c -E "$fre" "$L"); p=$(grep -a -E "$re" "$L" | tail -n 1 | cut -c1-200)
+  # An empty grep expression matches even the exit record of a silent process.
+  if [ -z "$re" ] || [ -z "$fre" ]; then echo "FAILED empty test pattern"; return; fi
+  e=$(rg_exit "$L"); s=$(rg_san "$L"); n=$(grep -a -c -E -- "$fre" "$L"); p=$(grep -a -E -- "$re" "$L" | tail -n 1 | cut -c1-200)
   if [ -z "$e" ]; then echo "FAILED it did not end: $(rg_last "$L")"
+  elif [[ ! $s =~ ^[0-9]+$ || ! $n =~ ^[0-9]+$ ]]; then echo "FAILED could not check log"
+  elif [[ $p = "== exit "* ]]; then echo "FAILED matched runner status instead of test output"
   elif [ "${s:-0}" -gt 0 ]; then echo "FAILED $s sanitizer report lines, exit $e"
   elif [ "$n" -gt 0 ]; then echo "FAILED $n failed checks, exit $e: $(grep -a -m1 -E "$fre" "$L" | cut -c1-180)"
   elif [ -z "$p" ]; then echo "FAILED no line /$re/, exit $e; last: $(rg_last "$L")"
@@ -169,7 +173,62 @@ rg_fails() {
   elif [ "$n" -gt 0 ]; then echo "FAILED it fails, but $n failed checks where $want are expected"
   else echo "FAILED nothing fails on the mutant: exit $e; $(rg_last "$L")"; fi
 }
-# rg_say <verdict line made by rg_pass/rg_fails> -> PASSED|FAILED (its first word)
+# rg_exact_checks <log> <total> <failures> <summary> [<expected file> <case>]
+# For suites that print one "ok:" or "FAIL:" per check. Every mutant must
+# finish all checks and fail exactly the listed ones in their original order.
+rg_exact_checks() {
+  local log=$1 total=$2 want=$3 final=$4 file=${5:-} name=${6:-} verdict
+  if [[ ! -s "$log" || ! -f "$log" || -z "$final" || ! "$total" =~ ^[1-9][0-9]*$ ||
+        ! "$want" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    echo "FAILED missing log or invalid check counts"
+    return
+  fi
+  if [ "$want" = 0 ]; then
+    file=/dev/null
+    name=reference
+  elif [[ ! -s "$file" || ! -f "$file" || -z "$name" ]]; then
+    echo "FAILED missing expected failures"
+    return
+  fi
+  if [ "$(rg_san "$log")" != 0 ]; then
+    echo "FAILED sanitizer report or unreadable log for $name"
+    return
+  fi
+  verdict=$(LC_ALL=C awk -v name="$name" -v want="$want" -v total="$total" -v final="$final" '
+    FILENAME == ARGV[1] {
+      if (/^#/ || !length) next
+      tab = index($0, "\t")
+      if (tab < 2 || substr($0, tab+1) !~ /^FAIL: .+/) bad = "invalid expectation"
+      if (substr($0, 1, tab-1) == name) expected[++n] = substr($0, tab+1)
+      next
+    }
+    {
+      if ($0 == final) summaries++
+      else if (/^FAIL: .+/) {
+        if ($0 != expected[++seen] && !bad) bad = "unexpected failure " seen
+      } else if (/^ok: .+/) passed++
+      else if (/^(FAIL|ok:|ALL PASSED|SOME FAILED)/) bad = "unexpected result"
+      if (/^== exit /) ends++
+      previous = last
+      last = $0
+    }
+    END {
+      if (bad) print bad
+      else if (want != n) print "wrong expectation count"
+      else if (seen != n || passed + seen != total) print "wrong check counts"
+      else if (ends != 1 || summaries != 1 || previous != final ||
+               last !~ ("^== exit " (want ? 1 : 0) " after [0-9]+ s$")) print "wrong summary or exit"
+      else print "OK"
+    }
+  ' "$file" "$log") || verdict="cannot read the log or expectations"
+  if [ "$verdict" = OK ]; then
+    echo "PASSED $name: $total checks, expected failures: $want"
+  else
+    echo "FAILED $name: $verdict"
+  fi
+}
+
+# rg_say <verdict line> -> PASSED|FAILED (its first word)
 rg_say() { echo "${1%% *}"; }
 rg_rest() { echo "${1#* }"; }
 
