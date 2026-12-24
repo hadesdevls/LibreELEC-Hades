@@ -4,6 +4,159 @@ The versions of LibreELEC Hades. Before 1.0 RC1 there were only private test bui
 
 Patch numbers are those of the version in whose section they appear. In 1.0 the patches of Hades were numbered again in the order in which they apply, so a number in an older section may name another patch today.
 
+## 3.0
+
+3.0 gives LibreELEC Hades a look of its own, next to Kodi's Estuary, and a remote control that opens in the browser of a phone, a tablet or a computer, with nothing to install. The player information now says whether the connection keeps up with the film and what went wrong while it played. The sound that the PC decodes gets an equalizer, room correction and the settings of each speaker, and a Blu-ray can show its commentary in a small window over the film. The system file is checked as it is read, and the installers for Windows and for Linux have a new window. It updates over 2.0.1 like any other version, and keeps your settings, your add-ons and your look.
+
+### What's new for you
+
+**The look and the menus**
+
+- **The Hades look, next to Estuary.** Rounded cards and panels, a home screen led by the artwork of what is selected, and its own pages for films, series, music, live TV, photos, the player and the settings. Estuary stays the default. The first start shows the two side by side and asks once; a system that you update asks once too, while Kodi rests on its home screen, unless you already use another skin. *Settings > Interface > Skin* changes it at any time.
+- **Your add-ons on Home,** in the Hades look: *Show on Home*, in the menu of any folder of a video add-on, puts it on the home screen as a row of titles or as a shortcut, and you can rename it, move it and remove it. Nothing is there until you add it, and no add-on runs when you turn the PC on: a row asks its add-on when you get to it.
+- **One search for several add-ons,** in the Hades look: *Use in Hades search* adds the search of an add-on, and from then on you type the words once and see a row of results for each one. A slow add-on does not hold up the others.
+- **Show the picture on another display.** With two displays on the same graphics card, the power menu has *Show on* and the name of the other one. The picture and the sound go there, also in the middle of a film. The first time, Hades asks on that display whether you see it well, and without an answer in 60 seconds it comes back.
+- **Fans and temperatures** of the motherboard, the memory and the drives, where the PC gives them, in *Settings > System information > Hardware*. They are only read.
+- **Emoji and symbols** in names, descriptions and chapter titles are drawn, the emoji in color. They were missing before.
+- **The settings of a video, its sound and its subtitles** show the help of each one while a film plays.
+
+**The player**
+
+- **The player information has a *Playback* page:** where the video comes from (this device, the home network or the Internet), whether what arrives is more than enough, just enough or not enough, how much is saved ahead, and what went wrong since the start, with the minute of the film. The "?" of the panel explains the technical terms in one sentence each. *Change it here* opens the setting behind the first line without stopping the film, and *Share this playback* writes what the panel says to a short text and shows it as a QR code, without the title, the address or anything about you.
+- **A line over the video,** in the corner that you choose, with the format, the sound, the bitrate and the pictures lost (*Settings > Player > Videos > Line over the video*, off).
+- **Badges when a video starts,** such as "Dolby Vision FEL" and "Dolby Atmos TrueHD": what really goes out to your display and your sound system, for six seconds (*Settings > Player > Videos > Show badges when a video starts*, Advanced, off).
+- **The same player information in every skin,** rounded as in the Hades look. In a skin that has no pages of Hades, *Show the player information of Hades first* makes the first press of O open them (*Settings > Player > Videos*, Advanced, off).
+- **Two picture profiles compared on the film that plays:** *Compare two picture profiles*, in the video settings of the player, shows one and the other with OK, and nothing is kept until you choose one.
+- **Picture profiles reach further:** one for all the videos of a folder, for SDR videos, or for a size, a frame rate or interlaced video; a profile can also set the upscaler. A profile that you choose during a film is seen at once in every output.
+- **Rewind and fast forward** work from a pause too, and play goes on from the picture that you saw, where that takes a fifth of a second or less. It used to go on a second later, or up to ten in some files.
+- **Wait for a slow display** (*Settings > System > Display > Wait for this display*, Advanced, off): for a projector or a receiver that takes seconds to show the picture after a change of refresh rate, the video waits up to 20 seconds before it starts. OK or Play starts it at once.
+- **Bitmap subtitles, line by line** (issue #40): *When to move bitmap subtitles* and *Bitmap subtitle placement* (*Settings > Player > Subtitles*, Advanced) can put the dialogue under a wide film and leave signs and the lines already in the bars where they are.
+- **Closed captions of American TV (CEA-708)** no longer disappear, stay on the screen or replace good captions with empty ones in several cases.
+
+**Dolby Vision and HDR**
+
+- **Dolby Vision at 1080p** (*Settings > System > Dolby Vision*, Expert, off), for a display or a connection that has Dolby Vision and no 4K mode for the video.
+- **Try Dolby Vision on a display that Hades does not know yet** (issue #73). Where a display says that it has Dolby Vision in a form that Hades does not know, *Settings > System > Dolby Vision* offers to try the standard form on it.
+- **HDR10+ over DisplayPort on Intel graphics** (*Settings > System > Display*, Expert, off), for a TV behind an adapter, a USB-C hub or the HDMI port of a mini PC (issue #56). It needs graphics of Ice Lake or newer.
+- **How these three are turned on:** a test pattern plays for a few seconds and Hades asks whether you see it well. Without a Yes, everything goes back by itself. The Yes is kept for that display only.
+- **HDR10+ that goes out as HDR10** is now said so in the player information, with the reason and what you can do (issue #56).
+- **Bright scenes of Dolby Vision adapted to an HDR display** of 1000 cd/m² or more (Low-Latency, or shown as HDR10) keep darker middle tones, as in the studio's own HDR10 version that I measured against. On a dim display whose black you raised by hand, dark greys no longer fall below it.
+- **Dolby Vision on a projector (100 cd/m²)** has a tone curve of its own, *Spline, shadows kept*. It came closer to two studios' own SDR versions than the curve of before, without darkening the shadows. Automatic takes it there; other displays keep theirs.
+- **Subtitles in the black bars of native Dolby Vision** take only their own part of the bar into the picture, so the rest of the bar stays black on a TV that lifts the shadows.
+- **The data that go out with HDR10** name the colors of the mastering display in the order in which films carry them (green, blue, red), and change with the picture that they belong to: a clip mastered on another display no longer stops the video to set the output up again.
+- **The picture comes back** when a TV on an NVIDIA card is turned off and on during native Dolby Vision in 4K at 50 or 60 Hz. It used to stay black until the video ended.
+- **Less work for the graphics card,** with the same picture: Dolby Vision films with the full enhancement layer, and those that Hades maps itself (Low-Latency, or shown as HDR10 or SDR), are drawn in one step less.
+
+**SDR and photos**
+
+- **Smoother skies and dark walls:** the steps of color of 8-bit SDR videos are filled in where the picture is flat, never by more than half a step (*Smooth the bands of 8-bit SDR videos*, Automatic).
+- **Cleaner color edges:** the faint line of another color along saturated objects and text is taken out, and the rest stays as sharp (*Cleaner colour edges*, on). Neither touches native Dolby Vision, and both stop by themselves if the graphics cannot keep up.
+- **Sharpness, and a stretch for 4:3 videos that keeps the middle natural,** in the video settings of the player. Both are off.
+- **SDR videos in HDR10** (*Settings > System > HDR*, Expert, off), for a TV with HDR10 and no Dolby Vision: as mastered, or with the brighter tones taken up. It is a matter of taste, and SDR stays the most faithful.
+- **Photos in the colors that they were made in:** a photo in Display P3, as many phones take them, no longer looks pale, and photos reach full white on a display set to limited range.
+- **Photos that move:** the clip that a phone saves with a photo (Live Photo, Motion Photo) plays once when you look at your photos one by one (*Settings > Media > Pictures*, on).
+
+**Sound**
+
+- **Equalizer, room correction and speakers** (*Settings > System > Audio > Equalizer, room and speakers*, Advanced, off), for the sound that the PC decodes: filters from a text file of REW, AutoEq, Peace or Equalizer APO, one set for everything or one for each output; a room correction made with a microphone, as a WAV file or a text file for Convolver; and the size, level and distance of each speaker, with a test sound. Changes are heard without a click and can be undone. Passthrough goes to your receiver unchanged ([how to use it](docs/settings.md#equalizer-room-and-speakers)).
+- **Albums in one file with a cue sheet:** each song starts and ends where the sheet says, to the sample in FLAC, has its own ReplayGain level, and shows also where the sheet names the file in other capitals.
+- **Opus music plays at the level of the rest:** with ReplayGain on, as it is by default, the gain in its own tags is used, so some of it will be louder or quieter than before.
+- **Music at 176.4 and 352.8 kHz** (issue #72): 176.4 kHz can be chosen as a fixed rate, and *Downsampling from 352.8 kHz* (*Settings > System > Audio*, Expert, off) brings DSD64 and 352.8 kHz music down by whole steps. The rate, the depth and the channels are now chosen together, from what the receiver declares.
+- **The sound keeps its place** after a pause, a jump, a wait for the network and a change of output, in PCM and in passthrough, and at other playback speeds.
+- **Dialogue at the same level in Dolby Digital Plus with Atmos** where only some of the frames say that they carry it.
+
+**Discs, the library and the network**
+
+- **Picture-in-picture commentary of Blu-ray discs** (*Settings > Player > Discs > Show picture-in-picture commentary*, Advanced, off): the director, say, in a small window over the film, with the voice and the subtitles of the commentary. A second setting decodes the film's sound while it is on, for receivers that get it untouched.
+- **The sounds of Blu-ray menus** are played, where the sound of the disc is not passed through.
+- **The extras of a film** (deleted scenes, trailers, behind the scenes) are found on a Blu-ray that names them, in an `extras` folder beside a disc, and on a bonus disc, and you can add others by hand with *Manage extras*.
+- **Films in several parts on discs** resume in the right part, and are marked watched only after the last one.
+- **Films and folders on the network open and jump faster,** over SMB and NFS (issue #51): several connections to a server, larger reads, and playback that goes on after a jump as soon as there is enough. After a film, Kodi goes back to the network folder that you were in.
+- **More servers in *Windows network (SMB)*:** also those that announce themselves the way Macs and many NAS do, and the list renews itself.
+- **A music folder that cannot be read during a scan** keeps its songs, play counts and ratings.
+- **The library, with many fixes of Kodi's developers:** a film alone in its folder shows its own poster and not the folder's; deleting a version or an extra leaves the film; cleaning the library no longer takes items outside your sources; and a scan says how it ended.
+- **A damaged DVD** no longer closes Kodi.
+- **Removing a USB drive safely** no longer stops the interface, and says whether it ended well.
+
+**Hades in your browser**
+
+- **A remote control for the phone, the tablet or the computer,** in the browser (*Settings > Services > Control > Hades in your browser*, off). *Let a phone in* shows a code for its camera; the TV then asks what that phone may do, and you can take it away at any time.
+- **What to watch and what plays:** your library and what your add-ons have on Home, the tracks, the subtitles (also a file of the phone), lips and voices, and *Turn off by itself* after the film, the chapter or some minutes. A guest can propose a film, and the TV says so.
+- **The remote:** arrows, volume, the keyboard of the phone, and a dark screen for the cinema that works with gestures.
+- **The picture and the sound, with the film in front of you:** the settings that act on this film, meters and the curve that Hades applies, two tries to compare, and a button to see the original while you hold it. What you try is kept only when you save it, for every film or in a profile. There are also bands for the equalizer, a test of each speaker, test pictures, and calibration files (3D LUT) sent from the phone or the computer.
+- **The PC:** the signal from the film to the display in plain words, a report of a fault with what is personal taken out, updates, *Moments* (several settings with one touch or at an hour), and a way back to a picture that any display can show, for a black TV. What may leave the screen black goes back by itself unless you say that it looks right.
+- **Its language** is English or Spanish. The names of the settings are those of the TV, in the language of the TV.
+
+**The PC and its safety**
+
+- **The system file is checked as it is read,** against a list signed when the build was made. Nothing is read in advance, so the start does not wait. You can still change it or use a build of your own: with Secure Boot, a changed one is asked about at the computer, once or for good; without it, it starts as always ([the system file](docs/security-and-defaults.md#the-system-file)).
+- **Protection of this computer** (*Settings > LibreELEC > System > Seal*) says line by line what protects this start and what LibreELEC Hades keeps in the computer outside its drive, and *Remove a Secure Boot key* takes a key away.
+- **Scripts of the boot partition** (`post-flash.sh` and others) ask once at the computer with Secure Boot. Without it they run as always.
+- **Encryption for the shares** (*Settings > LibreELEC > Services > Samba > Encryption*, off): only with the devices that have it, or always.
+- **A switch for turning the PC on over the network** (Wake-on-LAN) for each network card, with the address that the message needs (*Settings > LibreELEC > Network > Wired Networks*). It was always on, and stays on.
+- **An add-on is installed or updated whole, or not at all,** with everything that it needs. If the power goes out in the middle, the next start puts back what there was. The message of a failure names what is missing.
+- **The keys inside links are left out of `kodi.log`,** so that a log is safer to share.
+- **Backups leave out the data of Docker,** and a restore leaves them in place. A network adapter shows in the settings as soon as it is connected, and the lists of Bluetooth devices no longer show an old state.
+
+**The installers**
+
+- **The installer for Windows** has a new window with two parts, install and tools. It says what you will have with the graphics card and the display of this PC, how fast the drive reads and writes, and what to do when it ends. *Tools* checks a drive that has LibreELEC Hades, repairs it and keeps its settings, and saves its diagnostics on this PC.
+- **The installer for Linux** has a window too, or a menu in the terminal. It runs as you and asks for the rights of root only for what works on a drive. New are `this-pc`, `check`, `repair`, `diagnostics` and `remove`, which takes LibreELEC Hades off a drive; the other commands work as before.
+- **The installer in the image** shows the serial number, the size, the connection and what will be erased before it writes to a disk.
+
+**From your reports**
+
+These come from your logs, and most were checked with simulated hardware. If one is still there, please say so in its issue.
+
+- **NUC 11 and other Tiger Lake PCs:** the HDMI sound that was lost after the first film in TrueHD or 7.1 PCM, until a restart (issues #56 and #76). These PCs, and those with Alder Lake-P, also keep their HDMI sound through a change of display mode.
+- **A virtual machine with the graphics of its host** should have HDMI sound at the second start too (issue #48).
+- **AR glasses:** switching them from 3D to 2D, or unplugging them, with a settings window open left every display dark (issue #61). The picture now comes back, also the second time and where the USB-C port says nothing.
+- **SATA disks of a motherboard with an AMD chipset in RAID mode** (issue #77): the disks that are certainly on their own can be read. Nothing is ever written to them, and the others are left alone and named in the settings.
+- **When the drive that Hades runs from is lost,** the screen says so and names it, instead of trying again without end (issue #74). The notice of an NTFS partition that stays read-only tells one that Windows left open from one whose state could not be checked.
+- **A slow USB drive no longer holds up the sound** while the log is written (issue #75).
+- **The click of a held key** goes with the row that moves (issue #49).
+- **A TV or a receiver that comes back without a picture** in 4K at 50 or 60 Hz, on Intel and AMD graphics, gets its HDMI link set up again in more cases.
+- **AMD graphics** send 23.976, 29.97 and 59.94 Hz over HDMI at the exact rate, as films need. On AMD and Intel graphics, the player information says the depth at which SDR really goes out.
+
+**Up to date**
+
+- Linux 7.4, systemd 262.3, Samba 4.25.4, OpenJDK 27.0.1.1, and the latest fixes of Kodi 22, LibreELEC, FFmpeg and libplacebo.
+- Security fixes: Samba (CVE-2026-120376, in the part that answers old Windows networks), OpenSSL (CVE-2026-95690 and CVE-2026-121481), Python (CVE-2026-147483), FFmpeg (CVE-2026-150003) and glibc (CVE-2026-146837).
+
+### Details
+
+- The Kodi changes of this version are `kodi-9035` to `kodi-9756` in `projects/Generic/patches/kodi/x86-5`. 296 of them are changes of Kodi's own developers, from its `Piers` and `master` branches and its pull requests, with their authors; `kodi-9233` to `kodi-9418` are most of them.
+- The Hades look is the package `kodi-theme-Hades`, with what Kodi needs for it in `kodi-9421` to `kodi-9423`, `kodi-9634` to `kodi-9637`, `kodi-9640` to `kodi-9643`, `kodi-9717` and `kodi-9723`; `LibreELEC-settings-9926` asks once. The add-ons on Home and the search are `kodi-9136` to `kodi-9138`, `kodi-9141`, `kodi-9142`, `kodi-9149`, `kodi-9425` to `kodi-9428` and `kodi-9481` to `kodi-9485`.
+- The player information: `kodi-9493` to `kodi-9500`, `kodi-9632`, `kodi-9675` and `kodi-9676`; the badges, `kodi-9471`. [For skins](docs/skins.md) lists what other skins can use.
+- Picture profiles: `kodi-9116` to `kodi-9122`, `kodi-9169`, `kodi-9473`, `kodi-9474`, `kodi-9674` and `kodi-9733`.
+- Another display: `kodi-9626`, `kodi-9627` and `kodi-9694`. A slow display: `kodi-9470`, `kodi-9487` and `kodi-9488`.
+- Dolby Vision at 1080p is `kodi-9664` to `kodi-9666`; HDR10+ over DisplayPort, `linux-9867` and `kodi-9667`; a display of an unknown block, `linux-9869` and `kodi-9668`. The Linux patches named here are in `projects/Generic/patches/linux/x86`, unless another folder is given.
+- Dolby Vision mapped by Hades: `kodi-9219`, `kodi-9478` to `kodi-9480`, `kodi-9580` and `kodi-9581`. Measured in software on open test films against the versions of their studios, not on a display.
+- The luma of a picture is composed in the shader that reads it (`libplacebo-9989`, `kodi-9501` to `kodi-9503` and `kodi-9505`). The bytes are the same. Where a new shader fails, the old way draws the picture ([how it works](docs/how-it-works.md)).
+- HDR metadata: `kodi-9070` and `kodi-9457` (each picture with its own), `kodi-9623` (the order of the primaries). Limited range at the depth of the output: `kodi-9222` and `kodi-9225`.
+- SDR: `kodi-9670` to `kodi-9673` and `kodi-9692`, `libplacebo-9915`; SDR in HDR10, `kodi-9577` and `kodi-9578`.
+- Photos and text: `kodi-9413`, `kodi-9442` to `kodi-9444` with `lcms2`; `kodi-9530` to `kodi-9532`; `kodi-9445` to `kodi-9456`.
+- The equalizer, the room correction and the speakers: `kodi-9226` to `kodi-9232`, `kodi-9680`, `kodi-9681`, `kodi-9696`, `kodi-9697` and `kodi-9742` to `kodi-9748`. With all of them off, the sound is the same byte for byte.
+- The place of the sound: `kodi-9591` to `kodi-9602`, `kodi-9604` to `kodi-9622`, `kodi-9687` to `kodi-9691` and `ffmpeg-9962` (the tempo filter keeps its position when the tempo changes). Large multichannel FLAC frames after a jump: `ffmpeg-9995`.
+- Music: `kodi-9092` to `kodi-9094`, `kodi-9098` to `kodi-9100`, `kodi-9103` to `kodi-9108`, `kodi-9114`, `kodi-9115`, `kodi-9123` to `kodi-9125`, `kodi-9131` to `kodi-9135`, `kodi-9197` to `kodi-9199`, `kodi-9210` to `kodi-9212`, `kodi-9215`, `kodi-9648`, `kodi-9678` and `kodi-9679`.
+- The commentary of a Blu-ray: `libbluray-9120` to `libbluray-9125`, `kodi-9724` to `kodi-9732` and `kodi-9749` to `kodi-9753`. Tested with discs that I made.
+- The network: `kodi-9507` to `kodi-9518` (NFS), `kodi-9651` and `kodi-9654` to `kodi-9662` (SMB), `kodi-9649` and `kodi-9650` (after a jump), `kodi-9525` to `kodi-9529` (the servers of the list), `libnfs-9907`. UPnP players go from one song to the next without a gap (`kodi-9522`).
+- Add-ons: `kodi-9429` to `kodi-9432`, `kodi-9491`, `kodi-9492` and `kodi-9638`. The log: `kodi-9433`, `kodi-9434`, `kodi-9625` and `kodi-9682`. The diagnostics (`hades-diag`) say how the start before this one ended, and the state of each audio codec and open stream.
+- *Copy peak brightness* (*Settings > System > Dolby Vision*, Expert) copies the peak of your display from one of its three settings to another (`kodi-9176` and `kodi-9630`).
+- *Hades in your browser* is the package `hades-web`, whose program runs only while a browser uses it, and `kodi-9582` to `kodi-9584`, `kodi-9697` to `kodi-9716`, `kodi-9718` to `kodi-9722` and `kodi-9734` to `kodi-9741`.
+- The system file is checked with dm-verity, by the package `hades-verity` and the init; `LibreELEC-settings-9922` to `9925` are its settings.
+- HDMI on Intel and AMD: `linux-9994` to `linux-9999` (a display that stops reading the link), `linux-9902` (a second check after sleep), `linux-9850` to `linux-9852` (exact rates on AMD). Sound: `linux-9843` and `linux-9844` (in `packages/linux/patches/default`), `linux-9845` (in `projects/Generic/patches/linux/default`), `linux-9894`, `linux-9895` and `linux-9903`. *HDR10+ / VRR (AMD HDMI)* (Expert, off) allows both at once where the output has room for them (`linux-9993`). RAID of an AMD motherboard: `linux-9875` to `linux-9877` and the package `hades-raid-info`.
+- `gcc-9091` to `gcc-9104` and `glibc-9099` to `glibc-9104` bring fixes of both projects made before their next releases.
+- LibreELEC `master` up to `6175c11e` and Kodi 22 (Piers) up to `c045261a53b2`. NVIDIA 620.85.02 and 580.196.11 are those of 2.0.1.
+- `tools/regress` gained the tests of each change. [What has been tested](docs/tested.md) says what has been seen and heard on real hardware.
+
+### Credits
+
+- Thank you to COMPsmith and tleanon for the reports from their NUCs (issue #56); to NTM-3D for the jumps over the network (issue #51) and the logs of the AR glasses (issue #61); to codyrocco for the sound at 176.4 kHz and for reading it on the receiver itself (issue #72); to none12ragh for the Dolby Vision block of a new monitor (issue #73); to Thomiehawk for the logs of the silence after a pause (issue #75); to VViktorr for the RAID of an AMD motherboard (issue #77); to wright96d for the placement of bitmap subtitles (issue #40); to corgeone for the traces of a receiver after sleep (issue #28); to ht2tweak and zombie10k for their tests of 3D and the timings of 4K at 48 Hz on projectors; and to everyone who wrote in the issues and the forums.
+- To the authors of Kodi's branches whose work is here before a release of Kodi has it, above all 78andyp and Mykyta Bozhenko (SMB and NFS, the extras of a film), Francesco Noacco (sound at other speeds), letrec, Clément Péron, Alexander Golovanov, Kel Modderman (the colors of photos), Chris (photos that move), Martin Ellis, ksooo and Garrett Brown (emoji and symbols).
+- To zhang1yun1 for the sound of Tiger Lake PCs and for the converters from DisplayPort to HDMI.
+- [CREDITS.md](CREDITS.md) says what comes from whom, with the source of each.
+
 ## 2.0.1
 
 2.0.1 is a small release for what 2.0 left behind, above all a freeze: Kodi could stop answering in the setup wizard, in the windows of some add-ons and while the skin changed. It also fixes jumps in a video, passthrough of TrueHD after a jump, the question about the format of 3D videos and an upscaler turned off by one slow frame. New are a choice between HDR10 and SDR that takes effect while the video plays, the upscaler and the tone curve in the player information, SDR menus in BT.2020 for a projector set for them, and another build installed from the settings.
