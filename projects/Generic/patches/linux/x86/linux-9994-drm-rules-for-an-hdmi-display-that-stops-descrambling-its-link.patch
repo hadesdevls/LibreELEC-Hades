@@ -1,0 +1,314 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:18:49 +0000
+Subject: [PATCH] drm: rules for an HDMI display that stops descrambling its
+ link
+
+Above a TMDS character rate of 340 MHz the source scrambles the link and
+writes that in TMDS_Config of the display's SCDC. The display answers in
+Scrambler_Status whether it sees the scrambled data. A display can come
+back from a hot-plug pulse with TMDS_Config as it was written and no
+longer descramble. Everything that the source sends and reads there is
+right, and there is no picture until the output is set up again.
+
+Setting it up again wherever the register says no would be wrong. A
+display that never fills the register in reads just the same, and no
+other register tells the two apart: that display shows its picture, and
+would lose it for a moment at each hot-plug event. So the rules are:
+
+- only a link above 340 MHz;
+- a read that fails says nothing, nor one that changes when it is
+  repeated at once;
+- a loss is two reads without the lock, 200 ms or more apart, of the
+  same display on the same output at the same clock, with no mode set
+  in between;
+- only a display, by its EDID, that has said the lock before;
+- a display that says that it gets no clock, and has said the clock
+  before, is off or starting: nothing is done until it has a clock;
+- one attempt for each loss: the next one needs the lock seen at a later
+  look, and a hot-plug event after the attempt.
+
+They are in a header of their own, with no state but what the caller
+keeps for each connector, so that i915, xe and amdgpu decide the same.
+Nothing uses it yet.
+---
+ include/drm/drm_hdmi_descrambling.h | 267 ++++++++++++++++++++++++++++
+ 1 file changed, 267 insertions(+)
+ create mode 100644 include/drm/drm_hdmi_descrambling.h
+
+diff --git a/include/drm/drm_hdmi_descrambling.h b/include/drm/drm_hdmi_descrambling.h
+new file mode 100644
+index 000000000000..cab02051932b
+--- /dev/null
++++ b/include/drm/drm_hdmi_descrambling.h
+@@ -0,0 +1,267 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * Hades: a display that keeps the scrambling setup of its HDMI link and stops descrambling it.
++ *
++ * Above a TMDS character rate of 340 MHz the source scrambles the link and writes that in the SCDC
++ * of the display: TMDS_Config, scrambling on and a bit clock ratio of 1/40. The display answers in
++ * Scrambler_Status whether it sees the scrambled data. A display that comes back from a hot-plug
++ * pulse can have TMDS_Config as it was written and no longer descramble: nothing that the source
++ * sends or reads there is wrong, and there is no picture until the output is set up again.
++ *
++ * i915/xe and amdgpu read Scrambler_Status at the looks that they take after a hot-plug event, and
++ * these rules, the same for all of them, say when that is a loss:
++ *
++ * - Only a link above 340 MHz (1/40).
++ * - A read that fails says nothing, nor one whose answer changes when it is read again at once.
++ * - A loss is confirmed by two reads without the lock, DRM_HDMI_DESCRAMBLING_CONFIRM_MS or more
++ *   apart, of the same display on the same output at the same clock, with no mode set in between.
++ * - A display that says in Status_Flags_0 that it gets no clock is off, starting or on another
++ *   input, where it has said the clock with the lock before: nothing is done until it has a clock,
++ *   so that its attempt is not spent while it cannot show anything. Where it never fills that
++ *   register in, it is given DRM_HDMI_DESCRAMBLING_WAKE_MS to start.
++ * - A display that never fills the register in reads just like one that lost the lock, and no other
++ *   register tells the two apart. So the output is set up again only for a display, by its EDID,
++ *   that has said before, since the driver was loaded, that it descrambles such a link.
++ * - One attempt for each loss. Another one needs the lock seen at a later look, and a hot-plug
++ *   event after the attempt: a display whose lock goes by itself does not blink for ever.
++ *
++ * The caller serializes the use of a struct drm_hdmi_descrambling: the looks hold the modeset locks
++ * of the connector with no commit of it on its way to the hardware, and
++ * drm_hdmi_descrambling_set_up() is called by such a commit before it says that it is done.
++ */
++#ifndef __DRM_HDMI_DESCRAMBLING_H__
++#define __DRM_HDMI_DESCRAMBLING_H__
++
++#include <linux/types.h>
++
++#include <drm/display/drm_scdc_helper.h>
++
++/* HDMI 2.0 gives a display this long to see the scrambling once it is sent */
++#define DRM_HDMI_DESCRAMBLING_CONFIRM_MS	200
++/* ... and one that does not say whether it has the clock, this long to start */
++#define DRM_HDMI_DESCRAMBLING_WAKE_MS		3000
++/* an AV receiver gives another EDID with the TV behind it on, off, or another one */
++#define DRM_HDMI_DESCRAMBLING_DISPLAYS		4
++
++/* what is done about a confirmed loss (the hdmi_descrambling parameter of each driver) */
++enum drm_hdmi_descrambling_policy {
++	DRM_HDMI_DESCRAMBLING_LOG,	/* it is only said in the log */
++	DRM_HDMI_DESCRAMBLING_DECLARED,	/* set up again where the display has said the lock */
++	DRM_HDMI_DESCRAMBLING_ANY,	/* set up again also where it never has */
++};
++
++enum drm_hdmi_descrambling_verdict {
++	DRM_HDMI_DESCRAMBLING_NOT_HERE,	/* not a link above 340 MHz */
++	DRM_HDMI_DESCRAMBLING_UNREAD,	/* the read failed, or its answer changes */
++	DRM_HDMI_DESCRAMBLING_LOCKED,	/* the display descrambles the link */
++	DRM_HDMI_DESCRAMBLING_NEVER,	/* no lock, from a display that has never said one: left */
++	DRM_HDMI_DESCRAMBLING_ASLEEP,	/* no lock, and the display says that it gets no clock */
++	DRM_HDMI_DESCRAMBLING_WAIT,	/* no lock, not confirmed yet: to be looked at again */
++	DRM_HDMI_DESCRAMBLING_LEFT,	/* lost, and only said (DRM_HDMI_DESCRAMBLING_LOG) */
++	DRM_HDMI_DESCRAMBLING_TRIED,	/* lost, and its attempt is spent */
++	DRM_HDMI_DESCRAMBLING_RELINK,	/* lost: the output is to be set up again */
++};
++
++struct drm_hdmi_descrambling {
++	/* what the displays seen last on this connector have said; display 0: free */
++	struct {
++		u32 display;
++		bool declared;	/* it has said the lock */
++		bool clock;	/* ... and the clock with it */
++		bool tried;	/* set up again, and no lock seen since */
++	} known[DRM_HDMI_DESCRAMBLING_DISPLAYS];
++	unsigned int next;
++	/* a hot-plug event came since the output was last set up again for this */
++	bool hotplug;
++	/* the first read without the lock, and of what */
++	bool lost;
++	s64 lost_at_ms;
++	u32 lost_display;
++	u32 lost_output;
++	int lost_clock;
++};
++
++/* one look at the display */
++struct drm_hdmi_descrambling_look {
++	u32 display;		/* drm_hdmi_descrambling_display(), 0: not known */
++	u32 output;		/* the CRTC */
++	int clock;		/* the TMDS character rate, in kHz */
++	bool high_rate;		/* scrambled, with a bit clock ratio of 1/40 */
++	s64 now_ms;
++	/* drm_hdmi_descrambling_read() */
++	bool valid;
++	bool locked;
++	bool flags_read;
++	u8 flags;		/* Status_Flags_0 */
++};
++
++/* A display by its EDID (FNV-1a); 0: none */
++static inline u32 drm_hdmi_descrambling_display(const void *edid, size_t size)
++{
++	const u8 *bytes = edid;
++	u32 hash = 2166136261u;
++	size_t i;
++
++	if (!edid || !size)
++		return 0;
++	for (i = 0; i < size; i++)
++		hash = (hash ^ bytes[i]) * 16777619u;
++	return hash ? hash : 1;
++}
++
++/* What the display says of the link. The lock is read twice: once can be a leftover */
++static inline void drm_hdmi_descrambling_read(struct i2c_adapter *ddc,
++					      struct drm_hdmi_descrambling_look *look)
++{
++	u8 first = 0, again = 0;
++
++	look->valid = false;
++	look->locked = false;
++	look->flags_read = false;
++	look->flags = 0;
++	if (drm_scdc_readb(ddc, SCDC_SCRAMBLER_STATUS, &first) < 0 ||
++	    drm_scdc_readb(ddc, SCDC_SCRAMBLER_STATUS, &again) < 0)
++		return;
++	look->valid = !((first ^ again) & SCDC_SCRAMBLING_STATUS);
++	look->locked = look->valid && (again & SCDC_SCRAMBLING_STATUS);
++	look->flags_read = drm_scdc_readb(ddc, SCDC_STATUS_FLAGS_0, &look->flags) >= 0;
++}
++
++/* The entry of a display, with @add a new one where it has none; -1: none */
++static inline int drm_hdmi_descrambling_known(struct drm_hdmi_descrambling *d, u32 display,
++					      bool add)
++{
++	int i;
++
++	if (!display)
++		return -1;
++	for (i = 0; i < DRM_HDMI_DESCRAMBLING_DISPLAYS; i++)
++		if (d->known[i].display == display)
++			return i;
++	if (!add)
++		return -1;
++	i = d->next;
++	d->next = (i + 1) % DRM_HDMI_DESCRAMBLING_DISPLAYS;
++	d->known[i].display = display;
++	d->known[i].declared = false;
++	d->known[i].clock = false;
++	d->known[i].tried = false;
++	return i;
++}
++
++/* A hot-plug event of the connector */
++static inline void drm_hdmi_descrambling_hotplug(struct drm_hdmi_descrambling *d)
++{
++	d->hotplug = true;
++}
++
++/* The output was set up, by whoever asked: what was seen before says nothing of this link */
++static inline void drm_hdmi_descrambling_set_up(struct drm_hdmi_descrambling *d)
++{
++	d->lost = false;
++}
++
++/* The output is being set up again for the loss of @display (DRM_HDMI_DESCRAMBLING_RELINK) */
++static inline void drm_hdmi_descrambling_relink(struct drm_hdmi_descrambling *d, u32 display)
++{
++	const int i = drm_hdmi_descrambling_known(d, display, true);
++
++	if (i >= 0)
++		d->known[i].tried = true;
++	d->hotplug = false;
++	d->lost = false;
++}
++
++/*
++ * The display says the lock (@look->locked): the entry of the display, -1 where it is not known.
++ * Alone, right after a mode set, this is enough to know that it fills the register in, and not that
++ * an attempt before it worked: only a later look says that (drm_hdmi_descrambling_verdict()).
++ */
++static inline int drm_hdmi_descrambling_declared(struct drm_hdmi_descrambling *d,
++						 const struct drm_hdmi_descrambling_look *look)
++{
++	const int i = drm_hdmi_descrambling_known(d, look->display, true);
++
++	if (i >= 0) {
++		d->known[i].declared = true;
++		if (look->flags_read && (look->flags & SCDC_CLOCK_DETECT))
++			d->known[i].clock = true;
++	}
++	return i;
++}
++
++static inline enum drm_hdmi_descrambling_verdict
++drm_hdmi_descrambling_verdict(struct drm_hdmi_descrambling *d,
++			      const struct drm_hdmi_descrambling_look *look, unsigned int policy)
++{
++	const bool clock = look->flags_read && (look->flags & SCDC_CLOCK_DETECT);
++	int i;
++
++	if (!look->high_rate) {
++		d->lost = false;
++		return DRM_HDMI_DESCRAMBLING_NOT_HERE;
++	}
++	if (!look->valid)
++		return DRM_HDMI_DESCRAMBLING_UNREAD;
++	if (look->locked) {
++		d->lost = false;
++		i = drm_hdmi_descrambling_declared(d, look);
++		if (i >= 0)
++			d->known[i].tried = false;
++		return DRM_HDMI_DESCRAMBLING_LOCKED;
++	}
++
++	i = drm_hdmi_descrambling_known(d, look->display, false);
++	if (!look->display ||
++	    (policy != DRM_HDMI_DESCRAMBLING_ANY && (i < 0 || !d->known[i].declared))) {
++		d->lost = false;
++		return DRM_HDMI_DESCRAMBLING_NEVER;
++	}
++	if (look->flags_read && !clock && i >= 0 && d->known[i].clock) {
++		d->lost = false;
++		return DRM_HDMI_DESCRAMBLING_ASLEEP;
++	}
++	if (!d->lost || d->lost_display != look->display || d->lost_output != look->output ||
++	    d->lost_clock != look->clock) {
++		d->lost = true;
++		d->lost_at_ms = look->now_ms;
++		d->lost_display = look->display;
++		d->lost_output = look->output;
++		d->lost_clock = look->clock;
++		return DRM_HDMI_DESCRAMBLING_WAIT;
++	}
++	if (look->now_ms - d->lost_at_ms < (clock ? DRM_HDMI_DESCRAMBLING_CONFIRM_MS :
++						    DRM_HDMI_DESCRAMBLING_WAKE_MS))
++		return DRM_HDMI_DESCRAMBLING_WAIT;
++	if ((i >= 0 && d->known[i].tried) || !d->hotplug)
++		return DRM_HDMI_DESCRAMBLING_TRIED;
++	if (policy == DRM_HDMI_DESCRAMBLING_LOG)
++		return DRM_HDMI_DESCRAMBLING_LEFT;
++	return DRM_HDMI_DESCRAMBLING_RELINK;
++}
++
++/* For the log */
++static inline const char *
++drm_hdmi_descrambling_name(enum drm_hdmi_descrambling_verdict verdict)
++{
++	switch (verdict) {
++	case DRM_HDMI_DESCRAMBLING_LOCKED:
++		return "the display descrambles the link";
++	case DRM_HDMI_DESCRAMBLING_NEVER:
++		return "this display has never said that it descrambles a link: left as it is";
++	case DRM_HDMI_DESCRAMBLING_ASLEEP:
++		return "the display gets no clock (off, starting, or on another input): left as it is";
++	case DRM_HDMI_DESCRAMBLING_WAIT:
++		return "looked at again before anything is done";
++	case DRM_HDMI_DESCRAMBLING_LEFT:
++		return "the display lost the descrambling: left as it is (hdmi_descrambling=0)";
++	case DRM_HDMI_DESCRAMBLING_TRIED:
++		return "the display lost the descrambling, and the output was set up again for that already: left as it is";
++	case DRM_HDMI_DESCRAMBLING_RELINK:
++		return "the display lost the descrambling: the output is set up again";
++	default:
++		return "not known";
++	}
++}
++
++#endif /* __DRM_HDMI_DESCRAMBLING_H__ */
+-- 
+2.53.0
+
