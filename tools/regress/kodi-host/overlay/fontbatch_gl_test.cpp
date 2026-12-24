@@ -20,7 +20,7 @@
 //     drawn with its own texture, colour and blending;
 //  C. a batch drawn right after its FirstBegin(), clipped by scissors and by the clip shader: the same;
 //  D. an input that the shader's compiler left out (-1, as a driver may): no error;
-//  E. (2.1) a batch of a font whose glyph texture holds emoji (RGBA): its own colours, through the shaders for them.
+//  E. (3.0) a batch of a font whose glyph texture holds emoji (RGBA): its own colours, through the shaders for them.
 // Built with -DOLD_RULE, LastEnd() as it was (its calls, in its order), which must fail.
 // Prints "ok:"/"FAIL:" lines and "<n> failed".
 #include <EGL/egl.h>

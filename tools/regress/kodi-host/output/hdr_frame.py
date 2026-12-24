@@ -1007,7 +1007,7 @@ void TunnelLevels()
         "no strict retry for an unrelated soft property");
 }
 
-// (2.1) A video that goes on in one mastered on another display: the pictures as the player hands them
+// (3.0) A video that goes on in one mastered on another display: the pictures as the player hands them
 // over, by the render manager's own condition, and the output that is told of each as it is drawn.
 struct VideoPicture : Picture
 {

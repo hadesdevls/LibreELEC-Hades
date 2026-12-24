@@ -99,7 +99,7 @@
 #             of the player information through Kodi's data cache and the audio engine's clear of it (speakers_test.cpp:
 #             HadesPlayerInfo.h with DataCacheCore.cpp and AEChannelInfo.cpp), and the use of an amdgpu GPU from the
 #             time of its graphics engine in the fdinfo of Kodi's DRM files (gpusensors_test.cpp: GPUSensors.h), and
-#             (2.1) restarting once into another system of the PC (othersystem_test.py: HadesFirmwareBoot.cpp with the
+#             (3.0) restarting once into another system of the PC (othersystem_test.py: HadesFirmwareBoot.cpp with the
 #             real hades-bootnext, and the tests of HadesBootState.cpp; 3.0: when Kodi asks which system at its start)
 #   ux        the depth of a scrolling label, Kodi's TestActiveAEFollowDisplay with googletest (with the rule of issue
 #             #24: what the user chose wins while its device is there) and TestActiveAEKeptOutputs (the outputs kept
@@ -389,7 +389,7 @@
 #             is looked at (twice a second at most, from memory) and how it is published (the values before their
 #             state, the keys kept when the page closes, the source said only while a video plays)
 #             (summary/summary_src.py), with their mutants
-#   playpage  (2.1) the playback page of the player information, for Estuary, the Hades skin and every other: what
+#   playpage  (3.0) the playback page of the player information, for Estuary, the Hades skin and every other: what
 #             arrives from the source against what the video takes, what happened since it began, the setting that
 #             can be changed about it, where it is read from, the line that stays over the video, the report of the
 #             playback without a name, a place or a person, and its QR code, read back by a reader of its own from
@@ -531,34 +531,34 @@
 #             dvbridge_l5check.h, and the FFmpeg of the bridge) and video/activearea3d_test.cpp (no zoom on a picture of
 #             two views: a frame of MVC or MV-HEVC packed side by side has stereo flags, its base view alone in 2D has
 #             none, and any stereo flag keeps Kodi's own place, in the source), with their mutants
-#   viewing   (2.1) what a person sees around a video and of the PC: the fans and temperatures of System information
+#   viewing   (3.0) what a person sees around a video and of the PC: the fans and temperatures of System information
 #             (viewing/hwmon_test.cpp, with the hwmon devices of a desktop PC in a folder), the wait for a slow display
 #             (viewing/display_wait_test.cpp) and the badges of a video that starts (viewing/start_badges_test.cpp),
 #             how each one is wired in the source, with their mutants
-#   upnp      (2.1) Kodi's player on a UPnP renderer (upnp/renderer_test.cpp) with its Neptune and Platinum, against a
+#   upnp      (3.0) Kodi's player on a UPnP renderer (upnp/renderer_test.cpp) with its Neptune and Platinum, against a
 #             renderer made here: replies that are late or never come, one stop, the deadline, the next song queued; and
 #             the playlists folder that its server and the remote access look for
-#   smbservers (2.1) the servers that smb:// lists (Kodi's TestSMBWSDiscoveryUtils and TestSMBZeroconfServers): the ones
+#   smbservers (3.0) the servers that smb:// lists (Kodi's TestSMBWSDiscoveryUtils and TestSMBZeroconfServers): the ones
 #             that answer WS-Discovery without the printers, and the ones that mDNS announces, each once; and the
 #             connections of a server (Kodi's TestSMBContextPool): how many, whose, and when a call would wait
-#   photos    (2.1) the moving photos of a phone (Live Photo, Motion Photo): Kodi's MotionPhoto.cpp with its own tests, and
+#   photos    (3.0) the moving photos of a phone (Live Photo, Motion Photo): Kodi's MotionPhoto.cpp with its own tests, and
 #             what Hades adds (photos/photos_test.cpp): asked once, the clips off, nothing in the library, the clip in SDR
-#   discextras (2.1) the extras of a Blu-ray: what its titles play (MovieObject.bdmv), the names of its project, and an
+#   discextras (3.0) the extras of a Blu-ray: what its titles play (MovieObject.bdmv), the names of its project, and an
 #             image read once and without holding up its menu, with Kodi's own tests of each (disc/extras_build.sh)
-#   nfs       (2.1) Kodi's NFS client with the libnfs of the image, over an NFSv3 server made here (nfs/nfs_test.cpp): its
+#   nfs       (3.0) Kodi's NFS client with the libnfs of the image, over an NFSv3 server made here (nfs/nfs_test.cpp): its
 #             reads ahead, its connections, a server that takes one, and the links of a folder in the libraries
 #   pictureextras (3.0) what a picture is given besides being drawn as it is: the rules (extras/extras_test.cpp: when the
 #             bands of 8-bit SDR are smoothed, which sharpness counts, the places of the non-linear stretch, what a GPU
 #             that does not keep up loses first), the passes on the software OpenGL ES (extras/extras_gl_test.cpp: never
 #             more than half a code from the video, grain, texture and edges as they are, no halo), and in the source
 #             where they are used (extras/extras_src.py: never in native Dolby Vision, nothing where they are off)
-#   compare   (2.1) two picture profiles compared over a video: its rules (compare/compare_test.cpp), its window with
+#   compare   (3.0) two picture profiles compared over a video: its rules (compare/compare_test.cpp), its window with
 #             stand-ins for Kodi's (compare/compare_dialog_test.cpp), the mapping made again when the profile of the
 #             video changes (compare/reread_test.cpp), and where the source starts and ends it, with their mutants
 #   skins     (3.0) what a skin may ask for: the view that each content opens with, the first real item of a folder,
 #             System information in two columns, the letters of the windows of Hades; the mosaic of a folder of photos;
 #             the dialog of a script that a new skin has deleted (skins/), with their mutants
-#   cuedocument (2.1) Kodi's TestCueDocument with its real items, tags and archives (audio/music/document_build.py): the
+#   cuedocument (3.0) Kodi's TestCueDocument with its real items, tags and archives (audio/music/document_build.py): the
 #             songs of a cue sheet inside a file or beside it, and what an item that is copied or replaced keeps of it; and the
 #             ReplayGain that CAudioDecoder gives each song (audio/music/song_gain.cpp)
 #   opusgain  (3.0) the level of Opus files with ReplayGain (audio/music/opus_gain.cpp): the tags of RFC 7845 read by
@@ -1232,7 +1232,7 @@ build() {
       # -DOLD_RULE, CloseStream() and HasData() before, must fail)
       drainprogress|drainprogress-old-rule) $CXX $([ $t = drainprogress ] && echo "${WERR:-}" || echo -DOLD_RULE) \
                   -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X/cores/VideoPlayer $S/video/drainprogress_test.cpp -o $D/t ;;
-      # (2.1: a picture kept for the renderer goes out before another packet, PendingPicture.h; -DOLD_RULE,
+      # (3.0: a picture kept for the renderer goes out before another packet, PendingPicture.h; -DOLD_RULE,
       # priority messages only for the message after the refusal, must fail)
       pendingpicture|pendingpicture-old-rule) $CXX $([ $t = pendingpicture ] && echo "${WERR:-}" || echo -DOLD_RULE) \
                   -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X/cores/VideoPlayer $S/video/pendingpicture_test.cpp -o $D/t ;;
@@ -1586,14 +1586,14 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
                     engine_rate_sync.cpp engine_pause_pcm.cpp engine_sounds.cpp ;;
       audio-races) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" tsan "$(ff_audio tsan)" "$GT" \
                     engine_races.cpp ;;
-      # (2.1: sound at another speed than 1, with Kodi's own tests of it, and of the sink with no output)
+      # (3.0: sound at another speed than 1, with Kodi's own tests of it, and of the sink with no output)
       audio-speed) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan "$(ff_audio asan)" "$GT" \
                     $AUDIO_SPEED ;;
       # (and with FFmpeg without ffmpeg-9962: its atempo forgets where it was each time that its tempo changes)
       audio-speed-without-9962) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan \
                     "$(ff_audio asan ^ffmpeg-9962-)" "$GT" engine_speed.cpp ;;
       # (1.3.1: Kodi unit tests that a mutant needs alone: the time of the buffers through atempo, the packer, and
-      # since 2.1 what a display takes of PCM)
+      # since 3.0 what a display takes of PCM)
       audio-units) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan "$(ff_audio asan)" "$GT" \
                     cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBufferTimes.cpp \
                     cores/AudioEngine/Utils/test/TestAEBitstreamPacker.cpp \
@@ -2755,7 +2755,7 @@ stage_own() {
         rg_item pwr.mut.$p FAILED "$(grep -a -m1 "MUTATION $p" $L || echo 'no line of it')"
     done
   fi
-  # (2.1) restarting once into another system: Kodi's side of it with the real hades-bootnext and the busybox of the
+  # (3.0) restarting once into another system: Kodi's side of it with the real hades-bootnext and the busybox of the
   # image, on a firmware made in a folder, and (3.0) when Kodi asks which system to use at its start; its 18 mutations
   # are made by the test itself
   local S=projects/Generic/filesystem/usr/lib/libreelec/hades-bootnext v
@@ -3096,7 +3096,7 @@ MUT
     fi
   else rg_item check-verdict.without-9440 FAILED "9440 does not reverse"; fi
   rg_rm $S/without-9440
-  # (2.1) ... and with 9920 reversed, which must fail: what the player information says with Kodi's own strings, a
+  # (3.0) ... and with 9920 reversed, which must fail: what the player information says with Kodi's own strings, a
   # connection that brings less than the video needs
   rg_fresh $S/without-9920 && cp -a $S/src/. $S/without-9920/
   L=$RG_W/logs/check-verdict.without-9920.log
@@ -3982,7 +3982,7 @@ stage_summary() {
 }
 STAGES="$STAGES summary"
 
-# (2.1) the playback page of the player information (playpage/playpage_test.cpp), the source
+# (3.0) the playback page of the player information (playpage/playpage_test.cpp), the source
 # (playpage/playpage_src.py), and their mutants
 stage_playpage() {
   check playpage playpage_src
@@ -4354,7 +4354,7 @@ crop_result() {
   rg_exact_checks "$log" "$count" "$want" "$final" "$H/repeat/crop.tsv" "$name"
 }
 
-# (2.1) Check the last row and column of the part of the picture drawn by the first pass.
+# (3.0) Check the last row and column of the part of the picture drawn by the first pass.
 # (2.0) A picture of the two passes of Kodi's GLES renderer shown again with nothing changed, copied from its last
 # showing (RepeatedPictureGLES.h): each presentation against the same one drawn again, byte for byte, with Kodi's
 # scaler of the tree (Lanczos3, its kernel and its dither) on the software GPU, in each cadence and after each change,
@@ -4566,7 +4566,7 @@ STAGES="$STAGES mode48"
 # (2.0) what the debug log writes of a request, and the options of an address kept for that address: utils/LogPrivacy.h
 # and filesystem/OptionHeaders.h (netprivacy/netprivacy_test.cpp); where CCurlFile, CDVDDemuxFFmpeg and CWebServer take
 # them, in the source (netprivacy/netprivacy_src.py); Kodi's user agent, in full or minimal as the user chose it
-# (utils/UserAgent.h in netprivacy_test.cpp, its readers and its setting in netprivacy_src.py); (2.1) the addresses in
+# (utils/UserAgent.h in netprivacy_test.cpp, its readers and its setting in netprivacy_src.py); (3.0) the addresses in
 # any line of the log, without their keys (utils/LogAddress.h and CHttpSourceMemory::ShortForLog() in
 # netprivacy/logaddress_test.cpp); and their mutants
 eval "build_before_netprivacy() $(declare -f build | tail -n +2)"
@@ -4654,7 +4654,7 @@ STAGES="$STAGES eldparse"
 # including interrupted updates and add-ons whose library is in use, and the
 # game clients kept while one is updated (gameclients). The fixtures use no
 # real packages.
-# (2.1) An add-on is installed with all that it needs, or nothing changes, whatever fails and wherever it ends (install);
+# (3.0) An add-on is installed with all that it needs, or nothing changes, whatever fails and wherever it ends (install);
 # and those that need each other, asked for at once (installring)
 eval "build_before_addoncache() $(declare -f build | tail -n +2)"
 build() {
@@ -4715,7 +4715,7 @@ stage_addoncache() {
 }
 STAGES="$STAGES addoncache"
 
-# (2.1) the optical disc and its tray off the threads that draw the menus and run the application, on Linux: the
+# (3.0) the optical disc and its tray off the threads that draw the menus and run the application, on Linux: the
 # sources listed while a job reads the disc, one read for all who ask, the playlist chosen before found where the disc
 # is mounted, a disc read as soon as it is mounted and not after it left nor as Kodi closes, the tray after a read of
 # ours, the application not waiting for an unmount, and a drive that does not answer asked without the lock of the
@@ -4792,7 +4792,7 @@ stage_displayswitch() {
 }
 STAGES="$STAGES displayswitch"
 
-# (2.1) a photo with the ICC profile of a wider gamut (Display P3 of telephones) converted to sRGB: the code of
+# (3.0) a photo with the ICC profile of a wider gamut (Display P3 of telephones) converted to sRGB: the code of
 # CFFmpegImage with lcms2 and FFmpeg's frames against the arithmetic of the two colour spaces
 # (photoicc/photoicc_test.cpp), what building Kodi with lcms2 reaches, which is no video of this renderer
 # (photoicc/photoicc_src.py), the recipes, and their mutants
@@ -4873,7 +4873,7 @@ stage_photoicc() {
 }
 STAGES="$STAGES photoicc"
 
-# (2.1) emoji and symbols in the texts of the GUI: the real GUIFontTTF.cpp and GUIFontCache.cpp with FreeType, HarfBuzz and
+# (3.0) emoji and symbols in the texts of the GUI: the real GUIFontTTF.cpp and GUIFontCache.cpp with FreeType, HarfBuzz and
 # the font files of the tree, with them and without the files of the emoji and of the symbols, and their mutants
 # (emojifont/emojifont_test.cpp; its dump and cost modes compare what two trees draw and what a list costs)
 eval "build_before_emojifont() $(declare -f build | tail -n +2)"
@@ -4914,7 +4914,7 @@ stage_emojifont() {
 }
 STAGES="$STAGES emojifont"
 
-# (2.1) fast forward and rewind from a pause: the actions of CApplication, the built-in function and the change of speed of
+# (3.0) fast forward and rewind from a pause: the actions of CApplication, the built-in function and the change of speed of
 # CVideoPlayer on a modeled file (own/pausedseek.py), the buttons of both skins (own/pausedseek_skin.py), and their mutants;
 # (3.0) and play after fast forward, from the picture on screen where the wait for it is short (own/pausedseek.py too), with
 # the key frames that CDVDDemuxFFmpeg::KeyFramesAround() finds in the index of Matroska and MP4 files that the test makes,
@@ -4969,7 +4969,7 @@ stage_pausedseek() {
 }
 STAGES="$STAGES pausedseek"
 
-# (2.1) what a scan of the video library does with a search that fails (it goes on without asking, does not take it for
+# (3.0) what a scan of the video library does with a search that fails (it goes on without asking, does not take it for
 # a video that is not there, and says so once at the end) and with the subtitles beside a video, a Blu-ray copy
 # included: the code of CVideoInfoScanner, CVideoInfoDownloader and CScraper over a scraper and files made here
 # (scan/scan_results_test.cpp); its texts in every language (scan/scan_texts.py); how the scrapers of TMDb that come with
@@ -5013,7 +5013,7 @@ stage_scanend() {
   mutants_clean
 }
 STAGES="$STAGES scanend"
-# (2.1) what the person sees around a video and in System information (viewing/): the fans and temperatures that the
+# (3.0) what the person sees around a video and in System information (viewing/): the fans and temperatures that the
 # kernel gives, on a /sys of files (hwmon_test.cpp: HwmonSensors.h), read away from the thread that draws and without
 # writing anything, in the source (hwmon_src.py); the wait for a slow display after a change of mode
 # (display_wait_test.cpp: DisplayWait.h; how it is wired, display_wait_src.py; when only the kind of signal changes, in
@@ -5055,7 +5055,7 @@ stage_viewing() {
 }
 STAGES="$STAGES viewing"
 
-# (2.1) two picture profiles compared while a video plays, and a profile chosen meanwhile followed in every output
+# (3.0) two picture profiles compared while a video plays, and a profile chosen meanwhile followed in every output
 # (compare/): the rules of the comparison (compare_test.cpp: HadesProfileCompare.h), its dialog run whole with Kodi's
 # windows and player made in the test (compare_dialog_test.cpp: GUIDialogHadesCompare.cpp), the mappings of the window
 # system read again and how the picture goes out (reread_test.cpp: the functions of WinSystemGbmGLESContext.cpp and
@@ -5101,7 +5101,7 @@ stage_compare() {
 }
 STAGES="$STAGES compare"
 
-# (2.1) Kodi's NFS client with the libnfs of the image, over an NFSv3 server of this host in a network of its own
+# (3.0) Kodi's NFS client with the libnfs of the image, over an NFSv3 server of this host in a network of its own
 # (nfs/nfs_test.cpp, nfs/nfsd3.py): the reads ahead of a film, also of one read in several places; a folder listed while
 # a film waits for the server; a server that takes one connection, whichever way it turns the others down, and one that
 # is gone; the links of a folder, listed where the libraries know them; and its mutants
@@ -5147,7 +5147,7 @@ stage_nfs() {
 }
 STAGES="$STAGES nfs"
 
-# (2.1) Kodi's player on a UPnP renderer (UPnPPlayer.cpp, UPnPPlayerController.h) and the waits of the busy dialog
+# (3.0) Kodi's player on a UPnP renderer (UPnPPlayer.cpp, UPnPPlayerController.h) and the waits of the busy dialog
 # (GUIDialogBusy.cpp), with the Neptune and Platinum of the tree but its controller, which is a renderer in
 # upnp/renderer_test.cpp: an action that is answered late or never, one stop, its deadline, and the next song queued,
 # followed, refused or not sent. And the playlists folder (Util.cpp) where the user moved it. The mutants: one action for
@@ -5185,7 +5185,7 @@ stage_upnp() {
 }
 STAGES="$STAGES upnp"
 
-# (2.1) the servers that smb:// lists: SMBWSDiscoveryUtils.cpp and SMBZeroconfServers.cpp with the tests of Kodi. The
+# (3.0) the servers that smb:// lists: SMBWSDiscoveryUtils.cpp and SMBZeroconfServers.cpp with the tests of Kodi. The
 # mutants: every address of a device taken for one, every device listed, a server listed by both ways, an address that
 # is only of a link, and a pass that is lost when a server comes while another one is resolved
 eval "build_before_smbservers() $(declare -f build | tail -n +2)"
@@ -5221,7 +5221,7 @@ stage_smbservers() {
 }
 STAGES="$STAGES smbservers"
 
-# ---- (2.1) the moving photos of a phone
+# ---- (3.0) the moving photos of a phone
 eval "build_before_photos() $(declare -f build | tail -n +2)"
 build() {
   local GT=${GT:-} # (the one of the stage goes on to the builds before)
@@ -5244,7 +5244,7 @@ stage_photos() {
 }
 STAGES="$STAGES photos"
 
-# ---- (2.1) the extras of a Blu-ray
+# ---- (3.0) the extras of a Blu-ray
 eval "build_before_discextras() $(declare -f build | tail -n +2)"
 build() {
   local GT=${GT:-} # (the one of the stage goes on to the builds before)
@@ -5316,7 +5316,7 @@ stage_skins() {
 }
 STAGES="$STAGES skins"
 
-# ---- (2.1) Kodi's own test of its cue sheets, with its real items and tags
+# ---- (3.0) Kodi's own test of its cue sheets, with its real items and tags
 eval "build_before_cuedocument() $(declare -f build | tail -n +2)"
 build() {
   case $1 in

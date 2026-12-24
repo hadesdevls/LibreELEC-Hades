@@ -161,7 +161,7 @@ static double st2094_10(double nits, double smin, double savg, double smax, doub
   return fmin(fmax((c[0] + c[1] * l) / (1.0 + c[2] * l), dmin), dmax);
 }
 
-// the adaptation that the bridge gives the spline (2.1): libplacebo's 0.3 on a display under 1000 cd/m2 or without an
+// the adaptation that the bridge gives the spline (3.0): libplacebo's 0.3 on a display under 1000 cd/m2 or without an
 // average; otherwise 0.4 up to an average of the 12-bit PQ code 1600, 0.8 from code 2081 up, on a line in between
 static double spline_strength(double savg, double dmax)
 {

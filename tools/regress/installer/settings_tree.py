@@ -167,7 +167,7 @@ def expected(root):
     with tarfile.open(fileobj=out, mode='w', format=tarfile.GNU_FORMAT) as tar:
         for top in ('.kodi', '.config', '.cache', '.ssh'):
             walk(top)
-        mark = tarfile.TarInfo(f'needs-LibreELEC-Hades-2.1/storage/{DOCKER}')
+        mark = tarfile.TarInfo(f'needs-LibreELEC-Hades-3.0/storage/{DOCKER}')
         mark.type, mark.mode = tarfile.DIRTYPE, 0o700
         tar.addfile(mark)
     return out.getvalue(), count, total, names

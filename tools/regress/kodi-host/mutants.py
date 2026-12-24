@@ -186,7 +186,7 @@ MUTANTS = [
       [('  else\n    renderSystem->EnableGUIShader(m_scissorClip ? ShaderMethodGLES::SM_FONTS\n',
         '  else if (false)\n    renderSystem->EnableGUIShader(m_scissorClip ? ShaderMethodGLES::SM_FONTS\n')],
       {'fontbatch_gl': 2}),  # (B; in A the locations of -1 are then skipped: no error there)
-    # (2.1: a font whose texture holds emoji drawn as one of letters alone: white pictures)
+    # (3.0: a font whose texture holds emoji drawn as one of letters alone: white pictures)
     m('fontbatch-emoji-as-letters', FT, [('  if (m_colorTexture)\n    renderSystem->', '  if (false)\n    renderSystem->')],
       {'fontbatch_gl': 2}),
     m('fontbatch-texture-not-bound', FT, [('  glBindTexture(GL_TEXTURE_2D, m_nTexture);\n\n  GLint posLoc',
@@ -5584,7 +5584,7 @@ MUTANTS = [
       [('        stream->m_syncError.Correction(error);\n        stream->m_startHandedOver = true;\n',
         '        stream->m_startHandedOver = true;\n')],
       {'audio-pause_pcm': '-'}),
-    # (2.1: sound at another speed than 1, engine_speed.cpp and Kodi's own tests of it: each mutant takes one rule out:
+    # (3.0: sound at another speed than 1, engine_speed.cpp and Kodi's own tests of it: each mutant takes one rule out:
     # the delay of the output is time of the clock, which runs on at its speed; what is queued before the sync starts
     # is made at that speed; a change of speed is followed at once, and measured anew; the errors that the
     # proportional part puts right are not summed; a stream with nothing to convert has its resampler all the same; a
@@ -5621,7 +5621,7 @@ MUTANTS = [
       {'audio-speed': '-'}),
     m('audio-null-paced-on-the-stream', 'xbmc/cores/AudioEngine/Sinks/AESinkNULL.cpp', [('    m_format.m_frameSize = 0;\n', '')],
       {'audio-speed': '-'}),
-    # (2.1: orders faster than the output, the quick pauses and seeks of engine_pause_pcm.cpp and engine_sync_raw.cpp: a
+    # (3.0: orders faster than the output, the quick pauses and seeks of engine_pause_pcm.cpp and engine_sync_raw.cpp: a
     # pause that comes before the gap of the last resume has gone out goes by where that resume put the sound; a pause
     # that keeps its sound is a pause for the sink from its first message; a flush does not wait for room in the
     # device; the period that starts a stopped output is counted once for every passthrough format, and PCM always has
@@ -5652,7 +5652,7 @@ MUTANTS = [
         '                                          m_requestedFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD);\n'
         '          const bool wasPaused')],
       {'audio-sync_raw': '-'}),
-    # (2.1: the picture stepped on a frame at a time while paused: the sound that it is past at the resume is left out,
+    # (3.0: the picture stepped on a frame at a time while paused: the sound that it is past at the resume is left out,
     # passthrough by packets and PCM to the frame; PCM that the sync left out whole does not take the gap with it)
     m('audio-raw-passed-sound-kept', AAE,
       [('  if (gap.aheadMs - soonestMs <= -AE::SYNC::RAW_RESUME_CHECK_MS)\n', '  if (false)\n')],
@@ -5664,7 +5664,7 @@ MUTANTS = [
     m('audio-resume-gap-on-empty-pcm', AAS,
       [('          if (m_resumeGap && samples->pkt->nb_samples == 0 &&\n', '          if (false && samples->pkt->nb_samples == 0 &&\n')],
       {'audio-pause_pcm': '-'}),
-    # (2.1: a pause that overtakes a resume, and one that comes once the player has run dry: the output's own silence is
+    # (3.0: a pause that overtakes a resume, and one that comes once the player has run dry: the output's own silence is
     # not the sound of the stream, it is kept low meanwhile, under the place of the next sound where it has one, and
     # after a dry pause that sound is placed by its own time, also after what little a pause kept, and without the clock
     # of the player)
@@ -6160,7 +6160,7 @@ MUTANTS = [
       [('        m_outputHdr->lightRemoved = !light.given;',
         '        m_outputHdr->lightRemoved = false;')],
       {'hdr_frame': 1}),
-    # (2.1) another mastering display in the middle of a video: told with its picture, and as before where it cannot be
+    # (3.0) another mastering display in the middle of a video: told with its picture, and as before where it cannot be
     m('content-mastering-again', 'xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp',
       [('m_picture.IsSameParams(picture, m_pRenderer->SupportsLiveHDRMetadata())', 'm_picture.IsSameParams(picture, false)')],
       {'hdr_frame': 15}),
@@ -10265,7 +10265,7 @@ MUTANTS += [
         'm_logger->debug("[OUT] {}: {}", name, value);')], {'netprivacy_src': 1}),
 ]
 
-# ---- (2.1) the addresses in the log, without their keys (utils/LogAddress.h), in netprivacy/logaddress_test.cpp
+# ---- (3.0) the addresses in the log, without their keys (utils/LogAddress.h), in netprivacy/logaddress_test.cpp
 LADR = 'xbmc/utils/LogAddress.h'
 MUTANTS += [
     m('logaddress-keys-written', LADR,
@@ -10904,7 +10904,7 @@ MUTANTS += [
         "        if (current)")], {'gameclients': 3}),
 ]
 
-# ---- (2.1) an add-on and all that it needs, or nothing: with a package that isn't there, any step that fails, a
+# ---- (3.0) an add-on and all that it needs, or nothing: with a package that isn't there, any step that fails, a
 # cancellation and the end of Kodi or of the power at any step (addoncache/install_test.cpp)
 ADEP, AJRN = 'xbmc/addons/AddonDependencies.cpp', 'xbmc/addons/AddonInstallJournal.cpp'
 FSIN, AMGR = 'xbmc/addons/FilesystemInstaller.cpp', 'xbmc/addons/AddonManager.cpp'
@@ -11458,7 +11458,7 @@ MUTANTS += [
     m('filmfiles-late-decision', 'xbmc/settings/HadesProfilesKodi.cpp',
       [('    if (directory != CSpecialProtocol::ProfileDirectory())\n      return;\n',
         '')], {'filmfiles': 1}),
-    # (2.1) the optical disc read by jobs on Linux, disc/disc_reads_test.cpp
+    # (3.0) the optical disc read by jobs on Linux, disc/disc_reads_test.cpp
     m('disc-read-by-the-menus-before', MMGR, [('    if (polling)\n    {\n      if (m_discInfoFilling', '    if (false)\n    {\n      if (m_discInfoFilling')], {'discreads': '-'}),
     m('disc-a-job-per-listing', MMGR, [('if (m_discInfoFilling.insert(mediaPath).second)', 'm_discInfoFilling.insert(mediaPath);')], {'discreads': 5}),
     m('disc-not-listed-again', MMGR, [('              if (identified)\n', '              if (false)\n')], {'discreads': 2}),
@@ -11480,7 +11480,7 @@ MUTANTS += [
     m('disc-drive-of-two-names-before', MMGR, [('return device.string();', 'return translatedDevicePath;')], {'discreads': 1}),
     m('disc-events-wait-for-the-unmount-before', MMGR, [('lock(m_CritSecStorageProvider, std::try_to_lock);\n', 'lock(m_CritSecStorageProvider);\n')], {'discreads': 1}),
     m('disc-drive-asked-under-the-lock-before', 'xbmc/storage/DetectDVDType.cpp', [('  const DriveState polledState{PollDriveState()};\n', ''), ('switch (polledState)', 'switch (PollDriveState())')], {'discreads': 1}),
-    # (2.1) a photo with an ICC profile converted to sRGB, photoicc/
+    # (3.0) a photo with an ICC profile converted to sRGB, photoicc/
     m('photoicc-as-srgb-before', FIMG, [('  if (!srgb || IsSRGB(profile.get(), srgb.get()))\n    return;\n', '  return;\n')], {'photoicc': 2}),
     m('photoicc-srgb-converted-too', FIMG, [('if (!srgb || IsSRGB(profile.get(), srgb.get()))', 'if (!srgb)')], {'photoicc': 1}),
     m('photoicc-stride-of-the-width', FIMG, [('static_cast<cmsUInt32Number>(linesize)}', 'static_cast<cmsUInt32Number>(width * 4)}')], {'photoicc': 1}),
@@ -11489,7 +11489,7 @@ MUTANTS += [
     m('photoicc-tiles-without-profile-before', FIMG, [('  if (profile)\n    std::memcpy(profile->data, tileProfile->data, tileProfile->size);', '  av_frame_remove_side_data(canvas, AV_FRAME_DATA_ICC_PROFILE);')], {'photoicc': 1}),
     m('photoicc-lcms-in-the-video', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp', [('#include "LinuxRendererGLES.h"\n', '#include "LinuxRendererGLES.h"\n#include "ColorManager.h"\n')], {'photoicc_src': 1}),
     m('photoicc-colour-management-with-gles', 'system/settings/settings.xml', [('<setting id="videoscreen.cmsenabled" type="boolean" label="36560" help="36561">\n          <requirement>\n            <or>\n', '<setting id="videoscreen.cmsenabled" type="boolean" label="36560" help="36561">\n          <requirement>\n            <or>\n              <condition>HAS_GLES</condition>\n')], {'photoicc_src': 1}),
-    # (2.1) emoji and symbols in the texts, emojifont/
+    # (3.0) emoji and symbols in the texts, emojifont/
     m('emoji-text-symbols-as-pictures', FTTF, [('  return codepoint >= 0x1F000 || HasEmojiPresentation(codepoint);', '  return codepoint >= 0x2600 || HasEmojiPresentation(codepoint);')], {'emojifont': 5}),
     m('emoji-shadow-in-colour', FTTF, [('emoji && !shadow && !m_stroker;', 'emoji;')], {'emojifont': 3}),
     m('emoji-in-the-colour-of-the-text', FTTF, [('  if (ch->m_glyphAndStyle & COLOR_GLYPH)\n    color |= 0x00ffffff;\n', '')], {'emojifont': 9}),
@@ -11501,7 +11501,7 @@ MUTANTS += [
     m('emoji-hidden-mark-as-a-space-before', FTTF, [('  if (glyph.m_glyphPosition.x_advance == 0 && c.m_left == c.m_right)\n    return 0.0f;\n', '')], {'emojifont': 1}),
     m('emoji-no-font-of-symbols', FTTF, [('    if (XFILE::CFile::Exists(SYMBOLS_FONT))\n      m_files.emplace_back(SYMBOLS_FONT);\n', '')], {'emojifont': 5}),
     m('emoji-border-of-the-size-of-the-picture', FTTF, [('  if (emoji && m_stroker && !isEmptyGlyph)', '  if (false)')], {'emojifont': 1}),
-    # (2.1) fast forward and rewind from a pause, own/pausedseek.py
+    # (3.0) fast forward and rewind from a pause, own/pausedseek.py
     m('paused-seek-nothing-before', 'xbmc/application/Application.cpp', [('''if (!wasPaused || (appPlayer->IsPlayingVideo() && !appPlayer->IsPlayingGame() &&
                        !appPlayer->IsInMenu()))''', 'if (!wasPaused)')], {'pausedseek': 13}),
     m('paused-seek-of-music', 'xbmc/application/Application.cpp', [('(appPlayer->IsPlayingVideo() && !appPlayer->IsPlayingGame() &&', '(!appPlayer->IsPlayingGame() &&')], {'pausedseek': 1}),
@@ -11532,7 +11532,7 @@ MUTANTS += [
     m('play-keys-of-the-sound', 'xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp', [('  if (st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO || st->time_base.num <= 0)', '  if (st->time_base.num <= 0)')], {'playkeys': 7}),
     m('play-keys-of-a-transport-stream', 'xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp', [('!m_pFormatContext->iformat || m_checkTransportStream)\n    return false;\n  const std::string_view format', '!m_pFormatContext->iformat)\n    return false;\n  const std::string_view format')], {'playkeys': 7}),
     m('play-cache-says-nothing', 'xbmc/filesystem/FileCache.cpp', [('    return m_pCache && m_pCache->IsCachedPosition(*static_cast<const int64_t*>(param)) ? 1 : 0;', '    return 1;')], {'fileopen': 1}),
-    # (2.1) the end of a scan of the video library, scan/scan_results_test.cpp
+    # (3.0) the end of a scan of the video library, scan/scan_results_test.cpp
     m('scan-asks-for-each-failure-before', VISC, [('    if (!pDialog ||\n        CServiceBroker', '    if (!pDialog)\n      return HELPERS::ShowYesNoDialogText(CVariant{20448}, CVariant{20450}) == DialogResponse::CHOICE_YES;\n    if (CServiceBroker')], {'scanresults': 2}),
     m('scan-failed-search-finds-nothing-before', 'xbmc/addons/Scraper.cpp', [('    if (!PythonFind(ID(), additionals, vcscurl))\n', '    if (!PythonFind(ID(), additionals, vcscurl) && false)\n')], {'scanresults': 11}),
     m('scan-failure-not-counted', VISC, [('      ++m_failedLookups; // carried on past', '      ; // carried on past')], {'scanresults': 7}),
@@ -11709,7 +11709,7 @@ MUTANTS += [
                                               ('  return known > 0 && known >= Known(own);', '  return known >= 0;')], {'nfs': 6}),
     m('nfs-links-as-well-known', NFSL, [('known >= Known(own)', 'known > Known(own)')], {'nfs': 1}),
     m('nfs-links-not-asked', NFSL, [('  if (!m_video)\n    return true;', '  if (!m_video)\n    return false;')], {'nfs': 1}),
-    # (2.1) a UPnP renderer, and the playlists folder
+    # (3.0) a UPnP renderer, and the playlists folder
     m('upnp-one-action-before', UPNPC, [('    m_actions.push_back(std::make_unique<CAction>(*this));',
                                          '    if (m_actions.empty())\n      m_actions.push_back(std::make_unique<CAction>(*this));')], {'upnp': 2}),
     m('upnp-stop-each-time-before', UPNPP, [('m_stopremote.exchange(false)', 'm_stopremote')], {'upnp': 3}),
@@ -11726,7 +11726,7 @@ MUTANTS += [
     m('upnp-no-folder-set', 'xbmc/Util.cpp', [('          .empty())\n    return false;', '          .empty() && false)\n    return false;')],
       {'upnp': 1}),
     m('upnp-folder-without-slash', 'xbmc/Util.cpp', [('  URIUtils::AddSlashAtEnd(child);\n', '')], {'upnp': 1}),
-    # (2.1) the servers that smb:// lists
+    # (3.0) the servers that smb:// lists
     m('smb-all-addresses-before', SMBW, [('  return std::string(ipv4 != urls.end() ? *ipv4 : urls.front());', '  return std::string(xaddrs);')],
       {'smbservers': 6}),
     m('smb-printers-before', SMBW, [('    if (!IsComputer(device.types, device.computer) &&\n', '    if (false && !IsComputer(device.types, device.computer) &&\n')],
@@ -11746,7 +11746,7 @@ MUTANTS += [
     m('smb-busy-waits-for-the-pool', SMBP, [('  std::unique_lock lock(m_lock, std::try_to_lock);\n  if (!lock.owns_lock())\n    return true;\n', '  std::unique_lock lock(m_lock);\n')], {'smbpool': 2}),
     m('smb-busy-inner-lock', SMBP, [('  if (--m_holds == 0)\n    m_heldSince = 0;', '  --m_holds;\n  m_heldSince = 0;')], {'smbpool': 2}),
     m('smb-one-connection', SMBP, [('leastUsed->m_users == 0 || contexts.size() >= maxContexts', 'true')], {'smbpool': 14}),
-    # ---- (2.1) the moving photos of a phone
+    # ---- (3.0) the moving photos of a phone
     m('photos-asked-each-time', MOTION, [('      if (livePhoto)\n        livePhotoMemory.Keep(m_pictures[i].key, *livePhoto);\n', '')], {'photos': 2}),
     m('photos-changed-not-asked', MOTION, [('"{}|{}|{}", item.GetPath(), item.GetSize(),', '"{}|{}", item.GetPath(),'), ('                               item.GetDateTime().GetAsDBDateTime());', '                               0);')], {'photos': 2}),
     m('photos-unknown-kept', MOTION, [('    if (item.GetSize() <= 0 && !item.GetDateTime().IsValid())\n      return {};\n', '')], {'photos': 2}),
@@ -11759,7 +11759,7 @@ MUTANTS += [
     m('photos-clip-in-hdr', SLIDES, [('  play.SetProperty(PICTURE::PLAY_AS_SDR, true);\n', '')], {'photos': 2}),
     m('photos-sdr-not-checked', 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp', [('  g_dvOutputChoice = static_cast<int>(OutputChoice::SDR);\n  g_dvChoiceKept = true;\n', '  g_dvOutputChoice = static_cast<int>(OutputChoice::SDR);\n')], {'photos': 2}),
     m('photos-clip-anywhere', MOTION, [('std::string_view(boxHeader.data() + 4, 4) != "ftyp"', 'false')], {'photos': 2}),
-    # ---- (2.1) the extras of a Blu-ray
+    # ---- (3.0) the extras of a Blu-ray
     m('extras-title-twice', MOBJ, [('if (found.insert(playlist).second)', 'if (found.insert(playlist).second || true)')], {'discextras': 2}),
     m('extras-registers-lost', MOBJ, [('pending.emplace_back(*target, registers);', 'pending.emplace_back(*target, CRegisterFile{});')], {'discextras': 4}),
     m('extras-counts-for-ever', MOBJ, [('states.size() >= MAX_REGISTER_STATES || ', '')], {'discextras': 2}),

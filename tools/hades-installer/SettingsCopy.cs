@@ -29,7 +29,7 @@ namespace Hades.Installer
         static readonly Regex SkippedFile = new Regex(@"\A\.kodi/userdata/Database/Textures[0-9]*\.db(?:-journal|-wal|-shm)?\z");
         // What can take many GB and keeps things that a .tar does not carry: it is left out, and the copy names it, so that the restore leaves in
         // place the one that is there (KEPT_DATA, KEPT_MARK)
-        const string Docker = ".kodi/userdata/addon_data/service.system.docker/docker", Mark = "needs-LibreELEC-Hades-2.1/";
+        const string Docker = ".kodi/userdata/addon_data/service.system.docker/docker", Mark = "needs-LibreELEC-Hades-3.0/";
 
         public const string Ending = ".hades-copy", FirstLine = "LibreELEC Hades settings copy 1\n";
         public const int Head = 1024, Iterations = 600000, PasswordLeast = 8;

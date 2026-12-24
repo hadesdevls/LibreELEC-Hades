@@ -8575,7 +8575,7 @@ COPY_SKIP = frozenset((b'.kodi/addons/packages', b'.kodi/addons/temp', b'.kodi/t
 COPY_SKIP_FILE = re.compile(rb'\.kodi/userdata/Database/Textures[0-9]*\.db(-journal|-wal|-shm)?')
 # What can take many GB and keeps things that a .tar does not carry: it is left out, and the copy names it, so that the restore
 # leaves in place the one that is there
-COPY_DOCKER, COPY_MARK = b'.kodi/userdata/addon_data/service.system.docker/docker', b'needs-LibreELEC-Hades-2.1/'
+COPY_DOCKER, COPY_MARK = b'.kodi/userdata/addon_data/service.system.docker/docker', b'needs-LibreELEC-Hades-3.0/'
 COPY_ENDING = '.hades-copy'
 COPY_FIRST = 'LibreELEC Hades settings copy 1\n'
 COPY_HEAD = 1024

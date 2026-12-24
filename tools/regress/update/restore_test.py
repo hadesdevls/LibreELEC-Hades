@@ -7,7 +7,7 @@
 # put in place, and those of before kept, the owner only, outside the share of the network, with the state of the
 # updates and without the thumbnails nor the key slot; a restore of that copy that puts them back and keeps the ones it
 # replaces in turn; the RESTORE_KEEP newest kept; without room, the restore that goes on, without a copy, and says so;
-# a copy that cannot be read, said; the data of the Docker add-on (2.1), left out of the copy before an update and of the
+# a copy that cannot be read, said; the data of the Docker add-on (3.0), left out of the copy before an update and of the
 # one that a restore of it keeps, which name them, and left where they are by those restores, also after one that lost
 # the power, but removed and put back as always with a backup that does not name them. Then Settings > LibreELEC > System > Backup: Undo the last restore, the question
 # before a restore that could not be undone (with no preselected), what the next start of Kodi says once
@@ -231,11 +231,11 @@ if copies:
     others = [n for n in os.listdir(FOLDER) if not hades_update.RESTORE_COPY_NAME.fullmatch(n)]
     check('nothing else in the folder of the copies', others == [], f'{others}')
 
-# ---- the data of the Docker add-on (2.1)
+# ---- the data of the Docker add-on (3.0)
 DOCKER = '.kodi/userdata/addon_data/service.system.docker'
 LAYER = DOCKER + '/docker/overlay2/a1/diff/etc'
 ASIDE = os.path.join(S, '.hades-restore-aside')
-MARK = 'needs-LibreELEC-Hades-2.1/storage/' + DOCKER + '/docker'
+MARK = 'needs-LibreELEC-Hades-3.0/storage/' + DOCKER + '/docker'
 
 
 def docker_data(tag):
@@ -258,7 +258,7 @@ def in_docker(names):
 
 def update_copy(**k):
     now = next(CLOCK)
-    what, path = hades_update.backup(0, os.path.join(S, 'before-update', str(now)), '2.1',
+    what, path = hades_update.backup(0, os.path.join(S, 'before-update', str(now)), '3.0',
                                      state_dir=os.path.join(S, 'state'), now=now, **k)
     return path if what == hades_update.MADE else None
 

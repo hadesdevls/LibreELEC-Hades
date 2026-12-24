@@ -275,7 +275,7 @@ check(re.search(r'if \(labelId >= 62500 && labelId <= 62502\)\s*return CGUIUtils
                 base) is not None, 'GetLocalizedString() maps #62500-#62502 to Estuary')
 # every string of Hades that a settings file uses: mapped by GetLocalizedString() to its Estuary string, which has the
 # same English and is translated
-# (2.1: in SettingText(), which GetLocalizedString() returns)
+# (3.0: in SettingText(), which GetLocalizedString() returns)
 start = base.index('std::string CGUIDialogSettingsBase::SettingText(')
 body = base[start:base.index('\n}\n', start)]
 mapped = {}

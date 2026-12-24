@@ -171,7 +171,7 @@ need('DVProfileEngineRead(SettingsNow(), read);' in reread and
      'DVContentMappingRead();' in body(ws, 'void CWinSystemGbmGLESContext::DVNativeOutputBegins('),
      'it reads the trims, the black lifted, brighter than mastered (2.0) and the content mapping v4.0 by the readers '
      'of its start, resolved alike')
-# (2.1) the mappings that Hades makes with the video (their curves, trim pass, brighter than mastered and the trades of
+# (3.0) the mappings that Hades makes with the video (their curves, trim pass, brighter than mastered and the trades of
 # HDR10) are read again too (compare/reread_test.cpp), and kodi.log no longer says that they wait for the next video
 choose = body(read('xbmc/settings/HadesProfilesKodi.cpp'), 'bool ChooseForFile(')
 need('"Picture profiles: the user chose for this {}: {}; when applicable, each picture takes it "' in choose and

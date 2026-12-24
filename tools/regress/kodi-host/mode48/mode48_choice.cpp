@@ -11,7 +11,7 @@
  *     a whole-number multiple, what VRR was asked, how often the list of modes, the clocks, the settings were read,
  *     and the whole log); built from the code before the setting (prep.py before) and from the tree, the two files
  *     must be the same. The tree's, besides: nothing made, nothing of a mode made read, no answer read; and where
- *     Kodi takes a mode as wide as the menus, one of their height too if there is one at that rate (2.1).
+ *     Kodi takes a mode as wide as the menus, one of their height too if there is one at that rate (3.0).
  *   t <kodi tree> on-none|on-kept|on-kept-60|on-refused|on-refused-60|on-unknown: the grid with the setting on, each
  *     display with no answer, having kept the mode made of its 24 Hz one (as before there was the other one), having
  *     kept the one made of its 60 Hz one, having refused both, having refused the one of 60 Hz, and not known: each

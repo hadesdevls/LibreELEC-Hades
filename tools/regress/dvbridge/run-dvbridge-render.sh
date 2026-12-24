@@ -1871,7 +1871,7 @@ stage_dvdefaults() {
 }
 
 # A level 1 that contradicts itself (a maximum below the average or the minimum) in the mapping to a display
-# (l1order_test.c, 2.1): to HDR10, Low-Latency and SDR it draws the picture of the same metadata without level 1, byte for
+# (l1order_test.c, 3.0): to HDR10, Low-Latency and SDR it draws the picture of the same metadata without level 1, byte for
 # byte; one that level 3 puts right, or in order, is taken. A mutant with its scene left in the colour space must fail it
 # for every output. In Low-Latency, the scene of metadata that Hades made is kept to the source display up to twice its
 # peak (dvbridge_level1_bound()); a mutant without that must fail those checks and no other.
@@ -1902,7 +1902,7 @@ stage_l1order() {
   rg_rm "$RG_W/mut/l1order-kept" "$RG_W/mut/l1order-unbounded" "$O/m" "$O/t"
 }
 
-# How far the spline takes the average of a scene towards its place in the display's range (scenebright_test.c, 2.1:
+# How far the spline takes the average of a scene towards its place in the display's range (scenebright_test.c, 3.0:
 # scene_adaptation() of dvbridge_placebo.c), on libplacebo's own table of the tone curve: SDR, the other curves, a
 # display under 1000 cd/m2, a picture without level 1 and one brighter than mastered keep libplacebo's value; a scene of
 # level 1 takes 0.4, and up to 0.8 where it is bright; every curve rises and ends at the peak, and a brighter average

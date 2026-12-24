@@ -3,7 +3,7 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-// Exercise both per-film stores with Kodi's methods and in-memory profile folders, and (2.1) two profiles compared
+// Exercise both per-film stores with Kodi's methods and in-memory profile folders, and (3.0) two profiles compared
 // in the place of the video's own decision.
 #include "settings/HadesProfileCompare.h"
 #include "settings/HadesProfileTrial.h"

@@ -137,7 +137,7 @@ STORAGE_LINK = [ti('storage', tarfile.SYMTYPE, linkname='/flash'), ti('storage/.
 STORAGE_FILE = [ti('storage', data=b'x\n')]
 # (what a copy of Hades says it left out, the data of the Docker add-on, and entries that would be written against it)
 DOCKER = 'storage/.kodi/userdata/addon_data/service.system.docker'
-MARK = 'needs-LibreELEC-Hades-2.1/' + DOCKER + '/docker'
+MARK = 'needs-LibreELEC-Hades-3.0/' + DOCKER + '/docker'
 KEPT = [ti(DOCKER + '/config/docker.conf', data=b'x\n'), ti(MARK, tarfile.DIRTYPE, mode=0o700)]
 IN_KEPT = 'in the place of a folder that the backup says it left out'
 AGAINST_KEPT = {
@@ -147,7 +147,7 @@ AGAINST_KEPT = {
 }
 NOT_A_MARK = {
     MARK + '/deeper': ti(MARK + '/deeper', tarfile.DIRTYPE),
-    'needs-LibreELEC-Hades-2.1/storage/.kodi': ti('needs-LibreELEC-Hades-2.1/storage/.kodi', tarfile.DIRTYPE),
+    'needs-LibreELEC-Hades-3.0/storage/.kodi': ti('needs-LibreELEC-Hades-3.0/storage/.kodi', tarfile.DIRTYPE),
     MARK: ti(MARK, data=b'a file\n'),
 }
 
@@ -586,7 +586,7 @@ def addon_lists():
 
 
 def kept_checks(mod, say, extract):
-    """a copy that says it left out the data of the Docker add-on (2.1), over a storage that has them"""
+    """a copy that says it left out the data of the Docker add-on (3.0), over a storage that has them"""
     p = os.path.join(WORK, 'kept.tar.zst')
     make(p, KEPT)
     kept = []

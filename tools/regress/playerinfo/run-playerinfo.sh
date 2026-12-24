@@ -470,7 +470,7 @@ stage_settings() {
   # (3.0: a button that nobody listens to: it is drawn, and does nothing)
   st_mutant deaf-button xbmc/settings/Settings.cpp "t = t.replace(' CSettings::SETTING_VIDEOSCREEN_HADESMETER,', '', 1)" \
     "a copy where nobody listens to Calibrate with a colour meter"
-  # (2.1: a setting whose strings are only in the core and its overlays)
+  # (3.0: a setting whose strings are only in the core and its overlays)
   st_mutant overlay system/language-overlay/resource.language.de_de/strings.po \
     "import re; t = re.sub(r'(msgctxt \"#65911\"\nmsgid \"[^\"\n]*\"\nmsgstr \")[^\"\n]*\"', r'\1\"', t, count=1)" \
     "a copy whose German overlay does not translate the help of the start badges"

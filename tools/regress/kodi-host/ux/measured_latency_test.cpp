@@ -4,7 +4,7 @@
 // measured_latency_test.cpp: the correction of Kodi's display latency that Hades measures (xbmc/windowing/gbm/
 // MeasuredLatency.h of the Kodi tree) where nothing is measured yet for a display mode with this GPU, driver and build
 // (CLatencyMemory::Provisional()), and when what was measured is taken (in the source: a seek takes it, not only the
-// next video). And (2.1) the same without the clock sync of the render manager, where the refresh rate is no whole
+// next video). And (3.0) the same without the clock sync of the render manager, where the refresh rate is no whole
 // multiple of the frame rate (24 frames a second at 60 Hz): a simulation of what CRenderManager::PrepareNextRender()
 // chooses at each refresh, with each frame flipped one to three periods after its choice: what is measured, where each
 // frame starts against its sound, and the frames shown and for how many refreshes, which must not change.

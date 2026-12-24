@@ -143,7 +143,7 @@ cpp = open(ROOT + 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp', encoding='ut
 cpp_all = cpp + open(ROOT + 'xbmc/windowing/gbm/WinSystemGbm.cpp', encoding='utf-8').read()
 # (1.3: and the page the dialog opens on, hades.info.open, by the dialog; the brightness of a whole Dolby Vision
 # film, hades.l1graph*, by its reader)
-# (2.1: what arrives and what has happened, hades.conn.* and hades.ev.*, by what watches the playback; the report of it,
+# (3.0: what arrives and what has happened, hades.conn.* and hades.ev.*, by what watches the playback; the report of it,
 # hades.share.*, by what writes it)
 for f in ('xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp', 'xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp',
           'xbmc/utils/PlaybackWatch.cpp', 'xbmc/dialogs/HadesPanelActions.cpp'):

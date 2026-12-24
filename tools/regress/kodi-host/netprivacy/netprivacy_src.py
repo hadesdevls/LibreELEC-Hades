@@ -13,7 +13,7 @@ writes the headers sent and received through it, and Kodi's log of FFmpeg the me
 headers. (2.0) Kodi's user agent: the full one as Kodi has always written it (CSysInfo::GetFullUserAgent(), the body of
 Kodi's GetUserAgent() byte for byte), or its minimal form where the user chose it (network.hadesminimaluseragent, off
 by default), read at each request by CCurlFile, the demuxer of FFmpeg and the RSS reader and given to add-ons as it is;
-the setting and its strings, translated in Estuary. (2.1) CLog takes every line through
+the setting and its strings, translated in Estuary. (3.0) CLog takes every line through
 utils/LogAddress.h. One line per check, "ok: <check>" or "FAIL: <check>: <why>", then NETPRIVACY-SRC PASSED or
 NETPRIVACY-SRC FAILED (n). Each mutant of mutants.py that names this check takes one rule out, and the check of that
 rule must fail."""

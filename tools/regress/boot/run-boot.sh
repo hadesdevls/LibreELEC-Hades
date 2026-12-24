@@ -300,13 +300,13 @@
 #   sbclosed     (3.0) whether the kernel of another build says that it stays closed with Secure Boot (hades-sb-sign
 #                closed, sb_closed_test.py), on kernels made here and on the one of the build folder; each of its 5
 #                mutations must fail a check
-#   powercut     (2.1) the power cut at every write of an update, of the return to the system of before and of a new GRUB
+#   powercut     (3.0) the power cut at every write of an update, of the return to the system of before and of a new GRUB
 #                (flash_cuts.py): the functions of the init and of update.sh run in QEMU (it needs KVM) on the kernel of
 #                the build folder, every write and every flush of the disk is logged, and the disk that each cut can
 #                leave, also with the writes since the last flush lost in any order, must still have a KERNEL and a GRUB
 #                that load, and a journal with its copies wherever KERNEL and SYSTEM are not of the same system; each of
 #                its 5 mutations must fail its own rule
-#   bootnext     (2.1) the next start of the PC, chosen once (usr/lib/libreelec/hades-bootnext: bootnext_test.py, with
+#   bootnext     (3.0) the next start of the PC, chosen once (usr/lib/libreelec/hades-bootnext: bootnext_test.py, with
 #                the busybox of the image on a folder of variables made as efivarfs shows them): "Restart into Windows",
 #                "Restart into another system" and the restart that comes back to this system: what each says, line by
 #                line, and every variable byte by byte, as nothing but BootNext may change; the entries that are not of
@@ -315,7 +315,7 @@
 #                request is left for the init (root's only, through no link, not where the storage is in memory); where the
 #                menu of the systems is on, the mark in the storage that has GRUB go past it for one start; each of its
 #                30 mutations must fail the checks that it is about, and no other
-#   bootallow    (2.1) another system of the PC allowed at the computer, once (the init: boot_allow_test.py, with the
+#   bootallow    (3.0) another system of the PC allowed at the computer, once (the init: boot_allow_test.py, with the
 #                busybox of the initramfs, and hades-bootnext with the one of the image): one start for each case, from
 #                the requests to the seal or the restart: who is asked about what, the name coming from the firmware
 #                and never run by a shell; what is kept on the boot partition, and what the settings are told; only an
@@ -2051,7 +2051,7 @@ stage_sbclosed() {
   rg_rm "$RG_W/sb-closed" "$T"
 }
 
-# (2.1) the power cut at every write of an update (flash_cuts.py), and its mutations
+# (3.0) the power cut at every write of an update (flash_cuts.py), and its mutations
 stage_powercut() {
   local L k v m T=$RG_W/le-powercut
   k=$(ls "${REGRESS_LE_BUILD:-}"/build/linux-[0-9]*/arch/x86/boot/bzImage 2> /dev/null | sort | tail -n 1)
@@ -2071,7 +2071,7 @@ stage_powercut() {
   rg_rm "$RG_W/powercut" "$T"
 }
 
-# (2.1) the next start of the PC, chosen once (bootnext_test.py), and its mutations
+# (3.0) the next start of the PC, chosen once (bootnext_test.py), and its mutations
 stage_bootnext() {
   local bb L v m T=$RG_W/le-bootnext S=projects/Generic/filesystem/usr/lib/libreelec/hades-bootnext
   bb=$(busybox_of_image)
@@ -2090,7 +2090,7 @@ stage_bootnext() {
   rg_rm "$RG_W/bootnext" "$T"
 }
 
-# (2.1) another system of the PC allowed at the computer (boot_allow_test.py), and its mutations
+# (3.0) another system of the PC allowed at the computer (boot_allow_test.py), and its mutations
 stage_bootallow() {
   local bb rb L v m T=$RG_W/le-bootallow S=projects/Generic/filesystem/usr/lib/libreelec/hades-bootnext
   local I=packages/sysutils/busybox/scripts/init P=projects/Generic/filesystem/usr/lib/libreelec/hades-systems-menu
