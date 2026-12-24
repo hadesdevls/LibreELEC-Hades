@@ -1,0 +1,411 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ksooo <kai.sommerfeld@gmx.com>
+Date: Wed, 21 Oct 2026 11:57:50 +0200
+Subject: [PATCH] [guilib] Fall back to the emoji font for missing glyphs
+
+Skin fonts usually have no emoji, so these are rendered as boxes. Shape
+characters the font has no glyphs for, and emoji sequences, with the
+bundled emoji font instead.
+
+Its glyphs only have color layers. Until color glyphs are supported,
+their alpha channel is used like the glyphs of the font.
+
+(cherry picked from commit f55c4c9151ee364c95071bdd0186845611ffa74d)
+
+Hades: the emoji font is the last file of the fallback fonts that Hades
+already has (CFallbackFonts), instead of a second way of choosing a font
+beside it: each font opens a face of it only when a text needs one, and
+not when the font is loaded, and a glyph of it is known by the number of
+its face, as those of the other files. A text is looked at for emoji
+before it is shaped, so the usual one is still shaped once.
+
+A symbol of the basic plane that Unicode shows as text, such as a heart,
+a sun or a check mark, stays a letter in the colour of its text when any
+font has it, as until now, and is an emoji when the text asks for one
+(U+FE0F); Kodi takes the emoji whenever the font of the text has not got
+the letter. A digit is an emoji only on a key, and a character after a
+joiner goes to the emoji font only if that font has it.
+---
+ xbmc/guilib/GUIFontTTF.cpp | 216 +++++++++++++++++++++++++++++++------
+ xbmc/guilib/GUIFontTTF.h   |   6 ++
+ 2 files changed, 192 insertions(+), 30 deletions(-)
+
+diff --git a/xbmc/guilib/GUIFontTTF.cpp b/xbmc/guilib/GUIFontTTF.cpp
+index 7f30e8b206a1d2fe1e1cde4f995a5223b4fa6dd1..935bd241f9ffde6871be656c5a7c32de72b480d2 100644
+--- a/xbmc/guilib/GUIFontTTF.cpp
++++ b/xbmc/guilib/GUIFontTTF.cpp
+@@ -19,12 +19,14 @@
+ #include "filesystem/SpecialProtocol.h"
+ #include "rendering/RenderSystem.h"
+ #include "threads/SystemClock.h"
++#include "utils/EmojiUtils.h"
+ #include "utils/MathUtils.h"
+ #include "utils/log.h"
+ #include "windowing/GraphicContext.h"
+ #include "windowing/WinSystem.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <math.h>
+ #include <memory>
+ #include <mutex>
+@@ -66,6 +68,87 @@ constexpr int CHAR_CHUNK = 64; // 64 chars allocated at a time (2048 bytes)
+ constexpr int GLYPH_STRENGTH_BOLD = 24;
+ constexpr int GLYPH_STRENGTH_LIGHT = -48;
+ constexpr int TAB_SPACE_LENGTH = 4;
++constexpr const char* EMOJI_FONT = "special://xbmc/media/Fonts/fallback/TwemojiMozilla.ttf";
++
++// Code points displayed as emoji by default (Emoji_Presentation in Unicode 18.0 emoji-data.txt)
++// clang-format off
++constexpr std::array<std::pair<char32_t, char32_t>, 80> EMOJI_PRESENTATION = {{
++    {0x231A, 0x231B}, {0x23E9, 0x23EC}, {0x23F0, 0x23F0}, {0x23F3, 0x23F3}, {0x25FD, 0x25FE},
++    {0x2614, 0x2615}, {0x2648, 0x2653}, {0x267F, 0x267F}, {0x2693, 0x2693}, {0x26A1, 0x26A1},
++    {0x26AA, 0x26AB}, {0x26BD, 0x26BE}, {0x26C4, 0x26C5}, {0x26CE, 0x26CE}, {0x26D4, 0x26D4},
++    {0x26EA, 0x26EA}, {0x26F2, 0x26F3}, {0x26F5, 0x26F5}, {0x26FA, 0x26FA}, {0x26FD, 0x26FD},
++    {0x2705, 0x2705}, {0x270A, 0x270B}, {0x2728, 0x2728}, {0x274C, 0x274C}, {0x274E, 0x274E},
++    {0x2753, 0x2755}, {0x2757, 0x2757}, {0x2795, 0x2797}, {0x27B0, 0x27B0}, {0x27BF, 0x27BF},
++    {0x2B1B, 0x2B1C}, {0x2B50, 0x2B50}, {0x2B55, 0x2B55}, {0x1F004, 0x1F004}, {0x1F0CF, 0x1F0CF},
++    {0x1F18E, 0x1F18E}, {0x1F191, 0x1F19A}, {0x1F1E6, 0x1F1FF}, {0x1F201, 0x1F201},
++    {0x1F21A, 0x1F21A}, {0x1F22F, 0x1F22F}, {0x1F232, 0x1F236}, {0x1F238, 0x1F23A},
++    {0x1F250, 0x1F251}, {0x1F300, 0x1F320}, {0x1F32D, 0x1F335}, {0x1F337, 0x1F37C},
++    {0x1F37E, 0x1F393}, {0x1F3A0, 0x1F3CA}, {0x1F3CF, 0x1F3D3}, {0x1F3E0, 0x1F3F0},
++    {0x1F3F4, 0x1F3F4}, {0x1F3F8, 0x1F43E}, {0x1F440, 0x1F440}, {0x1F442, 0x1F4FC},
++    {0x1F4FF, 0x1F53D}, {0x1F54B, 0x1F54E}, {0x1F550, 0x1F567}, {0x1F57A, 0x1F57A},
++    {0x1F595, 0x1F596}, {0x1F5A4, 0x1F5A4}, {0x1F5FB, 0x1F64F}, {0x1F680, 0x1F6C5},
++    {0x1F6CC, 0x1F6CC}, {0x1F6D0, 0x1F6D2}, {0x1F6D5, 0x1F6D9}, {0x1F6DC, 0x1F6DF},
++    {0x1F6EB, 0x1F6EC}, {0x1F6F4, 0x1F6FC}, {0x1F7E0, 0x1F7EB}, {0x1F7F0, 0x1F7F0},
++    {0x1F90C, 0x1F93A}, {0x1F93C, 0x1F945}, {0x1F947, 0x1F9FF}, {0x1FA70, 0x1FA7C},
++    {0x1FA80, 0x1FAC6}, {0x1FAC8, 0x1FAC8}, {0x1FACC, 0x1FADD}, {0x1FADF, 0x1FAEB},
++    {0x1FAEF, 0x1FAFA},
++}};
++// clang-format on
++
++constexpr bool HasEmojiPresentation(char32_t codepoint)
++{
++  const auto it = std::ranges::upper_bound(EMOJI_PRESENTATION, codepoint, {},
++                                           &std::pair<char32_t, char32_t>::first);
++  return it != EMOJI_PRESENTATION.begin() && codepoint <= std::prev(it)->second;
++}
++
++constexpr char32_t ZERO_WIDTH_JOINER = 0x200D;
++constexpr char32_t TEXT_SELECTOR = 0xFE0E; // the character before it is to be drawn as text
++constexpr char32_t EMOJI_SELECTOR = 0xFE0F; // the character before it is to be drawn as an emoji
++constexpr char32_t KEYCAP = 0x20E3; // the character before it is drawn on a key
++
++// Whether a character is an emoji unless the text says otherwise: those that Unicode shows so and, beyond the basic
++// plane, those that it shows as text too (a film frame, an eye), pictures that came to Unicode with the emoji. In the
++// basic plane, one that Unicode shows as text (a heart, a sun, a check mark, a pause) is a letter as the others.
++constexpr bool IsEmojiByItself(char32_t codepoint)
++{
++  return codepoint >= 0x1F000 || HasEmojiPresentation(codepoint);
++}
++
++// Whether a character may ask for the font of the emoji for itself or for the one before it: the look at a text that
++// almost none passes
++constexpr bool AsksForEmoji(char32_t codepoint)
++{
++  return codepoint >= KEYCAP && (codepoint == KEYCAP || codepoint == EMOJI_SELECTOR || IsEmojiByItself(codepoint));
++}
++
++// Whether the first character of a text is one to draw as an emoji: it is by itself and the text does not ask for the
++// other form, or the text asks for this one
++bool ShownAsEmoji(std::span<const character_t> text)
++{
++  const auto at = [text](size_t i) { return i < text.size() ? static_cast<char32_t>(text[i] & 0xffffffff) : 0; };
++  const char32_t codepoint = at(0);
++  const char32_t next = at(1);
++  if (codepoint < 0x80) // the digits, # and *, which are emoji only on a key
++    return next == KEYCAP || (next == EMOJI_SELECTOR && at(2) == KEYCAP);
++  return next == EMOJI_SELECTOR || next == KEYCAP || KODI::UTILS::IsEmojiModifier(next) ||
++         (next != TEXT_SELECTOR && IsEmojiByItself(codepoint));
++}
++
++// Reduces a BGRA bitmap in place to its alpha channel, packed without row padding
++void ConvertToAlpha(FT_Bitmap& bitmap)
++{
++  unsigned char* target = bitmap.buffer;
++  for (unsigned int y = 0; y < bitmap.rows; ++y)
++  {
++    const unsigned char* source = bitmap.buffer + y * bitmap.pitch;
++    for (unsigned int x = 0; x < bitmap.width; ++x)
++      *target++ = source[4 * x + 3];
++  }
++  bitmap.pitch = static_cast<int>(bitmap.width);
++  bitmap.pixel_mode = FT_PIXEL_MODE_GRAY;
++  bitmap.num_grays = 256;
++}
+ 
+ // \brief Check for conflicting alignments
+ void ValidateAlignments(uint32_t& aligns)
+@@ -247,6 +330,9 @@ namespace
+  Which file has a letter is asked of a face of each file that is opened once, the first time that a letter is looked
+  for (and the answer kept); a font makes its own face of a file, at its size, the first time it draws a letter of it.
+  Nothing of this runs while every letter of a text is in its font.
++
++ The last file is the one of the emoji: its glyphs are pictures, not letters, and it draws the characters that Unicode
++ shows as emoji, those that the text asks for as one, and what no other file has (CGUIFontTTF::FacesOf()).
+  */
+ class CFallbackFonts
+ {
+@@ -263,17 +349,7 @@ public:
+     unsigned int file = 0;
+     for (size_t i = 0; i < m_files.size() && !file; ++i)
+     {
+-      if (!m_files[i].m_probe && !m_files[i].m_failed)
+-      {
+-        std::vector<uint8_t> memory;
+-        m_files[i].m_probe = g_freeTypeLibrary.GetFont(m_files[i].m_path, 12.0f, 1.0f, memory);
+-        m_files[i].m_failed = !m_files[i].m_probe;
+-        if (m_files[i].m_probe)
+-          m_files[i].m_memory = std::move(memory);
+-        else
+-          CLog::Log(LOGWARNING, "CFallbackFonts: {} cannot be read as a font", m_files[i].m_path);
+-      }
+-      if (m_files[i].m_probe && FT_Get_Char_Index(m_files[i].m_probe, letter))
++      if (Has(m_files[i], letter))
+         file = static_cast<unsigned int>(i + 1);
+     }
+     m_known.emplace(letter, file);
+@@ -287,6 +363,22 @@ public:
+     return file >= 1 && file <= m_files.size() ? m_files[file - 1].m_path : std::string();
+   }
+ 
++  //! The number of the file of the emoji (from 1) if it has a glyph for the character, 0 if not
++  unsigned int EmojiFileOf(char32_t letter)
++  {
++    std::unique_lock lock(m_lock);
++    if (!m_listed)
++      List();
++    return m_emoji && Has(m_files[m_emoji - 1], letter) ? m_emoji : 0;
++  }
++
++  //! Whether a file (from 1) is the one of the emoji
++  bool IsEmoji(unsigned int file)
++  {
++    std::unique_lock lock(m_lock);
++    return file && file == m_emoji;
++  }
++
+   size_t Count()
+   {
+     std::unique_lock lock(m_lock);
+@@ -305,6 +397,22 @@ private:
+     bool m_failed{false};
+   };
+ 
++  //! Whether a file has a glyph for the letter, by the face of it that is opened the first time that it is asked
++  static bool Has(File& file, char32_t letter)
++  {
++    if (!file.m_probe && !file.m_failed)
++    {
++      std::vector<uint8_t> memory;
++      file.m_probe = g_freeTypeLibrary.GetFont(file.m_path, 12.0f, 1.0f, memory);
++      file.m_failed = !file.m_probe;
++      if (file.m_probe)
++        file.m_memory = std::move(memory);
++      else
++        CLog::Log(LOGWARNING, "CFallbackFonts: {} cannot be read as a font", file.m_path);
++    }
++    return file.m_probe && FT_Get_Char_Index(file.m_probe, letter);
++  }
++
+   void List()
+   {
+     m_listed = true;
+@@ -319,12 +427,17 @@ private:
+         continue;
+       std::vector<std::string> paths;
+       for (int i = 0; i < items.Size(); ++i)
+-        if (!items[i]->IsFolder())
++        if (!items[i]->IsFolder() && items[i]->GetPath() != EMOJI_FONT)
+           paths.push_back(items[i]->GetPath());
+       std::sort(paths.begin(), paths.end());
+       for (const auto& path : paths)
+         m_files.emplace_back(path);
+     }
++    if (XFILE::CFile::Exists(EMOJI_FONT))
++    {
++      m_files.emplace_back(EMOJI_FONT);
++      m_emoji = static_cast<unsigned int>(m_files.size());
++    }
+     std::string names;
+     for (const auto& file : m_files)
+       names += (names.empty() ? "" : ", ") + file.m_path;
+@@ -335,6 +448,7 @@ private:
+   std::mutex m_lock;
+   bool m_listed{false};
+   std::vector<File> m_files;
++  unsigned int m_emoji{0}; // the number of the file of the emoji, from 1; 0 if there is none
+   std::unordered_map<char32_t, unsigned int> m_known;
+ };
+ 
+@@ -1026,13 +1140,20 @@ std::vector<CGUIFontTTF::Glyph> CGUIFontTTF::GetHarfBuzzShapedGlyphs(
+ 
+   // The text is shaped with the font, as it always was. Only when that leaves a letter without a glyph (a box: a script
+   // that the font does not have) is it shaped again, each letter with the face that has it (FacesOf): the usual text
+-  // costs what it did.
+-  if (!ShapeRuns(text, scripts, {}, glyphs))
+-    return glyphs;
+-  const std::vector<unsigned int> faces = FacesOf(text);
++  // costs what it did. A text with something to draw as an emoji, which the font may have as a letter, is shaped with
++  // its faces at once.
++  std::vector<unsigned int> faces;
++  if (std::ranges::any_of(text, [](character_t c) { return AsksForEmoji(static_cast<char32_t>(c & 0xffffffff)); }))
++    faces = FacesOf(text);
+   if (faces.empty())
+-    return glyphs;
+-  glyphs.clear();
++  {
++    if (!ShapeRuns(text, scripts, {}, glyphs))
++      return glyphs;
++    faces = FacesOf(text);
++    if (faces.empty())
++      return glyphs;
++    glyphs.clear();
++  }
+   ShapeRuns(text, scripts, faces, glyphs);
+   return glyphs;
+ }
+@@ -1112,12 +1233,27 @@ std::vector<unsigned int> CGUIFontTTF::FacesOf(std::span<const character_t> text
+   // The face of each letter: the font's own, or, for a letter that it has no glyph for, the first fallback face that has
+   // one (CFallbackFonts); a mark or a joiner goes with the letter before it when that face has it, so that the letters
+   // of a cluster are shaped together.
++  // An emoji (ShownAsEmoji()) is drawn by the face of the emoji, also when another has it; a symbol of the text that is
++  // not shown as one (a heart, a sun, a check mark) stays a letter, in the colour of the text, when a face has it. What
++  // continues an emoji is shaped with it: a flag, a family or a skin tone is one picture.
+   hb_unicode_funcs_t* ufuncs = hb_unicode_funcs_get_default();
+   std::vector<unsigned int> faces(text.size(), 0);
+   bool fallback = false;
+   for (size_t i = 0; i < text.size(); ++i)
+   {
+     const char32_t letter = static_cast<char32_t>(0xffffffff & text[i]);
++    const FallbackFace* previous = i > 0 ? GetFallbackFace(faces[i - 1]) : nullptr;
++    const bool afterEmoji = previous && previous->m_emoji;
++    if ((afterEmoji && (0xffffffff & text[i - 1]) == ZERO_WIDTH_JOINER) || ShownAsEmoji(text.subspan(i)))
++    {
++      const unsigned int file = g_fallbackFonts.EmojiFileOf(letter);
++      if (file && GetFallbackFace(file))
++      {
++        faces[i] = file;
++        fallback = true;
++        continue;
++      }
++    }
+     const bool own = letter < 0x20 || FT_Get_Char_Index(m_face, letter) != 0;
+     faces[i] = own ? 0 : FaceOf(letter);
+     const auto category = hb_unicode_general_category(ufuncs, letter);
+@@ -1163,6 +1299,7 @@ CGUIFontTTF::FallbackFace* CGUIFontTTF::GetFallbackFace(unsigned int face)
+   if (!fallback.m_tried)
+   {
+     fallback.m_tried = true;
++    fallback.m_emoji = g_fallbackFonts.IsEmoji(face);
+     const std::string path = g_fallbackFonts.PathOf(face);
+     fallback.m_face = g_freeTypeLibrary.GetFont(path, m_height, m_aspect, fallback.m_memory);
+     if (fallback.m_face)
+@@ -1186,7 +1323,7 @@ CGUIFontTTF::Character* CGUIFontTTF::GetCharacter(character_t chr, FT_UInt glyph
+   if (letter == U'\r')
+     return nullptr;
+ 
+-  const uint32_t style = static_cast<uint32_t>((chr >> 40) & 0x7); // style = 0 - 6
++  uint32_t style = static_cast<uint32_t>((chr >> 40) & 0x7); // style = 0 - 6
+ 
+   if (!glyphIndex)
+     glyphIndex = FT_Get_Char_Index(m_face, letter);
+@@ -1198,6 +1335,9 @@ CGUIFontTTF::Character* CGUIFontTTF::GetCharacter(character_t chr, FT_UInt glyph
+     if (fallback)
+       glyphIndex = (face << FALLBACK_FACE_SHIFT) | FT_Get_Char_Index(fallback->m_face, letter);
+   }
++  // (an emoji is a picture: it has no styles)
++  if (IsEmojiGlyph(glyphIndex))
++    style = 0;
+ 
+   // quick access to the most frequently used glyphs
+   if (glyphIndex < MAX_GLYPH_IDX)
+@@ -1289,29 +1429,43 @@ bool CGUIFontTTF::CacheCharacter(FT_UInt glyphIndex, uint32_t style, Character*
+   if ((glyphIndex >> FALLBACK_FACE_SHIFT) && !fallback)
+     return false;
+   FT_Face face = fallback ? fallback->m_face : m_face;
++  const bool emoji = fallback && fallback->m_emoji;
+   FT_Glyph glyph = nullptr;
+-  if (FT_Load_Glyph(face, glyphIndex & ((1u << FALLBACK_FACE_SHIFT) - 1), FT_LOAD_TARGET_LIGHT))
++  if (FT_Load_Glyph(face, glyphIndex & ((1u << FALLBACK_FACE_SHIFT) - 1),
++                    emoji ? FT_LOAD_COLOR : FT_LOAD_TARGET_LIGHT))
+   {
+     CLog::LogF(LOGDEBUG, "Failed to load glyph {:x}", glyphIndex);
+     return false;
+   }
+ 
+-  // make bold if applicable
+-  if (style & FONT_STYLE_BOLD)
+-    SetGlyphStrength(face->glyph, GLYPH_STRENGTH_BOLD);
+-  // and italics if applicable
+-  if (style & FONT_STYLE_ITALICS)
+-    ObliqueGlyph(face->glyph);
+-  // and light if applicable
+-  if (style & FONT_STYLE_LIGHT)
+-    SetGlyphStrength(face->glyph, GLYPH_STRENGTH_LIGHT);
++  if (emoji)
++  {
++    // the layers of color glyphs are only composed when rendering the glyph slot
++    if (FT_Render_Glyph(face->glyph, FT_RENDER_MODE_NORMAL))
++    {
++      CLog::LogF(LOGDEBUG, "Failed to render emoji glyph {:x}", glyphIndex);
++      return false;
++    }
++  }
++  else
++  {
++    // make bold if applicable
++    if (style & FONT_STYLE_BOLD)
++      SetGlyphStrength(face->glyph, GLYPH_STRENGTH_BOLD);
++    // and italics if applicable
++    if (style & FONT_STYLE_ITALICS)
++      ObliqueGlyph(face->glyph);
++    // and light if applicable
++    if (style & FONT_STYLE_LIGHT)
++      SetGlyphStrength(face->glyph, GLYPH_STRENGTH_LIGHT);
++  }
+   // grab the glyph
+   if (FT_Get_Glyph(face->glyph, &glyph))
+   {
+     CLog::LogF(LOGDEBUG, "Failed to get glyph {:x}", glyphIndex);
+     return false;
+   }
+-  if (m_stroker)
++  if (m_stroker && !emoji)
+     FT_Glyph_StrokeBorder(&glyph, m_stroker, 0, 1);
+   // render the glyph
+   if (FT_Glyph_To_Bitmap(&glyph, FT_RENDER_MODE_NORMAL, nullptr, 1))
+@@ -1321,6 +1475,8 @@ bool CGUIFontTTF::CacheCharacter(FT_UInt glyphIndex, uint32_t style, Character*
+   }
+ 
+   FT_BitmapGlyph bitGlyph = (FT_BitmapGlyph)glyph;
++  if (bitGlyph->bitmap.pixel_mode == FT_PIXEL_MODE_BGRA)
++    ConvertToAlpha(bitGlyph->bitmap);
+   FT_Bitmap bitmap = bitGlyph->bitmap;
+   bool isEmptyGlyph = (bitmap.width == 0 || bitmap.rows == 0);
+ 
+diff --git a/xbmc/guilib/GUIFontTTF.h b/xbmc/guilib/GUIFontTTF.h
+index 3d3a381c0792b1fd850cb282746b9c93e057fa6d..be747cf77426b3e822c782bdd2bdc37bde45f3c2 100644
+--- a/xbmc/guilib/GUIFontTTF.h
++++ b/xbmc/guilib/GUIFontTTF.h
+@@ -246,6 +246,7 @@ protected:
+     hb_font_t* m_hbFont{nullptr};
+     std::vector<uint8_t> m_memory;
+     bool m_tried{false};
++    bool m_emoji{false}; // of the font of the emoji: pictures, drawn without the styles of the text
+   };
+   static constexpr unsigned int FALLBACK_FACE_SHIFT = 20;
+   std::vector<FallbackFace> m_fallbacks;
+@@ -253,6 +254,11 @@ protected:
+   int m_glyphsBottom{0}; // the lowest row of the texture that a glyph reaches, since the texture was cleared
+   unsigned int FaceOf(char32_t letter);
+   FallbackFace* GetFallbackFace(unsigned int face);
++  bool IsEmojiGlyph(FT_UInt glyphIndex) const
++  {
++    const unsigned int face = glyphIndex >> FALLBACK_FACE_SHIFT;
++    return face > 0 && face <= m_fallbacks.size() && m_fallbacks[face - 1].m_emoji;
++  }
+   // Shapes the text in runs of one script, and of one face when faces is not empty (the face of each letter),
+   // adding their glyphs; returns whether a letter got no glyph (index 0: a box)
+   bool ShapeRuns(std::span<const character_t> text,
