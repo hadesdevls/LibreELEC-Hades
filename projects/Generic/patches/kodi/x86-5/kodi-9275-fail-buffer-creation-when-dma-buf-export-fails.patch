@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Garrett Brown <themagnificentmrb@gmail.com>
+Date: Fri, 4 Dec 2026 18:26:11 -0800
+Subject: [PATCH] [GBM] Fail buffer creation when dma-buf export fails
+
+A GBM allocation can succeed even when exporting its file descriptor
+fails. Release the allocation and report failure to the caller.
+
+(cherry picked from commit 318bfc42b516eb6dbe5a46d666677cdd6286029c)
+---
+ xbmc/utils/GBMBufferObject.cpp | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/utils/GBMBufferObject.cpp b/xbmc/utils/GBMBufferObject.cpp
+index c3b21ecea98d1d0f536f56bfd95b7253d37318a0..0c6506267a0aff1771aa17cfd2e006471befba40 100644
+--- a/xbmc/utils/GBMBufferObject.cpp
++++ b/xbmc/utils/GBMBufferObject.cpp
+@@ -47,19 +47,24 @@ bool CGBMBufferObject::CreateBufferObject(uint32_t format, uint32_t width, uint3
+   m_width = width;
+   m_height = height;
+ 
++  if (!m_device)
++    return false;
++
+   m_bo = gbm_bo_create(m_device, m_width, m_height, format, GBM_BO_USE_LINEAR);
+ 
+   if (!m_bo)
+     return false;
+ 
+   m_fd = gbm_bo_get_fd(m_bo);
+-
+-  return true;
++  if (m_fd < 0)
++    DestroyBufferObject();
++  return m_fd >= 0;
+ }
+ 
+ void CGBMBufferObject::DestroyBufferObject()
+ {
+-  close(m_fd);
++  if (m_fd >= 0)
++    close(m_fd);
+ 
+   if (m_bo)
+     gbm_bo_destroy(m_bo);
