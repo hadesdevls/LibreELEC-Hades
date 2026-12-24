@@ -1,0 +1,1036 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:29:15 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Draw a window of video among the
+ overlays
+
+The pictures of a disc's picture-in-picture are kept in the overlay
+container in a list of their own. A picture of the film takes the one of its
+time as it takes a subtitle, so the two cannot come apart: in a pause, a
+step or a seek the window is the one of the picture on the screen.
+
+They are drawn first, under the subtitles and the menus of the disc, by the
+path that draws those in SDR, HDR and Dolby Vision. The delay, the position
+and the depth of the subtitles do not move them.
+
+An overlay of this kind keeps the picture as it was decoded, in YUV 4:2:0.
+COverlayPipGLES brings its chroma to the size of its luma, makes it RGB with
+the matrix, the range and the primaries of its stream, leaves transparent
+what the disc says by luma, and scales it once to the pixels of the screen,
+all of it on the GPU. The processor only hands over the picture.
+
+Nothing gives a window yet.
+---
+ .../DVDCodecs/Overlay/CMakeLists.txt          |   1 +
+ .../DVDCodecs/Overlay/DVDOverlay.h            |   1 +
+ .../DVDCodecs/Overlay/DVDOverlayPip.h         |  44 ++
+ .../cores/VideoPlayer/DVDOverlayContainer.cpp |  28 +
+ xbmc/cores/VideoPlayer/DVDOverlayContainer.h  |  11 +
+ xbmc/cores/VideoPlayer/OverlaySelection.h     |   9 +
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp   |   3 +
+ .../VideoPlayer/VideoRenderers/CMakeLists.txt |   2 +
+ .../VideoRenderers/OverlayPipGLES.cpp         | 496 ++++++++++++++++++
+ .../VideoRenderers/OverlayPipGLES.h           | 106 ++++
+ .../VideoRenderers/OverlayRenderer.cpp        |  22 +-
+ .../VideoRenderers/OverlayRenderer.h          |  13 +
+ .../VideoRenderers/OverlayRendererGLES.cpp    |   6 +-
+ .../VideoRenderers/OverlayRendererGLES.h      |   9 +-
+ 14 files changed, 742 insertions(+), 9 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayPip.h
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/OverlayPipGLES.cpp
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/OverlayPipGLES.h
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/CMakeLists.txt
+index cc706743b4c172ce97705b48e406f318d2d5cb40..78e90ab38efebcd66c04024c44206472bb2742a4 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/CMakeLists.txt
+@@ -22,6 +22,7 @@ set(HEADERS DVDOverlay.h
+             DVDOverlayCodecCCText.h
+             DVDOverlayImage.h
+             DVDOverlayLibass.h
++            DVDOverlayPip.h
+             DVDOverlaySSA.h
+             DVDOverlaySpu.h
+             DVDOverlayText.h
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h
+index cbedfcc5d90a60ac49188367f2f18014503f16fd..539b6486512197d6a296ee1438206c7cf8ee3ea5 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h
+@@ -23,6 +23,7 @@ enum DVDOverlayType
+   DVDOVERLAY_TYPE_IMAGE   = 3,
+   DVDOVERLAY_TYPE_SSA     = 4,
+   DVDOVERLAY_TYPE_GROUP   = 5,
++  DVDOVERLAY_TYPE_PIP     = 6, // (Hades: CDVDOverlayPip)
+ };
+ 
+ enum class DVDOverlayStereoView
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayPip.h b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayPip.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2df64ba5f079430f2830c4e0406ef9946babf961
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayPip.h
+@@ -0,0 +1,44 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "DVDOverlay.h"
++
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <utility>
++
++struct AVFrame;
++
++/*!
++ * \brief Hades: a picture of the window that a disc shows over its film (the picture-in-picture
++ *        commentary of a Blu-ray: CDiscPip), as it was decoded: planar YUV 4:2:0 of 8 bits.
++ *
++ * It is under the subtitles and the menus, and nothing that places or dims subtitles touches it.
++ * The renderer scales it once, to the pixels of the screen (OVERLAY::COverlayPipGLES).
++ */
++class CDVDOverlayPip : public CDVDOverlay
++{
++public:
++  explicit CDVDOverlayPip(std::shared_ptr<const AVFrame> frame)
++    : CDVDOverlay(DVDOVERLAY_TYPE_PIP),
++      picture(std::move(frame))
++  {
++    bForced = true; // whether subtitles are shown, and their delay, are not of the window
++  }
++
++  const std::shared_ptr<const AVFrame> picture;
++  // where it is, in pixels of the film
++  int x{0};
++  int y{0};
++  int width{0};
++  int height{0};
++  std::optional<uint8_t> lumaKey; //!< that luma or darker is transparent
++};
+diff --git a/xbmc/cores/VideoPlayer/DVDOverlayContainer.cpp b/xbmc/cores/VideoPlayer/DVDOverlayContainer.cpp
+index a2ddba52f787e2ad88b974a4ded3b99ff26edd6f..024330c06bd713dfd77fc9d575f0b9c24d748c14 100644
+--- a/xbmc/cores/VideoPlayer/DVDOverlayContainer.cpp
++++ b/xbmc/cores/VideoPlayer/DVDOverlayContainer.cpp
+@@ -160,6 +160,7 @@ void CDVDOverlayContainer::Clear()
+ {
+   std::unique_lock lock(*this);
+   m_overlays.clear();
++  m_pip.clear(); // (Hades)
+   NewGeneration(); // (Hades)
+ }
+ 
+@@ -171,6 +172,33 @@ void CDVDOverlayContainer::ClearSubtitles()
+   NewGeneration(); // (Hades)
+ }
+ 
++void CDVDOverlayContainer::AddPip(const std::shared_ptr<CDVDOverlay>& picture)
++{
++  std::unique_lock lock(*this);
++  // a picture lasts until the next one, however long the stream says that it lasts
++  constexpr double GAP{0.25 * DVD_TIME_BASE};
++  if (!m_pip.empty() && picture->iPTSStartTime > m_pip.back()->iPTSStartTime &&
++      picture->iPTSStartTime - m_pip.back()->iPTSStopTime < GAP)
++    m_pip.back()->iPTSStopTime = picture->iPTSStartTime;
++  m_pip.push_back(picture);
++  ++m_changes;
++}
++
++void CDVDOverlayContainer::CleanUpPip(double pts)
++{
++  std::unique_lock lock(*this);
++  std::erase_if(m_pip, [pts](const auto& picture) { return picture->iPTSStopTime <= pts; });
++}
++
++void CDVDOverlayContainer::ClearPip()
++{
++  std::unique_lock lock(*this);
++  if (m_pip.empty())
++    return;
++  m_pip.clear();
++  NewGeneration();
++}
++
+ size_t CDVDOverlayContainer::GetSize()
+ {
+   return m_overlays.size();
+diff --git a/xbmc/cores/VideoPlayer/DVDOverlayContainer.h b/xbmc/cores/VideoPlayer/DVDOverlayContainer.h
+index 3bcee3467174dcac882f2da91439300b2c94a79a..b06ff820fa138dff2e2189e1ad40035132dbc37b 100644
+--- a/xbmc/cores/VideoPlayer/DVDOverlayContainer.h
++++ b/xbmc/cores/VideoPlayer/DVDOverlayContainer.h
+@@ -40,6 +40,16 @@ public:
+   void ProcessAndAddOverlayIfValid(const std::shared_ptr<CDVDOverlay>& pPicture);
+ 
+   VecOverlays* GetOverlays(); // get the first overlay in this fifo
++
++  /*!
++   * \brief Hades: the pictures of the picture-in-picture commentary of a disc (CDiscPip). They are
++   *        kept apart from the subtitles: they neither end one nor count as one, and a flush of the
++   *        subtitles leaves them. Empty but while a disc shows its window.
++   */
++  void AddPip(const std::shared_ptr<CDVDOverlay>& picture);
++  const VecOverlays& GetPip() const { return m_pip; }
++  void CleanUpPip(double pts); //!< those over at pts
++  void ClearPip();
+   bool ContainsOverlayType(DVDOverlayType type);
+ 
+   void Clear(); // clear the fifo and delete all overlays
+@@ -114,6 +124,7 @@ private:
+   }
+ 
+   VecOverlays m_overlays;
++  VecOverlays m_pip; //!< Hades: AddPip()
+   //! Hades: SetTitleShift(), NaN for none
+   std::atomic<double> m_titleShift{std::numeric_limits<double>::quiet_NaN()};
+   //! Hades: Changes() and Generation(), changed under the lock of the container
+diff --git a/xbmc/cores/VideoPlayer/OverlaySelection.h b/xbmc/cores/VideoPlayer/OverlaySelection.h
+index c012d09b58e909bee14d801cfcc0761f6ee7f748..314a3556f0907b7f7ddefd7396a550d02720f766 100644
+--- a/xbmc/cores/VideoPlayer/OverlaySelection.h
++++ b/xbmc/cores/VideoPlayer/OverlaySelection.h
+@@ -93,6 +93,12 @@ inline OverlayPick PickOverlays(CDVDOverlayContainer& container,
+   std::unique_lock lock(container);
+   pick.changes = container.Changes();
+   pick.generation = container.Generation();
++  // the window of a disc's commentary (CDiscPip), under the subtitles and the menus
++  for (const std::shared_ptr<CDVDOverlay>& overlay : container.GetPip())
++  {
++    if (OnScreenWith(container, *overlay, pts, duration, choice.delay))
++      pick.candidates.push_back(overlay);
++  }
+   for (const std::shared_ptr<CDVDOverlay>& overlay : *container.GetOverlays())
+   {
+     if (!pgsPlacements)
+@@ -190,6 +196,9 @@ inline OverlayPick PickAgain(CDVDOverlayContainer& container,
+   std::stable_partition(candidates.begin(), candidates.end(),
+                         [](const std::shared_ptr<CDVDOverlay>& overlay)
+                         { return !overlay->IsDiscMenu(); });
++  std::stable_partition(candidates.begin(), candidates.end(),
++                        [](const std::shared_ptr<CDVDOverlay>& overlay)
++                        { return overlay->IsOverlayType(DVDOVERLAY_TYPE_PIP); });
+   pick.candidates = std::move(candidates);
+   return pick;
+ }
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index ccb5e4c1bf25a6fcd660c2397384287c0fd1692c..002e82e9f087fe7d39fdda875249993b25a7b807 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -1190,7 +1190,10 @@ void CVideoPlayerVideo::ProcessOverlays(const VideoPicture* pSource, double pts)
+ 
+   // remove any overlays that are out of time
+   if (m_syncState == IDVDStreamPlayer::SYNC_INSYNC)
++  {
+     m_pOverlayContainer->CleanUp(matchPts - choice.delay);
++    m_pOverlayContainer->CleanUpPip(matchPts); // (Hades: CDiscPip)
++  }
+ 
+   // Hades: those on screen with the frame, forced or not (OnScreenWith(): a line of a subtitle
+   // file at the frame's time on the title), kept with what they were picked with; the frame draws
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+index 4b1da5313ffe880d7d17be24e6b414c3be920463..3180ecd4c9e119ae1bcb6ff749d26727813e59e5 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+@@ -64,9 +64,11 @@ if(TARGET ${APP_NAME_LC}::OpenGLES AND ("android" IN_LIST CORE_PLATFORM_NAME_LC
+                             "x11" IN_LIST CORE_PLATFORM_NAME_LC OR
+                             "wayland" IN_LIST CORE_PLATFORM_NAME_LC))
+   list(APPEND SOURCES LinuxRendererGLES.cpp
++                      OverlayPipGLES.cpp
+                       OverlayRendererGLES.cpp
+                       SubtitleBarsGLES.cpp)
+   list(APPEND HEADERS LinuxRendererGLES.h
++                      OverlayPipGLES.h
+                       OverlayRendererGLES.cpp
+                       RepeatedPictureGLES.h
+                       SubtitleBarsGLES.h)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayPipGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayPipGLES.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d9b251af3fe5f79cae9c1fa4f164b1f1a930b59
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayPipGLES.cpp
+@@ -0,0 +1,496 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "OverlayPipGLES.h"
++
++#include "VideoShaders/ConversionMatrix.h"
++#include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayPip.h"
++#include "rendering/GLExtensions.h"
++#include "utils/log.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <string>
++#include <utility>
++
++extern "C"
++{
++#include <libavutil/frame.h>
++#include <libavutil/pixfmt.h>
++}
++
++namespace OVERLAY
++{
++namespace
++{
++// a triangle over the whole target, from the number of its vertex (no buffer of vertices)
++constexpr const char* VERTEX = R"(#version 300 es
++void main()
++{
++  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
++  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
++}
++)";
++
++// Catmull-Rom, what Kodi's own bicubic scaler of the film uses where it is asked for it
++#define PIP_KERNEL \
++  "float kernel(float x)\n" \
++  "{\n" \
++  "  x = abs(x);\n" \
++  "  return x < 1.0 ? (1.5 * x - 2.5) * x * x + 1.0\n" \
++  "       : x < 2.0 ? ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0\n" \
++  "       : 0.0;\n" \
++  "}\n"
++
++// The row 0 of a target is the top of the picture in all of them.
++constexpr const char* CONVERT = "#version 300 es\n"
++                                "precision highp float;\n"
++                                "precision highp int;\n" PIP_KERNEL
++                                R"(
++uniform highp sampler2D u_luma;
++uniform highp sampler2D u_cb;
++uniform highp sampler2D u_cr;
++uniform mat4 u_matrix;
++uniform mat3 u_primaries;
++uniform vec2 u_gamma; // of the source, and 1 / of the destination; 0: the primaries stay
++uniform float u_key;  // the last luma that is transparent, below 0: none
++out vec4 o_colour;
++void main()
++{
++  ivec2 at = ivec2(gl_FragCoord.xy);
++  float luma = texelFetch(u_luma, at, 0).r;
++  // left with the even columns of the luma, half-way between two of its rows
++  vec2 place = vec2(float(at.x) * 0.5, float(at.y) * 0.5 - 0.25);
++  ivec2 first = ivec2(floor(place)) - 1;
++  ivec2 last = textureSize(u_cb, 0) - 1;
++  vec2 chroma = vec2(0.0);
++  for (int y = 0; y < 4; ++y)
++  {
++    for (int x = 0; x < 4; ++x)
++    {
++      ivec2 from = first + ivec2(x, y);
++      float weight = kernel(place.x - float(from.x)) * kernel(place.y - float(from.y));
++      from = clamp(from, ivec2(0), last);
++      chroma += weight * vec2(texelFetch(u_cb, from, 0).r, texelFetch(u_cr, from, 0).r);
++    }
++  }
++  vec3 rgb = (u_matrix * vec4(luma, chroma, 1.0)).rgb;
++  if (u_gamma.x > 0.0)
++  {
++    rgb = u_primaries * pow(max(rgb, vec3(0.0)), vec3(u_gamma.x));
++    rgb = pow(max(rgb, vec3(0.0)), vec3(u_gamma.y));
++  }
++  float alpha = luma <= u_key ? 0.0 : 1.0;
++  o_colour = vec4(clamp(rgb, 0.0, 1.0) * alpha, alpha);
++}
++)";
++
++constexpr const char* SCALE = "#version 300 es\n"
++                              "precision highp float;\n"
++                              "precision highp int;\n" PIP_KERNEL
++                              R"(
++uniform highp sampler2D u_from;
++uniform ivec2 u_along;  // (1, 0): the columns; (0, 1): the rows
++uniform float u_ratio;  // pixels of the picture for one of the target
++out vec4 o_colour;
++void main()
++{
++  ivec2 at = ivec2(gl_FragCoord.xy);
++  int last = u_along.x == 1 ? textureSize(u_from, 0).x - 1 : textureSize(u_from, 0).y - 1;
++  float place = (float(u_along.x == 1 ? at.x : at.y) + 0.5) * u_ratio - 0.5;
++  float wide = max(u_ratio, 1.0);
++  int first = int(ceil(place - 2.0 * wide));
++  int end = int(floor(place + 2.0 * wide));
++  vec4 sum = vec4(0.0);
++  float weights = 0.0;
++  for (int n = first; n <= end; ++n)
++  {
++    float weight = kernel((place - float(n)) / wide);
++    ivec2 from = u_along.x == 1 ? ivec2(clamp(n, 0, last), at.y) : ivec2(at.x, clamp(n, 0, last));
++    sum += weight * texelFetch(u_from, from, 0);
++    weights += weight;
++  }
++  sum /= weights;
++  float alpha = clamp(sum.a, 0.0, 1.0);
++  o_colour = vec4(clamp(sum.rgb, 0.0, alpha), alpha);
++}
++)";
++#undef PIP_KERNEL
++
++GLuint Compile(GLenum type, const char* source)
++{
++  const GLuint shader{glCreateShader(type)};
++  glShaderSource(shader, 1, &source, nullptr);
++  glCompileShader(shader);
++  GLint ok{GL_FALSE};
++  glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
++  if (ok == GL_TRUE)
++    return shader;
++  char text[512]{};
++  glGetShaderInfoLog(shader, sizeof(text) - 1, nullptr, text);
++  CLog::Log(LOGERROR, "CPipPainterGLES: a shader was not compiled: {}", text);
++  glDeleteShader(shader);
++  return 0;
++}
++
++GLuint Link(const char* fragment)
++{
++  const GLuint vs{Compile(GL_VERTEX_SHADER, VERTEX)};
++  const GLuint fs{Compile(GL_FRAGMENT_SHADER, fragment)};
++  GLuint program{0};
++  if (vs && fs)
++  {
++    program = glCreateProgram();
++    glAttachShader(program, vs);
++    glAttachShader(program, fs);
++    glLinkProgram(program);
++    GLint linked{GL_FALSE};
++    glGetProgramiv(program, GL_LINK_STATUS, &linked);
++    if (linked != GL_TRUE)
++    {
++      glDeleteProgram(program);
++      program = 0;
++    }
++  }
++  glDeleteShader(vs);
++  glDeleteShader(fs);
++  return program;
++}
++
++//! The state of GL that the passes change, put back when they are over
++class CSavedState
++{
++public:
++  CSavedState()
++  {
++    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &m_draw);
++    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &m_read);
++    glGetIntegerv(GL_VIEWPORT, m_viewport);
++    glGetIntegerv(GL_CURRENT_PROGRAM, &m_program);
++    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &m_vertices);
++    glGetIntegerv(GL_ACTIVE_TEXTURE, &m_active);
++    glGetIntegerv(GL_UNPACK_ALIGNMENT, &m_alignment);
++    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &m_row);
++    for (int unit = 0; unit < UNITS; ++unit)
++    {
++      glActiveTexture(static_cast<GLenum>(GL_TEXTURE0 + unit));
++      glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_textures[unit]);
++    }
++    for (int n = 0; n < CAPS; ++n)
++    {
++      m_enabled[n] = glIsEnabled(CAP[n]);
++      glDisable(CAP[n]);
++    }
++    glGetBooleanv(GL_COLOR_WRITEMASK, m_mask);
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++  }
++  ~CSavedState()
++  {
++    glColorMask(m_mask[0], m_mask[1], m_mask[2], m_mask[3]);
++    for (int n = 0; n < CAPS; ++n)
++    {
++      if (m_enabled[n])
++        glEnable(CAP[n]);
++    }
++    for (int unit = 0; unit < UNITS; ++unit)
++    {
++      glActiveTexture(static_cast<GLenum>(GL_TEXTURE0 + unit));
++      glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(m_textures[unit]));
++    }
++    glPixelStorei(GL_UNPACK_ROW_LENGTH, m_row);
++    glPixelStorei(GL_UNPACK_ALIGNMENT, m_alignment);
++    glActiveTexture(static_cast<GLenum>(m_active));
++    glBindVertexArray(static_cast<GLuint>(m_vertices));
++    glUseProgram(static_cast<GLuint>(m_program));
++    glViewport(m_viewport[0], m_viewport[1], m_viewport[2], m_viewport[3]);
++    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(m_read));
++    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(m_draw));
++  }
++  CSavedState(const CSavedState&) = delete;
++  CSavedState& operator=(const CSavedState&) = delete;
++
++private:
++  static constexpr int UNITS{3};
++  static constexpr int CAPS{6};
++  static constexpr GLenum CAP[CAPS]{GL_BLEND,      GL_DITHER,       GL_SCISSOR_TEST,
++                                    GL_DEPTH_TEST, GL_STENCIL_TEST, GL_CULL_FACE};
++  GLint m_draw{0};
++  GLint m_read{0};
++  GLint m_viewport[4]{};
++  GLint m_program{0};
++  GLint m_vertices{0};
++  GLint m_active{0};
++  GLint m_alignment{4};
++  GLint m_row{0};
++  GLint m_textures[UNITS]{};
++  GLboolean m_enabled[CAPS]{};
++  GLboolean m_mask[4]{};
++};
++
++//! A stream that names no matrix has the one of its size, as the film (LinuxRendererGLES.cpp)
++AVColorSpace MatrixOf(const AVFrame& picture)
++{
++  if (picture.colorspace != AVCOL_SPC_UNSPECIFIED)
++    return picture.colorspace;
++  return picture.width > 1024 || picture.height >= 600 ? AVCOL_SPC_BT709 : AVCOL_SPC_BT470BG;
++}
++
++//! ... and one that names no primaries has those of the output
++AVColorPrimaries PrimariesOf(const AVFrame& picture)
++{
++  return picture.color_primaries == AVCOL_PRI_UNSPECIFIED ? AVCOL_PRI_BT709
++                                                          : picture.color_primaries;
++}
++} // unnamed namespace
++
++// --------------------------------------------------------------------------------- CPipPainterGLES
++
++CPipPainterGLES::~CPipPainterGLES()
++{
++  for (const Target& plane : m_planes)
++    glDeleteTextures(1, &plane.texture);
++  for (const Target& target : m_free)
++    glDeleteTextures(1, &target.texture);
++  glDeleteTextures(1, &m_rgb.texture);
++  glDeleteTextures(1, &m_columns.texture);
++  glDeleteFramebuffers(1, &m_frameBuffer);
++  glDeleteVertexArrays(1, &m_vertices);
++  glDeleteProgram(m_convert);
++  glDeleteProgram(m_scale);
++}
++
++bool CPipPainterGLES::Fail(const char* what)
++{
++  m_failed = true;
++  CLog::Log(LOGERROR, "CPipPainterGLES: the window of the disc is not drawn: {}", what);
++  return false;
++}
++
++bool CPipPainterGLES::Init()
++{
++  if (m_failed || m_scale)
++    return !m_failed;
++  const char* version{reinterpret_cast<const char*>(glGetString(GL_VERSION))};
++  if (!version || std::strncmp(version, "OpenGL ES ", 10) != 0 || version[10] < '3')
++    return Fail("it needs OpenGL ES 3.0");
++  m_convert = Link(CONVERT);
++  m_scale = Link(SCALE);
++  if (!m_convert || !m_scale)
++    return Fail("its shaders are not accepted");
++
++  m_locPlanes[0] = glGetUniformLocation(m_convert, "u_luma");
++  m_locPlanes[1] = glGetUniformLocation(m_convert, "u_cb");
++  m_locPlanes[2] = glGetUniformLocation(m_convert, "u_cr");
++  m_locMatrix = glGetUniformLocation(m_convert, "u_matrix");
++  m_locPrimaries = glGetUniformLocation(m_convert, "u_primaries");
++  m_locGamma = glGetUniformLocation(m_convert, "u_gamma");
++  m_locKey = glGetUniformLocation(m_convert, "u_key");
++  m_locFrom = glGetUniformLocation(m_scale, "u_from");
++  m_locAlong = glGetUniformLocation(m_scale, "u_along");
++  m_locRatio = glGetUniformLocation(m_scale, "u_ratio");
++  glGenVertexArrays(1, &m_vertices);
++  glGenFramebuffers(1, &m_frameBuffer);
++  // between two passes in half floats, where they can be drawn into: rounded once, at the end
++  m_exact = CGLExtensions::IsExtensionSupported(CGLExtensions::EXT_color_buffer_float) ? GL_RGBA16F
++                                                                                       : GL_RGBA8;
++  return true;
++}
++
++bool CPipPainterGLES::Into(Target& target, GLenum format, int width, int height)
++{
++  if (target.format != format || target.width != width || target.height != height)
++  {
++    glDeleteTextures(1, &target.texture);
++    glGenTextures(1, &target.texture);
++    target.format = format;
++    target.width = width;
++    target.height = height;
++    glActiveTexture(GL_TEXTURE0);
++    glBindTexture(GL_TEXTURE_2D, target.texture);
++    glTexStorage2D(GL_TEXTURE_2D, 1, format, width, height);
++    for (const GLenum side : {GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T})
++      glTexParameteri(GL_TEXTURE_2D, side, GL_CLAMP_TO_EDGE);
++    for (const GLenum filter : {GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER})
++      glTexParameteri(GL_TEXTURE_2D, filter, GL_NEAREST);
++  }
++  if (format == GL_R8)
++    return true;
++  glBindFramebuffer(GL_FRAMEBUFFER, m_frameBuffer);
++  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target.texture, 0);
++  if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
++    return Fail("a target of it cannot be drawn into");
++  glViewport(0, 0, width, height);
++  return true;
++}
++
++bool CPipPainterGLES::Upload(const AVFrame& picture)
++{
++  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++  for (size_t n = 0; n < m_planes.size(); ++n)
++  {
++    const int width{n == 0 ? picture.width : (picture.width + 1) / 2};
++    const int height{n == 0 ? picture.height : (picture.height + 1) / 2};
++    if (!picture.data[n] || picture.linesize[n] < width || !Into(m_planes[n], GL_R8, width, height))
++      return false;
++    glActiveTexture(GL_TEXTURE0);
++    glBindTexture(GL_TEXTURE_2D, m_planes[n].texture);
++    glPixelStorei(GL_UNPACK_ROW_LENGTH, picture.linesize[n]);
++    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RED, GL_UNSIGNED_BYTE,
++                    picture.data[n]);
++  }
++  return true;
++}
++
++void CPipPainterGLES::Scale(const Target& from, const Target& to, bool rows)
++{
++  glBindTexture(GL_TEXTURE_2D, from.texture);
++  glUniform2i(m_locAlong, rows ? 0 : 1, rows ? 1 : 0);
++  glUniform1f(m_locRatio, rows ? static_cast<float>(from.height) / static_cast<float>(to.height)
++                               : static_cast<float>(from.width) / static_cast<float>(to.width));
++  glDrawArrays(GL_TRIANGLES, 0, 3);
++}
++
++CPipPainterGLES::Target CPipPainterGLES::Paint(const AVFrame& picture,
++                                               std::optional<uint8_t> lumaKey,
++                                               int width,
++                                               int height)
++{
++  if (!Init() || picture.width <= 0 || picture.height <= 0 || width <= 0 || height <= 0)
++    return {};
++
++  const CSavedState saved;
++  // with nothing transparent in it, two bits more for each colour in place of the alpha's eight
++  const GLenum format{lumaKey ? static_cast<GLenum>(GL_RGBA8) : static_cast<GLenum>(GL_RGB10_A2)};
++  Target result;
++  if (const auto it{std::ranges::find_if(
++          m_free, [&](const Target& t)
++          { return t.format == format && t.width == width && t.height == height; })};
++      it != m_free.end())
++  {
++    result = *it;
++    m_free.erase(it);
++  }
++
++  if (!Upload(picture) || !Into(m_rgb, m_exact, picture.width, picture.height))
++    return {};
++  CConvertMatrix convert;
++  convert.SetSourceColorSpace(MatrixOf(picture))
++      .SetSourceBitDepth(8)
++      .SetSourceTextureBitDepth(8, CConvertMatrix::Packing::NORMALIZED)
++      .SetSourceLimitedRange(picture.color_range != AVCOL_RANGE_JPEG &&
++                             picture.format != AV_PIX_FMT_YUVJ420P)
++      .SetSourceColorPrimaries(PrimariesOf(picture))
++      .SetDestinationColorPrimaries(AVCOL_PRI_BT709)
++      .SetDestinationBlack(0.0f)
++      .SetDestinationContrast(1.0f)
++      .SetDestinationLimitedRange(false);
++  Matrix4 matrix{convert.GetYuvMat()};
++  Matrix3 primaries{convert.GetPrimMat()};
++  const bool other{PrimariesOf(picture) != AVCOL_PRI_BT709};
++
++  glBindVertexArray(m_vertices);
++  glUseProgram(m_convert);
++  for (int n = 0; n < 3; ++n)
++  {
++    glActiveTexture(static_cast<GLenum>(GL_TEXTURE0 + n));
++    glBindTexture(GL_TEXTURE_2D, m_planes[n].texture);
++    glUniform1i(m_locPlanes[n], n);
++  }
++  glUniformMatrix4fv(m_locMatrix, 1, GL_FALSE, matrix.ToRaw());
++  glUniformMatrix3fv(m_locPrimaries, 1, GL_FALSE, primaries.ToRaw());
++  glUniform2f(m_locGamma, other ? convert.GetGammaSrc() : 0.0f, 1.0f / convert.GetGammaDst());
++  glUniform1f(m_locKey, lumaKey ? (static_cast<float>(*lumaKey) + 0.5f) / 255.0f : -1.0f);
++  glDrawArrays(GL_TRIANGLES, 0, 3);
++
++  glUseProgram(m_scale);
++  glUniform1i(m_locFrom, 0);
++  glActiveTexture(GL_TEXTURE0);
++  if (!Into(m_columns, m_exact, width, picture.height))
++    return {};
++  Scale(m_rgb, m_columns, false);
++  if (!Into(result, format, width, height))
++  {
++    glDeleteTextures(1, &result.texture);
++    return {};
++  }
++  Scale(m_columns, result, true);
++  return result;
++}
++
++void CPipPainterGLES::Return(Target target)
++{
++  if (!target.texture)
++    return;
++  // two are enough: the picture on the screen has its own
++  if (m_free.size() >= 2)
++  {
++    glDeleteTextures(1, &m_free.front().texture);
++    m_free.erase(m_free.begin());
++  }
++  m_free.push_back(target);
++}
++
++// --------------------------------------------------------------------------------- COverlayPipGLES
++
++COverlayPipGLES::COverlayPipGLES(const CDVDOverlayPip& o, std::shared_ptr<CPipPainterGLES> painter)
++  : m_painter(std::move(painter)),
++    m_picture(o.picture),
++    m_lumaKey(o.lumaKey)
++{
++  m_isDiscPip = true;
++  m_u = 1.0f;
++  m_v = 1.0f;
++  m_pma = true;
++  m_align = ALIGN_VIDEO;
++  m_pos = POSITION_ABSOLUTE;
++  m_x = static_cast<float>(o.x);
++  m_y = static_cast<float>(o.y);
++  m_width = static_cast<float>(o.width);
++  m_height = static_cast<float>(o.height);
++}
++
++COverlayPipGLES::~COverlayPipGLES()
++{
++  m_texture = 0; // (it is the target's)
++  m_painter->Return(m_target);
++}
++
++void COverlayPipGLES::Render(SRenderState& state)
++{
++  // on whole pixels: it is drawn at its size, and mixed with nothing after that
++  const float left{std::round(state.x)};
++  const float top{std::round(state.y)};
++  const int width{std::max(static_cast<int>(std::lround(state.x + state.width - left)), 1)};
++  const int height{std::max(static_cast<int>(std::lround(state.y + state.height - top)), 1)};
++  if (!m_target.texture || m_target.width != width || m_target.height != height)
++  {
++    m_painter->Return(std::exchange(m_target, {}));
++    m_target = m_painter->Paint(*m_picture, m_lumaKey, width, height);
++    m_texture = m_target.texture;
++    m_pixelsWidth = width;
++    m_pixelsHeight = height;
++  }
++  if (!m_texture)
++    return;
++  SRenderState snapped{state};
++  snapped.x = left;
++  snapped.y = top;
++  snapped.width = static_cast<float>(width);
++  snapped.height = static_cast<float>(height);
++  COverlayTextureGLES::Render(snapped);
++}
++
++std::shared_ptr<COverlay> COverlay::Create(const CDVDOverlayPip& o, std::shared_ptr<void>& painter)
++{
++  if (!painter)
++    painter = std::make_shared<CPipPainterGLES>();
++  return std::make_shared<COverlayPipGLES>(o, std::static_pointer_cast<CPipPainterGLES>(painter));
++}
++
++} // namespace OVERLAY
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayPipGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayPipGLES.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b409d0e465607b2f5cac0870e59028f2748fafe
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayPipGLES.h
+@@ -0,0 +1,106 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "OverlayRendererGLES.h"
++
++#include <array>
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <vector>
++
++#include "system_gl.h"
++
++struct AVFrame;
++class CDVDOverlayPip;
++
++namespace OVERLAY
++{
++
++/*!
++ * \brief Hades: draws a picture of the window of a disc (CDVDOverlayPip) at the size it has on the
++ *        screen, on the GPU.
++ *
++ * Three passes, each to a texture of its own:
++ * - YUV to RGB at the size of the picture. The chroma is brought to the size of the luma by a
++ *   Catmull-Rom kernel, from where MPEG-2, H.264 and VC-1 have it (left, half-way between two
++ *   rows). What the disc makes transparent (the luma key) gets an alpha of 0 here, before anything
++ *   is mixed.
++ * - the columns and the rows, by the same kernel, widened by the ratio where the window is smaller
++ *   than its picture, so that no line of it is left out. The colours are multiplied by their alpha:
++ *   what is transparent leaves no dark edge.
++ *
++ * What the passes use is made once and shared by all the pictures (it is theirs together with the
++ * renderer that keeps it). Needs OpenGL ES 3.0. All of the state of GL that it changes is put back.
++ */
++class CPipPainterGLES
++{
++public:
++  CPipPainterGLES() = default;
++  ~CPipPainterGLES();
++  CPipPainterGLES(const CPipPainterGLES&) = delete;
++  CPipPainterGLES& operator=(const CPipPainterGLES&) = delete;
++
++  struct Target
++  {
++    GLuint texture{0};
++    GLenum format{0};
++    int width{0};
++    int height{0};
++  };
++
++  //! The picture at width by height: an empty target where it could not be drawn (said once)
++  Target Paint(const AVFrame& picture, std::optional<uint8_t> lumaKey, int width, int height);
++  //! A target is not used any more: it is drawn into again
++  void Return(Target target);
++
++private:
++  bool Init();
++  bool Fail(const char* what);
++  bool Upload(const AVFrame& picture);
++  bool Into(Target& target, GLenum format, int width, int height);
++  void Scale(const Target& from, const Target& to, bool rows);
++
++  bool m_failed{false};
++  GLuint m_convert{0};
++  GLint m_locPlanes[3]{-1, -1, -1};
++  GLint m_locMatrix{-1};
++  GLint m_locPrimaries{-1};
++  GLint m_locGamma{-1};
++  GLint m_locKey{-1};
++  GLuint m_scale{0};
++  GLint m_locFrom{-1};
++  GLint m_locAlong{-1};
++  GLint m_locRatio{-1};
++  GLuint m_vertices{0};
++  GLuint m_frameBuffer{0};
++  GLenum m_exact{0}; //!< the format of what is between two passes
++  std::array<Target, 3> m_planes{}; //!< Y, U, V
++  Target m_rgb;
++  Target m_columns;
++  std::vector<Target> m_free;
++};
++
++class COverlayPipGLES : public COverlayTextureGLES
++{
++public:
++  COverlayPipGLES(const CDVDOverlayPip& o, std::shared_ptr<CPipPainterGLES> painter);
++  ~COverlayPipGLES() override;
++
++  void Render(SRenderState& state) override;
++
++private:
++  std::shared_ptr<CPipPainterGLES> m_painter;
++  std::shared_ptr<const AVFrame> m_picture;
++  std::optional<uint8_t> m_lumaKey;
++  CPipPainterGLES::Target m_target;
++};
++
++} // namespace OVERLAY
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+index 1f283ea49cd289c2ba4a5832add3f1072da0aee7..25cbe661372f54a822d08eb3d939df30a4990a51 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+@@ -18,6 +18,7 @@
+ #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h"
+ #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayImage.h"
+ #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayLibass.h"
++#include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayPip.h"
+ #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlaySpu.h"
+ #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayStereoUtils.h"
+ #include "cores/VideoPlayer/DVDSubtitles/DVDSubtitlesLibass.h"
+@@ -486,6 +487,7 @@ void CRenderer::UnInit()
+     CServiceBroker::GetSettingsComponent()->GetSettings()->Save();
+ 
+   Flush();
++  m_pipPainter.reset(); // (Hades)
+ }
+ 
+ void CRenderer::Flush()
+@@ -631,7 +633,7 @@ std::vector<CRenderer::SRenderItem> CRenderer::ResolveRenderItems(int idx, bool
+     CRect area{};
+     for (const auto& item : items)
+     {
+-      if (!item.overlay->m_isDiscMenu)
++      if (!item.overlay->m_isDiscMenu && !item.overlay->m_isDiscPip)
+         area.Union(GetContentRect(*item.overlay, item.state));
+     }
+     if (!area.IsEmpty())
+@@ -758,7 +760,9 @@ void CRenderer::GetRenderState(COverlay* o, SRenderState& state) const
+     state.y += lowerHalf ? before.y2 - after.y2 : before.y1 - after.y1;
+   }
+ 
+-  state.x += SubtitleDepth(*o);
++  // Hades: (the window of a disc's commentary is in the plane of the film)
++  if (!o->m_isDiscPip)
++    state.x += SubtitleDepth(*o);
+ }
+ 
+ float CRenderer::SubtitleDepth(const COverlay& o) const
+@@ -1229,7 +1233,8 @@ bool CRenderer::HasVisibleOverlay(int idx) const
+     // PGS/DVB and DVD SPU: ProcessOverlays inserts these into m_buffers
+     // only at PTS values where the bitmap is on screen, so finding one
+     // here means it is visible.
+-    if (o.IsOverlayType(DVDOVERLAY_TYPE_IMAGE) || o.IsOverlayType(DVDOVERLAY_TYPE_SPU))
++    if (o.IsOverlayType(DVDOVERLAY_TYPE_IMAGE) || o.IsOverlayType(DVDOVERLAY_TYPE_SPU) ||
++        o.IsOverlayType(DVDOVERLAY_TYPE_PIP))
+       return true;
+ 
+     // libass (TEXT/SSA): the container stays in m_buffers for the whole
+@@ -1603,6 +1608,7 @@ void CRenderer::PrepareOverlays(int idx)
+ 
+   bool doMarkDirty = false;
+   bool newSubtitle = false;
++  const CDVDOverlay* pip = nullptr; // (Hades: the window of a disc: no subtitle)
+   m_visible.Begin();
+   m_textDrawn.reset();
+   for (auto& e : m_buffers[idx])
+@@ -1630,6 +1636,9 @@ void CRenderer::PrepareOverlays(int idx)
+       continue;
+     }
+ 
++    if (o.IsOverlayType(DVDOVERLAY_TYPE_PIP))
++      pip = &o;
++
+     if (!o.IsOverlayType(DVDOVERLAY_TYPE_TEXT) && !o.IsOverlayType(DVDOVERLAY_TYPE_SSA))
+       continue;
+ 
+@@ -1689,6 +1698,9 @@ void CRenderer::PrepareOverlays(int idx)
+     ++m_subtitleEventCount;
+   m_subtitleVisible = visible;
+ 
++  if (std::exchange(m_pipVisible, pip) != pip || (pip && pip->m_textureid == 0))
++    doMarkDirty = true;
++
+   if (doMarkDirty)
+     MarkDirty();
+ }
+@@ -1779,6 +1791,10 @@ std::shared_ptr<COverlay> CRenderer::Convert(SElement& e)
+       r->m_subtitleStream = o.GetSubtitleStream();
+     }
+   }
++#if defined(HAS_GLES)
++  else if (o.IsOverlayType(DVDOVERLAY_TYPE_PIP)) // (Hades)
++    r = COverlay::Create(static_cast<const CDVDOverlayPip&>(o), m_pipPainter);
++#endif
+ 
+   m_textureCache[m_textureid] = r;
+   o.m_textureid = m_textureid;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+index 64450755f4f8e1b6127ffe021c2c8d8f448e5af4..261851d8c4aa211db4637f674959d2a7c73c7547 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+@@ -28,6 +28,7 @@
+ typedef struct ass_image ASS_Image;
+ 
+ class CDVDOverlay;
++class CDVDOverlayPip;
+ class CDVDOverlayLibass;
+ class CDVDOverlayImage;
+ class CDVDOverlaySpu;
+@@ -68,6 +69,13 @@ namespace OVERLAY {
+     static std::shared_ptr<COverlay> Create(const CDVDOverlayImage& o, CRect& rSource);
+     static std::shared_ptr<COverlay> Create(const CDVDOverlaySpu& o);
+     static std::shared_ptr<COverlay> Create(ASS_Image* images, float width, float height);
++    /*!
++     * \brief Hades: a picture of the window of a disc (only with OpenGL ES)
++     * \param painter what draws all of them, made with the first one: kept by the caller for as
++     *        long as the context of GL is
++     */
++    static std::shared_ptr<COverlay> Create(const CDVDOverlayPip& o,
++                                            std::shared_ptr<void>& painter);
+ 
+     COverlay();
+     virtual ~COverlay();
+@@ -108,6 +116,8 @@ namespace OVERLAY {
+     bool m_isBitmapSubtitle{false};
+     //! Hades: what a Blu-ray disc draws itself (menus, BD-J): CDVDOverlay::IsDiscMenu()
+     bool m_isDiscMenu{false};
++    //! Hades: the window of a disc's commentary (CDVDOverlayPip)
++    bool m_isDiscPip{false};
+     unsigned int m_subtitleStream{0};
+     SContentInset m_contentInset;
+ 
+@@ -495,5 +505,8 @@ namespace OVERLAY {
+     // arrival and disappearance (image/SPU have no per-frame change signal of their own, unlike
+     // libass detect_change; and text subtitles that are turned off say nothing): OverlayVisibleSet.h
+     CVisibleSet m_visible;
++    //! Hades: the picture of a disc's window that is on screen, and what draws them (Create())
++    const CDVDOverlay* m_pipVisible{nullptr};
++    std::shared_ptr<void> m_pipPainter;
+   };
+ }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererGLES.cpp
+index 384deb5d6614d55519839d5c934c5c7c2d15ef10..9e3bcebffa4957461c8b999f68980cf2a6922bf2 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererGLES.cpp
+@@ -589,9 +589,9 @@ void COverlayTextureGLES::Render(SRenderState& state)
+   }
+ 
+   // Hades: what the disc draws, at a whole number of times its size, is not mixed
+-  // (OverlayWholeScale.h)
+-  const GLint filter = OVERLAY::ScaleWithoutMixing(m_isDiscMenu, m_pixelsWidth, m_pixelsHeight,
+-                                                   rd.Width(), rd.Height())
++  // (OverlayWholeScale.h), nor its window, which has been scaled already (COverlayPipGLES)
++  const GLint filter = OVERLAY::ScaleWithoutMixing(m_isDiscMenu || m_isDiscPip, m_pixelsWidth,
++                                                   m_pixelsHeight, rd.Width(), rd.Height())
+                            ? GL_NEAREST
+                            : GL_LINEAR;
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererGLES.h
+index cd0687d15d9339a5c1a3a9afafe42bd881de1bef..7ca57993457c298bc6335962ca83346340bce620 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererGLES.h
+@@ -35,12 +35,15 @@ public:
+   void Render(SRenderState& state) override;
+ 
+   GLuint m_texture = 0;
+-  float m_u;
+-  float m_v;
+-  bool m_pma; /*< is alpha in texture premultiplied in the values */
++  float m_u{1.0f};
++  float m_v{1.0f};
++  bool m_pma{false}; /*< is alpha in texture premultiplied in the values */
+   //! Hades: the size of the picture in the texture, in its own pixels (OverlayWholeScale.h)
+   int m_pixelsWidth{0};
+   int m_pixelsHeight{0};
++
++protected:
++  COverlayTextureGLES() = default; //!< Hades: of what makes its texture itself
+ };
+ 
+ class COverlayGlyphGLES : public COverlay
