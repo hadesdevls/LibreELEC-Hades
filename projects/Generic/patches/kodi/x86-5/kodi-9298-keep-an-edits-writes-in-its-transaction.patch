@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Malard <malard@gmail.com>
+Date: Tue, 24 Nov 2026 00:05:32 +0000
+Subject: [PATCH] [video][CVideoDatabase] Keep an edit's writes in its
+ transaction
+
+EditItem holds one transaction so a failed edit rolls back whole, but
+two writes under it escaped that.
+
+DeleteMusicVideo, reached from SetDetailsForMusicVideo, began and
+committed a transaction of its own unconditionally. Nested, that asserts
+in a Debug build; in Release its commit ends the caller's transaction
+early, so a later rollback undoes nothing. It now joins a caller's
+transaction, as DeleteMovie does.
+
+StorePlayStateEdit and StoreEpisodesPlayState ignored SetPlayCount's
+result, so an edit whose play count was never stored reported success.
+They now fail when SetPlayCount returns an invalid date, which it does
+only on failure.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit d3c5ef0907529d48701a4008ecb424e556868d75)
+
+Hades: only DeleteMusicVideo(). This tree has no EditItem(),
+StorePlayStateEdit() or StoreEpisodesPlayState().
+---
+ xbmc/video/VideoDatabase.cpp | 22 +++++++++++++---------
+ 1 file changed, 13 insertions(+), 9 deletions(-)
+
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index 89fd48b2b4abb1bac1323a851f2c61d5c100983b..ca595fe5b2935e618f17d351595a9a781551d993 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -4445,14 +4445,17 @@ void CVideoDatabase::DeleteMusicVideo(int idMVideo, bool bKeepId /* = false */)
+   if (idMVideo < 0)
+     return;
+ 
++  if (nullptr == m_pDB)
++    return;
++  if (nullptr == m_pDS)
++    return;
++
++  const bool inTransaction{m_pDB->in_transaction()};
++
+   try
+   {
+-    if (nullptr == m_pDB)
+-      return;
+-    if (nullptr == m_pDS)
+-      return;
+-
+-    BeginTransaction();
++    if (!inTransaction)
++      BeginTransaction();
+ 
+     int idFile = GetDbId(PrepareSQL("SELECT idFile FROM musicvideo WHERE idMVideo=%i", idMVideo));
+     DeleteStreamDetails(idFile);
+@@ -4473,13 +4476,14 @@ void CVideoDatabase::DeleteMusicVideo(int idMVideo, bool bKeepId /* = false */)
+     if (!bKeepId)
+       AnnounceRemove(MediaTypeMusicVideo, idMVideo);
+ 
+-    CommitTransaction();
+-
++    if (!inTransaction)
++      CommitTransaction();
+   }
+   catch (...)
+   {
+     CLog::LogF(LOGERROR, "failed");
+-    RollbackTransaction();
++    if (!inTransaction)
++      RollbackTransaction();
+   }
+ }
+ 
