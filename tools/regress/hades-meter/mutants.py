@@ -10,6 +10,7 @@ import sys
 
 P = 'package/sources/'
 M = 'kodi/measure/'
+G = 'tools/regress/hades-meter/codes_gate.py'
 MUTANTS = {
     # name: (test, file, text, in its place, failed checks)
     'another-file': ('lists', 'package/package.mk', 'HADES_METER_DRIVERS="i1d3 ', 'HADES_METER_DRIVERS="i1disp i1d3 ',
@@ -18,6 +19,20 @@ MUTANTS = {
     'meter-not-allowed': ('lists', 'package/udev.d/70-hades-meter.rules', 'ATTR{idProduct}=="0a0b"', 'ATTR{idProduct}=="0a0c"',
                           '^FAIL: its user may open the meters'),
     'for-everybody': ('lists', 'package/system.d/hades-meter.socket', 'SocketMode=0600', 'SocketMode=0666', '^FAIL: only its socket'),
+
+    'any-source': ('codes', 'packages/graphics/argyll/without_codes.py',
+                   """    if sha256(source) != before:
+        raise Unexpected(name + ' is not the one that was read')
+    done = emptied(source) if name == DRIVER else example(source)
+    if sha256(done) != after:
+""", '    done = emptied(source) if name == DRIVER else example(source)\n    if False:\n', '^FAIL: it stops at a driver with a code changed'),
+    'one-order': ('codes', G, "[word.to_bytes(4, 'little'), word.to_bytes(4, 'big')]", "[word.to_bytes(4, 'little')]", '^FAIL: .*it finds a code (in a program, the most first|jar in)'),
+    'not-inside': ('codes', G, 'DEEP = 6 ', 'DEEP = 0 ', '^FAIL: (--others: it finds a code|the original has them|and in the archive of the sources|an archive that is broken|[.]{3} in the tests)'),
+    'the-seam': ('codes', G, 'window = window[-OVERLAP:] + more if more', 'window = more if more', '^FAIL: .*between two parts of what is read'),
+    'only-the-last': ('codes', G, "'rev-list', '--objects', ", "'rev-list', '--objects', '--max-count=1', ", '^FAIL: the commits that had them once'),
+    'says-it': ('codes', G, '            while name and self.codes.look(', '            while False and self.codes.look(', '^FAIL: it says no code'),
+    'a-yes-anyway': ('codes', G, '1 if found else 2 if closed else 0', '1 if found else 0', '^FAIL: (an archive that is broken|.* is not a yes)'),
+
 
     # (the first three, and command-for-answer: without the patches of ArgyllCMS)
     'no-room': ('meters', 'argyll/spectro/spydX2.h', 'cinfo[SPYD2024_NOCALIBS]', 'cinfo[SPYDX2_NOCALIBS]', 'SANITIZER'),

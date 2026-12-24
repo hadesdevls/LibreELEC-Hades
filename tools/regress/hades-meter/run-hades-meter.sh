@@ -7,6 +7,9 @@
 # (physics.py), so what is right is known. With the address and undefined behaviour sanitizers, but for filter and vm.
 #   lists        the patches of ArgyllCMS on the source of the recipe; which of its files are in the program, each with
 #                the licence that was read, and no other; what has to be the same in two places (lists_check.py)
+#   codes        the codes of the i1Displays, which are in nothing that is published: without_codes.py, which takes them out
+#                of the source of ArgyllCMS, and codes_gate.py, which looks for them, both ways (codes_test.py). With the
+#                archive as Debian has it; the copy that goes with the sources of a release has none to try it with
 #   meters       each model: it is known, it reads colours, greys and black, its kinds of display, the light of the room
 #                (meters_test.py)
 #   faults       meters that break, lie, go away or are no meters, and a player that says what it should not
@@ -203,6 +206,34 @@ check() {
 }
 
 stage_lists() { check lists; }
+stage_codes() {
+  local tb L m own
+  tb=$(rg_source argyll "argyll-$(rg_pkgvar packages/graphics/argyll PKG_VERSION).tar.xz") || { rg_item codes FAILED "no source of argyll in REGRESS_SOURCES"; return 1; }
+  if [ "$(sha256sum "$tb" | cut -c1-64)" != "$(rg_pkgvar packages/graphics/argyll PKG_SHA256)" ]; then
+    rg_item codes FAILED "$(basename "$tb") is not the archive as Debian has it: there is nothing to try it with"
+    return 1
+  fi
+  L=$RG_W/logs/codes.log
+  rg_log "$L" python3 -I -B "$HERE/codes_test.py" "$tb" "$RG_W/codes"
+  # shellcheck disable=SC2046
+  rg_item codes $(rg_pass "$L" "$SAYS")
+  for m in $($RG_PY "$HERE/mutants.py" list codes); do
+    L=$RG_W/logs/codes-$m.log
+    rg_fresh "$RG_W/codes-mutant"
+    mkdir -p "$RG_W/codes-mutant/tools/regress/hades-meter" "$RG_W/codes-mutant/packages/graphics/argyll"
+    cp "$HERE"/codes_*.py "$RG_W/codes-mutant/tools/regress/hades-meter/"
+    cp "$HERE/../../../packages/graphics/argyll/without_codes.py" "$RG_W/codes-mutant/packages/graphics/argyll/"
+    if ! $RG_PY "$HERE/mutants.py" apply "$m" "$RG_W/codes-mutant" > "$L" 2>&1; then
+      rg_item "codes.$m" FAILED "the mutant cannot be made: $(tail -n 1 "$L" | cut -c1-200)"
+      continue
+    fi
+    rg_log "$L" python3 -I -B "$RG_W/codes-mutant/tools/regress/hades-meter/codes_test.py" "$tb" "$RG_W/codes"
+    own=$($RG_PY "$HERE/mutants.py" own "$m")
+    # shellcheck disable=SC2046
+    rg_item "codes.$m" $(rg_fails "$L" - '^FAIL:' "$own")
+  done
+  rg_rm "$RG_W/codes-mutant" "$RG_W/codes"
+}
 stage_meters() { check meters; }
 stage_faults() { check faults; }
 stage_corrections() { check corrections; }
@@ -221,4 +252,4 @@ stage_vm() {
   check vm
 }
 
-rg_main "lists meters faults corrections lights fuzz filter link calibration player vm" "$@"
+rg_main "lists codes meters faults corrections lights fuzz filter link calibration player vm" "$@"
