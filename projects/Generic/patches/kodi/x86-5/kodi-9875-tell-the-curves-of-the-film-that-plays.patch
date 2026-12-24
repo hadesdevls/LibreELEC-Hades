@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:20:34 +0000
+Subject: [PATCH] [Hades][Picture] Tell the curves of the film that plays
+
+HandLines() gives the light that the greys of a film have on the display
+now, without what was set by hand, in a film of another peak and with
+the values of a profile, for the page to draw them. CAsIf reads the
+settings as if a profile was in use, only for who asks and only while it
+asks: the picture that is on the screen does not change.
+---
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  9 ++++
+ xbmc/settings/HadesProfilesKodi.cpp           | 22 ++++++++++
+ xbmc/settings/HadesProfilesKodi.h             | 13 ++++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 43 +++++++++++++++++++
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  | 17 ++++++++
+ 5 files changed, 104 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 6992ccb00f3047c1111b143d21bc6b7cb55d8790..3f998d2f68981bea01bf7f0a388c7142b2678f93 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -684,6 +684,15 @@ public:
+       return nullptr;
+     return dvbridge_render_picture_info(m_renderer);
+   }
++  //! Hades: the tone curve of the last picture that this bridge mapped to a display, in numbers, with the mapping that it
++  //! had or another one of the same display (dvbridge_render_curve())
++  bool Curve(const dvbridge_hdr10_mapping* mapping, float ofPeak, const std::vector<float>& film, std::vector<float>& shown,
++             dvbridge_curve* told = nullptr) const
++  {
++    shown.resize(film.size());
++    return m_renderer && dvbridge_render_curve(m_renderer, mapping, ofPeak, film.data(), shown.data(),
++                                               static_cast<int>(film.size()), told);
++  }
+   //! Hades: libplacebo could not draw them on this GPU (the picture was drawn without them)
+   bool UpscalerFailed() const { return m_renderer && dvbridge_render_upscaler_failed(m_renderer); }
+   //! Hades: a picture of Dolby Vision drawn with them was not composed by the composer of ETSI GS
+diff --git a/xbmc/settings/HadesProfilesKodi.cpp b/xbmc/settings/HadesProfilesKodi.cpp
+index 65179daacc928518e05dcd16d619c68c193d42ab..6057fd6a5b7d289a3d3d295dffa93860dbf8ab85 100644
+--- a/xbmc/settings/HadesProfilesKodi.cpp
++++ b/xbmc/settings/HadesProfilesKodi.cpp
+@@ -664,8 +664,30 @@ std::shared_ptr<const Decision> DecisionOf(unsigned int video)
+   return nullptr;
+ }
+ 
++namespace
++{
++thread_local const Profile* t_asIf = nullptr;
++}
++
++CAsIf::CAsIf(const Profile& profile)
++{
++  t_asIf = &profile;
++}
++
++CAsIf::~CAsIf()
++{
++  t_asIf = nullptr;
++}
++
+ std::optional<int> Override(const char* setting, unsigned int video)
+ {
++  if (t_asIf && video != SETTINGS_SAVED)
++  {
++    const auto it = std::ranges::find(t_asIf->sets, setting, &Set::setting);
++    const auto settings = SettingsNow();
++    return it != t_asIf->sets.end() && settings && ValidFor(*settings, it->setting, it->value) ? std::optional(it->value)
++                                                                                              : std::nullopt;
++  }
+   std::unique_lock lock(g_lock);
+   if (video == SETTINGS_SAVED)
+     return g_trial.Shows() ? ValueFor(*g_trial.Base(), setting) : std::nullopt;
+diff --git a/xbmc/settings/HadesProfilesKodi.h b/xbmc/settings/HadesProfilesKodi.h
+index fdabd2f63fcc342901854c2db231c63957bb5784..cde07925b34959fd4e033454d76a8ac33124738e 100644
+--- a/xbmc/settings/HadesProfilesKodi.h
++++ b/xbmc/settings/HadesProfilesKodi.h
+@@ -97,6 +97,19 @@ std::shared_ptr<const Decision> DecisionOf(unsigned int video);
+ constexpr unsigned int SETTINGS_SAVED = std::numeric_limits<unsigned int>::max();
+ std::optional<int> Override(const char* setting, unsigned int video);
+ 
++/*!
++ * \brief While it lives, Override() answers this thread as if the videos had that profile: what a mapping would be with
++ *        it, for who compares them, and nothing of the picture changes
++ */
++class CAsIf
++{
++public:
++  explicit CAsIf(const Profile& profile);
++  ~CAsIf();
++  CAsIf(const CAsIf&) = delete;
++  CAsIf& operator=(const CAsIf&) = delete;
++};
++
+ /*!
+  * \brief A setting as PictureDefaults.h reads it, with the value that the profile of the video gives it
+  *        in place of its own (whether that value is the setting's default counts too)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 72ea514c49cb12f8bc14ffdb31a8d2463cd186b4..669853748b99ae451e0f7112eb48147217fddf97 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -8189,6 +8189,49 @@ std::array<CWinSystemGbmGLESContext::HandTold, BY_HAND::PARTS> CWinSystemGbmGLES
+   return told;
+ }
+ 
++std::optional<CWinSystemGbmGLESContext::HandCurves> CWinSystemGbmGLESContext::HandLines(
++    const std::vector<float>& film, float ofPeak, const std::vector<KODI::SETTINGS::PROFILES::Profile>& profiles) const
++{
++  using KODI::SETTINGS::PROFILES::COMPARE::Route;
++  const Route route = PictureProfileRoute();
++  const bool lowLatency = route == Route::DV_LOW_LATENCY;
++  if (!lowLatency && route != Route::HDR_AS_SDR && route != Route::HDR10_ADAPTED && route != Route::DV_AS_SDR &&
++      route != Route::DV_AS_HDR10)
++    return {};
++  const auto* bridge = lowLatency ? m_dvBridge.get() : m_dvConvertBridge.get();
++  const dvbridge_hdr10_mapping& inUse = lowLatency ? m_dvLowLatencyMapping : m_dvConvertMapping;
++  const MakeMapping& make = lowLatency ? m_dvLowLatencyMake : m_dvConvertMake;
++  if (!bridge || !make || !inUse.enabled)
++    return {};
++  // (what was changed is in the picture from the next one: here, now)
++  const auto made = [&, video = DVBRIDGE::VideoNumber()]
++  {
++    dvbridge_hdr10_mapping mapping = KODI::WINDOWING::GBM::MappingWithProfile(inUse, make(false, nullptr));
++    // (and with the black of the film, as the picture has it: WithFilmBlack())
++    if (video == m_filmBlackVideo && m_filmBlack.black > 0.0f && BY_HAND::RaisedBlack(video))
++      mapping.shape.film_black = m_filmBlack.black;
++    return mapping;
++  };
++  const dvbridge_hdr10_mapping now = made();
++  dvbridge_hdr10_mapping automatic = now;
++  automatic.shape = {};
++  HandCurves curves;
++  curves.shape = now.shape;
++  if (!bridge->Curve(&now, 0.0f, film, curves.now, &curves.of) || !bridge->Curve(&automatic, 0.0f, film, curves.automatic))
++    return {};
++  if (ofPeak > 0.0f && !curves.of.hlg && !bridge->Curve(&now, ofPeak, film, curves.other))
++    curves.other.clear();
++  for (const auto& profile : profiles)
++  {
++    const KODI::SETTINGS::PROFILES::CAsIf asIf(profile);
++    const dvbridge_hdr10_mapping mapping = made();
++    auto& line = curves.profiles.emplace_back();
++    if (!bridge->Curve(&mapping, 0.0f, film, line))
++      line.clear();
++  }
++  return curves;
++}
++
+ std::string CWinSystemGbmGLESContext::HandLine() const
+ {
+   using namespace BY_HAND;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 9d4a6d8d2acfca09979ab3bc3c3da5b54a9f9d2e..727c31474fac3d161b7a4f950d4f489903f97cca 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -75,6 +75,7 @@
+ #include "drm/OutputHandover.h"
+ #include "dvbridge_film_black.h"
+ #include "dvbridge_scene_map.h"
++#include "settings/HadesProfiles.h"
+ #include "utils/DVBridgeDiagnosticState.h"
+ #include "utils/HadesPlayerInfo.h"
+ #include "utils/PlaybackMode.h"
+@@ -640,6 +641,22 @@ public:
+   std::array<HandTold, BY_HAND::PARTS> HandNow() const;
+   //! Hades: DVBRIDGE::PictureByHandRefused()
+   std::optional<uint32_t> PictureByHandRefused() const;
++  /*!
++   * \brief Hades (3.0): the tone curve of the picture that plays, in numbers, for whoever sets it by hand: the light that
++   *        each grey of the film has on the display, cd/m2 (the thread that draws the pictures)
++   */
++  struct HandCurves
++  {
++    dvbridge_curve of{}; //!< the display, and the scene of that picture
++    dvbridge_shape shape{}; //!< what is in the first line: a page that moves a curve knows which one it has already
++    std::vector<float> now; //!< with what is set, and with what is tried
++    std::vector<float> automatic; //!< without the shape and the curve by hand
++    std::vector<float> other; //!< as in a film of another peak
++    std::vector<std::vector<float>> profiles; //!< with what each of them sets of the mapping; empty: it cannot be worked out
++  };
++  //! \param film the greys; \param ofPeak 0, or the other peak; none: Hades maps no picture now
++  std::optional<HandCurves> HandLines(const std::vector<float>& film, float ofPeak,
++                                      const std::vector<KODI::SETTINGS::PROFILES::Profile>& profiles) const;
+   //! Hades: HDR10 mapped by its own scene, measured (videoscreen.hadeshdr10scenes,
+   //! dvbridge_scene_map.h), as the setting was when the video started (any thread)
+   bool SceneMappingWanted() const { return m_sceneWanted.load(std::memory_order_relaxed); }
