@@ -18,6 +18,7 @@ import os
 import re
 import sys
 import types
+import xml.etree.ElementTree as ET
 
 LIB, KODI = sys.argv[1], sys.argv[2]
 fails = 0
@@ -114,6 +115,39 @@ for code, arg, sid, rest in values:
         check(('e', hc.DV_REASON['edid']) in s, f'{told}: with the reason of Dolby Vision, as the page ({s})')
 s = said('a_code_no_table_has', 'x')
 check(('e', hc.SUM['ok']) not in s, f'a code no table has: not said as "as intended" ({s})')
+
+# Both skins explain the same Dolby Vision decision. A newer or missing code uses
+# the last, unconditional string. The diagnostic still needs the original code.
+def dv_reasons(xml):
+    entries, = ET.parse(os.path.join(KODI, xml)).iterfind(".//variable[@name='HadesDVReasonVar']")
+    reasons = {}
+    for value in entries[:-1]:
+        match = re.fullmatch(r'String\.IsEqual\(Window\(Home\)\.Property\(hades\.dv\.reason\),(\w+)\)',
+                             value.get('condition', ''))
+        label = re.fullmatch(r'\$ADDON\[skin\.estuary (\d+)\]', value.text or '')
+        if not match or not label or match[1] in reasons:
+            raise ValueError(f'{xml}: unexpected or repeated reason {value.attrib}')
+        reasons[match[1]] = int(label[1])
+    check(len(reasons) >= 40 and reasons.get('unread') == 61922, f'{xml}: {len(reasons)} Dolby Vision reasons')
+    check(entries[-1].get('condition') is None and entries[-1].text == '$ADDON[skin.estuary 51659]',
+          f'{xml}: default reason for an unknown code')
+    return reasons
+
+
+reasons = dv_reasons('addons/skin.estuary/xml/Variables.xml')
+check(reasons == dv_reasons('system/hades/HadesIncludes.xml'), 'Dolby Vision reasons match in other skins')
+check(hc.DV_REASON == reasons, f'Dolby Vision reason differences: {sorted(reasons.items() ^ hc.DV_REASON.items())}')
+for code, fmt in (('dv_not_native', 'dv81'), ('hdr10plus_not_dv', 'hdr10')):
+    for reason, sid in [*reasons.items(), ('', 51659), ('future_reason', 51659)]:
+        arg = 'nodv' if code == 'hdr10plus_not_dv' else ('edid' if reason else '')
+        info = {'hades.sum.head': 'hdr10', 'hades.sum.code': code, 'hades.sum.arg': arg, 'hades.dv.reason': reason}
+        lines = hc.picture_lines(fmt, info, None)
+        check([('e', 52711), ('e', sid), ('t', '.')] in lines, f'{code}/{reason!r}: reason {sid} ({lines})')
+        if reason and fmt == 'dv81':
+            check('dv.reason=' + reason in hc.picture_facts(fmt, info, None).split(),
+                  f'{reason}: original code in the diagnostic report')
+check(('e', 61922) in said('dv_not_native', 'unread'), 'Dolby Vision reason from the argument if absent')
+
 # (2.0) a picture that looked pale because the user plays HDR as SDR: the setting is said where it is, System > HDR
 # (videoscreen.hadeshdrassdr, Hades' category of label 63702), not System > Display where it was
 s = [part for line in hc.picture_lines('hlg', {'hades.sum.head': 'hdr_as_sdr'}, 'pale') for part in line]

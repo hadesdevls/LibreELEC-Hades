@@ -16,9 +16,29 @@ HERE = Path(__file__).resolve().parent
 
 # Each named test must actually reach every group of checks.
 GROUPS = {"sdr_menu": 6, "converter_trial": 4, "converter_flow": 7,
-          "processing": 4, "processing_cache": 1}
+          "processing": 4, "processing_cache": 1, "display_dolby": 4}
 # Verify why a change fails. A compiler or sanitizer failure is never a successful control.
 MUTATIONS = [
+    ("SDR white", "processing_cache", "cache_write.inc",
+     "to_sdr ? m->peak", "to_sdr ? 203.0f", "p->sdr_white == white"),
+    ("SDR bright gamma", "processing_cache", "cache_write.inc",
+     "m->gamma22 ? 2.2f", "m->gamma22 ? 2.4f", "p->sdr_gamma == gamma"),
+    ("SDR custom gamma", "processing_cache", "cache_write.inc",
+     "m->gamma != 0.0f ? m->gamma", "m->gamma != 0.0f ? 2.4f", "p->sdr_gamma == gamma"),
+    ("SDR target", "processing_cache", "cache_write.inc",
+     "m->enabled && m->target == DVBRIDGE_HDR10_TARGET_SDR", "m->enabled", "p->mapped && p->hdr && !p->sdr_white"),
+    ("SDR partial", "processing", "processing_method.inc",
+     "&& picture->sdr_gamma > 0.0f", "", 'label("hades.video.sdrwhite")==white'),
+    ("SDR profile", "processing", "processing_types.inc",
+     "? DVBRIDGE_HDR10_CURVE_ST2094_10", "? DVBRIDGE_HDR10_CURVE_BT2390", 'w.window.fields.at("hades.video.tonemap")==curve'),
+    ("SDR close", "processing", "processing_call.inc",
+     "if (publishing.values)", "if (true)", 'label("hades.video.sdrwhite")==white'),
+    ("unrecognized interface", "display_dolby", "DVDisplaySignal.h",
+     'return "unread";', 'return "lowlatency";', 'player.at("hades.dv.display") == state'),
+    ("system declaration", "display_dolby", "dolby_declared.inc",
+     'dv.ModeUnknown()', 'false', 'declared.at("hades.tv.dv") == tv'),
+    ("override settings", "display_dolby", "dolby_player.inc",
+     'reason == "display" || reason == "legacy"', 'true', 'Player(display, "settings").at("hades.dv.reason") == "settings"'),
     ("cache selection", "processing_cache", "cache_write.inc",
      "if (kept < 0)", "if (kept < 5)", "dvbridge_render_picture_info(&r)==p"),
     ("unused scaler", "processing", "processing_method.inc",

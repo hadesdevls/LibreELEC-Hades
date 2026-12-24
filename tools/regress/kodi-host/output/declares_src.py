@@ -154,12 +154,16 @@ for lang in ('es_es', 'es_ar', 'es_mx'):
 # ---- Low-Latency, the HDMI 1.4b signalling and HDR over the tunnel through a converter (issue #57): never asked for
 # where the kernel refuses them (DV_CONVERTER::Behind(), HdrTunnelThrough()), and the player information says why
 oh = read(G + 'drm/OutputHandover.cpp')
-BEHIND = '  if (DV_CONVERTER::Behind(ConverterVerdict(connector)))\n    return false;\n  switch (DriverOf(connector))\n'
+BEHIND = ('  const auto converter = ReadConverter(connector);\n'
+          '  if (converter.unreadable || DV_CONVERTER::Behind(converter.value))\n'
+          '    return false;\n  switch (DriverFor(connector, &converter))\n')
 for f in ('SupportsLowLatency', 'SupportsHdmi14b'):
     need(BEHIND in body(oh, 'bool COutputHandover::%s(CDRMConnector& connector)' % f),
-         '%s(): false through a display converter, before the driver is asked' % f)
-need('DV_CONVERTER::HdrTunnelThrough(ConverterVerdict(connector),' in
-     body(oh, 'bool COutputHandover::SupportsHdr10Tunnel(CDRMConnector& connector)'),
+         '%s(): reject a converter or an unread status before asking the driver with the same reading' % f)
+hdr = body(oh, 'bool COutputHandover::SupportsHdr10Tunnel(CDRMConnector& connector)')
+need('  const auto converter = ReadConverter(connector);\n'
+     '  return !converter.unreadable && DriverFor(connector, &converter) == Driver::KMS_PROPERTIES &&\n' in hdr and
+     'DV_CONVERTER::HdrTunnelThrough(converter.value,' in hdr,
      'SupportsHdr10Tunnel(): through a display converter only where it is the LSPCON of the board')
 ws = read(G + 'WinSystemGbm.cpp')
 sn = body(ws, 'bool CWinSystemGbm::SupportsNativeDVOutput(bool anyMode, bool report) const')

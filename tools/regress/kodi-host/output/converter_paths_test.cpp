@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Hades
+// Exercise the native-output policy and its read-through cache with a fake DRM connector.
+// A Standard test, even a successful one, cannot grant Low-Latency through a converter.
+#include "DVConverter.h"
+#include "DVDualMode.h"
+#include "DetectedProperty.h"
+#include "NvidiaDualMode.h"
+#include "TransportSpecs.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace
+{
+int checks = 0;
+int failures = 0;
+
+void Check(bool ok, const char* what)
+{
+  ++checks;
+  if (!ok)
+  {
+    ++failures;
+    std::printf("FAIL: %s\n", what);
+  }
+}
+} // namespace
+
+namespace KODI::WINDOWING::GBM
+{
+using namespace OUTPUT_STATE::TRANSPORT;
+
+struct CDRMConnector
+{
+  CDRMConnector() { CDetectedProperty::DisplayLooked(); }
+
+  std::string type{"DP"};
+  uint32_t id{23};
+  std::map<std::string_view, uint64_t> properties{{KERNEL_DV, 0}, {KERNEL_LOW_LATENCY, 0},
+                                                  {KERNEL_HDMI14B, 0}, {KERNEL_HDR_TUNNEL, 0}};
+  std::vector<uint8_t> identity;
+  std::string_view unavailable;
+  unsigned int errors = 0;
+  unsigned int reads = 0;
+
+  uint32_t GetId() const { return id; }
+  std::string GetType() const { return type; }
+  bool SupportsProperty(std::string_view name) const { return properties.contains(name); }
+
+  std::optional<uint64_t> ReadPropertyValue(std::string_view name)
+  {
+    ++reads;
+    if (name == unavailable && errors)
+    {
+      --errors;
+      return std::nullopt;
+    }
+    return properties.at(name);
+  }
+
+  const std::vector<uint8_t>& ReadPropertyBlob(std::string_view name) const
+  {
+    Check(name == DV_CONVERTER::ID_PROPERTY, "read the identity property");
+    return identity;
+  }
+};
+
+#include <converter_paths.inc>
+} // namespace KODI::WINDOWING::GBM
+
+namespace
+{
+using namespace KODI::WINDOWING::GBM;
+using namespace OUTPUT_STATE::TRANSPORT;
+namespace C = DV_CONVERTER;
+using Port = CDRMConnector;
+using Output = COutputHandover;
+using Driver = Output::Driver;
+
+void StandardOnly()
+{
+  for (C::Use use : {C::Use::AUTO, C::Use::ON, C::Use::OFF})
+  {
+    for (C::Tested tested : {C::Tested::NONE, C::Tested::FAILS, C::Tested::WORKS})
+    {
+      for (bool trial : {false, true})
+      {
+        Output::SetConverterUse(use);
+        Output::SetConverterTested(tested);
+        Output::SetConverterTrial(trial);
+        for (uint64_t kind : {0, 1, 2, 3, 4, 255})
+        {
+          Port p;
+          p.properties[C::PROPERTY] = kind;
+          const bool listed = kind == 2 || kind == 3;
+          const bool eligible = listed || kind == 1;
+          const bool approved = listed || tested == C::Tested::WORKS;
+          const bool automatic = use == C::Use::AUTO && approved;
+          const bool offered = eligible && (trial || use == C::Use::ON || automatic);
+          Check((Output::DriverOf(p) == Driver::KMS_PROPERTIES) == offered, "Standard policy");
+          Check(!Output::SupportsLowLatency(p), "no Low-Latency through an active converter");
+          Check(!Output::SupportsHdmi14b(p), "no HDMI 1.4b through an active converter");
+          Check(!Output::SupportsHdr10Tunnel(p), "no HDR tunnel without a known LSPCON");
+          Check(p.reads == 1, "one read per stable display and connector");
+        }
+      }
+    }
+  }
+  Output::SetConverterTrial(false);
+  Output::SetConverterUse(C::Use::AUTO);
+  Output::SetConverterTested(C::Tested::NONE);
+}
+
+void NativePaths()
+{
+  Port p;
+  p.type = "HDMI-A";
+  Check(Output::SupportsLowLatency(p) && Output::SupportsHdmi14b(p) &&
+            Output::SupportsHdr10Tunnel(p),
+        "direct HDMI keeps all three capabilities");
+  p.properties.erase(KERNEL_LOW_LATENCY);
+  Check(!Output::SupportsLowLatency(p) && Output::DriverOf(p) == Driver::KMS_PROPERTIES,
+        "Standard without Low-Latency on HDMI");
+  p.type = "DP";
+  p.properties[KERNEL_LOW_LATENCY] = 0;
+  Check(Output::SupportsLowLatency(p), "older kernel without either converter property");
+  p.properties[C::PROPERTY] = 2;
+  p.properties[C::ID_PROPERTY] = 9;
+  p.identity.resize(C::ID_SIZE);
+  p.identity[0] = C::ID_FORMAT;
+  p.identity[1] = 3;
+  CDetectedProperty::DisplayLooked();
+  Check(Output::SupportsHdr10Tunnel(p) && !Output::SupportsLowLatency(p),
+        "LSPCON can carry HDR but does not grant Low-Latency");
+  p.identity[1] = 1;
+  Check(!Output::SupportsHdr10Tunnel(p), "a different identity does not inherit LSPCON");
+  p.properties[C::PROPERTY] = 0;
+  p.properties[DV_DUAL_MODE::PROPERTY] = 1;
+  CDetectedProperty::DisplayLooked();
+  Check(Output::SupportsLowLatency(p), "identified passive HDMI adapter");
+  p.properties[C::PROPERTY] = 2;
+  p.properties[DV_DUAL_MODE::PROPERTY] = 0;
+  CDetectedProperty::DisplayLooked();
+  Check(!Output::SupportsLowLatency(p), "an active adapter replaces a passive one on this port");
+  ++p.id;
+  p.properties[C::PROPERTY] = 0;
+  p.properties[DV_DUAL_MODE::PROPERTY] = 1;
+  Check(Output::SupportsLowLatency(p), "a new connector does not share the old capability cache");
+  p.properties[DV_DUAL_MODE::PROPERTY] = 2;
+  CDetectedProperty::DisplayLooked();
+  Check(Output::DriverOf(p) == Driver::NONE, "a non-HDMI passive adapter");
+}
+
+void MissingReads()
+{
+  Port p;
+  p.properties[C::PROPERTY] = 2;
+  p.unavailable = C::PROPERTY;
+  p.errors = 8;
+  Check(Output::DriverOf(p) == Driver::NONE, "unread converter status must not grant Standard");
+  Check(!Output::SupportsLowLatency(p), "unread converter status must not grant Low-Latency");
+  Check(!Output::SupportsHdmi14b(p), "unread converter status must not grant HDMI 1.4b");
+  Check(!Output::SupportsHdr10Tunnel(p), "unread converter status must not grant the HDR tunnel");
+  Output::SetConverterTrial(true);
+  p.errors = 1;
+  Check(Output::DriverOf(p) == Driver::NONE, "a trial cannot override an unread status");
+  Output::SetConverterTrial(false);
+  p.errors = 0;
+  Check(Output::DriverOf(p) == Driver::KMS_PROPERTIES && !Output::SupportsLowLatency(p),
+        "a later successful read grants Standard only");
+  for (bool legacy : {false, true})
+  {
+    CDetectedProperty::DisplayLooked();
+    p.errors = 1;
+    const auto reads = p.reads;
+    Check(!(legacy ? Output::SupportsHdmi14b(p) : Output::SupportsLowLatency(p)),
+          "a read failure followed by a listed converter must not grant another mode");
+    Check(p.reads == reads + 1, "the signal decision reads the converter only once");
+    Check(Output::DriverOf(p) == Driver::KMS_PROPERTIES && !Output::SupportsLowLatency(p),
+          "the retry reads the listed converter");
+  }
+  p.properties.erase(C::PROPERTY);
+  p.properties[DV_DUAL_MODE::PROPERTY] = 2;
+  p.unavailable = DV_DUAL_MODE::PROPERTY;
+  p.errors = 1;
+  CDetectedProperty::DisplayLooked();
+  Check(Output::DriverOf(p) == Driver::NONE, "unread passive adapter is not a legacy driver");
+  Check(Output::DriverOf(p) == Driver::NONE, "non-HDMI after retry is still refused");
+  p.properties[DV_DUAL_MODE::PROPERTY] = 1;
+  p.errors = 1;
+  CDetectedProperty::DisplayLooked();
+  Check(!Output::SupportsLowLatency(p) && Output::SupportsLowLatency(p),
+        "a retry can recover the passive HDMI path");
+}
+
+void Uncached()
+{
+  Port p;
+  p.id = 1u << 21;
+  p.properties[C::PROPERTY] = 0;
+  p.properties[DV_DUAL_MODE::PROPERTY] = 1;
+  Check(Output::SupportsLowLatency(p) && p.reads == 2, "one read of each property for Low-Latency");
+  Check(Output::SupportsHdmi14b(p) && p.reads == 4, "one read of each property for HDMI 1.4b");
+  Check(Output::SupportsHdr10Tunnel(p) && p.reads == 6, "one read of each property for HDR");
+  p.properties[C::PROPERTY] = 1;
+  p.properties[DV_DUAL_MODE::PROPERTY] = 0;
+  Output::SetConverterTested(C::Tested::WORKS);
+  Check(Output::DriverOf(p) == Driver::KMS_PROPERTIES && !Output::SupportsLowLatency(p),
+        "a confirmed Standard connection does not acquire Low-Latency");
+  Output::SetConverterTested(C::Tested::NONE);
+}
+
+void Nvidia()
+{
+  Port p;
+  p.properties = {{NVIDIA_VSIF, 0}, {"max bpc", 8}, {"dithering mode", 0}, {NVIDIA_LOW_LATENCY, 0},
+                  {NVIDIA_DUAL_MODE::PROPERTY, 1}};
+  Check(Output::SupportsLowLatency(p), "native NVIDIA TMDS without the adapter property");
+  p.properties[NVIDIA_DUAL_MODE::ADAPTOR_PROPERTY] = 3;
+  p.unavailable = NVIDIA_DUAL_MODE::ADAPTOR_PROPERTY;
+  p.errors = 1;
+  CDetectedProperty::DisplayLooked();
+  Check(!Output::SupportsLowLatency(p), "unread NVIDIA adapter is not a legacy driver");
+  Check(!Output::SupportsLowLatency(p), "NVIDIA non-HDMI adapter refused after retry");
+  p.properties[NVIDIA_DUAL_MODE::ADAPTOR_PROPERTY] = 1;
+  CDetectedProperty::DisplayLooked();
+  p.errors = 1;
+  Check(!Output::SupportsLowLatency(p) && Output::SupportsLowLatency(p),
+        "NVIDIA HDMI adapter recovers after reconnect and retry");
+  p.properties[NVIDIA_DUAL_MODE::PROPERTY] = 0;
+  CDetectedProperty::DisplayLooked();
+  Check(Output::DriverOf(p) == Driver::NONE, "NVIDIA DisplayPort stays DisplayPort");
+}
+} // namespace
+
+int main()
+{
+  StandardOnly();
+  NativePaths();
+  MissingReads();
+  Uncached();
+  Nvidia();
+  std::printf("%d checks, %d failed\n", checks, failures);
+  std::puts(failures ? "CONVERTER-PATHS FAILED" : "CONVERTER-PATHS PASSED");
+  return failures ? 1 : 0;
+}

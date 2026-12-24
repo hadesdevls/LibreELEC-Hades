@@ -14,10 +14,24 @@ def block(source,start,end):
 h=(b/'dvbridge_render.h').read_text()
 types=block(h,'struct dvbridge_view {','\n};')+block(h,'struct dvbridge_picture_info {','\n};')
 types+=block((b/'dvbridge_upscale.h').read_text(),'enum dvbridge_upscale_method {','\n};')
-types+=block((b/'dvbridge_placebo.h').read_text(),'enum dvbridge_hdr10_curve {','\n};')
+# The SDR target belongs to the last drawn picture, including a cached eye.
+hp=(b/'dvbridge_placebo.h').read_text()
+cp=(b/'dvbridge_placebo.c').read_text()
+sdr=block(hp,'enum dvbridge_hdr10_curve {','\n};')+block(hp,'enum dvbridge_hdr10_gamut {','\n};')
+sdr+=block(hp,'enum dvbridge_hdr10_target {','\n};')+block(hp,'#define DVBRIDGE_SDR_WHITE ','\n};')
+sdr+=block(hp,'#define DVBRIDGE_SDR_WHITE_BRIGHT_ROOM ','\n};')
+types+=sdr+block(hp,'#define DVBRIDGE_SDR_CURVE_SETTING_AUTO ','\n}')
+types+=block(hp,'static inline enum dvbridge_hdr10_curve dvbridge_sdr_curve_of_setting(', '\n}')
+(d/'sdr_display.inc').write_text(''.join(block(cp,head,'\n}') for head in (
+    'enum pl_color_transfer dvbridge_sdr_transfer(', 'enum pl_color_primaries dvbridge_sdr_primaries(',
+    'struct dvbridge_hdr10_mapping dvbridge_sdr_mapping_for(',
+    'struct dvbridge_hdr10_mapping dvbridge_sdr_mapping_custom(')))
 types+=block((b/'dvbridge_upscale.c').read_text(),'const char *dvbridge_upscale_name(int method)\n{','\n}')
 (d/'processing_types.inc').write_text(types)
-(d/'processing_method.inc').write_text(block(f,'std::pair<std::string, std::string> CWinSystemGbmGLESContext::VideoProcessing() const','\n}'))
+(d/'processing_method.inc').write_text(block(f,'void CWinSystemGbmGLESContext::VideoProcessing(std::map<std::string, std::string>& info) const','\n}'))
+(d/'processing_empty.inc').write_text(block(f,'      {"hades.video.scaling", ""},','      {"hades.video.sdrgamma", ""},'))
+(d/'processing_call.inc').write_text(block(f,'    if (publishing.values)\n      VideoProcessing(info);','VideoProcessing(info);'))
+(d/'processing_publish.inc').write_text(block(f,'  for (const auto& [key, value] : info)\n  {\n    if (!publishing.values)','\n  }'))
 (d/'menu_methods.inc').write_text(''.join(block(f,'void CWinSystemGbmGLESContext::SdrMenus'+name+'(','\n}') for name in ('KeepStep','AskKeep','Revert','Try','Check','End')))
 (d/'menu_present.inc').write_text(block(f,'  if (m_sdrMenus && rendered &&','    m_sdrMenusCheck = true;'))
 m=(g/'WinSystemGbm.cpp').read_text()
@@ -28,6 +42,24 @@ trial=trial.replace('std::chrono::steady_clock::now()', 'Clock::now()').replace(
 frame=block(f,'        if (presented && !m_dvSignalling)','          m_dvSignalling = true;')
 (d/'converter_frame.inc').write_text(frame+'        }\n')
 c=(b/'dvbridge_render.c').read_text()
-(d/'cache_types.inc').write_text(types[:types.index('enum dvbridge_upscale_method')])
+(d/'cache_types.inc').write_text(types[:types.index('enum dvbridge_upscale_method')]+sdr)
 (d/'cache_get.inc').write_text(block(c,'const struct dvbridge_picture_info *dvbridge_render_picture_info(', '\n}'))
 (d/'cache_write.inc').write_text(block(c[c.index('/* Keep the processing with the pixels'):], '        if (kept < 0)', '        r->hdr10_whole = true;'))
+
+# Use the same raw EDID reader and both sets of player properties as Kodi. Keep
+# the decision to send a signal separate from what a skin can say about it.
+di=(q/'xbmc/utils/DisplayInfo.cpp').read_text()
+reader=''.join(block(di,head,'\n}') for head in (
+    'DolbyVideoBlock ScanDolbyVideo(', 'int HfEeodbCount(',
+    'unsigned int KODI::UTILS::EdidBaseBlockCopy(', 'unsigned int KODI::UTILS::EdidMissingBlocks('))
+reader+='CDisplayInfo::CDisplayInfo(const std::vector<uint8_t>& edid)\n{\n'
+reader+=block(di,'  m_dolbyVideo = ScanDolbyVideo(edid);','  m_edidMissingBlocks = KODI::UTILS::EdidMissingBlocks(edid);')+'}\n'
+(d/'dolby_reader.inc').write_text(reader)
+(d/'DVDisplaySignal.h').write_text((g/'DVDisplaySignal.h').read_text())
+(d/'dolby_declared.inc').write_text(block(f,'  const KODI::UTILS::DolbyVideoBlock& dv = display->GetDolbyVideoBlock();',
+                                         '    keys["hades.tv.dvversion"] = std::to_string(dv.version);\n  }'))
+after_menu=f.index(';', f.index('  const std::string menus = !DVMenusSetting()'))+1
+info=f.index('  std::map<std::string, std::string> info{',after_menu)
+props=f[after_menu:info]+'  return {\n'+block(f[info:],'      {"hades.dv.reason",','},')
+props+=block(f[info:],'      {"hades.dv.display",','},')+'  };\n'
+(d/'dolby_player.inc').write_text(props)
