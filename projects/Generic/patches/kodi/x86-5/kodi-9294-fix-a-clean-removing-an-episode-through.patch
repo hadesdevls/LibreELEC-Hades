@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Mon, 26 Oct 2026 19:26:09 +0000
+Subject: [PATCH] [Video][Database] Fix a clean removing an episode through
+ another folder of its show.
+
+A clean finds an episode's source through each folder of its show, and
+removed the episode when any one of them said to. So a missing episode
+in a folder whose source was unavailable was removed without asking when
+another folder of the show was in a source that was there, though that
+source doesn't hold the episode.
+
+Decide an episode only through the folder of its show that holds its
+file, and through all of them as before when none does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit d713253289adafc01478fb7091478f9a309e69cd)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ xbmc/video/VideoDatabase.cpp          | 70 ++++++++++++++++++++-------
+ xbmc/video/test/TestVideoDatabase.cpp | 26 ++++++++++
+ 2 files changed, 78 insertions(+), 18 deletions(-)
+
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index 69ae5c6c03742154d17e55f1b0209c9742de6e83..ebb246b87e71589c0dbe2ab1498820829cb2c74d 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -152,6 +152,24 @@ std::string GetSourcePathOfFile(const CMediaSource& source, const std::string& f
+ 
+   return {};
+ }
++
++// The file a clean checks for an entry of the files table
++std::string GetFileToCheck(std::string file)
++{
++  // get the first stacked file
++  if (URIUtils::IsStack(file))
++    file = CStackDirectory::GetFirstStackedFile(file);
++
++  // get the actual archive path
++  if (URIUtils::IsInArchive(file))
++    file = CURL(file).GetHostName();
++
++  // if bluray:// get actual path
++  if (URIUtils::IsBlurayPath(file))
++    file = URIUtils::GetDiscFile(file);
++
++  return file;
++}
+ } // unnamed namespace
+ 
+ CVideoDatabase::FileInformation::FileInformation(std::string&& newPath,
+@@ -10608,18 +10626,7 @@ void CVideoDatabase::CleanDatabase(CGUIDialogProgressBarHandle* handle,
+         std::string fileName = m_pDS2->fv("files.strFileName").get_asString();
+         std::string fullPath;
+         ConstructPath(fullPath, path, fileName);
+-
+-        // get the first stacked file
+-        if (URIUtils::IsStack(fullPath))
+-          fullPath = CStackDirectory::GetFirstStackedFile(fullPath);
+-
+-        // get the actual archive path
+-        if (URIUtils::IsInArchive(fullPath))
+-          fullPath = CURL(fullPath).GetHostName();
+-
+-        // if bluray:// get actual path
+-        if (URIUtils::IsBlurayPath(fullPath))
+-          fullPath = URIUtils::GetDiscFile(fullPath);
++        fullPath = GetFileToCheck(fullPath);
+ 
+         bool del = true;
+         if (URIUtils::IsPlugin(fullPath))
+@@ -11310,12 +11317,13 @@ std::vector<int> CVideoDatabase::CleanMediaType(const std::string &mediaType, co
+ 
+   // now grab them media items. An item whose parent path has gone is checked against the
+   // source of its own folder.
+-  std::string sql =
+-      PrepareSQL("SELECT %s.%s, %s.idFile, path.idPath, "
+-                 "COALESCE(parentPath.strPath, path.strPath) FROM %s "
+-                 "JOIN files ON files.idFile = %s.idFile "
+-                 "JOIN path ON path.idPath = files.idPath ",
+-                 table.c_str(), idField.c_str(), table.c_str(), table.c_str(), table.c_str());
++  std::string sql = PrepareSQL("SELECT %s.%s, %s.idFile, path.idPath, "
++                               "COALESCE(parentPath.strPath, path.strPath), path.strPath, "
++                               "files.strFilename%s FROM %s "
++                               "JOIN files ON files.idFile = %s.idFile "
++                               "JOIN path ON path.idPath = files.idPath ",
++                               table.c_str(), idField.c_str(), table.c_str(),
++                               isEpisode ? ", showPath.strPath" : "", table.c_str(), table.c_str());
+ 
+   if (isEpisode)
+     sql += "JOIN tvshowlinkpath ON tvshowlinkpath.idShow = episode.idShow JOIN path AS showPath ON showPath.idPath=tvshowlinkpath.idPath ";
+@@ -11334,9 +11342,35 @@ std::vector<int> CVideoDatabase::CleanMediaType(const std::string &mediaType, co
+   std::map<int, bool> sourcePathsExist;
+   // An episode is listed once for each folder of its show
+   std::set<int> cleaned;
++  const auto showFolderHoldsFile = [this]
++  {
++    std::string file;
++    ConstructPath(file, m_pDS2->fv(4).get_asString(), m_pDS2->fv(5).get_asString());
++    return URIUtils::PathHasParent(GetFileToCheck(file), m_pDS2->fv(6).get_asString());
++  };
+   m_pDS2->query(sql);
++
++  // Only the folder of its show that holds the file of an episode decides about it, so that
++  // another folder's source doesn't remove it. An episode in none of them goes by them all.
++  std::set<int> heldByAFolder;
++  if (isEpisode)
++  {
++    for (; !m_pDS2->eof(); m_pDS2->next())
++    {
++      if (showFolderHoldsFile())
++        heldByAFolder.insert(m_pDS2->fv(0).get_asInt());
++    }
++    m_pDS2->first();
++  }
++
+   while (!m_pDS2->eof())
+   {
++    if (isEpisode && heldByAFolder.contains(m_pDS2->fv(0).get_asInt()) && !showFolderHoldsFile())
++    {
++      m_pDS2->next();
++      continue;
++    }
++
+     bool del = true;
+     if (m_pDS2->fv(3).get_isNull() == false)
+     {
+diff --git a/xbmc/video/test/TestVideoDatabase.cpp b/xbmc/video/test/TestVideoDatabase.cpp
+index 8ddb0ec5cd9562c51f2cf4076852337f601064d6..f985c44c0d6f829f4f4074975b35c1b0e36d1f41 100644
+--- a/xbmc/video/test/TestVideoDatabase.cpp
++++ b/xbmc/video/test/TestVideoDatabase.cpp
+@@ -1375,6 +1375,32 @@ TEST_F(TestVideoDatabaseClean, RemovesAVersionWhoseFileHasGoneFromTheLibrary)
+   EXPECT_EQ(1, announcements->CountUpdated("movie", idMovie));
+ }
+ 
++// The source of the show's other folder is available, but doesn't hold the episode
++TEST_F(TestVideoDatabaseClean, KeepsAnEpisodeInAnUnavailableFolderOfAShow)
++{
++  const std::string shows{Folder(m_root, "shows")};
++  AddSource(shows, "tvshows");
++  const std::string offline{Folder(m_root, "offline", false)};
++  AddSource(offline, "tvshows");
++  const std::string available{Folder(shows, "Show")};
++  const std::string unavailable{Folder(offline, "Show", false)};
++
++  CVideoInfoTag tag;
++  tag.m_strTitle = "Show";
++  tag.m_strPath = available;
++  const int idShow{m_db.SetDetailsForTvShow({available, unavailable}, tag, KODI::ART::Artwork{},
++                                            KODI::ART::SeasonsArtwork{})};
++  ASSERT_GT(idShow, 0);
++  const int idEpisode{
++      AddEpisode(idShow, URIUtils::AddFileToFolder(unavailable, "Show S01E01.mkv"), 1)};
++  ASSERT_GT(idEpisode, 0);
++
++  Clean();
++
++  EXPECT_EQ(1, m_db.GetSingleValueInt(
++                   m_db.PrepareSQL("SELECT COUNT(*) FROM episode WHERE idEpisode=%i", idEpisode)));
++}
++
+ TEST_F(TestVideoDatabaseClean, KeepsAVersionOutsideTheSourcesWhileItExists)
+ {
+   const std::string movies{Folder(m_root, "movies")};
