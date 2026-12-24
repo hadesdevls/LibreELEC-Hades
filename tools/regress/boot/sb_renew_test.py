@@ -26,6 +26,9 @@ certificate of MokList.
     hard reset makes again; a record that does not check is removed and never taken (one made up without the key, one
     of another computer), one that cannot be checked (no slot in that start) is left as it is, and a computer without
     Secure Boot removes it and says nothing; the old key is never asked to be deleted where it is the key in use;
+  - (3.0) a key of LibreELEC Hades taken away from the computer (forget): the settings see each enrolled one, by its name,
+    and which is that of the drive; one is asked to be deleted, with its code, and nothing changes on the drive; a no
+    leaves it, a yes deletes it alone; one that is not of LibreELEC Hades, or while a renewal is under way: never;
   - a power cut before each write of the whole renewal, and in the middle of a write of the slot: the computer starts at
     that moment and at each start after, and the renewal ends with the new key alone or the old key as before.
 Each of the mutations of the programs (MUTANTS, SIGN_MUTANTS) must fail a check. The last line: ALL PASSED, or N FAILED."""
@@ -165,7 +168,7 @@ class Pc:
         argv = ["hades-sb-renew", "run", "--flash", self.flash, "--slot", self.slot, "--efivars", self.vars]
         if request:
             argv += ["--request", request]
-        if request and request.split()[0] in ("renew", "retry"):
+        if request and request.split()[0] in ("renew", "retry", "forget"):
             self.code = request.split()[1]
         with redirect_stdout(out):
             rc = self.R.main(argv)
@@ -518,6 +521,38 @@ def checks(R, S, quick=False):
     open(os.path.join(pc.flash, "HADES-SB.OLD.CER"), "wb").write(open(os.path.join(pc.flash, "HADES-SB.CER"), "rb").read())
     rc, t = pc.run("retry 1313")
     ok("of the key in use" in t and pc.get("MokDel") is None, "an old certificate of the key in use: not deleted")
+    # ---- a key taken away from the computer
+    foreign = z.replace(b"LibreELEC Hades Secure Boot", b"Another system's Secure key")
+    pc = scenario(R, S, "forget", k1pem, k1cert, kernel, grub, (R.esl(z), R.esl(foreign)))
+    keys = {k["name"]: k for k in pc.status()["keys"]}
+    mine, other = (next((k for k in keys.values() if k["name"] == R.common_name(c)), {}) for c in (k1cert, z))
+    ok(mine.get("own") is True and other.get("own") is False and mine["name"].startswith("LibreELEC Hades Secure Boot 2023-") and
+       not any("Another" in n for n in keys), "forget: the settings see the keys of LibreELEC Hades, and which is the drive's")
+    files = {f: open(os.path.join(pc.flash, f), "rb").read() for f in ("KERNEL", "EFI/BOOT/grubx64.efi", "HADES-SB.CER")}
+    slot = open(pc.slot, "rb").read()
+    for bad in ("forget 1234", "forget 1234 " + "0" * 16, "forget 1234 " + R.key_id(foreign), "forget 12 " + mine["id"],
+                "forget 1234 " + mine["id"] + " x", "keep " + mine["id"]):
+        rc, t = pc.run(bad)
+        ok(pc.get("MokDel") is None and "restart" not in t.split("\n") and "result: sbkey" in t, "forget: taken as nothing: " + bad)
+    rc, t = pc.run("forget 1234 " + other["id"])
+    ok(rc == 0 and "restart" in t.split("\n") and pc.get("MokDel") == R.esl(z) and "code 1234" in t,
+       "forget: the deletion of that key alone asked for, with its code")
+    rc, t = pc.run("forget 1234 " + mine["id"])
+    ok("waiting already" in t and pc.get("MokDel") == R.esl(z), "forget: not while the firmware has a question to ask")
+    ok(pc.boot("no") and z in pc.certs(), "forget: a no at the firmware leaves the key, and the computer starts")
+    pc.run("forget 2345 " + other["id"])
+    ok(pc.boot("yes") and pc.certs() == [k1cert, foreign], "forget: a yes deletes it alone, and the computer starts")
+    pc.run("forget 3456 " + mine["id"])
+    ok(not pc.boot("yes") and pc.certs() == [foreign] and pc.status()["enrolled"] is False and pc.status()["keys"] == [
+        k for k in pc.status()["keys"] if not k["own"]],
+       "forget: the key of the drive: shim no longer starts it on this computer")
+    ok(files == {f: open(os.path.join(pc.flash, f), "rb").read() for f in files} and open(pc.slot, "rb").read() == slot and
+       pc.flash_files() == ["HADES-SB.CER"], "forget: nothing changed on the drive")
+    pc.moklist += R.esl(k1cert)
+    ok(pc.boot(), "forget: its certificate enrolled again, the drive starts as before")
+    pc.run("renew 4567")
+    rc, t = pc.run("forget 5678 " + mine["id"])
+    ok("a renewal of the key is under way" in t and pc.get("MokDel") is None, "forget: not while the key is being replaced")
     # ---- a write of the slot that a power cut left half done (blocks of 1024 bytes: only the first, or the last)
     for name, first in (("torn-first", True), ("torn-last", False)):
         pc = scenario(R, S, name, k1pem, k1cert, kernel, grub, (R.esl(z),))
@@ -711,6 +746,10 @@ MUTANTS = [
     ("R20", "        keep_record(box, \"kept\", saved, cert1)\n", ""),
     ("R21", "        recover(box, out)\n        if verb:", "        if verb:"),
     ("R22", "    if phase in (\"old\", \"kept\"):\n        # (a record that", "    if phase == \"old\":\n        # (a record that"),
+    ("R23", "if key_id(c) == which and common_name(c).startswith(NAME_START)]", "if key_id(c) == which]"),
+    ("R24", "    if not found:\n        out.result(\"forget: not", "    if False:\n        out.result(\"forget: not"),
+    ("R25", "        if phase is None:\n            forget(", "        if True:\n            forget("),
+    ("R26", "\"own\": S.cert_spki(c) == S.cert_spki(cur)}", "\"own\": True}"),
 ]
 # ... and of hades-sb-sign
 SIGN_MUTANTS = [

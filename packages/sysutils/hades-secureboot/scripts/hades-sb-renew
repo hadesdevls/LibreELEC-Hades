@@ -28,11 +28,18 @@
 # the record puts them back; one that does not check (written by the system, or by another computer) is removed, and
 # one that cannot be checked in a start (the slot cannot be read) is left as it is.
 #
+# (3.0) A key of LibreELEC Hades can also be taken away from the computer, asked for in the settings (forget CODE ID): the
+# request to delete its certificate, with the code that the person types at the firmware. Nothing changes on the drive.
+# After it, this computer starts the drive with Secure Boot only once its key is enrolled again; with Secure Boot off,
+# as before. A yes and a no are both the person's: a no leaves the key as it was, and it can be asked for again.
+#
 # Usage (by the init, in the system that runs, with /flash and the EFI variables writable):
-#   hades-sb-renew run [--request "renew CODE"|"retry CODE"|"cancel"|"keep"] [paths]
+#   hades-sb-renew run [--request "renew CODE"|"retry CODE"|"cancel"|"keep"|"forget CODE ID"] [paths]
 #     prints "say: <text>" (for the screen), "log: <text>" (for the kernel log), "result: <text>" (for the settings)
 #     and "restart" when the firmware has to ask something at the next start. Exit status 0, or 1 on an error (said).
-#   hades-sb-renew status [paths]       what the settings need, as JSON (read-only; the slot is not read)
+#   hades-sb-renew status [paths]       what the settings need, as JSON (read-only; the slot is not read): among it, the
+#                                       keys of LibreELEC Hades that are enrolled (their ID, their name, and which one
+#                                       is that of this drive)
 # paths: --flash DIR (/flash) --slot FILE (/storage/.hades-secureboot/key) --efivars DIR (/sys/firmware/efi/efivars)
 #        --kernel NAME (KERNEL); the record is "renew" in the folder of the slot
 
@@ -196,6 +203,23 @@ def mark_of(cert):
                 return 0
             return int.from_bytes(cert[inner[1]:inner[2]], "big", signed=True)
     return 0
+
+
+def common_name(cert):
+    """the name (CN) of a certificate, or "" where it has none that can be shown"""
+    at = cert.find(S.oid("2.5.4.3"))
+    try:
+        # (the first one is of the issuer: a key of LibreELEC Hades signs its own certificate)
+        tag, start, end = S.read_tlv(cert, at + len(S.oid("2.5.4.3"))) if at >= 0 else (0, 0, 0)
+        name = cert[start:end].decode("utf-8") if tag in (0x0C, 0x13) else ""
+    except (ValueError, IndexError, RuntimeError):
+        return ""
+    return name if name.isprintable() else ""
+
+
+def key_id(cert):
+    """how a request names an enrolled certificate"""
+    return hashlib.sha256(cert).hexdigest()[:16]
 
 # ---- the EFI variables of shim
 
@@ -553,6 +577,12 @@ def say_delete(out, code):
             "  then choose \"Reboot\".\n"
             "If that screen offers \"Reset MOK\", do not choose it: choose \"Continue boot\"." % code)
 
+def say_forget(out, code):
+    out.say("At the next start a blue screen asks to delete a Secure Boot key of LibreELEC Hades from this computer:\n"
+            "  choose \"Delete MOK\", then \"Continue\", then \"Yes\", type the code %s and press Enter,\n"
+            "  then choose \"Reboot\".\n"
+            "If that screen offers \"Reset MOK\", do not choose it: choose \"Continue boot\"." % code)
+
 # ---- the steps
 
 
@@ -746,15 +776,35 @@ def finish(box, out):
     out.say("The Secure Boot key of this computer is new, and the old one is no longer enrolled.")
 
 
+def forget(box, out, code, which, certs):
+    """one enrolled key of LibreELEC Hades, whose deletion a person asked for: the firmware is asked to delete it"""
+    found = unique([c for c in certs if key_id(c) == which and common_name(c).startswith(NAME_START)])
+    if not found:
+        out.result("forget: not done (that key is not one of LibreELEC Hades that is enrolled)")
+        return
+    if box.vars.pending():
+        out.result("forget: not done (a request to the firmware is waiting already: %s)" % ", ".join(box.vars.pending()))
+        return
+    delete = b"".join(esl(c) for c in found)
+    box.vars.ask([("MokDel", delete), ("MokDelAuth", auth_of(delete, code))], out)
+    out.log("the deletion of the key asked for: %s" % common_name(found[0]))
+    say_forget(out, code)
+    out.restart = True
+    out.result("forget: the firmware asks to delete the key at the next start")
+
+
 def run(box, out, request):
     words = (request or "").split()
+    which = None
+    if len(words) == 3 and words[0] == "forget" and len(words[2]) == 16 and set(words[2]) <= set("0123456789abcdef"):
+        which = words.pop()
     verb = words[0] if words else ""
     code = words[1] if len(words) == 2 else None
-    if verb not in ("", "renew", "retry", "cancel", "keep") or (verb in ("renew", "retry")) != (code is not None) or \
-            len(words) > 2:
+    if verb not in ("", "renew", "retry", "cancel", "keep", "forget") or (verb == "forget") != (which is not None) or \
+            (verb in ("renew", "retry", "forget")) != (code is not None) or len(words) > 2:
         out.result("request: not a request (taken as nothing)")
         return
-    if verb in ("renew", "retry"):
+    if code is not None:
         check_code(code)
     if box.cert(CUR_CER) is None:
         # (a record is removed; said only to a request: a start with nothing asked says nothing)
@@ -768,6 +818,13 @@ def run(box, out, request):
         raise Stop("shim left no copy of what is enrolled (MokListRT)")
     if phase is None and recover(box, out):
         phase, saved = box.state()
+    if verb == "forget":
+        # (while a key is being replaced, the renewal is finished or given up first: the certificates are its own)
+        if phase is None:
+            forget(box, out, code, which, certs)
+            return
+        out.result("forget: not done (a renewal of the key is under way)")
+        verb = ""
     if phase is None:
         if verb != "renew":
             if verb:
@@ -874,6 +931,8 @@ def status(box):
         new, old = box.cert(NEW_CER), box.cert(OLD_CER)
         out["new_enrolled"] = new is not None and bool(spki_in(certs, S.cert_spki(new)))
         out["old_enrolled"] = old is not None and bool(spki_in(certs, S.cert_spki(old)))
+        out["keys"] = [{"id": key_id(c), "name": common_name(c), "own": S.cert_spki(c) == S.cert_spki(cur)}
+                       for c in unique(certs) if common_name(c).startswith(NAME_START)]
     out["offer"] = bool(out.get("enrolled")) and out["mark"] < 2 and out["phase"] is None
     return out
 

@@ -13,7 +13,7 @@
 #     update is not applied, it says so, nothing is mounted or written; a signature that cannot be made: the same, and
 #     the file system gone; do_cleanup takes it away before it cleans up the temporary update folder;
 #   - hades_sb_renew: the request of the settings (sbkey) read once, never through a link, and only as one of its forms
-#     ("renew" or "retry" with four digits, "cancel", "keep"); nothing in a start without the seal, in Live or in one
+#     ("renew" or "retry" with four digits, "cancel", "keep", "forget" with four digits and a key); nothing in a start without the seal, in Live or in one
 #     that restarts into another system, nothing without a request when no renewal is under way, or when one was left (phase kept) and its record is in the storage
 #     (run where it is not, as after a hard reset, to make it again); run where the boot partition
 #     has no state but the storage has a record of a renewal (a file, never through a link); nothing without the EFI
@@ -286,7 +286,10 @@ again $(echo another | md5sum)" ]; echo $?) 'renew: another certificate: what wa
   renew_setup "retry 0042"; harness hades_sb_renew renew
   ok $([ "$(cat "$R/calls")" = "$prog --request retry 0042" ] && has out 'HADES_REQ_RESTART=\[\]'; echo $?) \
      'retry with four digits: passed on; no restart where it does not print one'
-  for v in "renew 12a4" "renew 12345" "retry" "cancel now"; do
+  renew_setup "forget 0042 0123456789abcdef"; harness hades_sb_renew renew
+  ok $([ "$(cat "$R/calls")" = "$prog --request forget 0042 0123456789abcdef" ]; echo $?) \
+     'forget with four digits and the key: passed on'
+  for v in "renew 12a4" "renew 12345" "retry" "cancel now" "forget 0042" "forget 42 0123456789abcdef"; do
     renew_setup "$v"; harness hades_sb_renew renew
     ok $([ ! -s "$R/calls" ] && [ ! -s "$R/mounts" ] && has result '^sbkey: not a request (taken as nothing)$' &&
          [ ! -e "$R/storage/.hades-requests/sbkey" ]; echo $?) "\"$v\": not a request, used, nothing run"
@@ -395,6 +398,8 @@ I21|/^hades_sb_renew() {$/,/^}$/{/^  \[ -z "\$HADES_BOOT_CHOSEN" \] || return 0$
 I22|/^hades_sb_renew() {$/,/^}$/s#^  hades_decisions_read$#  :#
 I23|s#= "\$cer" \] || hades_decisions_again$#= "$cer" ] || :#
 I24|s#= "\$cer" \] || hades_decisions_again$#= "" ] || hades_decisions_again#
+I25|s#^      "forget "\[0-9]\[0-9]\[0-9]\[0-9]" "\[0-9a-f]\*) ;;$#      "forget "*) ;;#
+I26|/^      "forget "\[0-9]/d
 MUT
 echo "$CAUGHT of $M mutations caught"
 echo "$VERDICT"
