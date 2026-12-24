@@ -9552,3 +9552,106 @@ MUTANTS += [
       [('  Withdraw compared;\n  std::unique_lock lock(g_lock);\n  if (auto shown = g_compare.Switch())',
         '  std::unique_lock lock(g_lock);\n  Withdraw compared;\n  if (auto shown = g_compare.Switch())')], {'filmfiles': 1}),
 ]
+
+# ---- the playback page of the player information (playpage/)
+PPM, PPL, PPR = 'xbmc/utils/ConnectionMeter.h', 'xbmc/utils/PlaybackLedger.h', 'xbmc/utils/PlaybackRemedy.h'
+PPQ, PPI, PPT = 'xbmc/utils/QrCode.h', 'xbmc/utils/MiniInfo.h', 'xbmc/utils/PlaybackReport.h'
+PPO, PPW, PPA = 'xbmc/utils/SourceOrigin.h', 'xbmc/utils/PlaybackWatch.cpp', 'xbmc/dialogs/HadesPanelActions.cpp'
+MUTANTS += [
+    # the source against the video
+    m('playpage-full-cache-short', PPM, [('state = !limited || ratio >= PLENTY ?', 'state = ratio >= PLENTY ?')],
+      {'playpage': 2}),
+    m('playpage-state-at-once', PPM, [('const bool held = s.now - m_candidateSince >= HOLD_S;', 'const bool held = true;')], {'playpage': 4}),
+    m('playpage-wait-at-once', PPM, [('    if (held || (state != State::WAITING &&\n', '    if (held || (true &&\n')], {'playpage': 2}),
+    m('playpage-wait-hides-short', PPM, [('s.waiting && state != State::SHORT && ', 's.waiting && ')], {'playpage': 2}),
+    m('playpage-wait-untold', PPM, [('      state = State::WAITING;\n', '      ;\n')], {'playpage': 3}),
+    m('playpage-old-looks', PPM, [('s.now - m_lookedAt >= SILENT_S', 'false')], {'playpage': 2}),
+    m('playpage-end-forgotten', PPM, [('s.left / *m_arriving <= *m_emptyIn', 'false')], {'playpage': 2}),
+    m('playpage-start-is-least', PPM, [('s.steady && s.now >= m_settledAt && s.left != 0 &&', 's.steady && s.left != 0 &&')],
+      {'playpage': 4}),
+    m('playpage-counters-back', PPM, [('s.bytes < last.bytes || s.waitMs < last.waitMs || ', '')], {'playpage': 2}),
+    m('playpage-uncounted-said', PPM, [('const bool measured = s.counted && elapsed', 'const bool measured = elapsed')],
+      {'playpage': 2}),
+    # what happened
+    m('playpage-start-counts', PPL, [('      m_settledAt = s.now + SETTLE_S;\n      m_last = s;\n      return;\n',
+                                      '      m_last = s;\n      return;\n')], {'playpage': 4}),
+    m('playpage-seek-is-fault', PPL, [('s.buffering || s.seeks != last.seeks || gap', 's.buffering || gap'),
+                                      (' && wasSettled && s.seeks == last.seeks)', ' && wasSettled)')], {'playpage': 4}),
+    m('playpage-each-picture', PPL, [('s.now - m_lostAt < TOGETHER_S', 'false')], {'playpage': 3}),
+    m('playpage-video-kept', PPL, [('if (!m_last || s.video != m_last->video)', 'if (!m_last)')], {'playpage': 2}),
+    m('playpage-buffering-loses', PPL, [('!s.steady || s.buffering || ', '!s.steady || ')], {'playpage': 3}),
+    m('playpage-output-at-once', PPL, [('else if (s.now - m_newOutputAt >= SETTLE_S)', 'if (true)')], {'playpage': 4}),
+    m('playpage-list-without-end', PPL, [('if (m_entries.size() >= MAX_ENTRIES)', 'if (false)')], {'playpage': 2}),
+    # what can be changed
+    m('playpage-atmos-no-remedy', PPR, [('codec.starts_with("truehd")', 'codec == "truehd"')], {'playpage': 2}),
+    m('playpage-view-is-output', PPR, [('(todo == "choice" && reason != "view")', 'todo == "choice"')], {'playpage': 2}),
+    m('playpage-no-upscaler', PPR, [('if (upscaling && (code', 'if ((code')], {'playpage': 2}),
+    # where it is read from
+    m('playpage-proxy-is-home', PPO, [('  if (host == "localhost" || host.starts_with("127.") || host == "::1")\n'
+                                       '    return Origin::UNKNOWN;\n', '')], {'playpage': 2}),
+    m('playpage-172-all-home', PPO, [('(a == 172 && b >= 16 && b < 32)', 'a == 172')], {'playpage': 2}),
+    # the line over the video
+    m('playpage-line-every-look', PPI, [('    if (m_rateAt && now', '    if (false && now')], {'playpage': 2}),
+    m('playpage-line-over-bar', PPI, [('height * m_bars.top + margin', 'margin')], {'playpage': 3}),
+    m('playpage-line-comes-back', PPI, [('  bool Shows() const { return m_video != 0 && !m_gaveWay && ',
+                                         '  bool Shows() const { return m_video != 0 && ')], {'playpage': 3}),
+    m('playpage-line-bars-kept', PPI, [('      m_bars = {};\n', '')], {'playpage': 2}),
+    # the report
+    m('playpage-report-path', PPT, [('line("Video", {"hades.sum.vbadge",', 'line("Video", {"path", "hades.sum.vbadge",')],
+      {'playpage': 3}),
+    m('playpage-report-newest-goes', PPT, [('events.rbegin(); event != events.rend()', 'events.begin(); event != events.end()')],
+      {'playpage': 2}),
+    m('playpage-report-too-long', PPT, [('while (text.size() > most)', 'while (false)')], {'playpage': 2}),
+    # the QR code
+    m('playpage-qr-generator', PPQ, [('* 0x11D)', '* 0x12D)')], {'playpage': 3}),
+    m('playpage-qr-format', PPQ, [('^ 0x5412;', '^ 0x5413;')], {'playpage': 3}),
+    m('playpage-qr-version', PPQ, [('* 0x1F25);', '* 0x1F23);')], {'playpage': 2}),
+    m('playpage-qr-length', PPQ, [('put(static_cast<unsigned int>(text.size()), version < 10 ? 8 : 16);',
+                                   'put(static_cast<unsigned int>(text.size()), version < 11 ? 8 : 16);')], {'playpage': 2}),
+    m('playpage-qr-mask', PPQ, [('return (x / 3 + y / 2) % 2 == 0;', 'return (x / 2 + y / 3) % 2 == 0;')], {'playpage': 2}),
+    m('playpage-qr-alignment', PPQ, [('(last - 6 + 2 * (count - 1) - 1)', '(last - 6)')], {'playpage': 2}),
+    # in the source
+    m('playpage-src-stall-uncounted', VPL, [('    SetCaching(CACHESTATE_FULL);\n    m_sourceRead.outOfData++; // (Hades)\n',
+                                             '    SetCaching(CACHESTATE_FULL);\n')], {'playpage_src': 1}),
+    m('playpage-src-end-lost', VPL, [('m_pInputStream->IsEOF() ? length : m_pInputStream->Seek(0, SEEK_CUR);',
+                                      'm_pInputStream->Seek(0, SEEK_CUR);')], {'playpage_src': 1}),
+    m('playpage-src-asks-network', VPL, [('  const CURL url(path);\n  Origin origin =',
+                                          '  const CURL url(path);\n  std::string ip;\n  CDNSNameCache::Lookup(url.GetHostName(), ip);\n'
+                                          '  Origin origin =')], {'playpage_src': 1}),
+    m('playpage-src-every-pass', EGLES, [('  if (!force)\n    WatchPlayback(info, now);\n', '  WatchPlayback(info, now);\n')],
+      {'playpage_src': 1}),
+    m('playpage-src-left-over', EGLES, [('  KODI::UTILS::CPlaybackWatch::Declare(info);\n', '')], {'playpage_src': 1}),
+    m('playpage-src-words-closed', EGLES, [('    if (publishing.values)\n    {\n      KODI::UTILS::CPlaybackWatch::Get().Publish(info);',
+                                            '    {\n      KODI::UTILS::CPlaybackWatch::Get().Publish(info);')],
+      {'playpage_src': 2}),
+    m('playpage-src-key-undeclared', PPW, [('"hades.conn.note", "hades.ev.lost"', '"hades.ev.lost"')],
+      {'playpage_src': 1}),
+    m('playpage-src-any-level', PPA, [(' ||\n      setting->GetLevel() > CViewStateSettings::GetInstance().GetSettingLevel())',
+                                       ')')], {'playpage_src': 1}),
+    m('playpage-src-unlocked', PPA, [('  if (!setting || !g_passwordManager.CheckSettingLevelLock(setting->GetLevel(), true))\n',
+                                      '  if (!setting)\n')], {'playpage_src': 1}),
+    m('playpage-src-english-names', PPA, [('  const std::string name = SettingText(setting->GetLabel());',
+                                            '  const std::string name = Text(setting->GetLabel());')], {'playpage_src': 1}),
+    m('playpage-src-report-title', PPA, [('    if (key == "codec")\n      return stream.codecName;\n',
+                                          '    if (key == "codec")\n      return stream.codecName;\n'
+                                          '    if (key == "origin")\n      return g_application.CurrentFileItem().GetPath();\n')],
+      {'playpage_src': 1}),
+    m('playpage-src-code-unseen', PPA, [('  g_focusTries = 4;\n  FocusShare();\n', '')], {'playpage_src': 1}),
+    m('playpage-src-any-text-number', 'xbmc/guilib/guiinfo/GUIControlsGUIInfo.cpp',
+      [('read.ec != std::errc() || read.ptr != end)', 'read.ec != std::errc())')], {'playpage_src': 1}),
+    m('playpage-src-held-unknown', PPW, [('  arrived.looked = source.looks != m_looks;\n', '')], {'playpage_src': 1}),
+    m('playpage-src-code-stays', 'xbmc/dialogs/GUIDialogHadesPlayerInfo.cpp', [('    CHadesPanelActions::Closed();\n', '')],
+      {'playpage_src': 1}),
+    m('playpage-src-line-stays', EGLES, [('          CGUIDialogHadesMiniInfo::GiveWay();\n        else\n          MiniInfoArea();',
+                                          '          MiniInfoArea();')], {'playpage_src': 1}),
+    m('playpage-src-first-without-window', 'xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp',
+      [('        hades && hades->Initialize())', '        hades)')], {'playpage_src': 1}),
+    m('playpage-src-line-on', 'system/settings/settings.xml',
+      [('        <level>1</level>\n        <default>0</default>\n        <constraints>\n          <options>\n'
+        '            <option label="351">0</option>\n            <option label="66130">1</option>',
+        '        <level>1</level>\n        <default>2</default>\n        <constraints>\n          <options>\n'
+        '            <option label="351">0</option>\n            <option label="66130">1</option>')], {'playpage_src': 1}),
+    m('playpage-src-untranslated', 'system/language-overlay/resource.language.de_de/strings.po',
+      [('msgid "More than enough"\nmsgstr "Mehr als genug"', 'msgid "More than enough"\nmsgstr ""')],
+      {'playpage_src': 1}),
+]

@@ -368,6 +368,14 @@
 #             is looked at (twice a second at most, from memory) and how it is published (the values before their
 #             state, the keys kept when the page closes, the source said only while a video plays)
 #             (summary/summary_src.py), with their mutants
+#   playpage  (2.1) the playback page of the player information, for Estuary, the Hades skin and every other: what
+#             arrives from the source against what the video takes, what happened since it began, the setting that
+#             can be changed about it, where it is read from, the line that stays over the video, the report of the
+#             playback without a name, a place or a person, and its QR code, read back by a reader of its own from
+#             the tables of ISO/IEC 18004 (playpage/playpage_test.cpp: ConnectionMeter.h, PlaybackLedger.h,
+#             PlaybackRemedy.h, SourceOrigin.h, MiniInfo.h, PlaybackReport.h, QrCode.h); and in the source where the
+#             player counts, when it is looked at, the lock and the level of the settings, the two settings off by
+#             default and the words in every language (playpage/playpage_src.py), with their mutants
 #   cache     (2.0) the cache of a video read over the network in several places (issue #51): in three places or
 #             more, its memory shared among four zones where two drop at each jump what is asked next
 #             (filecache_test.cpp: CacheStrategy.cpp and CircularCache.cpp driven as CFileCache drives them;
@@ -838,6 +846,8 @@ build() {
       chosen_src) cp $S/profiles/chosen_src.py $D/t ;;
       summary) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/summary/summary_test.cpp -o $D/t ;;
       summary_src) cp $S/summary/summary_src.py $D/t ;;
+      playpage) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/playpage/playpage_test.cpp -o $D/t ;;
+      playpage_src) cp $S/playpage/playpage_src.py $D/t ;;
       *_test) $CXX ${WERR:-} -Wshadow $SAN -I $X -I $K/$GB -I $S/output/presfix $S/output/presfix/$t.cpp -o $D/t ;;
       linkdepth) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/linkdepth/linkdepth_test.cpp -o $D/t ;;
       src_check) cp $S/linkdepth/src_check.py $D/t ;;
@@ -1566,7 +1576,7 @@ run() {
     projector_src) $RG_PY $D/t $K ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
-    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|relink_src|limited_range_src|hdr_type_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src|credentials_src|discimage_src|eac3set_src|onecon_src|knownredirect_src) $RG_PY $D/t $K ;;
+    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|relink_src|limited_range_src|hdr_type_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|playpage_src|declares_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src|credentials_src|discimage_src|eac3set_src|onecon_src|knownredirect_src) $RG_PY $D/t $K ;;
     udf-lifetime|udf-lifetime-tsan)
       TSAN_OPTIONS=halt_on_error=1 timeout 60 "$D/t" \
         "$K/xbmc/video/test/testdata/moviestack_blurayiso/Movie_(2001)/Movie_(2001)_part1.iso" ;;
@@ -1782,6 +1792,8 @@ pass_re() {
     chosen_src) echo '^CHOSEN-SRC PASSED$' ;;
     summary) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
     summary_src) echo '^SUMMARY-SRC PASSED$' ;;
+    playpage) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
+    playpage_src) echo '^PLAYPAGE-SRC PASSED$' ;;
     jobmanager|jobmanager-tsan) echo '^\[  PASSED  \] [1-9][0-9]* tests?\.' ;;
     stopsteps|stopsteps-tsan) echo '^SHUTDOWN REPORT PASSED$' ;;
     videoupdates) echo '^VIDEO UPDATES PASSED$' ;;
@@ -3631,6 +3643,15 @@ stage_summary() {
   mutants_clean
 }
 STAGES="$STAGES summary"
+
+# (2.1) the playback page of the player information (playpage/playpage_test.cpp), the source
+# (playpage/playpage_src.py), and their mutants
+stage_playpage() {
+  check playpage playpage_src
+  mutants playpage playpage_src
+  mutants_clean
+}
+STAGES="$STAGES playpage"
 
 # (2.0) Dolby Vision through a DisplayPort to HDMI converter or a passive dual-mode adaptor (issue #57):
 # DVConverter.h and DVDualMode.h (output/dvconverter_test.cpp); what the display declares for skins and the test of
