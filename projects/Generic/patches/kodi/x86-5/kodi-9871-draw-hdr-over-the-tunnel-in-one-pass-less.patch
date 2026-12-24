@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 05:06:45 +0000
+Subject: [PATCH] [Hades][GBM] Draw HDR over the tunnel in one pass less
+
+A picture that nothing is drawn over goes out packed as it is drawn, with
+the same bytes. The other way stays wherever it is needed or costs less:
+under the GUI, subtitles and captures, for a picture that stays on the
+screen for more than one refresh, which is drawn once and taken again,
+and until the guard of the tunnel has seen a window of frames keep up.
+Without that last rule, a graphics processor that is fast enough only
+with nothing over the video would change its output when the OSD came.
+
+The first picture is drawn both ways, so that no program is compiled in
+the middle of a film. After three failures it is not tried again.
+---
+ .../VideoRenderers/DVBridgeGLES.cpp           | 28 +++++++++++++-
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  9 ++++-
+ xbmc/windowing/gbm/HDR10TunnelGuard.h         | 38 +++++++++++++++++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 37 ++++++++++++------
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  7 ++++
+ 5 files changed, 104 insertions(+), 15 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 4a3ce33a5e9890ac1aa42b1abeb43b8c0c70c0a6..74687630ee80279ec6e39fc01188a4efc6fd7a15 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -2239,6 +2239,8 @@ bool CDVBridgeGLES::SetTunnel(bool on)
+   if (m_tunnelOn != was)
+   {
+     m_tunnelDrawn = 0;
++    m_tunnelAtOnceFailed = 0;
++    m_tunnelAtOnceSaid = false;
+     CLog::Log(LOGINFO, "DVBridge: native output {}",
+               m_tunnelOn ? "carries HDR over the tunnel (YCbCr 4:2:2 at 12 bits in the RGB 8 bpc "
+                            "transport, no Dolby Vision)"
+@@ -2250,7 +2252,8 @@ bool CDVBridgeGLES::SetTunnel(bool on)
+ bool CDVBridgeGLES::PrepareTunnel(const Layer& base,
+                                   const dvbridge_plain& plain,
+                                   dvbridge_view view,
+-                                  unsigned int tunnelSerial)
++                                  unsigned int tunnelSerial,
++                                  bool atOnce)
+ {
+   m_prepared = m_packed = false;
+   m_direct = false;
+@@ -2265,9 +2268,30 @@ bool CDVBridgeGLES::PrepareTunnel(const Layer& base,
+   if (!dvbridge_gl_frame_import(&bl, m_gl->gpu, base.layout, base.width, base.height, base.planes,
+                                 base.chroma))
+     return Fail("tunnel-picture-import");
++  // Hades (3.0): packed as it is drawn; the first picture both ways, so that the program of this one is
++  // compiled before the first frame goes out and not in the middle of the film
++  if ((atOnce || !m_tunnelDrawn) && m_tunnelAtOnceFailed < 3 && m_scanout &&
++      dvbridge_render_plain_packs(m_renderer, view))
++  {
++    const bool packed = dvbridge_render_plain_packed(m_renderer, &bl.frame, &plain, view, m_scanout, true);
++    m_direct = packed && atOnce;
++    if (!packed)
++    {
++      const char* why = dvbridge_render_not_drawn(m_renderer);
++      if (++m_tunnelAtOnceFailed == 3)
++        CLog::Log(LOGINFO,
++                  "DVBridge: the pictures of HDR over the tunnel are drawn and then packed from here on: three "
++                  "could not be packed as they were drawn (the last: {})",
++                  why ? why : "no reason given");
++      dvbridge_renderer_recover(m_renderer);
++    }
++    else if (atOnce && !std::exchange(m_tunnelAtOnceSaid, true))
++      CLog::Log(LOGINFO, "DVBridge: the pictures of HDR over the tunnel are packed as they are drawn while nothing "
++                         "is over them (the same bytes, one pass less)");
++  }
+   // (the raster of the output: the bridge refuses any other size)
+   dvbridge_render_set_picture(m_renderer, tunnelSerial);
+-  const bool drawn = dvbridge_render_plain(m_renderer, &bl.frame, &plain, view, 3840, 2160);
++  const bool drawn = m_direct || dvbridge_render_plain(m_renderer, &bl.frame, &plain, view, 3840, 2160);
+   LogNotes();
+   // Hades: the same picture drawn again, taken as its frame before made it (said once)
+   if (drawn && dvbridge_render_reused(m_renderer) && !m_reusedSaid)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 36f3a65443809e04855129a0a2d19434211931e7..6992ccb00f3047c1111b143d21bc6b7cb55d8790 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -490,10 +490,14 @@ public:
+   //! its source that `view` gives to the place that it gives in the 3840x2160 raster; false
+   //! (nothing
+   //! drawn, the reason in the log) where it cannot be: the frame is then not presented
++  //! Hades (3.0): atOnce: packed as it is drawn, into the output (dvbridge_render_plain_packed()), where nothing is
++  //! drawn over it: the same bytes. Where that cannot be, it is drawn the other way; after three failures of it,
++  //! always
+   bool PrepareTunnel(const Layer& base,
+                      const dvbridge_plain& plain,
+                      dvbridge_view view,
+-                     unsigned int tunnelSerial);
++                     unsigned int tunnelSerial,
++                     bool atOnce);
+   //! Hades: the version of Dolby Vision display management that the display reads (from its
+   //! Dolby VSVDB; 0 not known): with 2 or 3 the frames carry the content mapping v2.9 part of their
+   //! metadata only. Logged when that starts or stops.
+@@ -946,6 +950,9 @@ private:
+   //! Hades: see SetTunnel()
+   bool m_tunnelOn = false;
+   unsigned int m_tunnelDrawn = 0;
++  //! Hades (3.0): pictures that could not be packed as they were drawn, and whether one that was is in the log
++  unsigned int m_tunnelAtOnceFailed = 0;
++  bool m_tunnelAtOnceSaid = false;
+   //! Hades: see SetLowLatency()
+   bool m_lowLatencyOn = false;
+   bool m_llPattern = false;
+diff --git a/xbmc/windowing/gbm/HDR10TunnelGuard.h b/xbmc/windowing/gbm/HDR10TunnelGuard.h
+index 59e1b90b1cb91aa31cfd094dad2300cfb3b560c7..2a2e2a8fe28929de0cede2cd5473eca8a7af6a0f 100644
+--- a/xbmc/windowing/gbm/HDR10TunnelGuard.h
++++ b/xbmc/windowing/gbm/HDR10TunnelGuard.h
+@@ -114,6 +114,8 @@ public:
+     m_hold.Reset();
+     return true;
+   }
++  //! A whole window of frames was counted, and they keep up
++  bool KeepsUp() const { return m_count == WINDOW && !m_tripped; }
+   const Numbers& Last() const { return m_numbers; }
+ 
+ private:
+@@ -156,4 +158,40 @@ private:
+   CLOCK_FIRST::CHold m_hold;
+ };
+ 
++/*!
++ * \brief Hades (3.0): which pictures of the tunnel are packed as they are drawn
++ *
++ * dvbridge_render_plain_packed() makes the same bytes without the picture of floats between the two, 127 MB
++ * written and read again for each. That picture is what the GUI and the subtitles are drawn over, and what a
++ * refresh that shows the same picture again takes instead of drawing it. So a picture is packed as it is drawn
++ * where:
++ * - nothing is over it;
++ * - each picture is on the screen for one refresh, as the one before it was: a picture that stays for more of them
++ *   (24 a second at 60 Hz, a pause) costs the GPU less drawn once and taken again;
++ * - the guard has counted a window of frames drawn the other way, which keep up: a graphics processor that is fast
++ *   enough only while nothing is over the video would lose the tunnel, with a change of the output, the first time
++ *   that the OSD or a subtitle came.
++ */
++class CHdr10TunnelAtOnce
++{
++public:
++  //! A picture about to be drawn (serial: which one, 0 not known): whether it is packed as it is drawn
++  bool Takes(unsigned int serial, bool alone, bool keepsUp)
++  {
++    if (serial && serial == m_serial)
++    {
++      m_once = false;
++      return false;
++    }
++    const bool one = m_serial && m_once;
++    m_serial = serial;
++    m_once = true;
++    return serial && one && alone && keepsUp;
++  }
++
++private:
++  unsigned int m_serial = 0;
++  bool m_once = false; //!< the picture of m_serial was drawn for one refresh
++};
++
+ } // namespace KODI::WINDOWING::GBM::HDR10_TUNNEL
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 0f0bdce29862a87150a8f4e8b649e6961e719897..72ea514c49cb12f8bc14ffdb31a8d2463cd186b4 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -9840,6 +9840,24 @@ void CWinSystemGbmGLESContext::SetHDR10Plus(const std::optional<std::array<uint8
+   CWinSystemGbm::SetHDR10Plus(payload);
+ }
+ 
++bool CWinSystemGbmGLESContext::FrameCaptured()
++{
++  // A request is taken up for one frame at a time, the one that is drawn now.
++  using KODI::RENDERING::CAPTURE::CaptureContent;
++  const auto captures = CServiceBroker::GetCaptureService();
++  return captures && (!captures->TakeActive(CaptureContent::COMPOSITE).empty() ||
++                      !captures->TakeActive(CaptureContent::VIDEO).empty());
++}
++
++bool CWinSystemGbmGLESContext::PictureAlone(bool captured) const
++{
++  // Hades: a frame whose GUI pass was left out has the GUI of the frame before (m_guiFboClean says
++  // if it was empty: it is set where the frame was composited, from the count of its elements)
++  const bool guiEmpty =
++      m_guiWillRender ? GetGUIElementCount() == 0 : (m_guiReusing && m_guiFboClean);
++  return (m_guiWillRender || m_guiReusing) && guiEmpty && !m_dvOverlays && !captured;
++}
++
+ int CWinSystemGbmGLESContext::RenderHdr10Tunnel(const CDVBridgeGLES::Layer& layer,
+                                                 const dvbridge_plain& plain,
+                                                 const CRect& source,
+@@ -9895,7 +9913,10 @@ int CWinSystemGbmGLESContext::RenderHdr10Tunnel(const CDVBridgeGLES::Layer& laye
+   // Hades: the 3D LUT of the display: none for HDR that the display maps itself (DisplayLut.h)
+   if (m_dvBridge)
+     m_dvBridge->SetLuts(LutFor(DISPLAY_LUT::Output::HDR_DISPLAY_MAPS));
+-  m_dvFrame = m_dvBridge && m_dvBridge->PrepareTunnel(layer, plain, view, serial);
++  // Hades (3.0): packed as it is drawn, the same bytes in a pass less, where nothing is over the picture
++  // (CHdr10TunnelAtOnce)
++  const bool atOnce = m_hdr10TunnelAtOnce.Takes(serial, PictureAlone(FrameCaptured()), m_hdr10TunnelGuard.KeepsUp());
++  m_dvFrame = m_dvBridge && m_dvBridge->PrepareTunnel(layer, plain, view, serial, atOnce);
+   LutDrawn(m_dvFrame, false, false);
+   // Hades: a picture drawn again that took what its frame before made (CDVBridgeGLES::Reused())
+   // costs less than a picture: the guard of the tunnel does not take its time
+@@ -9933,6 +9954,7 @@ void CWinSystemGbmGLESContext::DVNativeOutputBegins()
+   m_dvShown = {};
+   m_dvRepeatFlipPending = false;
+   m_hdr10TunnelGuard.Reset();
++  m_hdr10TunnelAtOnce = {};
+   m_hdr10TunnelSlowTold = false;
+   // (a picture profile chosen by hand for the video before now is in what is read here)
+   m_dvProfileChanged = false;
+@@ -11025,17 +11047,8 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+     DVMeasuredMetadata(layer, metadata);
+   // A frame that a capture waits for (a screenshot, the thumbnail of a bookmark) is composed
+   // like one with GUI elements, so that there is a picture to read (GetCaptureFramebuffer()).
+-  // A request is taken up for one frame at a time, the one that is drawn now.
+-  using KODI::RENDERING::CAPTURE::CaptureContent;
+-  const auto captures = CServiceBroker::GetCaptureService();
+-  const bool captured = captures && (!captures->TakeActive(CaptureContent::COMPOSITE).empty() ||
+-                                     !captures->TakeActive(CaptureContent::VIDEO).empty());
+-  // Hades: a frame whose GUI pass was left out has the GUI of the frame before (m_guiFboClean says
+-  // if it was empty: it is set where the frame was composited, from the count of its elements)
+-  const bool guiEmpty =
+-      m_guiWillRender ? GetGUIElementCount() == 0 : (m_guiReusing && m_guiFboClean);
+-  const bool overlayFree =
+-      (m_guiWillRender || m_guiReusing) && guiEmpty && !m_dvOverlays && !captured;
++  const bool captured = FrameCaptured();
++  const bool overlayFree = PictureAlone(captured);
+   // Hades: GUI elements over the picture (not subtitles alone, nor a capture): the frames whose
+   // pixels drawn over can be converted above level 0 (CDVGuiLevel)
+   const bool guiElements =
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index c17adaf1672d8777684f100c93aaf7e824200886..9d4a6d8d2acfca09979ab3bc3c3da5b54a9f9d2e 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -1804,6 +1804,13 @@ private:
+   //! they did not keep
+   //! up (not tried again in this session), and what was told
+   KODI::WINDOWING::GBM::HDR10_TUNNEL::CHdr10TunnelGuard m_hdr10TunnelGuard;
++  //! Hades (3.0): ... and which of its pictures are packed as they are drawn
++  KODI::WINDOWING::GBM::HDR10_TUNNEL::CHdr10TunnelAtOnce m_hdr10TunnelAtOnce;
++  //! Hades: a capture (a screenshot, the thumbnail of a bookmark) waits for the frame that is drawn now
++  static bool FrameCaptured();
++  //! Hades: nothing is drawn over the picture of the frame that is drawn now: no element of the GUI, no
++  //! subtitle, and no capture, which needs a picture to read
++  bool PictureAlone(bool captured) const;
+   std::set<uint64_t> m_hdr10TunnelSlow;
+   bool m_hdr10TunnelSlowTold = false;
+   bool m_hdr10TunnelNoTimerTold = false;
