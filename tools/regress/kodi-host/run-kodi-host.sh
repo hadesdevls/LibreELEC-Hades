@@ -431,7 +431,8 @@
 #             system decides it, from which facts, where the renderer takes it, which pass dithers, the quantiser in
 #             every dither of the renderer and in both shaders; with their mutants
 #   guiinfo   dialog cancellation, overlapping requests and the selection returned to each caller
-#             (guiinfo/dialog_requests_test.py)
+#             (guiinfo/dialog_requests_test.py), control lifetimes, list notifications, mode confirmation,
+#             the frame clock and waking the input and PVR workers
 #             (2.0) the infos read on other threads (an add-on, JSON-RPC, a job) with the frame move guard held
 #             where they read the windows, the controls, the focused item or the display, in the source
 #             (guiinfo/guiinfo_src.py: every info of the controls provider in IsWindowsInfo() and its three
@@ -2678,6 +2679,38 @@ stage_stereo() {
     fpcommit guifbo_gl addondraw_gl osdgui_gl fallback2d pc3d dirtyeyes r3d libasspar
   mutants_clean
 }
+
+# These small programs print one or two result lines. Match all of them
+# in order, including both wake descriptors and the timestamp comparison.
+check_probe() {
+  local tree=$1 file=$2 name log verdict pattern status=0
+  local -a lines
+  shift 2
+  name=${file##*/}
+  name=${name%_test.py}
+  name=${name//_/-}
+  log=$RG_W/logs/$name.log
+  rg_log "$log" $RG_PY "$H/$file" "$tree" || status=$?
+  verdict=$(rg_pass "$log" "^${!#}$")
+  if [ "$(rg_say "$verdict")" = PASSED ]; then
+    if [ "$status" -ne 0 ] || ! mapfile -t -n "$(( $# + 2 ))" lines < "$log" ||
+       [ "${#lines[@]}" -ne "$(( $# + 1 ))" ] || [[ ! ${lines[$#]} =~ ^==\ exit\ 0\ after\ [0-9]+\ s$ ]]; then
+      verdict="FAILED incomplete or unexpected output"
+    else
+      local i=0
+      for pattern in "$@"; do
+        if [[ ! ${lines[i]} =~ ^$pattern$ ]]; then
+          verdict="FAILED unexpected result on line $((i + 1))"
+          break
+        fi
+        (( ++i ))
+      done
+    fi
+  fi
+  rg_item "$name" "$(rg_say "$verdict")" "$(rg_rest "$verdict")"
+  [ "$(rg_say "$verdict")" = PASSED ]
+}
+
 # (1.3) Blu-ray graphics, the 3D output (side by side as chosen, the colour of 3D, the
 # 10-bit frame-packed buffers and one change of the link, "no 3D" after frame packing), the video hole in a window,
 # chapters, the level of a queue, Shift+Print Screen, the choice of the display mode, the display's clock, a BD-J
@@ -2698,6 +2731,7 @@ stage_stereo() {
 # common rates (framerate48); subtitles turned off or on, moved in time or another track chosen in a pause, shown in
 # the pause (pausesubs); subtitles kept where the user moves them, where that setting is on (keptposition). Each rule
 # before must fail ("exit": its test exits with an error)
+# Also check the active mode on leaving calibration, the 3D prompt and pending seeks during a subtitle refresh.
 stage_video() {
   check bdimage bdpalette stereoout choice3d hdr10refused videohole fpexit chapter chapter-tsan queuelevel fpdeep \
     fpdeep_gl fpdeep_src shiftkept modechoice_src refclock bdjstill drainprogress timeline stereo64 interleave_gl \
@@ -2714,6 +2748,16 @@ stage_video() {
   mutants fpdeep_src modechoice_src refclock stereolabel twopictures titleshift crop demuxorder demuxorder_src pgsequence \
     linebreak framerate48 pausesubs keptposition keptposition-src
   mutants_clean
+
+  local tree rc=0
+  tree=$(kodi) || rg_fail "Kodi source for the video checks"
+  check_probe "$tree" video/calibration_modes_test.py \
+    'CALIBRATION PASSED: 12 playback and subtitle combinations, empty mode list' || rc=1
+  check_probe "$tree" video/stereo_prompt_test.py \
+    'STEREO PROMPT PASSED 10 checks, 8192 notifications' || rc=1
+  check_probe "$tree" video/subtitle_refresh_test.py \
+    'SUBTITLE REFRESH PASSED: 30 arrival cases, 7 no-seek paths, 1 fallback' || rc=1
+  return "$rc"
 }
 # (2.0) the forced lines of a film where its subtitles are off: the picture stream in the language of the audio read
 # hidden in place of the one chosen (forcedstandin), and "None" on a Blu-ray, the language of the audio libbluray will
@@ -3382,16 +3426,31 @@ STAGES="$STAGES linkdither"
 
 # (2.0) the infos read on other threads with the frame move guard held, in the source (guiinfo/guiinfo_src.py)
 stage_guiinfo() {
-  local tree result log=$RG_W/logs/dialog-requests.log
+  local tree result rc=0 log=$RG_W/logs/dialog-requests.log
   check guiinfo_src
   mutants guiinfo_src
   mutants_clean
 
-  tree=$(kodi) || rg_fail "Kodi source for the selection dialog"
+  tree=$(kodi) || rg_fail "Kodi source for the GUI checks"
   rg_log "$log" $RG_PY "$H/guiinfo/dialog_requests_test.py" "$tree"
   result=$(rg_pass "$log" '^PASS 35 dialog checks including overlapping selections$' '^FAIL( |URES [1-9])')
   rg_item dialog-requests "$(rg_say "$result")" "$(rg_rest "$result")"
-  [ "$(rg_say "$result")" = PASSED ]
+  [ "$(rg_say "$result")" = PASSED ] || rc=1
+  check_probe "$tree" guiinfo/control_guards_test.py \
+    'Control accesses outside the GUI guard: 0 of 20000' || rc=1
+  check_probe "$tree" guiinfo/directory_announcer_test.py \
+    'Directory subscribers: 4 removed, 20 announcements, 0 type changes' || rc=1
+  check_probe "$tree" guiinfo/display_confirmation_test.py \
+    'PASS nested, independent thread, 16 monitor, 12 mode, reverts' || rc=1
+  check_probe "$tree" guiinfo/frame_snapshot_test.py \
+    'samples [0-9a-f]{64} code bytes [1-9][0-9]*' \
+    'PASS 524288 timestamps including wraparound and skipped refreshes' || rc=1
+  check_probe "$tree" guiinfo/libinput_wake_test.py \
+    'PASS wake fd 1, 64 ordered transitions, 4097 events, no power locks on input' \
+    'PASS wake fd 0, 64 ordered transitions, 4097 events, no power locks on input' || rc=1
+  check_probe "$tree" guiinfo/pvr_wake_test.py \
+    'PASS no client, active client, power transitions, concurrent stop and wake' || rc=1
+  return "$rc"
 }
 STAGES="$STAGES guiinfo"
 
