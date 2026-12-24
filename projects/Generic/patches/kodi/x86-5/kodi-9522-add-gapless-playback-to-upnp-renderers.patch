@@ -1,0 +1,465 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Ellis <malard@gmail.com>
+Date: Fri, 13 Nov 2026 01:37:19 +0000
+Subject: [PATCH] [UPnP][CUPnPPlayer] Add gapless playback to UPnP renderers
+ (#29288)
+
+* fixed: queue a renderer's next file the way the current one is played
+
+CUPnPPlayer::QueueNextFile could never succeed. The media controller in
+UPnP.cpp forwards the result callbacks to the delegate its userdata
+names, but not OnSetNextAVTransportURIResult, whose base implementation
+is empty, so the reply reached nothing and the ten-second wait always
+ran out. The request itself offered the renderer the item's own path -
+smb://, a library path - rather than a URL served by Kodi's UPnP
+server, and did not pick a resource the renderer can play.
+
+The forwarding override is added alongside the others, and the
+controller's action completes on the reply as it does on
+SetAVTransportURI's. What PlayFile builds for the renderer - the served
+URL on the address that reaches it, the DIDL-Lite metadata, the
+resource matching its protocolInfo - moves into BuildResource, which
+QueueNextFile now uses too.
+
+Nothing asks this player to queue a file yet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+* added: gapless playback to UPnP renderers
+
+A playlist played to a renderer stopped between tracks: CUPnPPlayer
+never asked for the next item, so each track ended, the renderer
+reported STOPPED, and the application opened the next one from
+scratch. A renderer implementing SetNextAVTransportURI can instead be
+handed the next track while the current one plays, and move to it by
+itself.
+
+The player asks for the next item ten seconds before the end of the
+track, once the renderer has reported the current track's URI exactly
+as it was given - that echo is what lets the move to the next one be
+recognised. QueueNextFile hands the renderer the next resource and
+returns without waiting for the reply, since it runs on the
+application thread. When the renderer reports the queued URI, the
+player tells the application the queued item has started, which moves
+the playlist on as it does for PAPlayer.
+
+A renderer that refuses the request loses nothing: the queued item is
+dropped, the track ends as it did before, and the application opens the
+next item the ordinary way. Nothing is queued on a renderer without
+SetNextAVTransportURI, when attaching to playback Kodi did not start,
+while the track's length is unknown, or when the next item is the URI
+already playing - repeat-one, or the same file twice - since moving to
+it changes nothing the renderer reports.
+
+The SetNextAVTransportURI reply also records a refusal for the player
+to read, since nothing waits on its action.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+* [UPnP][CUPnPPlayer] Follow the queued file by any new URI the renderer reports
+
+The move to a queued file was seen only when the renderer reported the
+URI exactly as it was queued. A renderer that reports it in another
+form moved on unseen: the previous item stayed current, and when the
+queued file ended it was opened again. A file is only queued behind one
+the renderer reports by the URI it was given, so any other URI it
+reports after that is the queued file.
+
+The record of a refused SetNextAVTransportURI goes. It was one flag for
+every request, which a late reply to an earlier one could set against a
+later one, and it changed nothing: a refused file is never reported, so
+it opens the ordinary way when the playing one ends.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+---------
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit e69b5f35c69ffc81b308d9b4e05f7846d843314a)
+---
+ xbmc/network/upnp/UPnP.cpp               |  10 ++
+ xbmc/network/upnp/UPnPPlayer.cpp         | 169 ++++++++++++++++-------
+ xbmc/network/upnp/UPnPPlayer.h           |   9 ++
+ xbmc/network/upnp/UPnPPlayerController.h |  13 ++
+ 4 files changed, 154 insertions(+), 47 deletions(-)
+
+diff --git a/xbmc/network/upnp/UPnP.cpp b/xbmc/network/upnp/UPnP.cpp
+index a7789697311fd4587570a9fa106b2e7ccd615822..1ad90e9f6db74f044c7e807e62dd25fe1f9ce629 100644
+--- a/xbmc/network/upnp/UPnP.cpp
++++ b/xbmc/network/upnp/UPnP.cpp
+@@ -409,6 +409,16 @@ public:
+                                                                                    userdata);
+   }
+ 
++  void OnSetNextAVTransportURIResult(NPT_Result res,
++                                     PLT_DeviceDataReference& device,
++                                     void* userdata) override
++  {
++    NPT_AutoLock lock(g_UserDataLock);
++    CHECK_USERDATA_RETURN(userdata);
++    static_cast<PLT_MediaControllerDelegate*>(userdata)->OnSetNextAVTransportURIResult(res, device,
++                                                                                       userdata);
++  }
++
+   void OnSeekResult(NPT_Result res, PLT_DeviceDataReference& device, void* userdata) override
+   {
+     NPT_AutoLock lock(g_UserDataLock);
+diff --git a/xbmc/network/upnp/UPnPPlayer.cpp b/xbmc/network/upnp/UPnPPlayer.cpp
+index 9918d0198784cc4dd882c565b6bd7a9f3c7c2252..b2e352a3929a9cf3f6b5770326207c7fec4a2d07 100644
+--- a/xbmc/network/upnp/UPnPPlayer.cpp
++++ b/xbmc/network/upnp/UPnPPlayer.cpp
+@@ -8,6 +8,7 @@
+  */
+ #include "UPnPPlayer.h"
+ 
++#include "FileItem.h"
+ #include "ServiceBroker.h"
+ #include "ThumbLoader.h"
+ #include "UPnP.h"
+@@ -41,6 +42,11 @@ NPT_SET_LOCAL_LOGGER("xbmc.upnp.player")
+ namespace UPNP
+ {
+ 
++namespace
++{
++constexpr std::chrono::milliseconds QUEUE_NEXT_LEAD = 10s;
++} // unnamed namespace
++
+ CUPnPPlayer::CUPnPPlayer(IPlayerCallback& callback, const char* uuid)
+   : IPlayer(callback),
+     CThread("UPnPPlayer"),
+@@ -64,32 +70,28 @@ CUPnPPlayer::~CUPnPPlayer()
+   CUPnP::UnregisterUserdata(m_delegate.get());
+ }
+ 
+-int CUPnPPlayer::PlayFile(const CFileItem& file,
+-                          const CPlayerOptions& options,
+-                          XbmcThreads::EndTime<>& timeout)
++bool CUPnPPlayer::BuildResource(const CFileItem& file, std::string& uri, std::string& metadata)
+ {
+   CFileItem item(file);
+   NPT_Reference<CThumbLoader> thumb_loader;
+-  NPT_Reference<PLT_MediaObject> obj;
+   NPT_String path(file.GetPath().c_str());
+-  NPT_String tmp, resource;
+-  EMediaControllerQuirks quirks = EMEDIACONTROLLERQUIRKS_NONE;
+-  CUPnPPlayerController::CAction* action = nullptr;
+-
+-  NPT_CHECK_POINTER_LABEL_SEVERE(m_delegate, failed);
+ 
+   if (VIDEO::IsVideoDb(file))
+     thumb_loader = NPT_Reference<CThumbLoader>(new CVideoThumbLoader());
+   else if (MUSIC::IsMusicDb(item))
+     thumb_loader = NPT_Reference<CThumbLoader>(new CMusicThumbLoader());
+ 
+-  obj = BuildObject(item, path, false, thumb_loader, NULL, CUPnP::GetServer(), UPnPPlayer);
++  NPT_Reference<PLT_MediaObject> obj(
++      BuildObject(item, path, false, thumb_loader, NULL, CUPnP::GetServer(), UPnPPlayer));
+   if (obj.IsNull())
+-    goto failed;
++  {
++    m_logger->error("BuildResource({}) failed to describe the item", file.GetPath());
++    return false;
++  }
+ 
+   // One resource is built per local address. Put the ones on the address that routes to the
+   // renderer first: connecting a UDP socket sends nothing, it only makes the kernel pick that
+-  // address. Scoped so the goto below does not cross the declarations.
++  // address.
+   {
+     const NPT_HttpUrl& rendererUrl = m_delegate->m_device->GetURLBase();
+     NPT_IpAddress rendererAddress;
+@@ -115,18 +117,22 @@ int CUPnPPlayer::PlayFile(const CFileItem& file,
+     }
+   }
+ 
+-  NPT_CHECK_LABEL_SEVERE(PLT_Didl::ToDidl(*obj, "", tmp), failed_todidl);
+-  tmp.Insert(didl_header, 0);
+-  tmp.Append(didl_footer);
++  NPT_String didl;
++  if (NPT_FAILED(PLT_Didl::ToDidl(*obj, "", didl)))
++  {
++    m_logger->error("BuildResource({}) failed to serialize item into DIDL-Lite", file.GetPath());
++    return false;
++  }
++  didl.Insert(didl_header, 0);
++  didl.Append(didl_footer);
+ 
+-  quirks = GetMediaControllerQuirks(m_delegate->m_device.AsPointer());
+-  if (quirks & EMEDIACONTROLLERQUIRKS_X_MKV)
++  if (GetMediaControllerQuirks(m_delegate->m_device.AsPointer()) & EMEDIACONTROLLERQUIRKS_X_MKV)
+   {
+     for (NPT_Cardinal i = 0; i < obj->m_Resources.GetItemCount(); i++)
+     {
+       if (obj->m_Resources[i].m_ProtocolInfo.GetContentType().Compare("video/x-matroska") == 0)
+       {
+-        m_logger->debug("PlayFile({}): applying video/x-mkv quirk", file.GetPath());
++        m_logger->debug("BuildResource({}): applying video/x-mkv quirk", file.GetPath());
+         NPT_String protocolInfo = obj->m_Resources[i].m_ProtocolInfo.ToString();
+         protocolInfo.Replace(":video/x-matroska:", ":video/x-mkv:");
+         obj->m_Resources[i].m_ProtocolInfo = PLT_ProtocolInfo(protocolInfo);
+@@ -146,14 +152,33 @@ int CUPnPPlayer::PlayFile(const CFileItem& file,
+         sinks.GetItemCount() > 0 && !(*sinks.GetFirstItem()).IsEmpty();
+ 
+     if (advertised || obj->m_Resources.GetItemCount() == 0)
+-      goto failed_findbestresource;
++    {
++      m_logger->error("BuildResource({}) failed to find a matching resource", file.GetPath());
++      return false;
++    }
+ 
+     res_index = 0;
+-    m_logger->warn("PlayFile({}): {} advertises no protocolInfo, offering '{}' unmatched",
++    m_logger->warn("BuildResource({}): {} advertises no protocolInfo, offering '{}' unmatched",
+                    file.GetPath(), m_delegate->m_device->GetFriendlyName().GetChars(),
+                    obj->m_Resources[res_index].m_ProtocolInfo.ToString().GetChars());
+   }
+ 
++  uri = obj->m_Resources[res_index].m_Uri.GetChars();
++  metadata = didl.GetChars();
++  return true;
++}
++
++int CUPnPPlayer::PlayFile(const CFileItem& file,
++                          const CPlayerOptions& options,
++                          XbmcThreads::EndTime<>& timeout)
++{
++  std::string uri, metadata;
++  CUPnPPlayerController::CAction* action = nullptr;
++
++  NPT_CHECK_POINTER_LABEL_SEVERE(m_delegate, failed);
++  if (!BuildResource(file, uri, metadata))
++    goto failed;
++
+   // get the transport info to evaluate the TransportState to be able to
+   // determine whether we first need to call Stop()
+   timeout.Set(timeout.GetInitialTimeoutValue());
+@@ -185,12 +210,16 @@ int CUPnPPlayer::PlayFile(const CFileItem& file,
+   }
+ 
+   timeout.Set(timeout.GetInitialTimeoutValue());
+-  NPT_CHECK_LABEL_SEVERE(m_delegate->SendSetAVTransportURI(
+-                             action, obj->m_Resources[res_index].m_Uri, (const char*)tmp),
++  NPT_CHECK_LABEL_SEVERE(m_delegate->SendSetAVTransportURI(action, uri.c_str(), metadata.c_str()),
+                          failed_setavtransporturi);
+   NPT_CHECK_LABEL_SEVERE(m_delegate->WaitForReply(*action, timeout), failed_setavtransporturi);
+   NPT_CHECK_LABEL_SEVERE(action->GetStatus(), failed_setavtransporturi);
+ 
++  {
++    std::unique_lock lock(m_queueSection);
++    m_trackUri = uri;
++  }
++
+   timeout.Set(timeout.GetInitialTimeoutValue());
+   NPT_CHECK_LABEL_SEVERE(m_delegate->SendPlay(action), failed_play);
+   NPT_CHECK_LABEL_SEVERE(m_delegate->WaitForReply(*action, timeout), failed_play);
+@@ -232,12 +261,6 @@ int CUPnPPlayer::PlayFile(const CFileItem& file,
+   }
+ 
+   return NPT_SUCCESS;
+-failed_todidl:
+-  m_logger->error("PlayFile({}) failed to serialize item into DIDL-Lite", file.GetPath());
+-  return NPT_FAILURE;
+-failed_findbestresource:
+-  m_logger->error("PlayFile({}) failed to find a matching resource", file.GetPath());
+-  return NPT_FAILURE;
+ failed_gettransportinfo:
+   m_logger->error("PlayFile({}): call to GetTransportInfo failed", file.GetPath());
+   return NPT_FAILURE;
+@@ -267,6 +290,12 @@ bool CUPnPPlayer::OpenFile(const CFileItem& file, const CPlayerOptions& options)
+   CUPnPPlayerController::CAction* action = nullptr;
+ 
+   m_started = false;
++  {
++    std::unique_lock lock(m_queueSection);
++    m_trackUri.clear();
++    m_queued.reset();
++    m_nextRequested = false;
++  }
+ 
+   /* if no path we want to attach to a already playing player */
+   if (file.GetPath().empty())
+@@ -285,6 +314,12 @@ bool CUPnPPlayer::OpenFile(const CFileItem& file, const CPlayerOptions& options)
+   else
+     NPT_CHECK_LABEL_SEVERE(PlayFile(file, options, timeout), failed);
+ 
++  {
++    const bool canQueueNext = m_control->CanSetNextAVTransportURI(m_delegate->m_device);
++    std::unique_lock lock(m_queueSection);
++    m_canQueueNext = canQueueNext;
++  }
++
+   if (!IsRunning())
+     Create();
+ 
+@@ -316,32 +351,30 @@ failed:
+ 
+ bool CUPnPPlayer::QueueNextFile(const CFileItem& file)
+ {
+-  CFileItem item(file);
+-  NPT_Reference<CThumbLoader> thumb_loader;
+-  NPT_Reference<PLT_MediaObject> obj;
+-  NPT_String path(file.GetPath().c_str());
+-  NPT_String tmp;
++  std::string uri, metadata;
+   CUPnPPlayerController::CAction* action = nullptr;
+ 
+-  if (VIDEO::IsVideoDb(file))
+-    thumb_loader = NPT_Reference<CThumbLoader>(new CVideoThumbLoader());
+-  else if (MUSIC::IsMusicDb(item))
+-    thumb_loader = NPT_Reference<CThumbLoader>(new CMusicThumbLoader());
++  NPT_CHECK_POINTER_LABEL_SEVERE(m_delegate, failed);
++  if (!BuildResource(file, uri, metadata))
++    goto failed;
+ 
+-  obj = BuildObject(item, path, false, thumb_loader, NULL, CUPnP::GetServer(), UPnPPlayer);
+-  if (!obj.IsNull())
+   {
+-    NPT_CHECK_LABEL_SEVERE(PLT_Didl::ToDidl(*obj, "", tmp), failed);
+-    tmp.Insert(didl_header, 0);
+-    tmp.Append(didl_footer);
++    // Moving to the URI already playing changes nothing the renderer reports, so it could not be
++    // followed. The file opens the ordinary way once this one ends.
++    std::unique_lock lock(m_queueSection);
++    if (uri == m_trackUri)
++      return true;
+   }
+ 
++  // Not waited on: this runs on the application thread, and a refusal only means the next file is
++  // opened the ordinary way once this one ends.
+   NPT_CHECK_LABEL_WARNING(
+-      m_delegate->SendSetNextAVTransportURI(action, file.GetPath().c_str(), (const char*)tmp),
+-      failed);
+-  if (!m_delegate->WaitForReplyFor(*action, 10000ms))
+-    goto failed;
+-  NPT_CHECK_LABEL_WARNING(action->GetStatus(), failed);
++      m_delegate->SendSetNextAVTransportURI(action, uri.c_str(), metadata.c_str()), failed);
++  m_delegate->EndAction(*action);
++  {
++    std::unique_lock lock(m_queueSection);
++    m_queued = std::make_unique<CFileItem>(file);
++  }
+   return true;
+ 
+ failed:
+@@ -432,6 +465,47 @@ void CUPnPPlayer::Seek(bool bPlus, bool bLargeStep, bool bChapterOverride)
+ {
+ }
+ 
++void CUPnPPlayer::FollowQueue()
++{
++  const PLT_PositionInfo position = m_delegate->GetPosition();
++  const std::string reported = position.track_uri.GetChars();
++  std::unique_ptr<CFileItem> started;
++  bool request = false;
++
++  {
++    std::unique_lock lock(m_queueSection);
++    // A file is only queued behind one the renderer reports by the URI it was given, so any
++    // other URI it then reports is the queued file, however the renderer spells it.
++    if (m_queued && !reported.empty() && reported != m_trackUri)
++    {
++      started = std::move(m_queued);
++      m_trackUri = reported;
++      m_nextRequested = false;
++    }
++    // The renderer echoing the URI it was given is what lets the move to the next one be seen.
++    else if (m_canQueueNext && !m_nextRequested && !m_trackUri.empty() && reported == m_trackUri)
++    {
++      const int64_t duration = position.track_duration.ToMillis();
++      const int64_t remaining = duration - position.rel_time.ToMillis();
++      if (duration > 0 && remaining <= QUEUE_NEXT_LEAD.count())
++      {
++        m_nextRequested = true;
++        request = true;
++      }
++    }
++  }
++
++  if (started)
++  {
++    m_hasVideo = VIDEO::IsVideo(*started);
++    m_hasAudio = !m_hasVideo && MUSIC::IsAudio(*started);
++    m_callback.OnPlayBackStarted(*started);
++    m_callback.OnAVStarted(*started);
++  }
++  else if (request)
++    m_callback.OnQueueNextItem();
++}
++
+ void CUPnPPlayer::Process()
+ {
+   while (!m_bStop)
+@@ -445,6 +519,7 @@ void CUPnPPlayer::Process()
+       CDataCacheCore& dataCacheCore = CDataCacheCore::GetInstance();
+       if (m_updateTimer.IsTimePast())
+       {
++        FollowQueue();
+         dataCacheCore.SetPlayTimes(0, GetTime(), 0, GetTotalTime());
+         m_updateTimer.Set(500ms);
+       }
+diff --git a/xbmc/network/upnp/UPnPPlayer.h b/xbmc/network/upnp/UPnPPlayer.h
+index 8a942dabfa6b68742e021afd95ee0b31599d17a8..0bc4b568ba08fb7d6994023fd2fe1907fe3b13a8 100644
+--- a/xbmc/network/upnp/UPnPPlayer.h
++++ b/xbmc/network/upnp/UPnPPlayer.h
+@@ -10,6 +10,7 @@
+ #pragma once
+ 
+ #include "cores/IPlayer.h"
++#include "threads/CriticalSection.h"
+ #include "threads/SystemClock.h"
+ #include "threads/Thread.h"
+ #include "utils/logtypes.h"
+@@ -56,6 +57,8 @@ public:
+                XbmcThreads::EndTime<>& timeout);
+ 
+ private:
++  bool BuildResource(const CFileItem& file, std::string& uri, std::string& metadata);
++  void FollowQueue();
+   bool IsPaused() const;
+   int64_t GetTime();
+   int64_t GetTotalTime();
+@@ -73,6 +76,12 @@ private:
+   bool m_hasAudio{false};
+   XbmcThreads::EndTime<> m_updateTimer;
+ 
++  CCriticalSection m_queueSection;
++  bool m_canQueueNext{false};
++  std::string m_trackUri;
++  std::unique_ptr<CFileItem> m_queued;
++  bool m_nextRequested{false};
++
+   Logger m_logger;
+ };
+ 
+diff --git a/xbmc/network/upnp/UPnPPlayerController.h b/xbmc/network/upnp/UPnPPlayerController.h
+index 0a02435992fc4a43a591943c9316dd1214975607..6db8aca7e1f40f1578069acff349b4df0c097677 100644
+--- a/xbmc/network/upnp/UPnPPlayerController.h
++++ b/xbmc/network/upnp/UPnPPlayerController.h
+@@ -124,6 +124,12 @@ public:
+     m_nextPoll.Set(std::chrono::milliseconds(500));
+   }
+ 
++  PLT_PositionInfo GetPosition() const
++  {
++    std::unique_lock lock(m_section);
++    return m_posinfo;
++  }
++
+   ~CUPnPPlayerController() override
+   {
+     std::unique_lock lock(m_actionSection);
+@@ -163,6 +169,13 @@ public:
+       Complete(res, "OnSetAVTransportURIResult");
+     }
+ 
++    void OnSetNextAVTransportURIResult(NPT_Result res,
++                                       PLT_DeviceDataReference& device,
++                                       void* userdata) override
++    {
++      Complete(res, "OnSetNextAVTransportURIResult");
++    }
++
+     void OnPlayResult(NPT_Result res, PLT_DeviceDataReference& device, void* userdata) override
+     {
+       Complete(res, "OnPlayResult");
