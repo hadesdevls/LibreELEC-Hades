@@ -16,6 +16,7 @@ CATALOG = 'plugin.video.hades.catalog'
 OTHER = 'plugin.video.hades.other'
 HOME = 'Window(Home).Property(Hades.Home.%s)'
 PAGE = 'Window(hadessearch).Property(Hades.Search.%s)'
+DIALOG = 'System.HasActiveModalDialog'
 ASKS = 'This folder asks what to search. Add it to Hades search instead.'
 slowest = 0.0
 failed = total = 0
@@ -110,7 +111,7 @@ def log(addon=CATALOG):
 def pick(label):
     """Choose an entry of the list on screen by its name, with the arrows and OK."""
     window = 'Window.IsActive(selectdialog)'
-    if not until(lambda: true(window), 15):
+    if not until(lambda: true(window) and true(DIALOG), 15):
         check(f'a list with {label}', False)
         raise SystemExit
     time.sleep(0.4)
@@ -177,13 +178,13 @@ def place(label, notice=False):
         good = until(lambda: true('Window.IsActive(okdialog)'), 10)
         key('Select', 1)
     time.sleep(1)  # (Kodi shows that it waits after 0.2 s)
-    check(f'the menu of {label}', good and until(lambda: not true('System.HasModalDialog'), 40) and
+    check(f'the menu of {label}', good and until(lambda: not true(DIALOG), 40) and
           info('Container.FolderPath') == f'plugin://{CATALOG}/')
 
 
 def home():
     for _ in range(3):
-        if not until(lambda: true('Window.IsActive(home) + !System.HasModalDialog'), 1):
+        if not until(lambda: true(f'Window.IsActive(home) + !{DIALOG}'), 1):
             do('Dialog.Close(all,true)')
             do('ActivateWindow(home)', 1)
     do('Skin.HadesHome(clear)', 0.6)
