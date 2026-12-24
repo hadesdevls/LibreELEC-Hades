@@ -1,0 +1,197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:50:55 +0000
+Subject: [PATCH] [Hades][PulseAudio] Say which output the default one is
+
+The list of outputs names a single Bluetooth device "Default", and the
+sink opens it as such. It can be some headphones now and a speaker a
+minute later, and nothing above the sink could tell.
+
+IAESink::GetPlayedOutput() gives the name of the output that plays and
+the one that people see. PulseAudio's sink fills it in once the stream
+is connected, from the output that the server put it on: its rules can
+choose another one than the default. The other sinks return nothing,
+as the name of their device says it already.
+
+The engine keeps the answer by device. No sound changes.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp |  2 ++
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  1 +
+ .../Engines/ActiveAE/ActiveAESink.cpp         |  2 ++
+ .../Engines/ActiveAE/ActiveAESink.h           |  2 ++
+ xbmc/cores/AudioEngine/Interfaces/AESink.h    | 15 +++++++++++++
+ xbmc/cores/AudioEngine/Sinks/AESinkPULSE.cpp  | 21 +++++++++++++++++++
+ xbmc/cores/AudioEngine/Sinks/AESinkPULSE.h    |  2 ++
+ 7 files changed, 45 insertions(+)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 34debbfcdd9f88b560ed0fc4effe2a8af5eba4e9..f4bdf69eda1b32941da36f2858b989fab2294cd5 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -3836,6 +3836,8 @@ bool CActiveAE::InitSink()
+         const AESinkDevice openedDevice = CAESinkFactory::ParseDevice(*data->device);
+         m_openedDriver = openedDevice.driver;
+         m_openedDevice = openedDevice.name;
++        if (data->played)
++          m_played[m_openedDriver + ':' + m_openedDevice] = *data->played; // (Hades)
+         // Hades: ... which the windowing system keeps on for the sound
+         PublishSoundOutputs();
+       }
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 9646e3e1b9c459611ded682d2fbb27a5bf9ef660..20888d5976f0ed3e613e12299d833673a3cf8014 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -725,6 +725,7 @@ protected:
+   std::string m_currDevice;
+   std::string m_openedDevice;
+   std::string m_openedDriver;
++  std::map<std::string, AEPlayedOutput> m_played; //!< Hades: IAESink::GetPlayedOutput(), by device
+   bool m_currentDeviceFollowsDefault{false};
+   std::unique_ptr<CActiveAESettings> m_settingsHandler;
+ 
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index 160afab3022be4b21226d3972d3beb5e3396cc88..b99fd40ea34a6ab1d1579ab020797baa17a9e9dd 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -368,6 +368,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+             SinkReply reply;
+             reply.format = m_sinkFormat;
+             reply.device = &m_device;
++            reply.played = &m_played;
+             //! @todo
+             //! use max raw packet size, for now use max size of an IEC packed packet
+             //! maxIECPpacket > maxRawPacket
+@@ -1699,6 +1700,7 @@ void CActiveAESink::OpenSink(bool drain)
+   {
+     const AESinkDevice opened = CAESinkFactory::ParseDevice(device);
+     m_device = DeviceExist(opened.driver, opened.name) ? device : asked;
++    m_played = m_sink->GetPlayedOutput();
+   }
+ 
+   m_sink->SetVolume(m_volume);
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+index 6ba01aa8549552071722f8fdb9849674ec7327f9..cc29a38195539e4f0f1f1b8e314a9dbbb2e4a370 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+@@ -48,6 +48,7 @@ struct SinkReply
+ {
+   AEAudioFormat format;
+   const std::string* device;
++  const AEPlayedOutput* played; //!< Hades: what plays, where the device does not say it
+   float cacheTotal;
+   float latency;
+   bool hasVolume;
+@@ -373,6 +374,7 @@ protected:
+ 
+   std::string m_deviceFriendlyName;
+   std::string m_device;
++  AEPlayedOutput m_played; //!< Hades: IAESink::GetPlayedOutput() of the sink that is open
+   //! Hades: the outputs of every driver as the last enumeration found them (EnumerateSinkList()),
+   //! published whole and never changed after it: a reader takes the list of the moment
+   //! (SinkInfo()) and reads it with no lock held, while an enumeration makes the next one apart.
+diff --git a/xbmc/cores/AudioEngine/Interfaces/AESink.h b/xbmc/cores/AudioEngine/Interfaces/AESink.h
+index f3aee12d906eb6e1bc0950e858a7a9bf6aa029a3..e1910d6f5588444482caef4a42736a46adcf9c5b 100644
+--- a/xbmc/cores/AudioEngine/Interfaces/AESink.h
++++ b/xbmc/cores/AudioEngine/Interfaces/AESink.h
+@@ -15,6 +15,13 @@
+ #include <stdint.h>
+ #include <string>
+ 
++//! Hades: an output by the name that its driver gives it and by the one that people see
++struct AEPlayedOutput
++{
++  std::string name;
++  std::string title;
++};
++
+ class IAESink
+ {
+ public:
+@@ -93,6 +100,14 @@ public:
+    */
+   virtual unsigned int TakeBack(unsigned int frames) { return 0; }
+ 
++  /*!
++   * @brief Hades: the output that plays, where the name of the device does not say it: PulseAudio's
++   * "Default" is some headphones today and a speaker tomorrow. Called by the sink thread after
++   * Initialize().
++   * @return empty where the name of the device says it
++   */
++  virtual AEPlayedOutput GetPlayedOutput() const { return {}; }
++
+   /*
+     Indicates if sink can handle volume control.
+   */
+diff --git a/xbmc/cores/AudioEngine/Sinks/AESinkPULSE.cpp b/xbmc/cores/AudioEngine/Sinks/AESinkPULSE.cpp
+index 295f59145bda28f823b20ec910b741a663fd914d..4fdcd3ae7509590dafd699a9ad6379bbdb141359 100644
+--- a/xbmc/cores/AudioEngine/Sinks/AESinkPULSE.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/AESinkPULSE.cpp
+@@ -369,6 +369,8 @@ struct SinkInfoStruct
+   bool device_found{false};
+   int samplerate{0};
+   pa_channel_map map{};
++  std::string name; // Hades
++  std::string title; // Hades
+ 
+   SinkInfoStruct() { pa_channel_map_init(&map); }
+ };
+@@ -394,6 +396,8 @@ static void SinkInfoCallback(pa_context*, const pa_sink_info* i, int, void* user
+   sink->samplerate = i->sample_spec.rate;
+   sink->device_found = true;
+   sink->map = i->channel_map;
++  sink->name = i->name;
++  sink->title = i->description ? i->description : i->name;
+ }
+ 
+ static AEChannel PAChannelToAEChannel(pa_channel_position_t channel)
+@@ -805,6 +809,7 @@ bool CAESinkPULSE::Initialize(AEAudioFormat &format, std::string &device)
+   m_Stream = NULL;
+   m_Context = NULL;
+   m_periodSize = 0;
++  m_played = {};
+ 
+   if (!SetupContext(NULL, "KodiSink", &m_Context, &m_MainLoop))
+   {
+@@ -1003,6 +1008,22 @@ bool CAESinkPULSE::Initialize(AEAudioFormat &format, std::string &device)
+     m_maxLatency = static_cast<double>(m_BufferSize) / m_BytesPerSecond;
+   }
+ 
++  // Hades: who plays, where only "the default one" was asked for. PulseAudio puts the stream on the
++  // sink that it chose, which its rules can make another one than the default.
++  if (isDefaultDevice)
++  {
++    const char* const playing = pa_stream_get_device_name(m_Stream);
++    if (playing && sinkStruct.name != playing)
++    {
++      const std::string name = playing;
++      sinkStruct.name.clear();
++      WaitForOperation(
++          pa_context_get_sink_info_by_name(m_Context, name.c_str(), SinkInfoCallback, &sinkStruct),
++          m_MainLoop, "Get Sink Info");
++    }
++    m_played = {sinkStruct.name, sinkStruct.title};
++  }
++
+   {
+     std::unique_lock lock(m_sec);
+     // Register Callback for Sink changes
+diff --git a/xbmc/cores/AudioEngine/Sinks/AESinkPULSE.h b/xbmc/cores/AudioEngine/Sinks/AESinkPULSE.h
+index 1cb5fb7a7ce1dacc9e613820294a929e364e9e01..8a6a5045296f98e1c6297c41b4fec583da8bc50b 100644
+--- a/xbmc/cores/AudioEngine/Sinks/AESinkPULSE.h
++++ b/xbmc/cores/AudioEngine/Sinks/AESinkPULSE.h
+@@ -44,6 +44,7 @@ public:
+   double GetCacheTotal() override;
+   unsigned int AddPackets(uint8_t **data, unsigned int frames, unsigned int offset) override;
+   void Drain() override;
++  AEPlayedOutput GetPlayedOutput() const override { return m_played; } // Hades
+ 
+   bool HasVolume() override { return true; }
+   void SetVolume(float volume) override;
+@@ -72,6 +73,7 @@ private:
+   pa_cvolume m_Volume;
+   bool m_volume_needs_update;
+   uint32_t m_periodSize;
++  AEPlayedOutput m_played; // Hades
+ 
+   // Protected by the PulseAudio mainloop lock while the loop is running.
+   size_t m_requestedBytes{0};
