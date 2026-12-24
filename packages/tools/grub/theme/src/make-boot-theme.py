@@ -96,6 +96,9 @@ FALLBACK = ((1920, 1080), (1280, 720), (1024, 768))
 SETS = FALLBACK + ((1280, 800), (1280, 1024), (1360, 768), (1366, 768), (1440, 900), (1600, 900),
                    (1600, 1200), (1680, 1050), (1920, 1200), (2560, 1080), (2560, 1440), (2560, 1600),
                    (3840, 2160))
+# What GRUB may take in the place of a mode of 4:3 or 5:4 that the firmware is in on a wide screen (grub-9034): the wide ones.
+# Not 3840x2160: a screen of that size shows 1920x1080 without in-betweens, and GRUB draws it four times as fast
+INSTEAD = tuple((W, H) for W, H in SETS if W * 100 >= H * 145 and H < 2160)
 
 
 def geometry(W, H):
@@ -720,13 +723,17 @@ def write_cfg(made):
     """theme.cfg, which grub.cfg reads.
 
     First the terminal is taken in the mode that the firmware is in (gfxmode=auto keeps it: efi_gop.c),
-    and if that mode has a theme, that is the menu: nothing switches. Only where it has none are the
+    and if that mode has a theme, that is the menu: nothing switches. With one exception, gfxmode_auto
+    (grub-9034): a firmware that stays in 1024x768 on a wide screen would have the menu and the picture of
+    the start after it stretched, so there GRUB takes the best of INSTEAD that the firmware offers and
+    that the EDID of the screen has room for; without an EDID it keeps the mode. Only where the mode has no theme are the
     three modes of FALLBACK asked for; and where the terminal did not get one of them either, it goes
     back to the console: the text menu, in the mode of the firmware, as before. The mode is the one that
     the terminal says it got (gfxterm_mode, grub-9000; a GRUB that does not say it gets the text menu).
     Every entry of grub.cfg starts with "terminal_output console", which gives the screen back to the
-    mode that the firmware had where GRUB switched it (grub_video_gop_fini), so that the kernel starts in
-    the mode it started in before, in every case; where nothing was switched it leaves the screen as it is
+    mode that the firmware had where GRUB switched it to one of FALLBACK (grub_video_gop_fini), so that the
+    kernel starts in the mode it started in before; the mode of gfxmode_auto stays, for the picture of the
+    start; where nothing was switched it leaves the screen as it is
     (the console of the firmware writes nothing until it has text to write: term/efi/console.c), and an
     error of an entry is written there, on the picture, as before.
 
@@ -793,7 +800,9 @@ def write_cfg(made):
     # (gfxterm.c), measured in QEMU. The smallest one, which fits every mode of the list: of the terminal's own
     # font, Hades Mono, which the theme of each mode names as well (terminal-font).)
     smallest = min((int(m.split()[-1]), m) for _, _, _, (_, m) in made)[1]
-    lines += ['  set gfxterm_font="%s"' % smallest, "  set gfxmode=auto", "  if terminal_output gfxterm; then"]
+    lines += ['  set gfxterm_font="%s"' % smallest,
+              '  set gfxmode_auto="%s"' % ",".join("%dx%d" % m for m in INSTEAD),
+              "  set gfxmode=auto", "  if terminal_output gfxterm; then"]
     lines += pick("    ", made)
     lines += ["    fi", "  fi", '  if [ -z "${theme}" ]; then', "    terminal_output console",
               "    set gfxmode=%s" % ",".join("%dx%d" % m for m in FALLBACK),

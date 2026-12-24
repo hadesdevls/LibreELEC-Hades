@@ -1,0 +1,273 @@
+From 9d31ba4ebec3d6edc9a61aa7023b761e58de6afa Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 05:57:35 +0000
+Subject: [PATCH] efi_gop: leave 1024x768 on a wide screen
+
+gfxmode=auto keeps the mode that the firmware is in. Some firmwares are
+in 1024x768, or another mode of 4:3, on screens that are wide, also where
+they offer the mode of the screen: the screen stretches the picture over
+all of itself, and the menu is out of shape. The kernel starts in that
+mode too, and so is what it draws until it has a driver for the graphics.
+
+Where the variable gfxmode_auto names modes ("1920x1080,2560x1440"), auto
+takes the best of them in the place of a mode that is not wide, only if
+the screen is certain to show it: the firmware offers it, and the EDID
+says that the screen is wide and not smaller. The nearest to the shape
+of the screen is the best; then one that the screen shows without
+in-betweens, its own or a whole part of it; then the largest. Without an
+EDID, on a screen of 4:3 or 5:4, or in a wide mode, nothing changes, and
+nothing does without the variable. A mode that the firmware does not get
+to is left for the one of before.
+
+The mode is not given back when the terminal ends: the kernel starts in
+it, and the screen changes its mode once.
+
+What there was to choose from is left in HadesScreen, a variable of the
+firmware in memory alone, which is gone at the next start, as the ones
+of the bli module: the system can say why the menu is as it is.
+---
+ grub-core/video/efi_gop.c | 207 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 207 insertions(+)
+
+diff --git a/grub-core/video/efi_gop.c b/grub-core/video/efi_gop.c
+index ceef24c..db738a8 100644
+--- a/grub-core/video/efi_gop.c
++++ b/grub-core/video/efi_gop.c
+@@ -29,6 +29,7 @@
+ #include <grub/efi/efi.h>
+ #include <grub/efi/edid.h>
+ #include <grub/efi/graphics_output.h>
++#include <grub/env.h>
+ 
+ GRUB_MOD_LICENSE ("GPLv3+");
+ 
+@@ -36,6 +37,8 @@ static grub_guid_t graphics_output_guid = GRUB_EFI_GOP_GUID;
+ static grub_guid_t active_edid_guid = GRUB_EFI_EDID_ACTIVE_GUID;
+ static grub_guid_t discovered_edid_guid = GRUB_EFI_EDID_DISCOVERED_GUID;
+ static grub_guid_t efi_var_guid = GRUB_EFI_GLOBAL_VARIABLE_GUID;
++static grub_guid_t hades_guid = { 0x7410c8ab, 0x8ce5, 0x449f,
++  { 0xb1, 0xdc, 0x34, 0x91, 0x36, 0x8a, 0x4b, 0x6b } };
+ static struct grub_efi_gop *gop;
+ static unsigned old_mode;
+ static int restore_needed;
+@@ -387,6 +390,207 @@ grub_gop_get_preferred_mode (unsigned int *width, unsigned int *height)
+   return GRUB_ERR_NONE;
+ }
+ 
++/* The size that the screen of HANDLE is made for: the first detailed timing of
++   its EDID.  */
++static int
++screen_size (grub_efi_handle_t handle, unsigned *width, unsigned *height)
++{
++  static grub_guid_t *guids[] = { &active_edid_guid, &discovered_edid_guid };
++  unsigned i, j;
++
++  for (i = 0; i < ARRAY_SIZE (guids); i++)
++    {
++      struct grub_efi_active_edid *edid;
++      const grub_uint8_t *timing;
++      grub_uint8_t sum = 0;
++
++      edid = grub_efi_open_protocol (handle, guids[i],
++				     GRUB_EFI_OPEN_PROTOCOL_GET_PROTOCOL);
++      if (!edid || edid->size_of_edid < 128 || !edid->edid)
++	continue;
++      for (j = 0; j < 128; j++)
++	sum += edid->edid[j];
++      timing = edid->edid + 54;
++      if (sum || edid->edid[1] != 0xff || (!timing[0] && !timing[1]))
++	continue;
++      *width = timing[2] | (timing[4] & 0xf0) << 4;
++      *height = timing[5] | (timing[7] & 0xf0) << 4;
++      /* (an interlaced timing says the lines of one of its two fields) */
++      if (timing[17] & 0x80)
++	*height *= 2;
++      if (*width && *height)
++	return 1;
++    }
++  return 0;
++}
++
++/* Whether that is wider than 4:3 and 5:4.  */
++static int
++is_wide (unsigned width, unsigned height)
++{
++  return width * 100ULL >= height * 145ULL;
++}
++
++/* By how many hundredths a picture of that size is out of shape on a screen of
++   that other one, which stretches it over all of it.  */
++static unsigned
++out_of_shape (unsigned width, unsigned height, unsigned screen_width,
++	      unsigned screen_height)
++{
++  grub_uint64_t is = (grub_uint64_t) width * screen_height * 100;
++  grub_uint64_t must = (grub_uint64_t) height * screen_width;
++  grub_uint64_t part = grub_divmod64 (is, must, 0);
++
++  return part > 100 ? part - 100 : 100 - part;
++}
++
++/* Whether LIST ("1920x1080,1280x720") has that size.  */
++static int
++is_listed (const char *list, unsigned width, unsigned height)
++{
++  char size[sizeof ("4294967295x4294967295")];
++  grub_size_t len;
++
++  grub_snprintf (size, sizeof (size), "%ux%u", width, height);
++  len = grub_strlen (size);
++  for (; list; list = grub_strchr (list, ','), list = list ? list + 1 : 0)
++    if (grub_strncmp (list, size, len) == 0
++	&& (list[len] == ',' || list[len] == '\0'))
++      return 1;
++  return 0;
++}
++
++#define MAX_SCREENS 8
++
++/* A firmware may stay in a mode of 4:3 (1024x768) on screens that are wide,
++   which stretch it: gfxmode=auto keeps the mode of the firmware, and so the
++   menu, and the kernel's first picture after it, would be out of shape.
++
++   Where gfxmode_auto names modes, one of them is taken instead, the best for the
++   screen, if it is certain that the screen shows it: the firmware offers it, and
++   the EDID says that the screen is wide and no smaller.  Without an EDID, on a
++   screen that is 4:3 or 5:4, and where the mode is a wide one already, nothing
++   is changed.  The console of the firmware draws on all of its screens: there it
++   has to be so for each of them.
++
++   The mode is not given back at the end (restore_needed): the kernel starts in
++   it, and the screen changes its mode once and not three times.  */
++static void
++leave_narrow_mode (void)
++{
++  static int told, refused;
++  const char *list = grub_env_get ("gfxmode_auto");
++  unsigned width[MAX_SCREENS], height[MAX_SCREENS];
++  unsigned screens = 0, all_wide = 1, smallest = 0, i, mode;
++  unsigned was = gop->mode->mode, best = was;
++  unsigned was_width, was_height, best_width = 0, best_height = 0;
++  unsigned best_off, best_exact = 0;
++  grub_efi_handle_t *handles;
++  grub_efi_uintn_t num_handles;
++  int console;
++  char note[1024], *end = note;
++  const char *how = "";
++
++  if (!list || !gop->mode->info || !gop->mode->info->height)
++    return;
++  was_width = gop->mode->info->width;
++  was_height = gop->mode->info->height;
++
++#define NOTE(...) \
++  end += grub_snprintf (end, note + sizeof (note) - end, __VA_ARGS__)
++
++  console = !grub_efi_get_device_path (gop_handle);
++  handles = grub_efi_locate_handle (GRUB_EFI_BY_PROTOCOL,
++				    &graphics_output_guid, NULL, &num_handles);
++  NOTE ("outputs %u%s; screens", handles ? (unsigned) num_handles : 0,
++	console ? " with the console" : "");
++  for (i = 0; handles && i < num_handles && screens < MAX_SCREENS; i++)
++    if ((console || handles[i] == gop_handle)
++	&& screen_size (handles[i], &width[screens], &height[screens]))
++      {
++	NOTE (" %ux%u", width[screens], height[screens]);
++	all_wide &= is_wide (width[screens], height[screens]);
++	if (width[screens] * height[screens]
++	    < width[smallest] * height[smallest])
++	  smallest = screens;
++	screens++;
++      }
++  grub_free (handles);
++
++  best_off = screens ? out_of_shape (was_width, was_height, width[smallest],
++				     height[smallest]) : 0;
++  NOTE ("; modes");
++  for (mode = 0; mode < gop->mode->max_mode; mode++)
++    {
++      grub_efi_uintn_t size;
++      struct grub_efi_gop_mode_info *info = NULL;
++      unsigned off, exact;
++
++      if (gop->query_mode (gop, mode, &size, &info) || !info || !info->height)
++	continue;
++      NOTE (" %ux%u", info->width, info->height);
++      if (!screens || !all_wide || refused || is_wide (was_width, was_height)
++	  || !grub_video_gop_get_bpp (info)
++	  || !is_wide (info->width, info->height)
++	  || !is_listed (list, info->width, info->height))
++	continue;
++      for (i = 0; i < screens; i++)
++	if (info->width > width[i] || info->height > height[i])
++	  break;
++      if (i < screens)
++	continue;
++
++      /* The shape of the screen first (one that is off by a few pixels is the
++	 same), then a size that the screen shows without in-betweens, its own or
++	 the half of it, and then the larger one.  */
++      off = out_of_shape (info->width, info->height, width[smallest],
++			  height[smallest]);
++      if (off <= 3)
++	off = 0;
++      exact = (width[smallest] % info->width == 0
++	       && height[smallest] % info->height == 0);
++      if (off < best_off
++	  || (off == best_off && best != was
++	      && (exact > best_exact
++		  || (exact == best_exact
++		      && info->width * info->height
++		      > best_width * best_height))))
++	{
++	  best = mode;
++	  best_off = off;
++	  best_exact = exact;
++	  best_width = info->width;
++	  best_height = info->height;
++	}
++    }
++
++  NOTE ("; mode %ux%u", was_width, was_height);
++  if (best != was)
++    {
++      if (gop->set_mode (gop, best) || !gop->mode->info
++	  || gop->mode->info->width != best_width
++	  || gop->mode->info->height != best_height)
++	{
++	  gop->set_mode (gop, was);
++	  refused = 1;
++	  how = " refused";
++	}
++      NOTE (" to %ux%u%s", best_width, best_height, how);
++    }
++  grub_dprintf ("video", "GOP: %s\n", note);
++
++  /* What there was to choose from, for the system: a variable that is gone at the
++     next start, as those of commands/bli.c.  Nothing depends on it.  */
++  if (!told)
++    {
++      told = 1;
++      grub_efi_set_variable_to_string ("HadesScreen", &hades_guid, note,
++				       GRUB_EFI_VARIABLE_BOOTSERVICE_ACCESS
++				       | GRUB_EFI_VARIABLE_RUNTIME_ACCESS);
++      grub_errno = GRUB_ERR_NONE;
++    }
++}
++
+ static grub_err_t
+ grub_video_gop_setup (unsigned int width, unsigned int height,
+ 		      unsigned int mode_type,
+@@ -416,6 +620,9 @@ grub_video_gop_setup (unsigned int width, unsigned int height,
+ 	}
+     }
+ 
++  if (width == 0 && height == 0 && depth == 0)
++    leave_narrow_mode ();
++
+   /* Keep current mode if possible.  */
+   if (gop->mode->info)
+     {
+-- 
+2.53.0
+

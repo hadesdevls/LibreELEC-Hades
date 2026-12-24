@@ -11,6 +11,8 @@ grub-9031 (commands/date.c): unixtime, the seconds of the clock, and what it doe
 is not.
 grub-9032 (disk/efi/efidisk.c): a write ends when it is on the disk, and one that does not get there is an error.
 grub-9033 (commands/efi/efibootnext.c): bootentry, the number of the boot entry with that SHA-256, or none.
+grub-9034 (video/efi_gop.c): the mode that gfxmode=auto takes where the firmware is in one of 4:3 on a wide screen, on
+firmwares that offer one thing or another, with and without the EDIDs of the screens; and what is said of it to the system.
 
 Each mutation must fail a check. No firmware and no disk: only the work folder.
 
@@ -103,6 +105,131 @@ int main (int argc, char **argv)
   if (!found) printf ("none%s", gop || gop_handle ? " but one is kept" : "");
   else printf ("%d%s", (int) ((struct output *) gop_handle - outputs), gop == &((struct output *) gop_handle)->gop ? "" : " with the protocol of another");
   printf ("%s\n", live ? ", memory is lost" : "");
+  return 0;
+}
+'''
+
+# (a firmware: <list|-> <the output in use> <refuses a mode: 0|1> <mode now>:<mode>,<mode>... <output>...; an output is
+# d (a device) or c (the console) and the size in its EDID, with ! for one that is broken, i for an interlaced one, or - for none)
+MODE = COMMON + r'''
+#include <stdint.h>
+typedef void *grub_efi_handle_t;
+typedef unsigned long grub_efi_uintn_t;
+typedef uint8_t grub_uint8_t;
+typedef uint64_t grub_uint64_t;
+typedef size_t grub_size_t;
+typedef struct { uint32_t a; uint16_t b, c; uint8_t d[8]; } grub_guid_t;
+struct grub_efi_active_edid { unsigned size_of_edid; grub_uint8_t *edid; };
+struct grub_efi_gop_mode_info { unsigned width, height, bpp; };
+struct grub_efi_gop_mode { unsigned max_mode, mode; struct grub_efi_gop_mode_info *info; };
+struct grub_efi_gop
+{
+  int (*query_mode) (struct grub_efi_gop *, unsigned, grub_efi_uintn_t *, struct grub_efi_gop_mode_info **);
+  int (*set_mode) (struct grub_efi_gop *, unsigned);
+  struct grub_efi_gop_mode *mode;
+};
+#define ARRAY_SIZE(a) (sizeof (a) / sizeof (a[0]))
+#define GRUB_EFI_OPEN_PROTOCOL_GET_PROTOCOL 2
+#define GRUB_EFI_BY_PROTOCOL 2
+#define GRUB_EFI_VARIABLE_BOOTSERVICE_ACCESS 2
+#define GRUB_EFI_VARIABLE_RUNTIME_ACCESS 4
+#define grub_dprintf(...) ((void) 0)
+#define grub_strlen strlen
+#define grub_strchr strchr
+#define grub_strncmp strncmp
+static int grub_snprintf (char *s, size_t n, const char *f, ...)
+{
+  va_list l;
+  va_start (l, f);
+  size_t r = vsnprintf (s, n, f, l);
+  va_end (l);
+  return r < n ? r : n - 1;
+}
+static grub_uint64_t grub_divmod64 (grub_uint64_t n, grub_uint64_t d, grub_uint64_t *r) { (void) r; return n / d; }
+static grub_guid_t graphics_output_guid = { 1 }, active_edid_guid = { 2 }, discovered_edid_guid = { 3 }, hades_guid = { 4 };
+struct output { int device; struct grub_efi_active_edid edid; grub_uint8_t bytes[128]; };
+static struct output outputs[12];
+static int count, refuses, sets, said;
+static const char *list;
+static struct grub_efi_gop_mode_info offered[64], is;
+static struct grub_efi_gop_mode mode = { .info = &is };
+static grub_efi_handle_t gop_handle;
+static const char *grub_env_get (const char *n) { return strcmp (n, "gfxmode_auto") ? "wrong" : list; }
+static int query (struct grub_efi_gop *g, unsigned m, grub_efi_uintn_t *n, struct grub_efi_gop_mode_info **i)
+{
+  (void) g;
+  *n = sizeof (**i);
+  if (m >= mode.max_mode || !offered[m].width) return 1;
+  *i = &offered[m];
+  return 0;
+}
+/* (one that refuses says 1 and is in none of the two, or says 2 and says nothing of it: it stays where it was) */
+static int set (struct grub_efi_gop *g, unsigned m)
+{
+  (void) g;
+  sets++;
+  if (refuses == 1 && sets == 1) { is.width = is.height = 0; return 1; }
+  if (refuses == 2 && sets == 1) return 0;
+  mode.mode = m; is = offered[m];
+  return 0;
+}
+static struct grub_efi_gop the_gop = { query, set, &mode }, *gop = &the_gop;
+static unsigned grub_video_gop_get_bpp (struct grub_efi_gop_mode_info *i) { return i->bpp; }
+static grub_efi_handle_t *grub_efi_locate_handle (int t, grub_guid_t *g, void *k, grub_efi_uintn_t *n)
+{
+  (void) t; (void) g; (void) k;
+  *n = count;
+  grub_efi_handle_t *h = grub_malloc (count * sizeof (*h));
+  for (int i = 0; i < count; i++) h[i] = &outputs[i];
+  return h;
+}
+static void *grub_efi_open_protocol (grub_efi_handle_t h, grub_guid_t *g, int how)
+{
+  struct output *o = h;
+  (void) how;
+  /* (the first has it as the one in use, the others as the one that was read) */
+  return o->edid.edid && g->a == (o == outputs ? 2 : 3) ? &o->edid : 0;
+}
+static void *grub_efi_get_device_path (grub_efi_handle_t h) { return ((struct output *) h)->device ? h : 0; }
+static int grub_efi_set_variable_to_string (const char *n, grub_guid_t *g, const char *v, unsigned a)
+{
+  printf ("%s%s(%s=%s)", said++ ? ", said again " : "", a == 6 && g == &hades_guid ? "" : "not in memory alone ", n, v);
+  return grub_errno = 3;
+}
+@CODE@
+int main (int argc, char **argv)
+{
+  char *s = argv[4], *m;
+  list = strcmp (argv[1], "-") ? argv[1] : 0;
+  refuses = atoi (argv[3]);
+  mode.mode = strtoul (s, &s, 10);
+  for (m = strtok (s + 1, ","); m; m = strtok (0, ","), mode.max_mode++)
+    {
+      struct grub_efi_gop_mode_info *i = &offered[mode.max_mode];
+      i->bpp = m[strlen (m) - 1] == '?' ? 0 : 32;      /* (a mode with colours that GRUB does not know) */
+      sscanf (m, "%ux%u", &i->width, &i->height);
+    }
+  is = offered[mode.mode];
+  for (; count + 5 < argc; count++)
+    {
+      struct output *o = &outputs[count];
+      const char *a = argv[count + 5];
+      unsigned w, h;
+      o->device = a[0] == 'd';
+      if (sscanf (a + 1, "%ux%u", &w, &h) != 2) continue;
+      if (strchr (a, 'i')) { h /= 2; o->bytes[54 + 17] = 0x80; }
+      o->edid.edid = o->bytes; o->edid.size_of_edid = 128;
+      memset (o->bytes + 1, 0xff, 6);
+      o->bytes[54] = 1; o->bytes[56] = w; o->bytes[58] = w >> 8 << 4; o->bytes[59] = h; o->bytes[61] = h >> 8 << 4;
+      for (int k = 0; k < 127; k++) o->bytes[127] -= o->bytes[k];
+      if (strchr (a, '!')) o->bytes[127]++;
+    }
+  gop_handle = &outputs[atoi (argv[2])];
+  leave_narrow_mode ();
+  int first = sets;
+  leave_narrow_mode ();
+  if (sets != first) printf (", another one the second time");
+  printf ("%s%ux%u%s%s\n", said ? " " : "", is.width, is.height, live ? ", memory is lost" : "", grub_errno ? ", an error is left" : "");
   return 0;
 }
 '''
@@ -358,6 +485,46 @@ GOPS = (
     ('no output', [], 'none'),
     ('no output with a usable mode', [OFF, OFF], 'none'),
 )
+# (what theme.cfg asks for: make-boot-theme.py, INSTEAD; and what firmwares offer: a monitor of 1440p, one that offers only
+# what every screen has, a TV)
+LIST = '1920x1080,1280x720,1280x800,1360x768,1366x768,1440x900,1600x900,1680x1050,1920x1200,2560x1080,2560x1440,2560x1600'
+QHD, FEW, UHD = '3:640x480,800x600,1280x1024,1024x768,1920x1080,2560x1440', '2:640x480,800x600,1024x768', '1:640x480,1024x768,1280x720,1920x1080,2560x1440,3840x2160'
+
+
+def offers(modes):
+    return 'modes ' + ' '.join(modes.partition(':')[2].split(','))
+
+
+MODES = (
+    ('a monitor of 1440p', [LIST, '0', '0', QHD, 'd2560x1440'], f'(HadesScreen=outputs 1; screens 2560x1440; {offers(QHD)}; mode 1024x768 to 2560x1440) 2560x1440'),
+    ('a TV of 2160p: the half of it, and not 1440p', [LIST, '0', '0', UHD, 'd3840x2160'], f'(HadesScreen=outputs 1; screens 3840x2160; {offers(UHD)}; mode 1024x768 to 1920x1080) 1920x1080'),
+    ('a monitor of 1080p that is offered more', [LIST, '0', '0', UHD, 'd1920x1080'], f'(HadesScreen=outputs 1; screens 1920x1080; {offers(UHD)}; mode 1024x768 to 1920x1080) 1920x1080'),
+    ('a monitor of 21:9: the shape before the size', [LIST, '0', '0', '0:1024x768,2560x1440,2560x1080,1920x1080', 'd3440x1440'], '1024x768 to 2560x1080) 2560x1080'),
+    ('a monitor of 16:10', [LIST, '0', '0', '0:800x600,1920x1080,1680x1050', 'd1920x1200'], '800x600 to 1680x1050) 1680x1050'),
+    ('no mode of its shape: the nearest that is wider than what there is', [LIST, '0', '0', '0:1024x768,1280x800', 'd1920x1080'], '1024x768 to 1280x800) 1280x800'),
+    ('a monitor of 5:4', [LIST, '0', '0', '0:1024x768,1280x1024,1280x720', 'd1280x1024'], '; mode 1024x768) 1024x768'),
+    ('a monitor of 4:3', [LIST, '0', '0', '0:1024x768,1600x1200,1920x1080', 'd2048x1536'], '; mode 1024x768) 1024x768'),
+    ('a screen without an EDID', [LIST, '0', '0', QHD, 'd-'], f'(HadesScreen=outputs 1; screens; {offers(QHD)}; mode 1024x768) 1024x768'),
+    ('a screen with a broken EDID', [LIST, '0', '0', QHD, 'd2560x1440!'], '; mode 1024x768) 1024x768'),
+    ('an EDID with an interlaced timing', [LIST, '0', '0', QHD, 'd1920x1080i'], '; screens 1920x1080;'),
+    ('the firmware offers no wide mode', [LIST, '0', '0', FEW, 'd2560x1440'], f'{offers(FEW)}; mode 1024x768) 1024x768'),
+    ('a wide mode already: it stays, and is said', [LIST, '0', '0', QHD.replace('3:', '4:'), 'd2560x1440'], '; mode 1920x1080) 1920x1080'),
+    ('a wide mode of another shape: it stays', [LIST, '0', '0', '0:1280x800,1920x1080', 'd1920x1080'], '; mode 1280x800) 1280x800'),
+    ('a mode larger than the screen is not taken', [LIST, '0', '0', '0:1024x768,2560x1440', 'd1366x768'], '; mode 1024x768) 1024x768'),
+    ('a mode without a theme is not taken', [LIST, '0', '0', UHD.replace('1920x1080,', '').replace('2560x1440,', ''), 'd3840x2160'], 'to 1280x720) 1280x720'),
+    ('a mode with colours that GRUB does not know is not taken', [LIST, '0', '0', '0:1024x768,1920x1080?,1280x720', 'd1920x1080'], 'to 1280x720) 1280x720'),
+    ('a mode that cannot be asked for is passed over', [LIST, '0', '0', '0:1024x768,0x0,1280x720', 'd1920x1080'], 'modes 1024x768 1280x720; mode 1024x768 to 1280x720) 1280x720'),
+    ('the console of the firmware: what fits all of its screens', [LIST, '3', '0', UHD, 'd3840x2160', 'd2560x1440', 'd1920x1080', 'c-'],
+     f'(HadesScreen=outputs 4 with the console; screens 3840x2160 2560x1440 1920x1080; {offers(UHD)}; mode 1024x768 to 1920x1080) 1920x1080'),
+    ('the console, and one of its screens is of 5:4', [LIST, '2', '0', UHD, 'd3840x2160', 'd1280x1024', 'c-'], '; mode 1024x768) 1024x768'),
+    ('the console, and one of its screens is of 4:3, not the smallest', [LIST, '2', '0', UHD, 'd1920x1080', 'd2048x1536', 'c-'], '; mode 1024x768) 1024x768'),
+    ('one output of several: the screens of the others do not count', [LIST, '1', '0', QHD, 'd1280x1024', 'd2560x1440'], '; screens 2560x1440;'),
+    ('the firmware refuses the mode: the one of before', [LIST, '0', '1', QHD, 'd2560x1440'], '; mode 1024x768 to 2560x1440 refused) 1024x768'),
+    ('the firmware says yes and does nothing', [LIST, '0', '2', QHD, 'd2560x1440'], '; mode 1024x768 to 2560x1440 refused) 1024x768'),
+    ('nobody asks for it (a theme of before)', ['-', '0', '0', QHD, 'd2560x1440'], '1024x768'),
+    ('a size that begins as one of the list is another', ['1920x10800,11920x1080', '0', '0', QHD, 'd2560x1440'], '; mode 1024x768) 1024x768'),
+    ('more modes than there is room to say', [LIST, '0', '0', '0:1024x768' + ',1234x5678' * 60 + ',1920x1080,1280x720', 'd1920x1080'], '1234x5678 1234x5678'),
+)
 ICONS = (
     ('its own picture, and the usual one stays the usual one', [' run.png run-on.png ', 'run'], 'run.png run-on.png'),
     ('no picture of its own: none, and the item keeps its icon', [' run.png ', 'run'], 'run.png -'),
@@ -433,6 +600,27 @@ MUTATIONS = (
     ('an empty EDID is a screen', 'gop', 'size_of_edid >= 128', 'size_of_edid + 1 > 0'),
     ('an output without a usable mode is taken', 'gop', '      if (!have_usable_mode)\n	continue;\n', ''),
     ('the protocol is the one of the last output', 'gop', '  gop = best ? grub_efi_open_protocol (best, &graphics_output_guid,\n				       GRUB_EFI_OPEN_PROTOCOL_GET_PROTOCOL) : 0;\n', '  gop = best ? gop : 0;\n'),
+    ('a mode is taken without an EDID', 'mode', '  return 0;\n}\n\n/* Whether that is wider', '  *width = 4080, *height = 2295;\n  return 1;\n}\n\n/* Whether that is wider'),
+    ('a screen of 4:3 gets a wide mode', 'mode', '	all_wide &= is_wide (width[screens], height[screens]);\n', ''),
+    ('a mode larger than the screen is taken', 'mode', 'if (info->width > width[i] || info->height > height[i])', 'if (0)'),
+    ('a mode without a theme is taken', 'mode', '	  || !is_listed (list, info->width, info->height))', '	  || 0)'),
+    ('the start of a size is taken for it', 'mode', "	&& (list[len] == ',' || list[len] == '\\0'))", '	&& 1)'),
+    ('a wide mode is left', 'mode', ' || is_wide (was_width, was_height)', ''),
+    ('the size goes before the shape', 'mode', 'if (off < best_off', 'if ((off < best_off && best == was) || (best != was && info->width * info->height > best_width * best_height)'),
+    ('a mode with in-betweens is taken for being larger', 'mode', 'exact > best_exact', '0'),
+    ('only the first screen of the console counts', 'mode', '((console || handles[i] == gop_handle)', '(((console && i == 0) || handles[i] == gop_handle)'),
+    ('the screens of the other outputs count', 'mode', '((console || handles[i] == gop_handle)', '(1'),
+    ('a mode that was refused is not left', 'mode', '	  gop->set_mode (gop, was);\n', ''),
+    ('a mode that was refused is asked for again', 'mode', '	  refused = 1;\n', ''),
+    ('what set_mode says is believed', 'mode', """ || !gop->mode->info
+	  || gop->mode->info->width != best_width
+	  || gop->mode->info->height != best_height)""", ')'),
+    ('a broken EDID is believed', 'mode', 'if (sum || ', 'if ('),
+    ('half the lines of an interlaced screen', 'mode', '	*height *= 2;\n', '	;\n'),
+    ('it is said each time', 'mode', '      told = 1;\n', ''),
+    ('it is written into the memory that stays', 'mode', 'GRUB_EFI_VARIABLE_BOOTSERVICE_ACCESS\n', '1 | GRUB_EFI_VARIABLE_BOOTSERVICE_ACCESS\n'),
+    ('an error is left behind', 'mode', '      grub_errno = GRUB_ERR_NONE;\n', ''),
+    ('the list of the outputs is not freed', 'mode', '  grub_free (handles);\n', ''),
     ('the selected item gets the usual picture', 'icon', '("%s%s", c->name, suffix)', '("%s", c->name)'),
     ('the name of the picture is not freed', 'icon', '      icon = get_icon_by_class (mgr, name);\n      grub_free (name);\n', '      icon = get_icon_by_class (mgr, name);\n'),
     ('an error is left behind', 'icon', '	  grub_errno = GRUB_ERR_NONE;\n	  return 0;\n', '	  return 0;\n'),
@@ -475,6 +663,8 @@ def no_includes(text):
 PARTS = {
     'gop': ('the output', 9028, 'grub-core/video/efi_gop.c', 'has_edid',
             lambda t: between(t, 'static int\nhas_edid (', 'static grub_err_t\ngrub_video_gop_init (void)'), GOP, GOPS),
+    'mode': ('the mode', 9034, 'grub-core/video/efi_gop.c', 'leave_narrow_mode',
+             lambda t: between(t, '/* The size that the screen of HANDLE is made for', 'static grub_err_t\ngrub_video_gop_setup ('), MODE, MODES),
     'icon': ('the picture of the selected item', 9029, 'grub-core/gfxmenu/icon_manager.c', 'get_selected_icon', no_includes, ICON, ICONS),
     'menu': ('who chose the entry', 9030, 'grub-core/normal/menu.c', 'chosen_by', lambda t: c_function(t, 'show_menu'), MENU, MENUS),
     'date': ('unixtime', 9031, 'grub-core/commands/date.c', 'unixtime', lambda t: c_function(t, 'grub_cmd_unixtime'), DATE, DATES),
@@ -518,7 +708,7 @@ def run(name, code, which):
     for what, args, want in cases:
         r = subprocess.run([at, *args], capture_output=True, text=True, env={'ASAN_OPTIONS': 'detect_leaks=0', 'PATH': os.environ['PATH']}, timeout=60)
         got = r.stdout.strip() if r.returncode == 0 else f'ended with {r.returncode}: {r.stderr.strip()[:200]}'
-        out.append((what, got == want, got))
+        out.append((what, want in got and got.startswith('(') and ', ' not in got if which == 'mode' and want != got else got == want, got))
     return out
 
 
