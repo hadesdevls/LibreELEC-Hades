@@ -46,6 +46,19 @@ namespace Hades.Installer
         // (for the tests) "Look again", or the button of the page of a tool that reads
         public void LookAgain() { tool.Shown(); }
         public Control ToolShown { get { return tool; } }
+        public bool ChooseInTools(DiskInfo disk) { return tool is ToolsPage && ((ToolsPage)tool).Choose(disk); }
+        // (for the tests) the button with those words, in the page of the tool; false: it is not there, or not to be pressed
+        public bool PressInTool(string words) { return Press(tool, words); }
+        static bool Press(Control of, string words)
+        {
+            foreach (Control c in of.Controls)
+            {
+                var b = c as Button;
+                if (b != null && b.Text == words && b.Visible && b.Enabled) { b.PerformClick(); return true; }
+                if (Press(c, words)) return true;
+            }
+            return false;
+        }
         // (for the tests) a device that came or went, and a display of another scale, as the window takes them from Windows
         public void DevicesChangedForTest() { DevicesChanged(); }
         public void ScaleChangedForTest(float scale) { ScaleChanged(scale); }

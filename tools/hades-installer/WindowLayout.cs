@@ -73,8 +73,7 @@ namespace Hades.Installer
             secureBox.Font = diagnostics.Font = Ui.F(17f, "medium");
 
             go.Font = update.Font = Ui.F(18f, "medium");
-            go.BackColor = update.BackColor = close.BackColor = Ui.Contrast ? Ui.Primary : Ui.HeroText;
-            go.ForeColor = update.ForeColor = Ui.Contrast ? Ui.PrimaryText : Color.FromArgb(11, 11, 13);
+            Hero.Dress(go, update, close);
             close.Font = Ui.F(17f, "medium");
             close.Outline = true;
             doneRestart.Font = Ui.F(16.5f, "medium");

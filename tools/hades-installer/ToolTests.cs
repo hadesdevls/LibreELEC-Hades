@@ -147,6 +147,7 @@ namespace Hades.Installer
         static void Tools(string directory)
         {
             Paces(directory);
+            Checks(directory);
             Dictionary<string, byte[]> made = MadeUp();
             var wants = new Dictionary<string, string>
             {
@@ -397,6 +398,23 @@ namespace Hades.Installer
                     data.This = ThisPc();
                     form.LookAgain();
                     Save(form, Path.Combine(directory, "43-this-pc-no-display.png"));
+                    // the check of a drive: while it looks, when it is whole and when it can be repaired
+                    form.Go(Page.Tools);
+                    form.Go(Page.Check);
+                    Save(form, Path.Combine(directory, "45-check-working.png"));
+                    data.Check = new MadeDrive { Blocks = 28L << 18, Free = 21L << 18 }.Check();
+                    data.Check.Speed.Text = Pace.Made(412, 0, 5120).Said(false, true);
+                    form.Go(Page.Tools);
+                    form.Go(Page.Check);
+                    Save(form, Path.Combine(directory, "46-check-whole.png"));
+                    var bent = new MadeDrive { Blocks = 28L << 18, Free = 1L << 16, State = 0 };
+                    bent.KernelSum = MadeDrive.Md5(bent.Files);
+                    bent.Without = "GRUBCFG";
+                    data.Check = bent.Check();
+                    data.Check.Speed.Text = Pace.Made(118, 0, 860).Said(true, true);
+                    form.Go(Page.Tools);
+                    form.Go(Page.Check);
+                    Save(form, Path.Combine(directory, "47-check-repair.png"));
                     data.Disks.Clear();
                     form.Go(Page.Tools);
                     Save(form, Path.Combine(directory, "44-tools-no-drive.png"));

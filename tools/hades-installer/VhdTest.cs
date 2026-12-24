@@ -91,6 +91,18 @@ namespace Hades.Installer
 
         static void Quiet(int permille, string text) { }
 
+        // The tools of the window on the disk itself, which gives whole sectors and nothing else: "Check and repair" finds what the image
+        // has. alone: no letter was given to the system partition, so Windows did not write on it, and all of it is as it was written.
+        static void Tools(string what, DiskInfo d, ImagePlan plan, bool alone, Action<string, bool> check, Action<string> say)
+        {
+            ImageFacts facts = ImageFacts.Of(plan, null);
+            facts.Name = "the image";
+            DriveCheck c = DriveCheck.Run(d, facts, null, null);
+            foreach (CheckRow r in c.Rows) say("   " + r.Name + ": " + r.Text);
+            check(what + ": the check of a drive reads this disk, only to read, and finds the system of the image on it",
+                  !c.Files.Broken && c.Files.Text == L.F("Read whole, and the same as that of {0}.", facts.Name) && !(alone && c.Start.Broken));
+        }
+
         // A program that does not let go of a partition. All the time it does three things: it opens one of
         // its files and reads from it, it writes a small file of its own there, and it goes on writing to a
         // file that it has had open since before (own). Phase says where the update is: 0, the partition has
@@ -853,6 +865,7 @@ namespace Hades.Installer
                                 gotStorage = Engine.ReadHash(f, plan.Storage.Size, null, null);
                             check("... and they hold, byte for byte, the partitions of the image with the menus changed",
                                   gotSystem == expectSystem && gotStorage == expectStorage);
+                            Tools("next to the data", now, plan, true, check, say);
                         }
                         if (has)
                         {
@@ -1070,6 +1083,7 @@ namespace Hades.Installer
                         if (wholeIds != null) Expected(directory, plan, wholeIds, out want, out wantStorage);
                         if (got == want) check(SameSystem, true);
                         else WholeSystem(directory, plan, wholeIds, whole.Number, s1, check, say);
+                        Tools("whole disk", whole, plan, false, check, say);
                     }
 
                     Find();

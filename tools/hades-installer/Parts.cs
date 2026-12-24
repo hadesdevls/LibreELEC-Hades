@@ -598,6 +598,16 @@ namespace Hades.Installer
             AccessibleRole = AccessibleRole.StaticText;
         }
 
+        // The buttons on it, with the colours of now
+        public static void Dress(params PillButton[] buttons)
+        {
+            foreach (PillButton b in buttons)
+            {
+                b.BackColor = Ui.Contrast ? Ui.Primary : Ui.HeroText;
+                b.ForeColor = Ui.Contrast ? Ui.PrimaryText : Color.FromArgb(11, 11, 13);
+            }
+        }
+
         // What it says: the window sets it whole; nothing is drawn again when nothing changed
         public bool Tell(string title, List<HeroLine> lines, int foot)
         {
@@ -875,6 +885,80 @@ namespace Hades.Installer
             }
             y += (int)ph + Ui.S(18);
             Ui.Draw(g, Warning, Ui.F(15f), new Rectangle(x, y, inner, Height - y - Ui.S(16)), Ui.HeroFaint, Middle);
+        }
+    }
+
+    // One disk, on its card (Art.Disk)
+    sealed class DiskCard : Control
+    {
+        DiskInfo disk;
+
+        public DiskCard()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            AccessibleRole = AccessibleRole.StaticText;
+        }
+
+        public DiskInfo Shown
+        {
+            get { return disk; }
+            set
+            {
+                disk = value;
+                AccessibleName = value == null ? "" : L.List(new[] { value.Title, value.Detail, MainForm.SerialLine(value) });
+                Invalidate();
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.Clear(Art.Under(this));
+            if (disk != null) Art.Disk(e.Graphics, new RectangleF(0, 0, Width - 0.5f, Height - 0.5f), disk, false, false, Art.Under(this));
+        }
+    }
+
+    // One thing that was looked at: its icon, its name and what was found, on as many lines as it takes
+    sealed class FactRow : Control
+    {
+        string text = "";
+        public string Sign;
+        public bool Warm;       // it can be repaired
+        // (TextBoxControl: a path, which has no spaces, goes on in the next line)
+        const TextFormatFlags Flags = TextFormatFlags.Left | TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
+
+        public FactRow()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            AccessibleRole = AccessibleRole.StaticText;
+        }
+
+        public void Tell(string sign, string name, string found, bool warm)
+        {
+            Sign = sign;
+            Text = name;
+            text = found;
+            Warm = warm;
+            AccessibleName = name + ": " + found;
+            Invalidate();
+        }
+
+        int Room { get { return Width - Ui.S(42); } }
+        int NameHigh(IDeviceContext g) { return Ui.LinesHeight(g, Text, Ui.F(17f, "medium"), Room, Flags); }
+
+        public int Needed()
+        {
+            return (int)Math.Ceiling((NameHigh(null) + Ui.LinesHeight(null, text, Ui.F(15f), Room, Flags)) / Ui.Scale) + 2;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Art.Under(this));
+            Art.Icon(g, Sign, 0, Ui.Sf(2), Ui.Sf(26), Warm ? Ui.WarmText : Ui.Text);
+            int h = NameHigh(g);
+            Ui.Draw(g, Text, Ui.F(17f, "medium"), new Rectangle(Ui.S(42), 0, Room, h + 1), Ui.Text, Flags);
+            Ui.Draw(g, text, Ui.F(15f), new Rectangle(Ui.S(42), h, Room, Height - h), Warm ? Ui.WarmText : Ui.Soft, Flags);
         }
     }
 

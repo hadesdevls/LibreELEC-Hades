@@ -87,21 +87,30 @@ namespace Hades.Installer
         readonly Tile look = new Tile();
         readonly Box box = new Box();
         readonly DriveList list = new DriveList();
-        readonly RowButton remove = new RowButton();
+        readonly RowButton check = new RowButton(), remove = new RowButton();
         bool reading;
 
         public ToolsPage(MainForm of) : base(of, false)
         {
             look.Sign = "tv";
             look.Click += delegate { Of.Go(Page.Look); };
+            check.Sign = "shield";
+            check.Click += delegate { Of.Go(Page.Check); };
             remove.Sign = "remove";
             remove.Click += delegate { Of.RemoveFrom(Drive); };
             list.SelectedIndexChanged += delegate { State(); };
-            box.Controls.AddRange(new Control[] { which, list, none, remove });
+            box.Controls.AddRange(new Control[] { which, list, none, check, remove });
             Controls.AddRange(new Control[] { about, look, box });
         }
 
         public DiskInfo Drive { get { return list.SelectedItem as DiskInfo; } }
+#if HADES_TESTS
+        public bool Choose(DiskInfo disk)
+        {
+            for (int i = 0; i < list.Items.Count; ++i) if (((DiskInfo)list.Items[i]).SameAs(disk)) { list.SelectedIndex = i; return true; }
+            return false;
+        }
+#endif
         public override Control First { get { return look; } }
 
         public override void Words()
@@ -112,6 +121,8 @@ namespace Hades.Installer
             look.Detail = L.T("Your graphics card, your TV and your sound, before you install anything");
             which.Text = L.T("A drive that has Hades");
             list.AccessibleName = which.Text;
+            check.Text = L.T("Check and repair");
+            check.Detail = L.T("Checks whether the drive is whole, and puts it right without touching your settings");
             remove.Text = L.T("Remove LibreELEC Hades...");
             remove.Detail = L.T("Deletes it and leaves the space to Windows");
             State();
@@ -119,7 +130,7 @@ namespace Hades.Installer
 
         void State()
         {
-            remove.Enabled = Drive != null;
+            check.Enabled = remove.Enabled = Drive != null;
             none.Text = list.Items.Count > 0 ? "" : reading ? L.T("Looking at the drives of this PC...")
                       : L.T("Connect the drive that has Hades, and it will appear here. If it is inside this PC, it is found by itself.");
             none.Visible = list.Items.Count == 0;
@@ -169,7 +180,7 @@ namespace Hades.Installer
             list.ItemHeight = Ui.S(DriveList.Row);
             const int left = 452, right = Whole - left - 14 - 14 - 16;
             int inner = Math.Max(MainForm.T(which, 18, 16, left - 18, 26) + 12, 54), at = 14;
-            foreach (RowButton b in new[] { remove })
+            foreach (RowButton b in new[] { check, remove })
             {
                 MainForm.R(b, 14 + left + 16, at, right, 10);
                 int h = b.Needed(98);

@@ -27,7 +27,7 @@ namespace Hades.Installer
     }
 
     // What the window shows, one at a time next to the bar at the left; from Tools on, the pages of WindowTools.cs
-    enum Page { Install, Options, Work, Done, Tools, Look }
+    enum Page { Install, Options, Work, Done, Tools, Look, Check }
 
     sealed partial class MainForm : Form
     {
@@ -686,7 +686,9 @@ namespace Hades.Installer
 
         void ShowDisks(DiskReading read)
         {
-            var selected = list.SelectedItem as DiskInfo;
+            var selected = repair ?? list.SelectedItem as DiskInfo;
+            bool repairs = repair != null;
+            repair = null;
             keep = read.Keep;
             guarded = read.Guarded;
             loading = true; // (one change of what is chosen, at the end)
@@ -702,6 +704,7 @@ namespace Hades.Installer
             list.EndUpdate();
             loading = false;
             DiskChanged();
+            if (repairs && update.Enabled && ((DiskInfo)list.SelectedItem).SameAs(selected)) BeginInvoke((Action)StartUpdate);
             if (read.Failed != null)
             {
                 Log.Line("disks: " + read.Failed);
@@ -1098,6 +1101,7 @@ namespace Hades.Installer
             public List<DiskInfo> Secure = new List<DiskInfo>();      // those whose Hades has its certificate of Secure Boot
             public Enroll.Look Look = new Enroll.Look();               // what the PC says (BitLocker, the CA of Microsoft)
             public PcReading This = new PcReading();                   // ... of its graphics card and of its displays
+            public DriveCheck Check;   // what the check of a drive found
         }
         public static TestData Test;
 #pragma warning restore 649

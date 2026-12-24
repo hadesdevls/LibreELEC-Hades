@@ -19,6 +19,7 @@ namespace Hades.Installer
             switch (p)
             {
                 case Page.Look: return new LookPage(this);
+                case Page.Check: return new CheckPage(this);
                 default: return new ToolsPage(this);
             }
         }
@@ -78,6 +79,28 @@ namespace Hades.Installer
                 ToolPage p;
                 return tools.TryGetValue(Page.Tools, out p) ? ((ToolsPage)p).Drive : null;
             }
+        }
+
+        // The image that is chosen, when it can be written; null: none is, or it is still being looked at
+        internal ImagePlan ReadyImage(out string name, out bool signed)
+        {
+            signed = origin != null && origin.Result == Origin.Verified;
+            name = imagePath == null ? "" : ImageTitle(imagePath);
+            bool usable = plan != null && (imageState == "ok" || imageState == "unchecked") && (origin == null || origin.Result != Origin.NoMatch);
+            return usable ? plan : null;
+        }
+
+        DiskInfo repair;        // the drive that the page of the check sent to be updated, until the disks are read (ShowDisks)
+
+        // The repair of a drive that has Hades is its update, with its questions: the same page, that drive, the same button
+        internal void Repair(DiskInfo disk)
+        {
+            if (disk == null || busy) return;
+            repair = disk;
+            Go(Page.Install);
+            RadioButton at = disk.Removable ? usb : inside;
+            if (at.Checked) LoadDisks();
+            else at.Checked = true; // (it reads the disks)
         }
 
         // From the page of this PC: the page that puts Hades on a USB drive
