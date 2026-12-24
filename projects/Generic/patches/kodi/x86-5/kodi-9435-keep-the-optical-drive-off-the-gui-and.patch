@@ -1,0 +1,894 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Mon, 21 Sep 2026 16:03:55 +0100
+Subject: [PATCH] [MediaManager] Keep the optical drive off the GUI and
+ application threads.
+
+Two different things about an optical drive made the GUI wait on hardware,
+and both were reached from the GUI thread.
+
+The first is identifying the disc. On an AACS disc, loading libaacs alone
+takes over a second, and that ran inline in OnStorageAdded() and in
+CWin32StorageProvider::ScanForPresentMedia(). The second is simply asking
+the drive what state it is in, which GUI labels do every frame.
+
+Both now happen on jobs. GetDriveStatus() answers from the state cache
+without ever waiting and has a job refresh an expired entry.
+
+The autorun step is marshalled back to the application thread, because
+CAutorun::RunDisc() calls CApplication::PlayFile() directly rather than
+posting to the messenger, and that is not safe from a job thread. It is
+posted rather than sent, so no job thread ever blocks on the application
+thread - which would deadlock at shutdown.
+
+(cherry picked from commit 56f0e005fb457e3d37e5752acaf94126673a0a14)
+
+Hades: the sources go by the name of their section, as this tree has
+them, and a disc is run from the storage event on Windows alone, which
+this tree already did. The drive's state is Windows' own part; Linux
+reads it in a thread.
+---
+ .../win32/storage/Win32StorageProvider.cpp    |  17 +-
+ xbmc/storage/MediaManager.cpp                 | 388 +++++++++++++-----
+ xbmc/storage/MediaManager.h                   |  36 +-
+ xbmc/test/TestMediaManager.cpp                | 113 ++++-
+ 4 files changed, 429 insertions(+), 125 deletions(-)
+
+diff --git a/xbmc/platform/win32/storage/Win32StorageProvider.cpp b/xbmc/platform/win32/storage/Win32StorageProvider.cpp
+index 0d5544700d462732d106d970876fde62588de167..b547dde171e859cff39a288db2b76f724e572ed9 100644
+--- a/xbmc/platform/win32/storage/Win32StorageProvider.cpp
++++ b/xbmc/platform/win32/storage/Win32StorageProvider.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include "ServiceBroker.h"
+ #include "filesystem/SpecialProtocol.h"
++#include "jobs/JobManager.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+ #include "storage/MediaManager.h"
+@@ -51,11 +52,17 @@ void CWin32StorageProvider::ScanForPresentMedia()
+   // NOT autorun, matching Linux
+   for (const auto& it : vShare)
+   {
+-    if (CServiceBroker::GetMediaManager().GetDriveStatus(it.strPath) ==
+-        DriveState::CLOSED_MEDIA_PRESENT)
+-    {
+-      CServiceBroker::GetMediaManager().AddOpticalSource(it.strPath);
+-    }
++    // Asking the drive and then reading the disc both wait on the hardware, so hand each drive
++    // to a job rather than hold up initialisation
++    const std::string path{it.strPath};
++    CServiceBroker::GetJobManager()->Submit(
++        [path]()
++        {
++          auto& mediaManager{CServiceBroker::GetMediaManager()};
++          if (mediaManager.GetDriveStatusNow(path) == DriveState::CLOSED_MEDIA_PRESENT)
++            mediaManager.AddOpticalSource(path);
++        },
++        CJob::PRIORITY_HIGH);
+   }
+ #endif
+ }
+diff --git a/xbmc/storage/MediaManager.cpp b/xbmc/storage/MediaManager.cpp
+index 7cb4f8d6b5563da4a61764e919df792a052bdce4..273685cf6298ebe106da18c3f2156b836d0ee307 100644
+--- a/xbmc/storage/MediaManager.cpp
++++ b/xbmc/storage/MediaManager.cpp
+@@ -65,6 +65,7 @@
+ #include <cctype>
+ #include <chrono>
+ #include <string>
++#include <thread>
+ #include <vector>
+ 
+ #ifdef HAS_OPTICAL_DRIVE
+@@ -87,6 +88,10 @@ constexpr auto MOUNTING_DISC_RETRY_INTERVAL{std::chrono::seconds(5)};
+ constexpr auto UNIDENTIFIED_DISC_RETRY_INTERVAL{std::chrono::seconds(60)};
+ /*! How long a disc whose TOC could not be read is left alone before trying again - see GetCdInfo */
+ constexpr auto CDINFO_RETRY_INTERVAL{std::chrono::seconds(30)};
++/*! A drive answers NOT_READY while it is busy, and goes on answering it once the drive itself
++    has gone, so an arrival is given this long to resolve into a disc */
++constexpr auto DRIVE_SETTLE_TIMEOUT{std::chrono::seconds(10)};
++constexpr auto DRIVE_SETTLE_INTERVAL{std::chrono::milliseconds(500)};
+ 
+ const char* DriveStateName(DriveState state)
+ {
+@@ -134,6 +139,73 @@ bool IsSameDevice(const std::string& path1, const std::string& path2)
+ } // namespace
+ #endif
+ 
++#ifdef HAS_OPTICAL_DRIVE
++namespace
++{
++struct PostedWork
++{
++  KODI::MESSAGING::ThreadMessageCallback message;
++  std::function<void()> work;
++};
++
++void RunCallback(void* userptr)
++{
++  const std::unique_ptr<PostedWork> posted{static_cast<PostedWork*>(userptr)};
++  posted->work();
++}
++
++/*! \brief Run something on the application thread, without waiting for it
++ *
++ * The work is posted rather than sent, so a job thread never blocks on the application thread -
++ * which would deadlock at shutdown, where the job manager is drained before the message queue.
++ */
++void RunOnAppThread(std::function<void()> work)
++{
++  if (CServiceBroker::GetAppMessenger()->IsProcessThread())
++  {
++    work();
++    return;
++  }
++
++  auto* posted{new PostedWork};
++  posted->work = std::move(work);
++  posted->message = {&RunCallback, posted};
++  CServiceBroker::GetAppMessenger()->PostMsg(TMSG_CALLBACK, -1, -1,
++                                             static_cast<void*>(&posted->message));
++}
++
++/*! \brief Run autorun for a disc on the application thread
++ *
++ * CAutorun::RunDisc() reaches CApplication::PlayFile() directly rather than through the
++ * messenger, so it has to be marshalled back rather than run on the job thread.
++ */
++void ExecuteAutorunOnAppThread(const std::string& path,
++                               const std::string& label,
++                               bool audio,
++                               bool hasToc)
++{
++  RunOnAppThread(
++      [path, label, audio, hasToc]()
++      {
++        // No TOC means ExecuteAutorun() would read the disc again, on this thread
++        if (hasToc && MEDIA_DETECT::CAutorun::ExecuteAutorun(path))
++          return;
++
++        if (audio)
++          CLog::LogF(LOGDEBUG, "Could not execute autorun (rip/play) for audio CD with path {}",
++                     path);
++        else
++          CLog::LogF(LOGDEBUG, "Could not execute autorun for video disc with path {}", path);
++
++        CGUIDialogKaiToast::QueueNotification(
++            CGUIDialogKaiToast::Info,
++            CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13019), label,
++            TOAST_DISPLAY_TIME, false);
++      });
++}
++} // namespace
++#endif
++
+ CMediaManager::CMediaManager()
+ {
+   m_bOpticalDrivePresent = false;
+@@ -466,6 +538,14 @@ CMediaSource CMediaManager::ComputeRootAddonTypeSource(const std::string& type,
+ 
+ void CMediaManager::AddAutoSource(const CMediaSource &share, bool bAutorun)
+ {
++#ifdef HAS_OPTICAL_DRIVE
++  if (!CServiceBroker::GetAppMessenger()->IsProcessThread())
++  {
++    RunOnAppThread([this, share, bAutorun]() { AddAutoSource(share, bAutorun); });
++    return;
++  }
++#endif
++
+   CMediaSourceSettings::GetInstance().AddShare("files", share);
+   CMediaSourceSettings::GetInstance().AddShare("video", share);
+   CMediaSourceSettings::GetInstance().AddShare("pictures", share);
+@@ -483,6 +563,25 @@ void CMediaManager::AddAutoSource(const CMediaSource &share, bool bAutorun)
+ }
+ 
+ void CMediaManager::RemoveAutoSource(const CMediaSource &share)
++{
++#ifdef HAS_OPTICAL_DRIVE
++  if (!CServiceBroker::GetAppMessenger()->IsProcessThread())
++  {
++    RunOnAppThread([this, share]() { RemoveAutoSource(share); });
++    return;
++  }
++#endif
++
++  DeleteAutoSource(share);
++
++#ifdef HAS_OPTICAL_DRIVE
++  // delete cached CdInfo if any
++  RemoveCdInfo(TranslateDevicePath(share.strPath, true));
++  RemoveDiscInfo(TranslateDevicePath(share.strPath, true));
++#endif
++}
++
++void CMediaManager::DeleteAutoSource(const CMediaSource& share)
+ {
+   CMediaSourceSettings::GetInstance().DeleteSource("files", share.strName, share.strPath, true);
+   CMediaSourceSettings::GetInstance().DeleteSource("video", share.strName, share.strPath, true);
+@@ -493,12 +592,6 @@ void CMediaManager::RemoveAutoSource(const CMediaSource &share)
+   CGUIComponent* gui = CServiceBroker::GetGUI();
+   if (gui)
+     gui->GetWindowManager().SendThreadMessage(msg);
+-
+-#ifdef HAS_OPTICAL_DRIVE
+-  // delete cached CdInfo if any
+-  RemoveCdInfo(TranslateDevicePath(share.strPath, true));
+-  RemoveDiscInfo(TranslateDevicePath(share.strPath, true));
+-#endif
+ }
+ 
+ /////////////////////////////////////////////////////////////
+@@ -593,44 +686,38 @@ DriveState CMediaManager::GetDriveStatus(const std::string& devicePath)
+ 
+   const std::string translatedDevicePath{TranslateDevicePath(devicePath, true)};
+ 
+-  // GUI labels query this every frame. Reuse the last state until expiry or a storage/tray event.
+-  uint64_t generation{0};
++  // GUI labels query this every frame, and asking a drive that is spinning up blocks for
++  // seconds, so this never waits. It answers with the last state seen and has a job refresh it
++  // once that has expired. \sa RefreshDriveStatus
++  bool refresh{false};
++  DriveState state{DriveState::NOT_READY};
+   {
+     std::unique_lock lock(m_driveStatusSection);
+     const auto it{m_driveStatusCache.find(translatedDevicePath)};
+-    if (it != m_driveStatusCache.end() && std::chrono::steady_clock::now() < it->second.expires)
+-      return it->second.state;
+-    generation = m_driveStatusGeneration;
+-  }
+-
+-  // Deliberately queried without holding m_driveStatusSection - this can block for seconds on a
+-  // drive that is spinning up, and no other caller should have to wait behind it.
+-  const DriveState state{m_platformDiscDriveHander->GetDriveState(translatedDevicePath)};
+-
+-  {
+-    std::unique_lock lock(m_driveStatusSection);
+-
+-    // Do not cache a probe invalidated by a storage or tray event while it was in flight.
+-    if (generation == m_driveStatusGeneration)
++    if (it != m_driveStatusCache.end())
+     {
+-      // Failed probes and no-media answers may recover without an event. Throttle retries,
+-      // including when an empty drive cannot be distinguished from a disc spinning up.
+-      const auto expires{std::chrono::steady_clock::now() +
+-                         (state == DriveState::NOT_READY || state == DriveState::CLOSED_NO_MEDIA
+-                              ? DRIVE_STATUS_RETRY_INTERVAL
+-                              : DRIVE_STATUS_REFRESH_INTERVAL)};
+-      m_driveStatusCache.insert_or_assign(translatedDevicePath,
+-                                          DriveStatusCacheEntry{state, expires});
++      state = it->second.state;
++      if (std::chrono::steady_clock::now() < it->second.expires)
++        return state;
+     }
+ 
+-    const auto logged{m_driveStatusLogged.find(translatedDevicePath)};
+-    if (logged == m_driveStatusLogged.end() || logged->second != state)
+-    {
+-      m_driveStatusLogged.insert_or_assign(translatedDevicePath, state);
+-      CLog::LogF(LOGDEBUG, "Drive {} state is now {}", translatedDevicePath, DriveStateName(state));
+-    }
++    refresh = m_refreshingDrives.insert(translatedDevicePath).second;
+   }
+ 
++  if (refresh)
++    CServiceBroker::GetJobManager()->Submit(
++        [this, translatedDevicePath]()
++        {
++          // GetDriveStatusNow() may have asked the drive while this was queued
++          {
++            std::unique_lock lock(m_driveStatusSection);
++            if (!m_refreshingDrives.contains(translatedDevicePath))
++              return;
++          }
++          RefreshDriveStatus(translatedDevicePath);
++        },
++        CJob::PRIORITY_HIGH);
++
+   return state;
+ #else
+   return MEDIA_DETECT::CDetectDVDMedia::GetDriveState();
+@@ -640,6 +727,60 @@ DriveState CMediaManager::GetDriveStatus(const std::string& devicePath)
+ #endif
+ }
+ 
++#if defined(TARGET_WINDOWS) && defined(HAS_OPTICAL_DRIVE)
++DriveState CMediaManager::RefreshDriveStatus(const std::string& translatedDevicePath)
++{
++  uint64_t generation{0};
++  {
++    std::unique_lock lock(m_driveStatusSection);
++    generation = m_driveStatusGeneration;
++  }
++
++  // Deliberately queried without holding m_driveStatusSection - this can block for seconds on a
++  // drive that is spinning up, and no other caller should have to wait behind it.
++  const DriveState state{m_platformDiscDriveHander->GetDriveState(translatedDevicePath)};
++
++  std::unique_lock lock(m_driveStatusSection);
++  m_refreshingDrives.erase(translatedDevicePath);
++
++  // Do not cache a probe invalidated by a storage or tray event while it was in flight.
++  if (generation == m_driveStatusGeneration)
++  {
++    // Failed probes and no-media answers may recover without an event. Throttle retries,
++    // including when an empty drive cannot be distinguished from a disc spinning up.
++    const auto expires{std::chrono::steady_clock::now() +
++                       (state == DriveState::NOT_READY || state == DriveState::CLOSED_NO_MEDIA
++                            ? DRIVE_STATUS_RETRY_INTERVAL
++                            : DRIVE_STATUS_REFRESH_INTERVAL)};
++    m_driveStatusCache.insert_or_assign(translatedDevicePath,
++                                        DriveStatusCacheEntry{state, expires});
++  }
++
++  const auto logged{m_driveStatusLogged.find(translatedDevicePath)};
++  if (logged == m_driveStatusLogged.end() || logged->second != state)
++  {
++    m_driveStatusLogged.insert_or_assign(translatedDevicePath, state);
++    CLog::LogF(LOGDEBUG, "Drive {} state is now {}", translatedDevicePath, DriveStateName(state));
++  }
++
++  return state;
++}
++
++DriveState CMediaManager::GetDriveStatusNow(const std::string& devicePath)
++{
++  if (!IsOpticalDrivePresent() || !m_platformDiscDriveHander)
++    return DriveState::NOT_READY;
++
++  const std::string translatedDevicePath{TranslateDevicePath(devicePath, true)};
++  {
++    std::unique_lock lock(m_driveStatusSection);
++    m_refreshingDrives.insert(translatedDevicePath);
++  }
++
++  return RefreshDriveStatus(translatedDevicePath);
++}
++#endif
++
+ bool CMediaManager::IsOpticalDrivePresent()
+ {
+   std::unique_lock waitLock(m_muAutoSource);
+@@ -659,10 +800,19 @@ void CMediaManager::ResetDriveCaches(const std::string& devicePath)
+   {
+     std::unique_lock lock(m_driveStatusSection);
+     ++m_driveStatusGeneration;
++    // Expired rather than dropped, so the last answer stands while a job asks the drive again
++    const auto now{std::chrono::steady_clock::now()};
+     if (translatedDevicePath.empty())
+-      m_driveStatusCache.clear();
++    {
++      for (auto& entry : m_driveStatusCache)
++        entry.second.expires = now;
++    }
+     else
+-      m_driveStatusCache.erase(translatedDevicePath);
++    {
++      const auto it{m_driveStatusCache.find(translatedDevicePath)};
++      if (it != m_driveStatusCache.end())
++        it->second.expires = now;
++    }
+   }
+ 
+   {
+@@ -905,7 +1055,7 @@ std::string CMediaManager::GetDiskUniqueId(const std::string& devicePath)
+   }
+ #endif
+ 
+-  // Shares the read with GetDiskLabel(), which AddOpticalSource() calls immediately before this
++  // Shares the read with the label AddOpticalSource() reads immediately before this
+   UTILS::DISCS::DiscInfo info{GetCachedDiscInfo(mediaPath).info};
+   if (info.empty())
+   {
+@@ -1256,9 +1406,15 @@ void CMediaManager::AddOpticalSource(const std::string& devicePath)
+   share.strDevicePath = devicePath;
+   share.strName = devicePath;
+ 
+-  RemoveAutoSource(share);
++  // Cleared here, before the disc is read, so what the reads store is what stays cached. Only
++  // the sources need the application thread
++  RemoveCdInfo(TranslateDevicePath(devicePath, true));
++  RemoveDiscInfo(TranslateDevicePath(devicePath, true));
++  RunOnAppThread([this, share]() { DeleteAutoSource(share); });
+ 
+-  share.strStatus = GetDiskLabel(share.strPath);
++  // Not GetDiskLabel(): the callers have just seen a disc, but a probe invalidated by a reset
++  // while in flight leaves the cached state as it was before the arrival
++  share.strStatus = GetCachedDiscInfo(TranslateDevicePath(share.strPath)).label;
+   share.strDiskUniqueId = GetDiskUniqueId(share.strPath);
+   // The TOC was just read for the unique ID, so a failure there need not be repeated here
+   if (IsAudio(share.strPath, true))
+@@ -1296,87 +1452,103 @@ void CMediaManager::OnStorageAdded(const MEDIA_DETECT::STORAGE::StorageDevice& d
+       if (m_strFirstAvailDrive.empty())
+         m_strFirstAvailDrive = device.path;
+     }
++#endif
+ 
+-    AddOpticalSource(device.path);
++    // Identifying the disc reads it, and on an AACS Blu-ray loading libaacs alone takes well
++    // over a second. This is called from CApplication::ProcessSlow(), so doing it here freezes
++    // the GUI for as long as the read takes - hand it to a job instead.
++    CServiceBroker::GetJobManager()->Submit([this, device]() { ProcessAddedOpticalDevice(device); },
++                                            CJob::PRIORITY_HIGH);
++  }
++  else
+ #endif
++  {
++    // Non-optical (or no optical support) - eg. USB stick
++    CGUIDialogKaiToast::QueueNotification(
++        CGUIDialogKaiToast::Info,
++        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13021), device.label,
++        TOAST_DISPLAY_TIME, false);
++  }
++}
+ 
+-    // Source creation clears the previous TOC; classification retries any failed read.
+-    const std::shared_ptr<CCdInfo> pInfo{GetCdInfo(device.path)};
+-    // No TOC is likely to mean a protected video disc
+-    const bool isAudioDisc{pInfo && pInfo->IsAudio(1)};
++#ifdef HAS_OPTICAL_DRIVE
++void CMediaManager::ProcessAddedOpticalDevice(const MEDIA_DETECT::STORAGE::StorageDevice& device)
++{
++#ifdef TARGET_WINDOWS
++  // Windows reports a tray closing on nothing as an arrival, and a busy drive answers neither
++  // yes nor no, so wait for an answer rather than announce a disc on the strength of the event
++  // alone. On a job, so it can wait.
++  DriveState state{GetDriveStatusNow(device.path)};
++  for (std::chrono::milliseconds waited{0};
++       state == DriveState::NOT_READY && waited < DRIVE_SETTLE_TIMEOUT;
++       waited += DRIVE_SETTLE_INTERVAL)
++  {
++    std::this_thread::sleep_for(DRIVE_SETTLE_INTERVAL);
++    state = GetDriveStatusNow(device.path);
++  }
+ 
+-    const std::shared_ptr<CSettings> settings{
+-        CServiceBroker::GetSettingsComponent()->GetSettings()};
++  // A drive that never says it holds a disc has none, or is no longer there at all
++  if (state != DriveState::CLOSED_MEDIA_PRESENT)
++    return;
+ 
+-    if (isAudioDisc)
++  AddOpticalSource(device.path);
++#endif
++
++  // Source creation clears the previous TOC; classification retries any failed read.
++  const std::shared_ptr<CCdInfo> pInfo{GetCdInfo(device.path)};
++  // No TOC is likely to mean a protected video disc
++  const bool isAudioDisc{pInfo && pInfo->IsAudio(1)};
++
++  const std::shared_ptr<CSettings> settings{CServiceBroker::GetSettingsComponent()->GetSettings()};
++
++  if (isAudioDisc)
++  {
++    const auto cdAutoAction{
++        static_cast<AutoCDAction>(settings->GetInt(CSettings::SETTING_AUDIOCDS_AUTOACTION))};
++    CLog::LogF(LOGDEBUG, "Audio CD detected with path {}, auto action is {}", device.path,
++               static_cast<int>(cdAutoAction));
++
++    using enum AutoCDAction;
++    if (AUTORUN_FROM_STORAGE_EVENT && (cdAutoAction == RIP || cdAutoAction == PLAY))
+     {
+-      const auto cdAutoAction{
+-          static_cast<AutoCDAction>(settings->GetInt(CSettings::SETTING_AUDIOCDS_AUTOACTION))};
+-      CLog::LogF(LOGDEBUG, "Audio CD detected with path {}, auto action is {}", device.path,
+-                 static_cast<int>(cdAutoAction));
+-
+-      bool processed{true};
+-      using enum AutoCDAction;
+-      if (AUTORUN_FROM_STORAGE_EVENT && (cdAutoAction == RIP || cdAutoAction == PLAY))
+-      {
+-        // Will fallback to play if HAS_CDDA_RIPPER not defined
+-        if (!MEDIA_DETECT::CAutorun::ExecuteAutorun(device.path))
+-        {
+-          CLog::LogF(LOGDEBUG, "Could not execute autorun (rip/play) for audio CD with path {}",
+-                     device.path);
+-          processed = false;
+-        }
+-      }
+-      if (cdAutoAction == NONE || !processed)
+-      {
+-        CGUIDialogKaiToast::QueueNotification(
+-            CGUIDialogKaiToast::Info,
+-            CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13019), device.label,
+-            TOAST_DISPLAY_TIME, false);
+-      }
++      // Will fallback to play if HAS_CDDA_RIPPER not defined
++      ExecuteAutorunOnAppThread(device.path, device.label, true, pInfo != nullptr);
+     }
+-    else
++    else if (cdAutoAction == NONE)
+     {
+-      const auto dvdAutoAction{
+-          static_cast<AutoDVDAction>(settings->GetInt(CSettings::SETTING_DVDS_AUTOACTION))};
+-      CLog::LogF(LOGDEBUG, "Video disc detected with path {}, auto action is {}", device.path,
+-                 static_cast<int>(dvdAutoAction));
+-
+-      bool processed{true};
+-      using enum AutoDVDAction;
+-      if (dvdAutoAction == BROWSE)
+-      {
+-        CServiceBroker::GetJobManager()->AddJob(new CAutorunMediaJob(device.label, device.path),
+-                                                this, CJob::PRIORITY_HIGH);
+-      }
+-      else if (AUTORUN_FROM_STORAGE_EVENT && dvdAutoAction == PLAY)
+-      {
+-        if (!MEDIA_DETECT::CAutorun::ExecuteAutorun(device.path))
+-        {
+-          CLog::LogF(LOGDEBUG, "Could not execute autorun for video disc with path {}",
+-                     device.path);
+-          processed = false;
+-        }
+-      }
+-      if (dvdAutoAction == NONE || !processed)
+-      {
+-        CGUIDialogKaiToast::QueueNotification(
+-            CGUIDialogKaiToast::Info,
+-            CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13019), device.label,
+-            TOAST_DISPLAY_TIME, false);
+-      }
++      CGUIDialogKaiToast::QueueNotification(
++          CGUIDialogKaiToast::Info,
++          CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13019), device.label,
++          TOAST_DISPLAY_TIME, false);
+     }
+   }
+   else
+-#endif
+   {
+-    // Non-optical (or no optical support) - eg. USB stick
+-    CGUIDialogKaiToast::QueueNotification(
+-        CGUIDialogKaiToast::Info,
+-        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13021), device.label,
+-        TOAST_DISPLAY_TIME, false);
++    const auto dvdAutoAction{
++        static_cast<AutoDVDAction>(settings->GetInt(CSettings::SETTING_DVDS_AUTOACTION))};
++    CLog::LogF(LOGDEBUG, "Video disc detected with path {}, auto action is {}", device.path,
++               static_cast<int>(dvdAutoAction));
++
++    using enum AutoDVDAction;
++    if (dvdAutoAction == BROWSE)
++    {
++      CServiceBroker::GetJobManager()->AddJob(new CAutorunMediaJob(device.label, device.path), this,
++                                              CJob::PRIORITY_HIGH);
++    }
++    else if (AUTORUN_FROM_STORAGE_EVENT && dvdAutoAction == PLAY)
++    {
++      ExecuteAutorunOnAppThread(device.path, device.label, false, pInfo != nullptr);
++    }
++    else if (dvdAutoAction == NONE)
++    {
++      CGUIDialogKaiToast::QueueNotification(
++          CGUIDialogKaiToast::Info,
++          CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13019), device.label,
++          TOAST_DISPLAY_TIME, false);
++    }
+   }
+ }
++#endif
+ 
+ void CMediaManager::OnStorageSafelyRemoved(const MEDIA_DETECT::STORAGE::StorageDevice& device)
+ {
+diff --git a/xbmc/storage/MediaManager.h b/xbmc/storage/MediaManager.h
+index c5e78ef4a4039d4c612ac21dde0a4a0ce98d775a..0184859c24d2015205ddc1d17a6c4cef0416b5db 100644
+--- a/xbmc/storage/MediaManager.h
++++ b/xbmc/storage/MediaManager.h
+@@ -83,10 +83,20 @@ public:
+   std::string TranslateDevicePath(const std::string& devicePath, bool bReturnAsDevice=false);
+   DriveState GetDriveStatus(const std::string& devicePath = "");
+ 
+-  /*! \brief Discard everything cached about a drive, so the next query asks the hardware again
++  /*! \brief Forget the disc in a drive and expire its state, so the next query has a job ask the
++   * hardware again
+    * \param devicePath The optical drive path, empty for every drive
+    */
+   void ResetDriveCaches(const std::string& devicePath = "");
++
++#if defined(TARGET_WINDOWS) && defined(HAS_OPTICAL_DRIVE)
++  /*! \brief Ask the drive for its state and wait for the answer
++   * Blocks for as long as the drive takes, so only from a job.
++   * \param devicePath The optical drive path
++   * \sa GetDriveStatus
++   */
++  DriveState GetDriveStatusNow(const std::string& devicePath = "");
++#endif
+ #ifdef HAS_OPTICAL_DRIVE
+   /*! \brief Get the disc TOC, reusing successful reads.
+    * \param allowCachedFailure Allow GUI polling to reuse a recent failed read on Windows.
+@@ -227,6 +237,20 @@ private:
+ #endif
+ #endif
+ 
++  /*! \brief Drop the sources of a disc, leaving what is cached about it alone
++   * \param share The source, as AddAutoSource() was given it
++   */
++  void DeleteAutoSource(const CMediaSource& share);
++
++#ifdef HAS_OPTICAL_DRIVE
++  /*! \brief Identify a newly inserted disc and act on it
++   * Runs as a job - reading the disc is slow enough to be seen as a GUI freeze if done on the
++   * thread OnStorageAdded() is called from. \sa OnStorageAdded
++   * \param device the optical storage device
++   */
++  void ProcessAddedOpticalDevice(const MEDIA_DETECT::STORAGE::StorageDevice& device);
++#endif
++
+   struct DiscInfoCacheEntry
+   {
+     /*! What the disc reported about itself, exactly as GetDiscInfo() returned it */
+@@ -278,9 +302,17 @@ private:
+       lands on the same state stays quiet - only transitions are logged */
+   std::map<std::string, DriveState> m_driveStatusLogged;
+   /*! Bumped by every ResetDriveCaches() so a probe that was invalidated while it was in
+-      flight can discard its now stale result instead of caching it - see GetDriveStatus */
++      flight can discard its now stale result instead of caching it - see RefreshDriveStatus */
+   uint64_t m_driveStatusGeneration{0};
++  /*! Drives with a probe already queued, so only one job is submitted per drive */
++  std::set<std::string> m_refreshingDrives;
+   CCriticalSection m_driveStatusSection;
++
++  /*! \brief Ask the drive for its state and cache it, blocking until it answers
++   * \param translatedDevicePath The optical drive device path (e.g. "\\\\.\\D:")
++   * \return The state the drive reported
++   */
++  DriveState RefreshDriveStatus(const std::string& translatedDevicePath);
+   /*! Drives whose disc yielded no CdInfo, and when to try reading it again. Guarded by
+       m_muAutoSource like m_mapCdInfo - see GetCdInfo */
+   std::map<std::string, std::chrono::steady_clock::time_point> m_cdInfoUnavailable;
+diff --git a/xbmc/test/TestMediaManager.cpp b/xbmc/test/TestMediaManager.cpp
+index 5df66caf668866164e1f784372331860c2ce95a3..9ef85f6469cb69303aa465caec0af3046ee0ad1e 100644
+--- a/xbmc/test/TestMediaManager.cpp
++++ b/xbmc/test/TestMediaManager.cpp
+@@ -10,14 +10,19 @@
+ 
+ #if defined(TARGET_WINDOWS) && defined(HAS_OPTICAL_DRIVE)
+ 
++#include "ServiceBroker.h"
+ #include "URL.h"
++#include "jobs/JobManager.h"
+ #include "storage/cdioSupport.h"
+ #include "storage/discs/IDiscDriveHandler.h"
++#include "threads/Event.h"
+ 
+ #include <chrono>
+ #include <functional>
+ #include <memory>
++#include <mutex>
+ #include <string>
++#include <thread>
+ #include <utility>
+ 
+ #include <gtest/gtest.h>
+@@ -32,8 +37,8 @@ public:
+   DriveState GetDriveState(const std::string& devicePath) override
+   {
+     ++probes;
+-    if (onProbe)
+-      onProbe();
++    if (const auto hook{onProbe}; hook)
++      hook();
+     return state;
+   }
+   TrayState GetTrayState(const std::string& devicePath) override { return TrayState::UNDEFINED; }
+@@ -43,7 +48,7 @@ public:
+ 
+   DriveState state{DriveState::CLOSED_MEDIA_PRESENT};
+   int probes{0};
+-  /*! Runs inside the probe, ie. while GetDriveStatus() holds no lock */
++  /*! Runs inside the probe, ie. while RefreshDriveStatus() holds no lock */
+   std::function<void()> onProbe;
+ };
+ } // namespace
+@@ -57,6 +62,7 @@ protected:
+ 
+   void SetUp() override
+   {
++    CServiceBroker::RegisterJobManager(std::make_shared<CJobManager>());
+     m_manager.m_bOpticalDrivePresent = true;
+     m_manager.m_strFirstAvailDrive = DEVICE_PATH;
+     m_manager.m_platformDiscDriveHander = m_drive;
+@@ -64,6 +70,9 @@ protected:
+ 
+   void TearDown() override
+   {
++    ReleaseProbe();
++    CServiceBroker::GetJobManager()->CancelJobs();
++    CServiceBroker::UnregisterJobManager();
+     m_manager.RemoveCdInfo(DEVICE_PATH);
+     m_manager.RemoveCdInfo(SECOND_DEVICE_PATH);
+   }
+@@ -170,6 +179,39 @@ protected:
+     m_manager.m_driveStatusCache.at(DeviceKey(devicePath)).expires =
+         Clock::now() - std::chrono::seconds(1);
+   }
++  bool IsDriveStatusExpired(const std::string& devicePath)
++  {
++    return DriveStatusExpiry(devicePath) <= Clock::now();
++  }
++  bool IsRefreshing(const std::string& devicePath)
++  {
++    const std::string key{DeviceKey(devicePath)};
++    std::unique_lock lock(m_manager.m_driveStatusSection);
++    return m_manager.m_refreshingDrives.contains(key);
++  }
++  /*! Let the job queued for a cache miss ask the drive, so the cache can then be inspected */
++  void WaitForRefresh()
++  {
++    const auto deadline{Clock::now() + std::chrono::seconds(10)};
++    while (Clock::now() < deadline)
++    {
++      {
++        std::unique_lock lock(m_manager.m_driveStatusSection);
++        if (m_manager.m_refreshingDrives.empty())
++          return;
++      }
++      std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++    FAIL() << "The refresh never finished";
++  }
++
++  /*! Hold the next probe in the drive until ReleaseProbe(), so in-flight state can be asserted */
++  void HoldProbe()
++  {
++    m_drive->onProbe = [this] { m_probeReleased.Wait(); };
++  }
++  void ReleaseProbe() { m_probeReleased.Set(); }
++  CEvent m_probeReleased{true};
+ 
+   std::shared_ptr<FakeDiscDriveHandler> m_drive{std::make_shared<FakeDiscDriveHandler>()};
+   CMediaManager m_manager;
+@@ -376,10 +418,37 @@ TEST_F(TestMediaManager, ConcurrentTocReadsKeepPublishedSuccess)
+ 
+ // Drive state cache
+ 
++TEST_F(TestMediaManager, UnknownDriveIsAnsweredWithoutWaiting)
++{
++  // Nothing is known yet, so the caller gets an answer at once and the drive is asked behind it
++  HoldProbe();
++  EXPECT_EQ(m_manager.GetDriveStatus(DEVICE_PATH), DriveState::NOT_READY);
++  EXPECT_TRUE(IsRefreshing(DEVICE_PATH));
++
++  ReleaseProbe();
++  WaitForRefresh();
++  EXPECT_EQ(m_drive->probes, 1);
++  EXPECT_EQ(m_manager.GetDriveStatus(DEVICE_PATH), DriveState::CLOSED_MEDIA_PRESENT);
++}
++
++TEST_F(TestMediaManager, AskingNowWaitsForTheDrive)
++{
++  EXPECT_EQ(m_manager.GetDriveStatusNow(DEVICE_PATH), DriveState::CLOSED_MEDIA_PRESENT);
++  EXPECT_EQ(m_drive->probes, 1);
++  EXPECT_FALSE(IsRefreshing(DEVICE_PATH));
++
++  EXPECT_EQ(m_manager.GetDriveStatus(DEVICE_PATH), DriveState::CLOSED_MEDIA_PRESENT);
++  EXPECT_EQ(m_drive->probes, 1);
++}
++
+ TEST_F(TestMediaManager, PresentDiscIsProbedOnce)
+ {
+   const auto before{Clock::now()};
+-  EXPECT_EQ(m_manager.GetDriveStatus(DEVICE_PATH), DriveState::CLOSED_MEDIA_PRESENT);
++  m_manager.GetDriveStatus(DEVICE_PATH);
++  m_manager.GetDriveStatus(DEVICE_PATH);
++  WaitForRefresh();
++  EXPECT_EQ(m_drive->probes, 1);
++
+   EXPECT_EQ(m_manager.GetDriveStatus(DEVICE_PATH), DriveState::CLOSED_MEDIA_PRESENT);
+   EXPECT_TRUE(m_manager.IsDiscInDrive(DEVICE_PATH));
+   EXPECT_EQ(m_drive->probes, 1);
+@@ -392,6 +461,8 @@ TEST_F(TestMediaManager, PresentDiscIsProbedOnce)
+ 
+ TEST_F(TestMediaManager, UnreportedEjectIsNoticedAfterRefresh)
+ {
++  m_manager.GetDriveStatus(DEVICE_PATH);
++  WaitForRefresh();
+   EXPECT_TRUE(m_manager.IsDiscInDrive(DEVICE_PATH));
+ 
+   // The user presses the drive's eject button and no storage event arrives
+@@ -399,7 +470,14 @@ TEST_F(TestMediaManager, UnreportedEjectIsNoticedAfterRefresh)
+   EXPECT_TRUE(m_manager.IsDiscInDrive(DEVICE_PATH));
+   EXPECT_EQ(m_drive->probes, 1);
+ 
++  // The last state seen is given while the drive is asked again
+   ExpireDriveStatus(DEVICE_PATH);
++  HoldProbe();
++  EXPECT_TRUE(m_manager.IsDiscInDrive(DEVICE_PATH));
++  EXPECT_TRUE(IsRefreshing(DEVICE_PATH));
++
++  ReleaseProbe();
++  WaitForRefresh();
+   EXPECT_FALSE(m_manager.IsDiscInDrive(DEVICE_PATH));
+   EXPECT_EQ(m_drive->probes, 2);
+ }
+@@ -407,12 +485,16 @@ TEST_F(TestMediaManager, UnreportedEjectIsNoticedAfterRefresh)
+ TEST_F(TestMediaManager, EmptyDriveIsReprobedOnlyAfterExpiry)
+ {
+   m_drive->state = DriveState::CLOSED_NO_MEDIA;
++  m_manager.GetDriveStatus(DEVICE_PATH);
++  WaitForRefresh();
+   EXPECT_EQ(m_manager.GetDriveStatus(DEVICE_PATH), DriveState::CLOSED_NO_MEDIA);
+   EXPECT_EQ(m_manager.GetDriveStatus(DEVICE_PATH), DriveState::CLOSED_NO_MEDIA);
+   EXPECT_EQ(m_drive->probes, 1);
+ 
+   ExpireDriveStatus(DEVICE_PATH);
+   m_drive->state = DriveState::CLOSED_MEDIA_PRESENT;
++  EXPECT_EQ(m_manager.GetDriveStatus(DEVICE_PATH), DriveState::CLOSED_NO_MEDIA);
++  WaitForRefresh();
+   EXPECT_EQ(m_manager.GetDriveStatus(DEVICE_PATH), DriveState::CLOSED_MEDIA_PRESENT);
+   EXPECT_EQ(m_drive->probes, 2);
+ }
+@@ -420,11 +502,15 @@ TEST_F(TestMediaManager, EmptyDriveIsReprobedOnlyAfterExpiry)
+ TEST_F(TestMediaManager, FailedProbeIsReprobedOnlyAfterExpiry)
+ {
+   m_drive->state = DriveState::NOT_READY;
++  m_manager.GetDriveStatus(DEVICE_PATH);
++  WaitForRefresh();
+   EXPECT_EQ(m_manager.GetDriveStatus(DEVICE_PATH), DriveState::NOT_READY);
+   EXPECT_EQ(m_manager.GetDriveStatus(DEVICE_PATH), DriveState::NOT_READY);
+   EXPECT_EQ(m_drive->probes, 1);
+ 
+   ExpireDriveStatus(DEVICE_PATH);
++  m_manager.GetDriveStatus(DEVICE_PATH);
++  WaitForRefresh();
+   EXPECT_EQ(m_manager.GetDriveStatus(DEVICE_PATH), DriveState::NOT_READY);
+   EXPECT_EQ(m_drive->probes, 2);
+ }
+@@ -433,14 +519,16 @@ TEST_F(TestMediaManager, ResetInvalidatesOnlyThatDrive)
+ {
+   m_manager.GetDriveStatus(DEVICE_PATH);
+   m_manager.GetDriveStatus(SECOND_DEVICE_PATH);
++  WaitForRefresh();
+   EXPECT_EQ(m_drive->probes, 2);
+ 
+   m_manager.ResetDriveCaches(DEVICE_PATH);
+-  EXPECT_FALSE(HasCachedDriveStatus(DEVICE_PATH));
+-  EXPECT_TRUE(HasCachedDriveStatus(SECOND_DEVICE_PATH));
++  EXPECT_TRUE(IsDriveStatusExpired(DEVICE_PATH));
++  EXPECT_FALSE(IsDriveStatusExpired(SECOND_DEVICE_PATH));
+ 
+   m_manager.GetDriveStatus(DEVICE_PATH);
+   m_manager.GetDriveStatus(SECOND_DEVICE_PATH);
++  WaitForRefresh();
+   EXPECT_EQ(m_drive->probes, 3);
+ }
+ 
+@@ -448,6 +536,7 @@ TEST_F(TestMediaManager, ResetWithoutPathClearsEveryCache)
+ {
+   m_manager.GetDriveStatus(DEVICE_PATH);
+   m_manager.GetDriveStatus(SECOND_DEVICE_PATH);
++  WaitForRefresh();
+   StoreDiscInfo({}, "Label", DiscInfoGeneration(), DEVICE_PATH);
+   StoreDiscInfo({}, "Label", DiscInfoGeneration(), SECOND_DEVICE_PATH);
+   SeedCachedFailure(DEVICE_PATH);
+@@ -455,8 +544,8 @@ TEST_F(TestMediaManager, ResetWithoutPathClearsEveryCache)
+ 
+   m_manager.ResetDriveCaches();
+ 
+-  EXPECT_FALSE(HasCachedDriveStatus(DEVICE_PATH));
+-  EXPECT_FALSE(HasCachedDriveStatus(SECOND_DEVICE_PATH));
++  EXPECT_TRUE(IsDriveStatusExpired(DEVICE_PATH));
++  EXPECT_TRUE(IsDriveStatusExpired(SECOND_DEVICE_PATH));
+   EXPECT_FALSE(HasCachedDiscInfo(DEVICE_PATH));
+   EXPECT_FALSE(HasCachedDiscInfo(SECOND_DEVICE_PATH));
+   EXPECT_FALSE(HasCachedFailure(DEVICE_PATH));
+@@ -478,13 +567,17 @@ TEST_F(TestMediaManager, ProbeInvalidatedInFlightIsNotStored)
+ {
+   // A storage event arrives while the hardware is being asked
+   m_drive->onProbe = [this] { m_manager.ResetDriveCaches(DEVICE_PATH); };
+-  EXPECT_EQ(m_manager.GetDriveStatus(DEVICE_PATH), DriveState::CLOSED_MEDIA_PRESENT);
++  m_manager.GetDriveStatus(DEVICE_PATH);
++  WaitForRefresh();
++  EXPECT_EQ(m_drive->probes, 1);
+   EXPECT_FALSE(HasCachedDriveStatus(DEVICE_PATH));
+ 
+   m_drive->onProbe = nullptr;
+-  EXPECT_EQ(m_manager.GetDriveStatus(DEVICE_PATH), DriveState::CLOSED_MEDIA_PRESENT);
++  m_manager.GetDriveStatus(DEVICE_PATH);
++  WaitForRefresh();
+   EXPECT_EQ(m_drive->probes, 2);
+   EXPECT_TRUE(HasCachedDriveStatus(DEVICE_PATH));
++  EXPECT_EQ(m_manager.GetDriveStatus(DEVICE_PATH), DriveState::CLOSED_MEDIA_PRESENT);
+ }
+ 
+ // Path normalisation
