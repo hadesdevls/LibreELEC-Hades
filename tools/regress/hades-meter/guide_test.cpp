@@ -848,6 +848,19 @@ void Files()
   Say(p.Until(Step::TROUBLE) && p.Now().trouble == "file" && p.Then(Press::AGAIN, 0, Step::KIND), "one that cannot be read: it says so");
   p.Do(Press::FILE, 0, "mine.ccss");
   Say(p.Until(Step::SIGNAL) && w.corrected == "what is in it" && p.Now().kind == "file" && p.Now().file == "mine.ccss", "one of the list goes to the meter");
+  {
+    World other;
+    other.files = {{"Room of John.ccss", "what is in it"}};
+    Person john(other);
+    john.To(Step::KIND);
+    john.Do(Press::FILE, 0, "Room of John.ccss");
+    john.Until(Step::SIGNAL);
+    john.To(Step::RESULT);
+    john.Do(Press::REPORT);
+    Soon(john, [](const State& now) { return !now.report.empty(); });
+    Say(other.report.find("Kind of display chosen: a file") != std::string::npos && other.report.find("John") == std::string::npos,
+        "a report does not say how somebody named their file");
+  }
   Say(p.Then(Press::BACK, 0, Step::KIND), "back to the kinds");
   Say(p.Then(Press::BACK, 0, Step::AIMED) && p.Then(Press::NEXT, 0, Step::KIND), "... and to what the meter read, which is not read again");
   p.Do(Press::PICK, 11);

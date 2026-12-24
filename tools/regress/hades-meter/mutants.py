@@ -145,6 +145,7 @@ MUTANTS = {
                         'return NameOf(c.does) == name && c.does.text == text;', '^FAIL: ... and not what is there to say why'),
     'any-file': ('guide', M + 'GuideWords.cpp', 'return c.can && NameOf(c.does) == name && c.does.text == text;',
                  'return c.can && NameOf(c.does) == name;', '^FAIL: only what is on that screen'),
+    'whose-file': ('guide', M + 'Guide.cpp', '"a file of the user"', 'now.file', '^FAIL: a report does not say how somebody named'),
     'given-and-asked': ('guide', M + 'Guide.cpp', 'if (word.starts_with("codes-") && m_world.HasCodes())', 'if (word.empty())',
                         '^FAIL: (... and given from the page|there is no correction of this meter yet|... one that comes from the page is|'
                         'only what is on that screen)'),  # (it stays there, and what comes after is of the next screens)
