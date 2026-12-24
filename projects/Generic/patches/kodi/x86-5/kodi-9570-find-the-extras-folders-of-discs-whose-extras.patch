@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Tue, 27 Oct 2026 20:34:26 +0000
+Subject: [PATCH] [VideoInfoScanner] Find the extras folders of discs whose
+ extras are playlists.
+
+A scan looks at the extras folders of an unchanged movie folder that
+the library knows of. The extras a bonus disc names are its playlists,
+stored under the disc's bluray:// paths, so its folder was not known,
+and a video added beside the disc was not found until the movie was
+refreshed.
+
+The folder holding a disc is now known by the paths of its playlists.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 762e3e2157d1bc30eb701ff24e1e553493bbfe2e)
+
+Hades: the names of this branch.
+---
+ xbmc/video/VideoInfoScanner.cpp          |  5 ++--
+ xbmc/video/VideoInfoScannerExtras.cpp    | 27 +++++++++++++++--
+ xbmc/video/VideoInfoScannerExtras.h      |  9 ++++++
+ xbmc/video/test/TestVideoInfoScanner.cpp | 38 ++++++++++++++++++++++++
+ 4 files changed, 73 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/video/VideoInfoScanner.cpp b/xbmc/video/VideoInfoScanner.cpp
+index 717d13fde3c2dfe24bc273f45f7ba2eb75abdfcf..b0491ae7a408df024aa8258e8c043c050cef578d 100644
+--- a/xbmc/video/VideoInfoScanner.cpp
++++ b/xbmc/video/VideoInfoScanner.cpp
+@@ -729,9 +729,8 @@ CVideoInfoScanner::~CVideoInfoScanner()
+                                       URIUtils::IsOpticalMediaFile(item->GetPath()));
+                             }))
+     {
+-      std::vector<std::pair<int, std::string>> knownPaths;
+-      m_database.GetSubPaths(strDirectory, knownPaths);
+-      for (const auto& [idPath, path] : knownPaths)
++      for (const std::string& path :
++           CVideoInfoScannerExtras::GetKnownFolders(m_database, strDirectory))
+       {
+         if (IsVideoExtrasFolderName(URIUtils::GetFileOrFolderName(path)))
+           foldersWithExtras.insert(URIUtils::GetParentPath(path));
+diff --git a/xbmc/video/VideoInfoScannerExtras.cpp b/xbmc/video/VideoInfoScannerExtras.cpp
+index 42a46d66287b23e0dc948ae2d09b4167c9f394ed..eeef28909ec6e2238017101a4931ae210d90bf3c 100644
+--- a/xbmc/video/VideoInfoScannerExtras.cpp
++++ b/xbmc/video/VideoInfoScannerExtras.cpp
+@@ -314,9 +314,7 @@ bool CVideoInfoScannerExtras::AddVideoExtrasBesideDisc(const std::string& discFo
+   {
+     std::string base{discFolder};
+     URIUtils::AddSlashAtEnd(base);
+-    std::vector<std::pair<int, std::string>> paths;
+-    m_database.GetSubPaths(base, paths);
+-    for (const auto& [idPath, path] : paths)
++    for (const std::string& path : GetKnownFolders(m_database, base))
+     {
+       // An extras folder whose extras are all in folders below it has no row of its own, so each
+       // row is taken back to the folder below the disc's
+@@ -373,6 +371,29 @@ bool CVideoInfoScannerExtras::AddVideoExtrasBesideDisc(const std::string& discFo
+   return added;
+ }
+ 
++std::vector<std::string> CVideoInfoScannerExtras::GetKnownFolders(CVideoDatabase& db,
++                                                                  const std::string& folder)
++{
++  std::string base{folder};
++  URIUtils::AddSlashAtEnd(base);
++  std::vector<std::pair<int, std::string>> paths;
++  db.GetSubPaths(base, paths, false);
++
++  std::vector<std::string> folders;
++  for (const auto& [idPath, path] : paths)
++  {
++    std::string known{path};
++    if (URIUtils::IsBlurayPath(path))
++    {
++      known = URIUtils::GetDiscBasePath(path);
++      URIUtils::AddSlashAtEnd(known);
++    }
++    if (known.starts_with(base))
++      folders.emplace_back(known);
++  }
++  return folders;
++}
++
+ void CVideoInfoScannerExtras::AddMovieExtras(int dbId, bool useFolderNames)
+ {
+   m_rereadDiscs = true;
+diff --git a/xbmc/video/VideoInfoScannerExtras.h b/xbmc/video/VideoInfoScannerExtras.h
+index 1318a4ec726bab37510afc174a0ab311471c8d97..c4d162439eac4ebc439823e3ed8dd3a6309cd6c6 100644
+--- a/xbmc/video/VideoInfoScannerExtras.h
++++ b/xbmc/video/VideoInfoScannerExtras.h
+@@ -67,6 +67,15 @@ public:
+                                 bool discChanged,
+                                 bool rescan = false);
+ 
++  /*!
++   \brief The folders below a folder the library knows of. The extras of a disc are known only
++   by the paths of its playlists (bluray://), which are taken as the folder holding the disc.
++   \param db database connection to use
++   \param folder the folder to look below
++   \return the folders, each with a slash at its end
++   */
++  static std::vector<std::string> GetKnownFolders(CVideoDatabase& db, const std::string& folder);
++
+   /*!
+    \brief Add the extras of a movie being refreshed: those each of its blurays names, and those of
+    the extras folders beside its files, whether or not they have changed since they were last
+diff --git a/xbmc/video/test/TestVideoInfoScanner.cpp b/xbmc/video/test/TestVideoInfoScanner.cpp
+index 97e282d23085c2ace4bc955f80aeb884620b953d..16e6d00ca63f628781b18ab6c4619ed414a0f6b2 100644
+--- a/xbmc/video/test/TestVideoInfoScanner.cpp
++++ b/xbmc/video/test/TestVideoInfoScanner.cpp
+@@ -677,6 +677,34 @@ protected:
+     EXPECT_EQ(-1, m_db.GetVideoVersionInfo(interview).m_assetTypeId);
+   }
+ 
++  //! The extras a bonus disc names are its playlists, as a refresh adds them, so its folder is
++  //! known only by them. A video added beside the disc changes neither the movie's folder nor the
++  //! library. The disc is an image, or a folder rip.
++  void VideoAddedBesideABonusDisc(bool rip)
++  {
++    const std::string folder{Folder(m_root, "Film (2010)")};
++    const std::string movie{FolderMovie(folder, "Film (2010).mkv")};
++    const std::string bonus{Folder(folder, "Bonus Disc")};
++    Scan();
++    const int idMovie{m_db.GetMovieId(movie)};
++    ASSERT_GT(idMovie, 0);
++
++    ASSERT_TRUE(
++        m_db.ExecuteQuery(m_db.PrepareSQL("DELETE FROM path WHERE strPath='%s'", bonus.c_str())));
++    const std::string disc{rip ? URIUtils::AddFileToFolder(bonus, "BDMV", "index.bdmv")
++                               : URIUtils::AddFileToFolder(bonus, "BONUS.iso")};
++    CFileItem playlist{URIUtils::GetBlurayPlaylistPath(disc, 1), false};
++    ASSERT_TRUE(
++        m_db.AddVideoAsset(VideoDbContentType::MOVIES, idMovie,
++                           m_db.AddOrValidateVideoVersionType("Featurette", VideoAssetType::EXTRA),
++                           VideoAssetType::EXTRA, playlist));
++
++    const std::string interview{File(bonus, "Interview.mkv")};
++    Scan();
++
++    EXPECT_TRUE(IsExtraOf(interview, idMovie));
++  }
++
+   std::string m_root;
+   DatabaseSettings m_settings;
+   std::optional<DatabaseSettings> m_videoDatabase;
+@@ -1635,6 +1663,16 @@ TEST_F(TestVideoInfoScanner, AMovieFolderGetsItsExtras)
+   EXPECT_EQ(1, CountExtras());
+ }
+ 
++TEST_F(TestVideoInfoScanner, AVideoAddedBesideTheExtrasOfABonusDiscIsAdded)
++{
++  VideoAddedBesideABonusDisc(false);
++}
++
++TEST_F(TestVideoInfoScanner, AVideoAddedBesideTheExtrasOfABonusDiscRipIsAdded)
++{
++  VideoAddedBesideABonusDisc(true);
++}
++
+ // The extras folder belongs to no movie where its folder holds several
+ TEST_F(TestVideoInfoScanner, ExtrasBesideTwoMoviesGoToNeither)
+ {
