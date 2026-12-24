@@ -14,6 +14,9 @@ PKG_DEPENDS_HOST="toolchain"
 PKG_DEPENDS_TARGET+=" hades-patterns"
 # Hades: the page that controls the TV from a phone's browser (setting services.hadesweb, off by default)
 PKG_DEPENDS_TARGET+=" hades-web"
+# (its filter of system calls, for hades-rescue: libseccomp is not installed to the sysroot, and is found here)
+PKG_DEPENDS_TARGET+=" libseccomp"
+PKG_DEPENDS_CONFIG="libseccomp"
 # Hades: the program that reads a colour meter, for the calibration of the display (it runs only then)
 PKG_DEPENDS_TARGET+=" hades-meter"
 # Hades: the fonts for the letters that the fonts of Kodi have no glyph for (media/Fonts/fallback)
@@ -405,7 +408,8 @@ post_make_target() {
   # lock of the page, from the same files that Kodi has
   ${CXX} ${CPPFLAGS} ${CXXFLAGS} -std=c++20 -Wall -Wextra -Werror -I${PKG_BUILD}/xbmc \
     ${PKG_BUILD}/xbmc/network/hadesweb/rescue/Rescue.cpp \
-    ${PKG_BUILD}/xbmc/network/hadesweb/{Noise,Phones,Channel,Service}.cpp ${LDFLAGS} -lcrypto -o hades-rescue
+    ${PKG_BUILD}/xbmc/network/hadesweb/{Noise,Phones,Channel,Service}.cpp ${LDFLAGS} -lcrypto \
+    $(${PKG_CONFIG} --cflags --libs libseccomp) -o hades-rescue
 }
 
 post_makeinstall_target() {
