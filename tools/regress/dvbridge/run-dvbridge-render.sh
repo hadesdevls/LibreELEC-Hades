@@ -1434,7 +1434,8 @@ stage_p84gpu() {
 
 # the MMR table of the composer (libplacebo-9977, dvbridge_render_use_mmr_table(), off by default): with it on, the
 # same bytes as without it (source and converted transports); a table one step off (mutant) changes the composed
-# chroma with it on and nothing with it off
+# chroma with it on and nothing with it off. And every shape of an MMR mapping composed with it (mmr_shapes_test.c,
+# libplacebo-9993), with its mutant.
 stage_mmr() {
   local K L F O c lm n m v=""
   K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
@@ -1462,6 +1463,22 @@ stage_mmr() {
     fi
   else rg_item mmr-table-mutant FAILED "the mutant lp-mut-mmr-table.py no longer applies or does not build"; fi
   rg_rm "$O/fb" "$O/fb-mut" "$RG_W/lp-mmrmut"
+  if rg_bridge "$K" "$L" "$F" "$TS/mmr_shapes_test.c" "$O/shapes"; then
+    rg_log "$O/shapes.log" gpu nice -n 19 timeout 900 "$O/shapes"
+    v=$(rg_pass "$O/shapes.log" '^PASSED: 0 failed$')
+    rg_item mmr-shapes "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -m1 '^shapes:' "$O/shapes.log")"
+  else rg_item mmr-shapes FAILED "not built: $(tail -n 3 "$O/shapes.build.log" | tr '\n' ' ' | cut -c1-200)"; fi
+  while IFS=';' read -r m n c v; do
+    if ! { lm=$(lpvar "mmr-$m" "$TS/lp-mut-mmr-$m.py") && rg_bridge "$K" "$lm" "$F" "$TS/mmr_shapes_test.c" "$O/$m"; }; then
+      rg_item "mmr-shapes-mutant-$m" FAILED "the mutant no longer applies or does not build"; continue; fi
+    rg_log "$O/$m.log" gpu nice -n 19 timeout 900 "$O/$m"
+    if [ "$(grep -a -c "^FAIL: .*: $c\$" "$O/$m.log")" = "$n" ]; then rg_item "mmr-shapes-mutant-$m" PASSED "$v: caught, $n shapes $c"
+    else rg_item "mmr-shapes-mutant-$m" FAILED "$v: $(grep -a -c "^FAIL: .*: $c\$" "$O/$m.log") shapes $c, not $n: $(rg_last "$O/$m.log")"; fi
+    rg_rm "$O/$m" "$RG_W/lp-mmr-$m"
+  done <<'M'
+one-piece;5;not composed;an array of one element for a component of one piece of order 1
+M
+  rg_rm "$O/shapes"
 }
 
 # The 3D LUT of a display (dvbridge_lut.h, dvbridge_render_set_lut()): lut3d_test.c on the PQ chart (mapped to SDR, to

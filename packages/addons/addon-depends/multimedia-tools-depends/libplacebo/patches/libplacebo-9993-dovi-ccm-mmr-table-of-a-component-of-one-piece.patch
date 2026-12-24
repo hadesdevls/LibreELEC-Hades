@@ -1,0 +1,50 @@
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:17:24 +0000
+Subject: [PATCH] dovi_ccm: the MMR table with a component of one piece of
+ order 1
+
+The coefficients that the chroma pass takes with the table of the MMR
+terms (libplacebo-9977) are arrays of vectors, one for each piece and
+order of the component. A component with a single piece, of order 1, has
+an array of one, and an array of one is declared as a vector: the shader
+that indexes it does not build.
+
+What was seen: from the first such picture on, the log said "composing as
+ETSI GS CCM 001 does failed; composing by the reshaping of libplacebo from
+now on", and the rest of the film was composed so, close to the exact
+picture and not it. On a picture of a film with such a mapping made of it,
+by the reshaping, 2.1 % of its values were more than one 12-bit code away
+with an enhancement layer (1.9 at most, 0.25 in the mean). Only GPUs that
+take the table were touched: it is an option of the caller's.
+
+The arrays now have two elements at least. Of the 84 shapes that a mapping
+can have (1 to 8 pieces of order 1 to 3, all of them MMR, the first, the
+last or every other one, the other component of another shape), 5 did not
+build, all of them of this kind; now every one is composed, to the same
+bytes as without the table (mmr_shapes_test.c of the render tests).
+
+License: LGPL-2.1-or-later, that of libplacebo and of the files changed,
+whose notices stay as they are.
+---
+
+diff --git a/src/renderer.c b/src/renderer.c
+index 9970587..2f0ea95 100644
+--- a/src/renderer.c
++++ b/src/renderer.c
+@@ -2510,10 +2510,12 @@ static void ccm_mmr_table(struct pass_state *pass, pl_shader sh,
+                           const struct ccm_ctx *x, int ci, ident_t mmrt)
+ {
+     const struct pl_dovi_ccm_chroma *ch = &x->prep->chroma[ci];
+-    const int nq = ch->terms / 8, n = ch->num_pieces * nq;
+-    uint32_t *q = pl_alloc(pass->tmp, n * 4 * sizeof(uint32_t));
+-    float *r = pl_alloc(pass->tmp, n * 4 * sizeof(float));
+-    float *f = pl_alloc(pass->tmp, n * 4 * sizeof(float));
++    // (at least two of each: an array of one is declared as a vector, which the
++    // shader cannot index)
++    const int nq = ch->terms / 8, n = PL_MAX(ch->num_pieces * nq, 2);
++    uint32_t *q = pl_calloc(pass->tmp, n * 4, sizeof(uint32_t));
++    float *r = pl_calloc(pass->tmp, n * 4, sizeof(float));
++    float *f = pl_calloc(pass->tmp, n * 4, sizeof(float));
+     for (int i = 0; i < ch->num_pieces; i++) {
+         for (int o = 0; o < nq; o++) {
+             // the terms of order o + 1 that are of two or three samples:
