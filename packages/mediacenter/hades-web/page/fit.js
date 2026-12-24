@@ -6,7 +6,7 @@
 // and where a subtitle is; what falls outside of the screen is striped. A finger moves the drawing at once, and the TV a moment after.
 import {el, set, fill, hide, button} from './dom.js';
 import {state, order} from './link.js';
-import {seg, pills, slider, part, note, cap, num, drawing, last, INK} from './kit.js';
+import {seg, pills, slider, toggle, part, note, cap, num, drawing, last, INK} from './kit.js';
 import {analyser, screen} from './meters.js';
 import {failed} from './display.js';
 import {help} from './setting.js';
@@ -51,7 +51,9 @@ export const shown = v => `${(v / 100).toFixed(2)}:1`;
 export function fit(shell, node, have) {
   // moved: what a finger did, until the player has had time to do it
   let now = null, moved = {}, until = 0, place = null, frame = [16, 9], sends = [];
-  const held = () => performance.now() < until || sends.some(send => send.waits()), stays = () => state.lut?.hand?.screen?.s === 'stays';
+  const held = () => performance.now() < until || sends.some(send => send.waits()), became = () => state.lut?.hand?.screen?.s;
+  // (a film of native Dolby Vision that does not go inside at its own size)
+  const stays = () => became() === 'stays' || became() === 'stayssmooth';
   const values = () => ({...Object.fromEntries(now.values.map(v => [v.k, v.v])), ...held() ? moved : {}});
   const touch = change => {
     moved = {...held() ? moved : {}, ...change};
@@ -134,12 +136,12 @@ export function fit(shell, node, have) {
   list.node.classList.add('wraps');
   const where = el('div'), edges = el('div', {class: 'group sets'}), says = el('p', {class: 'cap', role: 'status'});
   const none = button({name: t('fit.back'), icon: 'undo', class: 'btn wide', run: () => {
-    touch({shape: 0, at: 0, top: 0, bottom: 0, left: 0, right: 0});
+    touch({shape: 0, at: 0, top: 0, bottom: 0, left: 0, right: 0, smaller: 0});
     order('handput', ['screen', '']).then(failed);
-  }}), away = el('div');
-  let places = null, sides = {};
+  }}), away = el('div'), native = el('div');
+  let places = null, sides = {}, smaller = null;
   const make = () => {
-    const [shape, at, ...four] = now.values;
+    const [shape, at, top, bottom, left, right, small] = now.values, four = [top, bottom, left, right];
     set(list.node, {'aria-label': shape.n});
     fill(where, [at.n, at.h, now.at], () => [el('h4', {text: at.n, dir: 'auto'}), (places = seg(at.n, now.at.map((n, i) => [i, n]), id => {
       touch({at: +id});
@@ -154,6 +156,11 @@ export function fit(shell, node, have) {
       }});
       return el('div', {class: 'set', 'data-id': v.k}, one.node, i === 0 && help(v.h));
     }));
+    fill(native, [small?.n, small?.h], () => small && el('div', {class: 'group'}, el('div', {class: 'set', 'data-id': small.k},
+      (smaller = toggle({name: small.n, run: on => {
+        touch({smaller: +on});
+        put('smaller', +on);
+      }})).node, help(small.h))));
   };
   const key = el('ul', {class: 'lines'}, el('li', {}, el('i', {class: 'k-in'}), el('span', {text: t('fit.in')})),
     el('li', {}, el('i', {class: 'k-out'}), el('span', {text: t('fit.out')})),
@@ -162,7 +169,7 @@ export function fit(shell, node, have) {
   node.append(el('div', {class: 'wide2 fits'}, el('div', {}, picture, key, says, away),
     el('div', {}, part(t('fit.which'), list.node, el('label', {class: 'lit'}, el('span', {text: t('fit.other')}),
       el('span', {class: 'in'}, typed, el('small', {text: ': 1'}))), wrong, cap(t('fit.other.why')), where),
-    part(t('fit.edges'), edges), el('section', {}, none))));
+    part(t('fit.edges'), edges), native, el('section', {}, none))));
 
   function paint() {
     if (!now)
@@ -193,7 +200,10 @@ export function fit(shell, node, have) {
     const text = any ? t('fit.size', {w: size[0], h: size[1], of: `${num(w)} × ${num(h)}`}) : t('fit.none', {of: `${num(w)} × ${num(h)}`});
     set(says, {text});
     lines.tell(text);
-    fill(away, [stays()], () => stays() && note(t('fit.stays')));
+    hide(native, !any);
+    smaller?.set({on: v.smaller});
+    const why = {stays: 'fit.stays', smaller: 'fit.smaller', stayssmooth: 'fit.notsmooth'}[became()];
+    fill(away, [why], () => why && note(t(why)));
     hide(none, !any);
   }
   return () => {
