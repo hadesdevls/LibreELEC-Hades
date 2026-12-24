@@ -95,7 +95,10 @@ struct CGUIWindow : CCriticalSection
   uint64_t PlayerInfoEpoch() const;
   uint64_t BeginPlayerInfo();
   uint64_t PausePlayerInfo();
-  void FinishPlayerInfo(uint64_t epoch, bool settled);
+  void FinishPlayerInfo(uint64_t epoch,
+                        bool settled,
+                        const KODI::UTILS::PLAYERINFO::PresentedProfile* profile = nullptr);
+  KODI::UTILS::PLAYERINFO::PresentedProfile PresentedPlayerProfile(uint64_t revision);
   std::map<String, CVariant, icompare> m_mapProperties;
   void SetProperty(const String&, const CVariant&);
   CVariant GetProperty(const String&) const;
@@ -281,7 +284,8 @@ int main()
   CGUIDialogHadesPlayerInfo full;
   const char* api = "hades.info.api";
   verify("Home advertises the API before a request",
-         a.getProperty(api) == "1" && a.getProperty(scope) == "");
+         a.getProperty(api) == "1" && a.getProperty(scope) == "" &&
+             !manager.root->PresentedPlayerProfile(0).read.decision);
   a.setProperty(api, "2");
   verify("the API version is read-only", b.getProperty(api) == "1" && read(api).empty());
   b.clearProperty(api);
