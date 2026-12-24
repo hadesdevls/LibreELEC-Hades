@@ -902,6 +902,20 @@ What happens when a file does not fit is decided by the person, not by the progr
 
 An update writes `KERNEL` and `SYSTEM` one after the other, with the journal that it already had, so a power cut at any step leaves a pair of one build, or goes on at the next start.
 
+## The Secure Boot key kept in the TPM
+
+An option since 3.0, off by default. The parts are `hades-tpm` (`packages/sysutils/hades-verity/src/hades-tpm.c`), the `hades_tpm_*` functions of the `init`, `hades-sb-renew` for a new key, and `linux-9846` in the kernel.
+
+**What is on the drive.** The file of the key (`/storage/.hades-secureboot/key`, 4096 bytes) holds a record in place of the key: the key encrypted (with a stream of HMAC-SHA256, from a secret of 32 random bytes that is used once), and that secret sealed by the TPM under its storage root key (the one at `0x81000001` that Windows and Linux leave there, or, where there is none and the owner has no password, one made again from the same template at each start, which the TPM forgets). The record carries an HMAC of its own, so a damaged or changed one is refused.
+
+**When the TPM gives it.** The sealed object has a policy on two registers: PCR 7, where the firmware and shim measure Secure Boot, its lists and the key that verified what starts, and PCR 11, which nothing else in this chain uses. The `init` asks for the key once, before anything of the drive runs, and then extends PCR 11. From that moment, and until a restart, the same request is refused by the TPM itself, whoever makes it. A request that would be refused is not sent: `hades-tpm` compares both registers first. The object has no authorization that can fail, so nothing here touches the count of tries that the TPM keeps for the PIN of Windows.
+
+**What the kernel lets through.** The drivers look for a TPM only when the `init` asks for it, which it does where the option is on. While it is open, a program can send only 14 commands, none of which leaves anything in the TPM, clears it or changes a password. The `init` closes it before it hands over to the system, before it starts a system file that did not fit and was allowed, and before a console; the drivers then go, and no program can send the TPM anything until a restart. A TPM that does not answer in 12 seconds is given up, and the start goes on.
+
+**A new key.** The next PCR 7 depends on the certificate that verifies the boot loader, which changes with the key. `hades-sb-renew` works out the value from the log that the firmware keeps of what it measured, with the new certificate in the place of the old one, and seals the new key for both, so it is never on the drive in the clear. If the log and PCR 7 do not agree, nothing is changed.
+
+**For the time of the start.** The key itself is in the memory of the first program while it signs, and is wiped afterwards.
+
 ## Updates from the system itself
 
 From 1.2, LibreELEC Hades finds its new versions itself. Every release on GitHub carries a small file, the manifest, that names the new version and its update file with its size and SHA-256, and a signature of the manifest made with a key that only the publisher holds. A system takes a version only when that signature holds for one of the two public keys inside its own image, so a version that anyone else made or changed is refused, even when GitHub itself serves it. With "manual", the default, nothing is downloaded or installed until you say yes.

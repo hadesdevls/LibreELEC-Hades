@@ -154,6 +154,7 @@ If your PC keeps Secure Boot on, as many Windows 11 PCs do, tick **Start with Se
 - A drive that this PC cannot tell is its own (one it has not started before, one whose storage was made again, or a copy) starts after a yes at the computer, within 60 seconds, once the screen has said which disk it is: press the power button, or type the 6 arrows that the screen shows and then OK or Enter. If the PC keeps no list of its drives (it was deleted, or its firmware did not keep it), it asks once. Before 3.0 the Enter key was enough, and a PC without a list did not ask.
 - You can change the system on the drive, or put a build of your own there: the start asks at the computer, and a yes for every start settles it ([Security and defaults](security-and-defaults.md#the-system-file)).
 - To take the key away from the PC again: *Settings > LibreELEC > System > Seal > Remove a Secure Boot key* (since 3.0).
+- To have the security chip of the PC keep the key, instead of the drive (since 3.0, off by default): *Settings > LibreELEC > System > Seal > Keep the Secure Boot key in the TPM* ([what it means](security-and-defaults.md#the-secure-boot-key-in-the-tpm)).
 - On a PC whose key was made by a LibreELEC Hades before 2.0, *Settings > LibreELEC > System > Seal > Secure Boot key* offers to replace it ([Extras](features.md#a-new-secure-boot-key)).
 
 Good to know before you choose it:

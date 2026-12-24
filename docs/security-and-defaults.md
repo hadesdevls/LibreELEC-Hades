@@ -70,6 +70,22 @@ A block that does not match what was signed is not used in a start with Secure B
 
 **Scripts of the boot partition.** LibreELEC runs `post-flash.sh`, `mount-storage.sh` and `post-sysroot.sh` as root, before everything else, where somebody put them on the partition LIBREELEC. That stays as it is. Since 3.0, with Secure Boot, the first start that finds one asks at the computer once for its content; with a yes it runs at every start from then on, and is asked about again only if it changes. One that nobody allowed does not run, the system starts without it, and *Settings > LibreELEC > System > Seal > Ask again about the scripts of the boot partition* asks again. Without Secure Boot they run as always.
 
+## The Secure Boot key in the TPM
+
+Since 3.0, off by default. A drive that starts with Secure Boot has a key made for that computer alone, with which LibreELEC Hades signs its own start and its updates. The key is on the drive. While LibreELEC Hades runs, the seal keeps every program from reading it; another system on the same computer, or whoever holds the drive, can read it there.
+
+*Settings > LibreELEC > System > Seal > Keep the Secure Boot key in the TPM* gives it to the security chip of the computer to keep, where there is a TPM 2.0. What stays on the drive is of no use without that chip, and the chip gives the key only while LibreELEC Hades starts on that computer, with Secure Boot on. Before anything else runs, the first program of LibreELEC Hades closes it until the next start.
+
+- **It makes a new key,** because the old one was on the drive: the blue screen of the firmware asks to enroll the new one, and then to delete the old one, with the codes that the settings show.
+- **If the power goes while the blue screen is open,** it comes back once without the question, and goes on by itself after ten seconds. Press nothing there: its *Reset MOK* takes away every key that was accepted, also those of another system. LibreELEC Hades starts with the key of before, says so, and the settings ask for the new one again.
+- **Nothing of anybody else in the TPM changes.** LibreELEC Hades keeps nothing in it, does not clear it, does not change its password or its owner, and spends none of the tries that it counts. The PIN of Windows and BitLocker go on as they were.
+- **It never stops the start.** The TPM does not give the key where what the firmware checks at the start has changed: after an update of the list of programs that may not start, which Windows brings now and then, with Secure Boot turned off, or with another motherboard. LibreELEC Hades then starts as always. It only cannot sign an update or a permission until a new key is confirmed, and the settings say so once.
+- **With Secure Boot turned on again,** nothing needs to be done: the TPM gives the key as before.
+- **The installers** cannot read a key that the TPM keeps. The installer for Windows says it before it updates such a drive and, with your yes, makes a new key, to be confirmed at the first start; the option can be turned on again afterwards. The installer for Linux leaves the update to be signed by the start on that computer.
+- **To turn it off,** the same setting: the key goes back to the drive at the next start, and everything is as before. A release before 3.0 does not know how to ask the TPM: going back to one from the settings puts the key back on the drive as well.
+
+It is off as it comes because it gives something only where another system on the computer, or a drive that leaves your hands, matters to you, and it can ask for a new key one day. What it does not cover is in [known limits](known-limits.md#the-pc).
+
 ## What LibreELEC Hades keeps outside its drive
 
 Three things, in the memory of the firmware of the computer. It does not change the boot order, the entries of other systems, the keys that came with the computer, other partitions or anything of Windows, and it sends nothing to anyone.
@@ -80,7 +96,7 @@ Three things, in the memory of the firmware of the computer. It does not change 
 | The Secure Boot key of your drive | When you accept it on the blue screen of the first start with Secure Boot (*Enroll MOK*) | *Settings > LibreELEC > System > Seal > Remove a Secure Boot key* (since 3.0), and then the blue screen of the firmware |
 | The list of the drives of LibreELEC Hades that this computer knows (`HadesDrives`): a number for each, which says nothing of you or of the drive | When an installer writes a drive on it, or a drive starts on it | The installers take a drive off it when they remove LibreELEC Hades |
 
-*Protection of this computer* shows what there is of the three on your computer. It lists every Secure Boot key of LibreELEC Hades that the computer has, also one left by a drive that you no longer use, and any of them can be removed there. A drive that was written without *Start with Secure Boot* cannot see those keys, and does not list them. While a key is being added or removed, that request is in the firmware too, until the next start.
+*Protection of this computer* shows what there is of the three on your computer. It lists every Secure Boot key of LibreELEC Hades that the computer has, also one left by a drive that you no longer use, and any of them can be removed there. A drive that was written without *Start with Secure Boot* cannot see those keys, and does not list them. While a key is being added or removed, that request is in the firmware too, until the next start. Nothing is kept in the TPM, also with [the key in the TPM](#the-secure-boot-key-in-the-tpm) turned on.
 
 ## Your PC's disks
 

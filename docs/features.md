@@ -770,6 +770,12 @@ Hades is made for a PC that also holds your other disks and your Windows. The in
 
 **Where.** *Settings > LibreELEC > System > Seal > Secure Boot key*, shown only with Secure Boot and such a key.
 
+### The Secure Boot key in the TPM
+
+**What it does.** On a computer that starts with Secure Boot and has a TPM 2.0, its security chip keeps the key that signs LibreELEC Hades, and gives it only to LibreELEC Hades while it starts, so another system of the computer cannot read it from the drive. It is off until you turn it on. Nothing that Windows or another system keeps in the TPM changes, and a TPM that does not give the key never stops the start: a new key is confirmed at the computer before the next update. More in [Security and defaults](security-and-defaults.md#the-secure-boot-key-in-the-tpm).
+
+**Where.** *Settings > LibreELEC > System > Seal > Keep the Secure Boot key in the TPM*.
+
 ### Write access to a partition of an internal disk
 
 **What it does.** The internal disks are hidden, or shown read-only. *Partitions with write access* lets you choose a partition that LibreELEC Hades may write to. It is off for every partition until you choose one. Each time the partition is mounted it is checked first, and it is mounted read-only, with a notice, if Windows or the system it belongs to did not close it cleanly (Fast Startup, hibernation, a power cut) or it has errors. It also stays read-only if Hades cannot verify its state. An unrecognized NTFS flag alone does not establish that Windows shut down improperly. File sharing writes to it only with a password.
