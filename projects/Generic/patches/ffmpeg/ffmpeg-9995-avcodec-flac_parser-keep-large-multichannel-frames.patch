@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 14:16:50 +0000
+Subject: [PATCH] avcodec/flac_parser: keep large frames across a seek
+
+The distance to the next frame header can exceed the initial 104 KiB
+FIFO after a seek into a frame. With 24-bit six-channel audio at 96 kHz,
+a valid 8192-sample frame spanned 121321 bytes. The parser stopped
+adding data before it could see a header. At 192 kHz the same density
+check could stop it even after finding the first header during probing.
+
+On a full FIFO that would otherwise stop accepting data, check whether
+one frame can still account for the bytes since the last header or the
+start of the search. Bound that distance by the smaller of a known
+maximum frame size and the estimate for verbatim samples in STREAMINFO.
+Leave the initial allocation, header checks and scoring unchanged.
+---
+ libavcodec/flac_parser.c | 59 +++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 58 insertions(+), 1 deletion(-)
+
+diff --git a/libavcodec/flac_parser.c b/libavcodec/flac_parser.c
+index 1dfe805..c206441 100644
+--- a/libavcodec/flac_parser.c
++++ b/libavcodec/flac_parser.c
+@@ -719,6 +719,62 @@ static int get_best_header(FLACParseContext *fpc, const uint8_t **poutbuf,
+     return 0;
+ }
+
++/*
++ * A seek can start just past a frame header. The next header may then
++ * be farther away than the initial FIFO holds. The same applies after
++ * a complete header in high-rate multichannel audio.
++ *
++ * Only reconsider a full FIFO that failed the normal density check.
++ * Bound the distance from the last header (or the initial probe) by
++ * one frame and enough bytes to recognize the next header.
++ */
++static int flac_large_frame_pending(const FLACParseContext *fpc)
++{
++    const FLACHeaderMarker *last = fpc->headers;
++    size_t pending = flac_fifo_size(&fpc->fifo_buf);
++    unsigned block, channels, bits, limit, declared;
++    const uint8_t *si = fpc->avctx->extradata;
++    const int size = fpc->avctx->extradata_size;
++
++    if (!si || size < FLAC_STREAMINFO_SIZE)
++        return 0;
++    if (AV_RL32(si) == MKTAG('f', 'L', 'a', 'C')) {
++        if (size < 8 + FLAC_STREAMINFO_SIZE || (si[4] & 0x7f) ||
++            AV_RB24(si + 5) != FLAC_STREAMINFO_SIZE)
++            return 0;
++        si += 8;
++    } else if (size != FLAC_STREAMINFO_SIZE) {
++        return 0;
++    }
++
++    block = AV_RB16(si + 2);
++    if (AV_RB16(si) < FLAC_MIN_BLOCKSIZE || AV_RB16(si) > block ||
++        !(AV_RB24(si + 10) >> 4))
++        return 0;
++    channels = 1 + ((si[12] >> 1) & 7);
++    bits = 1 + ((AV_RB16(si + 12) >> 4) & 31);
++    if (bits < 4)
++        return 0;
++
++    /* Bound even an unknown maximum by verbatim PCM, allowing one
++     * extra bit for stereo decorrelation and up to 64 bytes for the
++     * frame header, eight subframe headers, padding and footer. */
++    limit = (block * (channels * bits + (channels == 2)) + 7) / 8 + 64;
++    declared = AV_RB24(si + 7);
++    if (declared) {
++        if (declared < AV_RB24(si + 4))
++            return 0;
++        limit = FFMIN(limit, declared);
++    }
++
++    if (last) {
++        while (last->next)
++            last = last->next;
++        pending -= last->offset;
++    }
++    return pending <= limit + MAX_FRAME_HEADER_SIZE;
++}
++
+ static int flac_parse(AVCodecParserContext *s, AVCodecContext *avctx,
+                       const uint8_t **poutbuf, int *poutbuf_size,
+                       const uint8_t *buf, int buf_size)
+@@ -835,7 +891,8 @@ static int flac_parse(AVCodecParserContext *s, AVCodecContext *avctx,
+
+         if (!flac_fifo_space(&fpc->fifo_buf) &&
+             flac_fifo_size(&fpc->fifo_buf) / FLAC_AVG_FRAME_SIZE >
+-            fpc->nb_headers_buffered * 20) {
++            fpc->nb_headers_buffered * 20 &&
++            !flac_large_frame_pending(fpc)) {
+             /* There is less than one valid flac header buffered for 20 headers
+              * buffered. Therefore the fifo is most likely filled with invalid
+              * data and the input is not a flac file. */
