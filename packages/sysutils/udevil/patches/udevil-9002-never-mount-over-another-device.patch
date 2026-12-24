@@ -1,0 +1,109 @@
+From 3e5d4c26a01d6a13df43e4cc48d7258382bb3324 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:25:33 +0000
+Subject: [PATCH] udevil: never mount a device over another one with the same
+ label
+
+The mount point is named after the label: the first directory of that
+name (NAME, NAME-2, NAME-3...) that is not there or is not in use. Two
+drives with the same label that are found at the same moment, as at the
+start of the system, are two udevil that look at the same time: both find
+the directory unused, and the second one is mounted over the first, whose
+files cannot be seen until it is taken away. Twelve at once ended in 4 to
+7 places.
+
+Take the directory for the process with a lock before it is looked at,
+and hold it until the device is mounted: the other udevil sees it taken
+and goes on with the next name. A directory that another one makes in
+between is as if it had been there. Where it cannot be locked it is used
+as before, and a mount point that the caller names is not changed.
+---
+ src/udevil.c | 36 ++++++++++++++++++++++++++++++++----
+ 1 file changed, 32 insertions(+), 4 deletions(-)
+
+diff --git a/src/udevil.c b/src/udevil.c
+index 3799eb2..db8b1ac 100644
+--- a/src/udevil.c
++++ b/src/udevil.c
+@@ -26,6 +26,7 @@
+ #include <libudev.h>
+ #include <fcntl.h>
+ #include <errno.h>
++#include <sys/file.h>
+ 
+ // network
+ #include <sys/types.h>
+@@ -2877,6 +2878,21 @@ _net_free:
+     return ret;
+ }
+ 
++// Whether a directory can be the mount point of this process, and nobody else's while it mounts. Two devices with the same
++// label that appear at the same moment both find it there and unused, and the second one would be mounted over the first:
++// the directory is locked until this process ends, and what it is is looked at with the lock taken.
++static gboolean claim_mount_point( const char* path, int* fd )
++{
++    *fd = open( path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC );
++    if ( ( *fd == -1 || flock( *fd, LOCK_EX | LOCK_NB ) == 0 || errno != EWOULDBLOCK )
++                                            && valid_mount_path( path, NULL ) )
++        return TRUE;
++    if ( *fd != -1 )
++        close( *fd );
++    *fd = -1;
++    return FALSE;
++}
++
+ static gboolean has_control_chars( const char* str )
+ {
+     const unsigned char* c;
+@@ -2908,6 +2924,9 @@ static int command_mount( CommandData* data )
+     char* fstype = NULL;
+     char* options = NULL;
+     char* point = NULL;
++    int point_fd = -1;
++    gboolean made_point = FALSE;
++    gboolean claimed = FALSE;
+     char* upperdir = NULL;
+     char* workdir = NULL;
+     device_t *device = NULL;
+@@ -4324,18 +4343,25 @@ _get_type:
+         g_free( mname );
+         int r = 2;
+         point = g_strdup( point1 );
+-        while ( g_file_test( point, G_FILE_TEST_EXISTS ) )
++        while ( TRUE )
+         {
+-            if ( valid_mount_path( point, NULL ) )
++            // (one that is not there is made here; where another process makes it first, it is as if it had been there)
++            if ( !g_file_test( point, G_FILE_TEST_EXISTS )
++                                && ( ret = create_media_dir( point, &made_point ) ) != 0
++                                && !g_file_test( point, G_FILE_TEST_EXISTS ) )
++                goto _finish;
++            ret = 0;
++            if ( claim_mount_point( point, &point_fd ) )
+                 break;
++            made_point = FALSE;
+             g_free( point );
+             point = g_strdup_printf( "%s-%d", point1, r++ );
+         }
++        claimed = TRUE;
+     }
+ 
+     // validate mount point
+-    gboolean made_point = FALSE;
+-    if ( (ret = create_media_dir( point, &made_point ) ) != 0 )
++    if ( !claimed && (ret = create_media_dir( point, &made_point ) ) != 0 )
+     {
+         goto _finish;
+     }
+@@ -4489,6 +4515,8 @@ _finish:
+         close( fd );
+         drop_privileges( 0 );
+     }
++    if ( point_fd != -1 )
++        close( point_fd );
+     return ret;
+ }
+ 
+-- 
+2.53.0
+

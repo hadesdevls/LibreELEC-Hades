@@ -53,6 +53,9 @@
 #              Then what the other programs of the system bus can do to it (avahi_dbus_test.sh, with the libraries and
 #              the dbus-daemon of the image): only the daemon tells a client of the library what was found, and a group
 #              takes no more services than its limit. Without the two patches for that, exactly their 5 checks must fail
+#   mountpoints udevil, with the patches of the recipe and the libraries of the image (mount_points_test.sh): twelve devices
+#              with the same label mounted at the same moment, each in a place of its own, and one after another in the
+#              places of before. Without udevil-9002, exactly the check of those at once must fail
 #   systemd   the programs and private libraries of a single build, from Meson through install_pkg to the image,
 #              including the units that start Kodi and reset the system. No program from the image runs here.
 # What is tested comes from the tree (REGRESS_LE_REF, by git archive); the tools, from REGRESS_LE_BUILD and the system
@@ -480,6 +483,32 @@ stage_avahi() {
   rg_rm "$D"
 }
 
+stage_mountpoints() {
+  local D=$RG_W/mountpoints Q=packages/sysutils/udevil L ver sha tb p v
+  [ -n "${REGRESS_LE_BUILD:-}" ] || { rg_item mountpoints FAILED "no build folder (REGRESS_LE_BUILD)"; return 1; }
+  ver=$(rg_pkgvar $Q PKG_VERSION); sha=$(rg_pkgvar $Q PKG_SHA256)
+  tb=$(rg_source udevil "udevil-$ver.tar.gz") && [ "$(sha256sum < "$tb" | cut -c1-64)" = "$sha" ] ||
+    { rg_item mountpoints FAILED "no udevil-$ver.tar.gz with PKG_SHA256 in REGRESS_SOURCES"; return 1; }
+  rg_le_tree "$D/tree" $Q || { rg_item mountpoints FAILED "no recipe"; return 1; }
+  rg_fresh "$D/src"
+  tar -xf "$tb" --strip-components=1 -C "$D/src" || { rg_item mountpoints FAILED "cannot unpack $tb"; return 1; }
+  for p in "$D/tree/$Q/patches"/*.patch; do
+    patch -d "$D/src" -p1 -F0 -s -f --no-backup-if-mismatch < "$p" ||
+      { rg_item mountpoints FAILED "$(basename "$p") does not apply"; return 1; }
+  done
+  L=$RG_W/logs/mountpoints.log
+  rg_log "$L" bash "$HERE/mount_points_test.sh" "$D/src" "$D/out" "$REGRESS_LE_BUILD" "$SYS" "$D/tree/$Q/config/udevil.conf"
+  v=$(rg_pass "$L" '^MOUNT-POINTS: 4 checks passed, 0 failed$' '^  FAIL ')
+  rg_item mountpoints "$(rg_say "$v")" "$(rg_rest "$v")"
+  patch -d "$D/src" -R -p1 -F0 -s -f --no-backup-if-mismatch < "$(echo "$D/tree/$Q/patches"/udevil-9002-*.patch)" ||
+    { rg_item mountpoints.before FAILED "udevil-9002 cannot be taken out"; return 1; }
+  L=$RG_W/logs/mountpoints.before.log
+  rg_log "$L" bash "$HERE/mount_points_test.sh" "$D/src" "$D/before" "$REGRESS_LE_BUILD" "$SYS" "$D/tree/$Q/config/udevil.conf"
+  v=$(rg_fails "$L" 1 '^  FAIL ' '^  FAIL 1 ')
+  rg_item mountpoints.before "$(rg_say "$v")" "$(rg_rest "$v")"
+  rg_rm "$D"
+}
+
 stage_systemd() {
   local T=$RG_W/systemd/tree L=$RG_W/logs/systemd.log v
   [ -n "${REGRESS_LE_BUILD:-}" ] || { rg_item systemd FAILED "no build folder (REGRESS_LE_BUILD)"; return 1; }
@@ -494,4 +523,4 @@ stage_systemd() {
   [ "$(rg_say "$v")" = PASSED ]
 }
 
-rg_main "harness mkimage serial firewall autoshare sambaguest diagfilter savedstarts autorun nfsdiscovery avahi systemd" "$@"
+rg_main "harness mkimage serial firewall autoshare sambaguest diagfilter savedstarts autorun nfsdiscovery avahi mountpoints systemd" "$@"
