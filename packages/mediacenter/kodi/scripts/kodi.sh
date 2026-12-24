@@ -142,6 +142,9 @@ done
 /usr/lib/kodi/kodi.bin $SAVED_ARGS
 RET=$?
 
+# Hades: the last lines of Kodi, which may still be in memory if it crashed or was killed, go to its log
+/usr/lib/kodi/kodi-log-finish $KODI_ROOT/temp/kodi.log
+
 if [ $(( ($RET >= 131 && $RET <= 136) || $RET == 139 )) = "1" ] ; then
   # Crashed with core dump
   print_crash_report

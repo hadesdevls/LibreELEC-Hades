@@ -391,6 +391,12 @@ pre_configure_target() {
   fi
 }
 
+post_make_target() {
+  # Hades: puts the last lines of a Kodi that crashed or was killed in its log (kodi.sh, kodi.service)
+  ${CXX} ${CPPFLAGS} ${CXXFLAGS} -std=c++20 -I${PKG_BUILD}/xbmc ${PKG_DIR}/hades/kodi-log-finish.cpp \
+    ${PKG_BUILD}/xbmc/platform/linux/LogQueue.cpp ${LDFLAGS} -o kodi-log-finish
+}
+
 post_makeinstall_target() {
   mkdir -p ${INSTALL}/.noinstall
   mv ${INSTALL}/usr/share/kodi/addons/skin.estuary \
@@ -438,6 +444,7 @@ post_makeinstall_target() {
   cp ${PKG_DIR}/brand/notice/display-*.png ${PKG_DIR}/brand/notice/failed-o*-*.png \
      ${PKG_DIR}/brand/notice/font-*.png ${PKG_DIR}/brand/notice/font-*.txt ${INSTALL}/usr/lib/kodi/notice
   cp ${PKG_DIR}/scripts/kodi-safe-mode ${INSTALL}/usr/lib/kodi
+  cp ${PKG_BUILD}/.${TARGET_NAME}/kodi-log-finish ${INSTALL}/usr/lib/kodi
   cp ${PKG_DIR}/scripts/kodi.sh ${INSTALL}/usr/lib/kodi
 
   # Configure safe mode triggers - default 5 restarts within 900 seconds/15 minutes

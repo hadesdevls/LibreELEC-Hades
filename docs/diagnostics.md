@@ -146,7 +146,9 @@ The command `pastekodi`, run over SSH, uploads the log through the same filter, 
 
 Each Bluetooth disconnection is a line `Bluetooth: [mac-...] (kind, IDs) disconnected: org.bluez.Reason...`: what each reason means is in [bluetooth.md](bluetooth.md).
 
-Kodi's log is `/storage/.kodi/temp/kodi.log`; the diagnostics keep its end, and Submit Log takes it whole. The lines of the Dolby Vision output start with `DVBridge:`. The ones that tell most:
+Kodi's log is `/storage/.kodi/temp/kodi.log`; the diagnostics keep its end, and Submit Log takes it whole. Kodi hands each line over in memory and a thread of its own writes it, so that a slow drive does not stop the sound or the picture while it is written (issue #75). If Kodi crashes or is killed, the lines that were still in memory are added to the log right after. If a drive stops for so long that the 4 MiB for them fill up, the log says how many lines are missing, and where. A power cut can still take the last seconds of the log, as with any file that is being written.
+
+The lines of the Dolby Vision output start with `DVBridge:`. The ones that tell most:
 
 | Line | What it tells |
 | --- | --- |
