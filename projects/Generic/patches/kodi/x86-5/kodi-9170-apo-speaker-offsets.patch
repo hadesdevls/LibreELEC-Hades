@@ -1,0 +1,264 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 07:04:32 +0000
+Subject: [PATCH] [AE] Sum preamp offsets when importing Equalizer APO text
+
+An overall preamp and a trim for a group of speakers can apply to
+the same channel. Preserve their line numbers, validate the net gain
+per speaker and check the headroom of the full cascade. Filter numbers
+are labels and can repeat in this format.
+
+Keep unique entries for callers using the strict reader. Accept the
+documented peak filter aliases with Q and the rear center channel.
+Reject unsupported directives without returning a partial preview.
+
+Fixes: eccf6aba6892 ("[AE] Read parametric EQ text for the selected speaker layout")
+---
+ xbmc/cores/AudioEngine/Utils/AEPeqDesign.cpp  |  2 +-
+ xbmc/cores/AudioEngine/Utils/AEPeqText.h      | 43 ++++++++++---
+ .../Utils/test/TestAEPeqDesign.cpp            | 34 ++++++++++
+ .../AudioEngine/Utils/test/TestAEPeqText.cpp  | 63 +++++++++++++++++++
+ 4 files changed, 133 insertions(+), 9 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqDesign.cpp b/xbmc/cores/AudioEngine/Utils/AEPeqDesign.cpp
+index acd87fbc752992e1c604be9c483e6b5bbba63506..26925d0c817c4d26d1123b6eb3094a619f245b71 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqDesign.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqDesign.cpp
+@@ -147,7 +147,7 @@ DesignResult Prepare(std::string_view text,
+ {
+   if (stop.stop_requested())
+     return DesignError{Reason::CANCELLED, AE_CH_NULL, 0};
+-  auto read = Read(text, layout, sampleRate, limits);
++  auto read = Read(text, layout, sampleRate, limits, Syntax::EQUALIZER_APO);
+   if (auto* error = std::get_if<Failure>(&read))
+     return *error;
+ 
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqText.h b/xbmc/cores/AudioEngine/Utils/AEPeqText.h
+index 072f0656ce21e4d79db16930ebe587239fbdaa8c..90ccdc860a6f8dfeb412e1318772fa84c386aefe 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqText.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqText.h
+@@ -51,12 +51,25 @@ struct Band
+   unsigned int number{}; // zero for an unnumbered filter
+ };
+ 
++enum class Syntax
++{
++  UNIQUE,
++  EQUALIZER_APO
++};
++
++struct Adjustment
++{
++  double db;
++  size_t line;
++};
++
+ struct Channel
+ {
+   AEChannel speaker;
+   double preDb{};
+   size_t preampLine{}; // zero for the default unity gain
+   std::vector<Band> effects;
++  std::vector<Adjustment> adjustments{};
+ };
+ 
+ struct Profile
+@@ -124,7 +137,7 @@ inline AEChannel Speaker(std::string_view name)
+       {"L", AE_CH_FL},   {"R", AE_CH_FR},   {"C", AE_CH_FC},   {"SUB", AE_CH_LFE},
+       {"RL", AE_CH_BL},  {"RR", AE_CH_BR},  {"SL", AE_CH_SL},  {"SR", AE_CH_SR},
+       {"FL", AE_CH_FL},  {"FR", AE_CH_FR},  {"FC", AE_CH_FC},  {"LFE", AE_CH_LFE},
+-      {"BL", AE_CH_BL},  {"BR", AE_CH_BR},  {"BC", AE_CH_BC}};
++      {"BL", AE_CH_BL},  {"BR", AE_CH_BR},  {"BC", AE_CH_BC},  {"RC", AE_CH_BC}};
+   for (const auto& [label, speaker] : names)
+     if (label == name)
+       return speaker;
+@@ -137,8 +150,10 @@ inline AEChannel Speaker(std::string_view name)
+ [[nodiscard]] inline Result Read(std::string_view text,
+                                  std::span<const AEChannel> layout,
+                                  unsigned int sampleRate,
+-                                 const Limits& limits)
++                                 const Limits& limits,
++                                 Syntax syntax = Syntax::UNIQUE)
+ {
++  const bool apo = syntax == Syntax::EQUALIZER_APO;
+   using namespace detail;
+   if (text.size() > MAX_BYTES)
+   {
+@@ -229,16 +244,22 @@ inline AEChannel Speaker(std::string_view name)
+     if (command == "Preamp" && id.empty())
+     {
+       double db;
+-      if (!Decimal(Next(args), db) || db < limits.minPreamp || db > limits.maxPreamp ||
++      // Equalizer APO sums the offsets for each selected speaker in dB. Bound
++      // individual offsets too, but check the net gain after all groups are known.
++      const double ceiling = apo ? std::max(-limits.minPreamp, limits.maxPreamp) : limits.maxPreamp;
++      if (!Decimal(Next(args), db) || db < limits.minPreamp || db > ceiling ||
+           Next(args) != "dB" || !Next(args).empty())
+         return Failure{Code::INVALID_PREAMP, number};
+       for (auto& channel : profile.channels)
+       {
+         if (!selected[channel.speaker])
+           continue;
+-        if (channel.preampLine)
++        if (!apo && channel.preampLine)
+           return Failure{Code::DUPLICATE_PREAMP, number};
+-        channel.preDb = db;
++        channel.preDb += db;
++        if (!std::isfinite(channel.preDb))
++          return Failure{Code::INVALID_PREAMP, number};
++        channel.adjustments.push_back({db, number});
+         channel.preampLine = number;
+       }
+       continue;
+@@ -259,7 +280,8 @@ inline AEChannel Speaker(std::string_view name)
+     if (enabled != "ON" && enabled != "OFF")
+       return Failure{Code::INVALID_FILTER, number};
+     band.on = enabled == "ON";
+-    if (Next(args) != "PK")
++    const auto type = Next(args);
++    if (type != "PK" && !(apo && (type == "PEQ" || type == "Modal")))
+       return Failure{Code::UNSUPPORTED_FILTER, number};
+     if (Next(args) != "Fc" || !Decimal(Next(args), band.frequency) ||
+         band.frequency < limits.minFrequency || band.frequency >= sampleRate * 0.5 ||
+@@ -278,8 +300,10 @@ inline AEChannel Speaker(std::string_view name)
+         continue;
+       if (channel.effects.size() >= limits.maxBands)
+         return Failure{Code::TOO_MANY_FILTERS, number};
+-      if (band.number && std::any_of(channel.effects.begin(), channel.effects.end(),
+-                                     [&](const Band& b) { return b.number == band.number; }))
++      // In Equalizer APO the number is a label. Repeated labels add stages in order.
++      if (!apo && band.number &&
++          std::any_of(channel.effects.begin(), channel.effects.end(),
++                      [&](const Band& b) { return b.number == band.number; }))
+         return Failure{Code::DUPLICATE_FILTER, number};
+       channel.effects.push_back(band);
+     }
+@@ -289,6 +313,9 @@ inline AEChannel Speaker(std::string_view name)
+     return Failure{Code::EMPTY_SECTION, emptySection};
+   if (!found)
+     return Failure{Code::EMPTY, 1};
++  for (const auto& channel : profile.channels)
++    if (channel.preDb < limits.minPreamp || channel.preDb > limits.maxPreamp)
++      return Failure{Code::INVALID_PREAMP, channel.preampLine};
+   return profile;
+ }
+ } // namespace AE::PEQ
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqDesign.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqDesign.cpp
+index b5d0f2588cf61c1268b285ac88c02fc30c903c1f..d801a1a832ab9a7e184ba0c4270da8ede58d19f7 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqDesign.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqDesign.cpp
+@@ -32,6 +32,40 @@ double Gain(const Path& path, double frequency, unsigned int rate)
+   return 20 * std::log10(std::abs(value));
+ }
+ 
++TEST(TestAEPeqDesign, ImportsPerSpeakerOffsetsAndRepeatedPeaksInFileOrder)
++{
++  constexpr auto text = "Preamp: -14 dB\n"
++                        "Filter 1: ON PK Fc 1000 Hz Gain 3 dB Q 2\n"
++                        "Channel: L\n"
++                        "Preamp: +0.75 dB\n"
++                        "Filter 1: ON PEQ Fc 1000 Hz Gain -2 dB Q 3\n"
++                        "Channel: LFE\n"
++                        "Preamp: -1.5 dB";
++  const auto result = Prepare(text, LAYOUT, 48000, LIMITS);
++  const auto* preview = std::get_if<Preview>(&result);
++  ASSERT_NE(nullptr, preview);
++  ASSERT_EQ(3u, preview->paths.size());
++  ASSERT_EQ(1u, preview->paths[0].sections.size());
++  ASSERT_EQ(2u, preview->paths[1].sections.size());
++  ASSERT_EQ(1u, preview->paths[2].sections.size());
++  EXPECT_NEAR(-11., Gain(preview->paths[0], 1000., 48000), 1.e-9);
++  EXPECT_NEAR(-12.25, Gain(preview->paths[1], 1000., 48000), 1.e-9);
++  EXPECT_NEAR(-12.5, Gain(preview->paths[2], 1000., 48000), 1.e-9);
++  EXPECT_EQ(preview->paths[0].sections.front(), preview->paths[1].sections.front());
++}
++
++TEST(TestAEPeqDesign, RejectsExcessiveCombinedGainOnOnlyOneSpeaker)
++{
++  const auto result = Prepare("Preamp: -14 dB\n"
++                              "Filter 1: ON PK Fc 1000 Hz Gain 3 dB Q 2\n"
++                              "Channel: L\nPreamp: 13 dB",
++                              LAYOUT, 48000, LIMITS);
++  const auto* error = std::get_if<DesignError>(&result);
++  ASSERT_NE(nullptr, error);
++  EXPECT_EQ(Reason::INSUFFICIENT_HEADROOM, error->reason);
++  EXPECT_EQ(AE_CH_FL, error->speaker);
++}
++
+ TEST(TestAEPeqDesign, PreservesTheFullPreviewAndOnlyBuildsActiveStages)
+ {
+   const auto result = Prepare("Channel: L\nPreamp: -18 dB\n"
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqText.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqText.cpp
+index bd48e9aceca5655e63c69316992470af4b722db5..23a2e96cdcaba4b9012e276c321770848a3bde67 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqText.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqText.cpp
+@@ -190,6 +190,69 @@ TEST(TestAEPeqText, RevalidatesTheActualOutputAndCallerLimits)
+   EXPECT_TRUE(std::holds_alternative<Failure>(Read(LEFT_FILTER, STEREO, 48000, limits)));
+ }
+ 
++TEST(TestAEPeqText, KeepsEachPreampAndFilterInTheSelectedSpeakersOnly)
++{
++  constexpr AEChannel layout[]{AE_CH_SL, AE_CH_BC, AE_CH_BL};
++  constexpr auto text = "Preamp: +0.75 dB\n"
++                        "Channel: RC SL\n"
++                        "Preamp: -2 dB\n"
++                        "Filter 1: ON PEQ Fc 100 Hz Gain 2 dB Q 1\n"
++                        "Channel: ALL\n"
++                        "Preamp: -10 dB\n"
++                        "Filter 1: OFF Modal Fc 120 Hz Gain 2 dB Q 2\n";
++  const auto read = Read(text, layout, 48000, LIMITS, Syntax::EQUALIZER_APO);
++  const auto* profile = std::get_if<Profile>(&read);
++  ASSERT_NE(nullptr, profile);
++  ASSERT_EQ(3u, profile->channels.size());
++  for (const auto& channel : profile->channels)
++  {
++    const bool rearLeft = channel.speaker == AE_CH_BL;
++    EXPECT_EQ(rearLeft ? -9.25 : -11.25, channel.preDb);
++    ASSERT_EQ(rearLeft ? 2u : 3u, channel.adjustments.size());
++    EXPECT_EQ(1u, channel.adjustments.front().line);
++    EXPECT_EQ(0.75, channel.adjustments.front().db);
++    EXPECT_EQ(6u, channel.adjustments.back().line);
++    EXPECT_EQ(-10, channel.adjustments.back().db);
++    ASSERT_EQ(rearLeft ? 1u : 2u, channel.effects.size());
++    if (!rearLeft)
++    {
++      EXPECT_EQ(3u, channel.adjustments[1].line);
++      EXPECT_EQ(-2, channel.adjustments[1].db);
++      EXPECT_TRUE(channel.effects.front().on);
++      EXPECT_EQ(1u, channel.effects.front().number);
++      EXPECT_EQ(4u, channel.effects.front().line);
++    }
++    EXPECT_FALSE(channel.effects.back().on);
++    EXPECT_EQ(1u, channel.effects.back().number);
++    EXPECT_EQ(7u, channel.effects.back().line);
++  }
++}
++
++TEST(TestAEPeqText, ChecksEverySpeakerAndEveryLineInAnApoImport)
++{
++  auto reject = [](std::string_view text, Code code, size_t line) {
++    const auto read = Read(text, STEREO, 48000, LIMITS, Syntax::EQUALIZER_APO);
++    const auto* error = std::get_if<Failure>(&read);
++    ASSERT_NE(nullptr, error) << text;
++    EXPECT_EQ(code, error->code);
++    EXPECT_EQ(line, error->line);
++  };
++  reject("Preamp: -2 dB\nChannel: R\nPreamp: 2.1 dB", Code::INVALID_PREAMP, 3);
++  reject("Preamp: -60 dB\nChannel: L\nPreamp: -0.1 dB", Code::INVALID_PREAMP, 3);
++  reject("Preamp: 0.5 dB\nChannel: L\nPreamp: -2 dB", Code::INVALID_PREAMP, 1);
++  reject("Preamp: -60 dB\nPreamp: 61 dB\nPreamp: -2 dB", Code::INVALID_PREAMP, 2);
++  reject("Preamp: -2 dB\nChannel: RC\nPreamp: -1 dB", Code::MISSING_CHANNEL, 2);
++  reject("Preamp: -2 dB\nChannel: 1\nPreamp: -1 dB", Code::INVALID_CHANNEL, 2);
++  reject("Preamp: -2 dB\nInclude: more.txt", Code::UNKNOWN_DIRECTIVE, 2);
++  reject("Preamp: -2 dB\nDevice: any", Code::UNKNOWN_DIRECTIVE, 2);
++  reject("Preamp: -2 dB\nFilter: ON PEQ Fc 60 Hz Gain 3 dB BW Oct 2", Code::QUALITY, 2);
++  reject("Preamp: -2 dB\nFilter: ON LS Fc 60 Hz Gain 3 dB", Code::UNSUPPORTED_FILTER, 2);
++  std::string text;
++  for (unsigned int i = 0; i <= LIMITS.maxBands; ++i)
++    text += "Filter 1: ON PK Fc 100 Hz Gain 1 dB Q 2\n";
++  reject(text, Code::TOO_MANY_FILTERS, LIMITS.maxBands + 1);
++}
++
+ TEST(TestAEPeqText, NeverAcceptsATruncatedProfile)
+ {
+   const std::string line = "Filter: OFF PK Fc 100 Hz Gain 1 dB Q 1\n";
