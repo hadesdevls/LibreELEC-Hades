@@ -2018,7 +2018,7 @@ check_built() {
   elif [[ $t = crop_src || $t = crop_gl ]]; then
     v=$(crop_result "$L" "$t" 0 reference)
   elif [ "$t" = video-share ]; then
-    v=$(rg_exact_checks "$L" 149 0 "ALL PASSED: 149 of 149")
+    v=$(rg_exact_checks "$L" 160 0 "ALL PASSED: 160 of 160")
   elif [ "$t" = readers ]; then
     v=$(rg_exact_checks "$L" 84 0 "READERS PASSED (0 failed)")
   elif [ "$t" = panel ]; then
@@ -2247,7 +2247,7 @@ mutant_item() { # <mutant> <test> <expected>
       elif [[ $t = crop_src || $t = crop_gl ]]; then
         v=$(crop_result "$D/run.log" "$t" "$want" "$name")
       elif [ "$t" = video-share ]; then
-        v=$(rg_exact_checks "$D/run.log" 149 "$want" "CHECKS FAILED: $((149 - want)) of 149" \
+        v=$(rg_exact_checks "$D/run.log" 160 "$want" "CHECKS FAILED: $((160 - want)) of 160" \
               "$H/fix/video_share.tsv" "$name")
       elif [ "$t" = udf-lifetime ]; then
         case "$name" in

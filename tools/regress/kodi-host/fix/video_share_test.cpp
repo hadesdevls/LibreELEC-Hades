@@ -80,7 +80,8 @@ struct Session
   std::vector<string> rows{"unrelated", "movie B", "movie A"};
   std::function<void()> during, atPrompt, late;
   int profile{1}, attempts{}, rootsRead{}, direct{}, prompts{}, logins{}, errors{}, cacheLookups{};
-  bool failOnUrl{}, active{true}, stopping{}, busy{}, cache{}, login{}, mismatch{}, substituted{};
+  bool failOnUrl{}, active{true}, stopping{}, busy{}, login{}, mismatch{}, substituted{}, ifSlow{true};
+  std::map<string, std::vector<string>> disc; // what a listing of over a second left there
   void Run(std::function<void()>& callback)
   {
     if (callback)
@@ -363,12 +364,24 @@ struct CFileItemList
   bool IsEmpty() const { return rows.empty(); }
   int Size() const { return static_cast<int>(rows.size()); }
   CFileItemPtr Get(int i) const { return rows.at(i); }
+  bool CacheToDiscIfSlow() const { return session.ifSlow; }
   bool Load(int)
   {
     ++session.cacheLookups;
-    if (session.cache)
-      rows.emplace_back(std::make_shared<CFileItem>("movie stale"));
-    return session.cache;
+    const auto kept = session.disc.find(path);
+    if (kept == session.disc.end())
+      return false;
+    for (const auto& row : kept->second)
+      rows.emplace_back(std::make_shared<CFileItem>(row));
+    return true;
+  }
+  bool Save(int)
+  {
+    auto& kept = session.disc[path];
+    kept.clear();
+    for (const auto& row : rows)
+      kept.push_back(row->name);
+    return true;
   }
 };
 
@@ -475,7 +488,7 @@ struct CGUIMediaWindow : CGUIWindow
   bool UseFileDirectories() const { return true; }
   const Value& GetProperty(const string&) const { return filter; }
   void SetProperty(const string&, const string& text) { filter.text = text; }
-  void RemoveDiscCache(const string&) { session.cache = false; }
+  void RemoveDiscCache(const string& folder) { session.disc.erase(folder); }
   void ClearFileItems() { contents.Clear(); }
   void SetInitialVisibility() {}
   void RestoreControlStates() { RestoreSelectedItemFromHistory(); }
@@ -524,7 +537,7 @@ struct CGUIMediaWindow : CGUIWindow
            contents.Get(0)->name == ".." && contents.Get(1)->name == "movie B" &&
            contents.Get(2)->name == "movie A" && filter.text == "movie" &&
            m_viewControl.selected == 2 && session.rootsRead == 0 &&
-           session.cacheLookups == 0 && session.direct == 0;
+           session.cacheLookups == 1 && session.direct == 0;
   }
 };
 // @browser@
@@ -544,7 +557,6 @@ void Returns()
     {
       session = {};
       session.busy = busy;
-      session.cache = true;
       session.replies = {{code, 99}};
       CGUIMediaWindow window;
       window.Leave();
@@ -817,6 +829,58 @@ void LeaveDuringDialog()
   }
 }
 
+// A folder that takes over a second to list opens from the listing kept on disc,
+// as on every other return to the window. The server is not asked again.
+void Kept()
+{
+  for (bool busy : {false, true})
+  {
+    session = {};
+    session.busy = busy;
+    session.disc[folderPath] = session.rows;
+    session.replies = {{ECONNRESET, 8000}};
+    CGUIMediaWindow window;
+    Cycle(window);
+    Check(window.Restored() && !session.attempts && !session.prompts &&
+              session.disc.contains(folderPath), "listing kept on disc used at once");
+    Cycle(window);
+    Check(!session.attempts && window.contents.Size() == 3, "and again on the next return");
+  }
+  for (int ms : {1000, 1001})
+  {
+    session = {};
+    session.replies = {{0, ms}};
+    CGUIMediaWindow window;
+    Cycle(window);
+    Check(window.Restored() && session.disc.contains(folderPath) == (ms > 1000) &&
+              (ms <= 1000 || session.disc[folderPath] == session.rows), "a slow listing is kept");
+    Cycle(window);
+    Check(session.attempts == (ms > 1000 ? 1 : 2) && window.contents.Size() == 3,
+          "only a slow folder skips the server");
+  }
+  session = {};
+  session.ifSlow = false;
+  session.replies = {{0, 8000}};
+  CGUIMediaWindow never;
+  Cycle(never);
+  Check(never.Restored() && session.disc.empty(), "a listing that refuses the disc is not kept");
+  for (int reason : {0, 1})
+  {
+    session = {};
+    session.disc[folderPath] = session.rows;
+    CGUIMediaWindow window;
+    window.Leave();
+    window.Return();
+    if (reason == 0)
+      ++session.profile;
+    else
+      session.roots[0].locked = true;
+    window.Dispatch();
+    Check(!session.attempts && !session.cacheLookups && window.contents.path.empty() &&
+              window.contents.IsEmpty(), "kept listing not opened for another profile or a locked source");
+  }
+}
+
 int main()
 {
   Identity();
@@ -824,6 +888,7 @@ int main()
   Discard();
   OtherRoutes();
   LeaveDuringDialog();
+  Kept();
   std::cout << (failed ? "CHECKS FAILED: " : "ALL PASSED: ")
             << checks - failed << " of " << checks << '\n';
   return failed ? 1 : 0;
