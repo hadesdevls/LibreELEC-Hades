@@ -3583,7 +3583,7 @@ stage_audio() {
   # whole of audio-asan and audio-tsan)
   local -a positive=(audio-asan audio-tsan audio-sinkae-asan audio-sinkae-tsan audio-delayed audio-paplayer vpaudio-src
                      audio-pause_long keepalive-src discsounds-src dtspackets matpackets musicpackets alsawrites flacseek)
-  local -a negative=(audio-sync audio-races audio-remap audio-sink audio-mix audio-recovery audio-seek_raw audio-pause_pcm audio-sync_raw
+  local -a negative=(audio-sync audio-sinkae-asan audio-races audio-remap audio-sink audio-mix audio-recovery audio-seek_raw audio-pause_pcm audio-sync_raw
                      audio-close audio-equalizer audio-room audio-delayed audio-disc audio-speed audio-units audio-tsan audio-paplayer vpaudio-src audio-pause_long keepalive-src
                      discsounds-src dtspackets matpackets musicpackets alsawrites flacseek)
   queued_checks "${REGRESS_AUDIO_PIPELINE:-0}"
