@@ -198,13 +198,21 @@ stage_mutants() {
   local T=$RG_W/mutants m n v
   rg_fresh "$T"
   take "$T" || { rg_item mutants FAILED "no installer"; return 1; }
+  # (several at a time: each one has a folder of its own, and none of them measures how long anything takes)
   for m in "$HERE"/mutants/*.py; do
     n=$(basename "$m" .py)
     mkdir -p "$T/$n"
     cp "$T/inst.py" "$T/$n/inst.py"
-    rg_edit "$T/$n/inst.py" "$m" > "$RG_W/logs/mutant-$n.log" 2>&1 ||
-      { rg_item "mutant.$n" FAILED "the mutant does not apply: $(tail -n 1 "$RG_W/logs/mutant-$n.log")"; continue; }
-    rg_log "$RG_W/logs/mutant-$n.log" $RG_PY "$T/$n/inst.py" --selftest "$T/$n/st"
+    rg_edit "$T/$n/inst.py" "$m" > "$RG_W/logs/mutant-$n.log" 2>&1 || { touch "$T/$n/no"; continue; }
+    while [ "$(jobs -rp | wc -l)" -ge "${REGRESS_JOBS:-6}" ]; do wait -n; done
+    rg_log "$RG_W/logs/mutant-$n.log" $RG_PY "$T/$n/inst.py" --selftest "$T/$n/st" &
+  done
+  wait
+  for m in "$HERE"/mutants/*.py; do
+    n=$(basename "$m" .py)
+    if [ -f "$T/$n/no" ]; then
+      rg_item "mutant.$n" FAILED "the mutant does not apply: $(tail -n 1 "$RG_W/logs/mutant-$n.log")"; continue
+    fi
     # (the number of failed checks that the mutant makes, measured when it was written: "# fails: <n>" in it)
     v=$(rg_fails "$RG_W/logs/mutant-$n.log" "$(sed -n 's/^# fails: //p' "$m" | head -n 1)" '^FAIL: ')
     rg_item "mutant.$n" "$(rg_say "$v")" "$(sed -n 's/^# //p' "$m" | head -n 1): $(rg_rest "$v"); $(grep -a -m1 '^FAIL: ' "$RG_W/logs/mutant-$n.log" | cut -c1-120)"
