@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:39:37 +0000
+Subject: [PATCH] [Hades][Audio] Take the old name of the sides in a room file
+
+The manual of Convolver gives two masks for 7.1: 63F and FF. The second is
+the one Windows had before it named the side speakers, and says that the
+last two channels are for the left and the right of the center.
+
+No output of 7.1 has those two, so such a file left the side speakers
+without their filters, and only the list of speakers showed it. When the
+output has back and side speakers and the file does not name the sides,
+the two channels are now for them. With one pair of surrounds, that pair
+stays for the back channels of the file.
+---
+ xbmc/cores/AudioEngine/Utils/AERoomDesign.cpp |  9 ++++--
+ .../Utils/test/TestAERoomDesign.cpp           | 29 +++++++++++++++++++
+ 2 files changed, 36 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Utils/AERoomDesign.cpp b/xbmc/cores/AudioEngine/Utils/AERoomDesign.cpp
+index 0f07085cceb5bbf784a6f683b0b6c24a19a527ab..67f3f48073ddc1e51d0d443135b011c687428ac4 100644
+--- a/xbmc/cores/AudioEngine/Utils/AERoomDesign.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AERoomDesign.cpp
+@@ -29,13 +29,15 @@ namespace
+ {
+ // Where the sound of a speaker is in an output. With one pair of surrounds, some
+ // systems call it the back and others the side: a correction that only has the other
+-// pair means this one.
++// pair means this one. And before Windows had a name for the sides of 7.1, its files
++// called them left and right of the center.
+ std::optional<size_t> Place(AEChannel speaker,
+                             std::span<const AEChannel> output,
+                             const Version& version)
+ {
+   static constexpr std::pair<AEChannel, AEChannel> SAME[]{
+-      {AE_CH_BL, AE_CH_SL}, {AE_CH_BR, AE_CH_SR}, {AE_CH_SL, AE_CH_BL}, {AE_CH_SR, AE_CH_BR}};
++      {AE_CH_BL, AE_CH_SL}, {AE_CH_BR, AE_CH_SR},   {AE_CH_SL, AE_CH_BL},
++      {AE_CH_SR, AE_CH_BR}, {AE_CH_FLOC, AE_CH_SL}, {AE_CH_FROC, AE_CH_SR}};
+   const auto find = [&](AEChannel wanted) -> std::optional<size_t>
+   {
+     const auto found = std::find(output.begin(), output.end(), wanted);
+@@ -43,6 +45,9 @@ std::optional<size_t> Place(AEChannel speaker,
+   };
+   if (const auto own = find(speaker))
+     return own;
++  // (with one pair of surrounds, that pair is for the back ones of such a file)
++  if ((speaker == AE_CH_FLOC || speaker == AE_CH_FROC) && !(find(AE_CH_BL) && find(AE_CH_SL)))
++    return {};
+   for (const auto& [name, other] : SAME)
+     if (name == speaker &&
+         std::none_of(version.routes.begin(), version.routes.end(),
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAERoomDesign.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAERoomDesign.cpp
+index f64c80be5f1e08e2d8b8601adcdd03bf75193eef..0eb15fd5c1396348b6d408b8973ef2b009716f1a 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAERoomDesign.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAERoomDesign.cpp
+@@ -105,6 +105,35 @@ TEST(TestAERoomDesign, TheSurroundsWithEitherName)
+   EXPECT_EQ(2U, plan->delay);
+ }
+ 
++TEST(TestAERoomDesign, TheSidesOfAnOldFile)
++{
++  // A file of 7.1 with the mask FF: its last two channels are for the sides.
++  auto room =
++      One(48000, {Beat(9, 0), Beat(9, 1), Beat(9, 2)},
++          {{AE_CH_BL, AE_CH_BL, 0}, {AE_CH_FLOC, AE_CH_FLOC, 1}, {AE_CH_FROC, AE_CH_FROC, 2}});
++  using Places = std::vector<std::pair<size_t, size_t>>; // The speaker, and its filter.
++  const auto places = [&](const std::vector<AEChannel>& speakers)
++  {
++    Places places;
++    if (const auto heard = Listen(room, speakers, 48000))
++      for (size_t i = 0; i < speakers.size(); ++i)
++        for (const auto* route : heard->speakers[i])
++          places.emplace_back(i, route->filter);
++    return places;
++  };
++  EXPECT_EQ((Places{{4, 0}, {6, 1}, {7, 2}}), places(SEVEN));
++  // With one pair, it is for the back ones, whatever its name.
++  EXPECT_EQ((Places{{4, 0}}), places(FIVE));
++  EXPECT_EQ((Places{{4, 0}}), places(SIDE));
++  // An output that has them.
++  auto nine = SEVEN;
++  nine.insert(nine.end(), {AE_CH_FLOC, AE_CH_FROC});
++  EXPECT_EQ((Places{{4, 0}, {8, 1}, {9, 2}}), places(nine));
++  // A file that also has the sides means what it says.
++  room.versions[0].routes.push_back({AE_CH_SL, AE_CH_SL, 0});
++  EXPECT_EQ((Places{{4, 0}, {6, 0}, {7, 2}}), places(SEVEN));
++}
++
+ TEST(TestAERoomDesign, SoundForASpeakerThatIsNotThere)
+ {
+   const auto room =
