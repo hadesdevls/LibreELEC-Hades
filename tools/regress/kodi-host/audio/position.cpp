@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <limits>
 #include <mutex>
+#include <optional>
 
 struct TestStream
 {
@@ -48,6 +49,7 @@ struct CAudioSinkAE
   unsigned int m_syncErrorTime{};
   bool m_bAbort{};
   bool m_bPaused{};
+  std::optional<double> m_cachedToStart;
   void TellSyncError(bool) {}
   void Pause();
   void Resume();
@@ -113,12 +115,17 @@ int main()
   CHECK(sink.GetPlayingPts() == DVD_NOPTS_VALUE);
   CHECK(sink.stream.queries == before);
   sink.clock.now += 4000000;
+  sink.m_cachedToStart = 0.5;
   sink.Resume();
+  // (the start that this belonged to is over)
+  CHECK(!sink.m_cachedToStart);
   sink.clock.now += 10000;
   sink.Resume();
   sink.clock.now += 10000;
   CHECK(sink.GetPlayingPts() == 1020000.0);
+  sink.m_cachedToStart = 0.5;
   sink.Flush();
+  CHECK(!sink.m_cachedToStart);
   CHECK(sink.GetPlayingPts() == DVD_NOPTS_VALUE);
   sink.m_playingPts = 0.0;
   sink.m_timeOfPts = sink.clock.now;

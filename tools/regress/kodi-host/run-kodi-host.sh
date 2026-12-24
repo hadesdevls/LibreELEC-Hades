@@ -3672,8 +3672,8 @@ stage_audio() {
   mutants_clean
   check_summary pcm-queue audio/music/pcm '80 packets, 120 short tracks, 400 partial writes, 40 seeks, 360 CUE transitions and 54 buffer checks' \
     $'PCM failures: packets 0/80, short 0/120, writes 0/400, seeks 0/40, CUE 0/360\nPCM buffer failures: opens 0/23, switches 0/7, restoration 0/19, raw 0/5' || return 1
-  check_summary audio-position audio/position '74 clock, cache and pause checks' \
-    'Audio position failures: 0/74' || return 1
+  check_summary audio-position audio/position '76 clock, cache and pause checks' \
+    'Audio position failures: 0/76' || return 1
   check_summary music-factory audio/music/factory '27 music decoder, tag reader and cache choices' \
     'Music factory failures: WAV 0/6, MIME 0/4, tags 0/4, extension 0/4, cache 0/9' || return 1
   check_summary music-scan audio/music/scanner '123 checks of a music scan cut short or without its share' \
