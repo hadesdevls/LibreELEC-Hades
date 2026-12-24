@@ -167,6 +167,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -429,6 +430,16 @@ def log_says_why():
     person; empty where no log is open.'''
     # Translators: {0} is the path of the log of the installer (a file LibreELEC-Hades-Installer.log)
     return F('The log, {0}, says why.', _LOG_PATH[0]) if _LOG and _LOG_PATH else ''
+
+
+def log_fault(what, e):
+    '''An error that was not foreseen goes to the log, with the lines of this program that led to it; gives back what the person
+    is told of it: the log, or the error itself where there is none.'''
+    error = ' '.join(f'{type(e).__name__}: {e}'.split())
+    log(f'{what}: an error that was not foreseen: {error}')
+    for at in traceback.extract_tb(e.__traceback__):
+        log(f'  line {at.lineno} of {os.path.basename(at.filename)}, in {at.name}')
+    return log_says_why() or error
 
 
 def ask(prompt):
@@ -13706,6 +13717,16 @@ class NoWindow(Exception):
         self.said = said
 
 
+def window_fault(e, before, tell):
+    '''An error that was not foreseen in the window itself: it goes to the log, and the first one (before: the others) is said.'''
+    if not _LOG:
+        log_open()
+    why = log_fault('window', e)
+    if not before:
+        tell(T('It was not completed.') + '\n\n' + why)
+    before.append(e)
+
+
 def command_window(args):
     '''The window, until it is closed.'''
     try:
@@ -13717,6 +13738,9 @@ def command_window(args):
         root = tkinter.Tk(className='LibreELEC-Hades-Installer')
     except tkinter.TclError as e:
         raise NoWindow(str(e)) from None
+    faults = []
+    root.report_callback_exception = lambda kind, e, tb: window_fault(e, faults, lambda text: root.tk.call(
+        'tk_messageBox', '-parent', '.', '-icon', 'error', '-title', 'LibreELEC Hades', '-message', text))
     wanted = str(args.get('scale') or '').rstrip('%')
     Window(root, int(wanted) if wanted.isdigit() else 0).run()
     return 0
@@ -15256,7 +15280,7 @@ class Window:
         name = self.card['model'] if self.card else ''
         titles = {'write': F('Hades is ready on your {0}', name), 'move': F('Hades is ready on your {0}', name), 'repair': T('LibreELEC Hades is updated'),
                   'remove': T('LibreELEC Hades is removed')}
-        said = [x for x in self.lines if x not in titles.values()]
+        said = [x for x in self.lines if x not in titles.values() and (good or x != T('It was not completed.'))]
         feet = self.hero(body, titles.get(self.command, T('Copied') if self.command != 'boot-next' else T('Restart into LibreELEC Hades'))
                          if good else T('It was not completed.'), wide=HERO_WIDE + 60, side='left', padx=(0, self.px(16)))
         self.main = self.button(feet, T('Close') if good else T('Try again'), lambda: self.show(self.origin), 'main', HERO,
@@ -20259,6 +20283,42 @@ def _half(asked, *then, env=None):
     return p.wait(), said
 
 
+def _half_fault(t, asked):
+    '''An error that was not foreseen, in a copy of this program whose command has one, and in the window itself.'''
+    global LANGUAGE
+    folder, program, language = t.fresh('half-fault'), HALF_TEST[:], LANGUAGE
+    with open(os.path.abspath(__file__), encoding='utf-8') as f:
+        text = f.read()
+    starts = 'def command_check' + '(args):\n'
+    _write(os.path.join(folder, os.path.basename(__file__)), text.replace(starts, starts + "    raise KeyError('a\\nfault')\n").encode())
+    where = os.path.join(folder, LOG_NAME)
+    try:
+        HALF_TEST[:], LANGUAGE = [folder], asked['language']
+        rc, said = _half(asked)
+        want = [{'say': T('It was not completed.')}, {'say': F('The log, {0}, says why.', where)}, {'end': 1, 'log': where}]
+    finally:
+        HALF_TEST[:], LANGUAGE = program, language
+    log_text = _read_bytes(where).decode() if os.path.exists(where) else ''
+    t.check('an error that was not foreseen: the window is told that it was not completed, and the log says what it was and where',
+            rc == 1 and said == want and "check: an error that was not foreseen: KeyError: 'a\\nfault'\n" in log_text and
+            f' of {os.path.basename(__file__)}, in command_check\n' in log_text)
+    logs, told, before = (_LOG[:], _LOG_PATH[:]), [], []
+    where = os.path.join(folder, 'log')
+    try:
+        _LOG[:], _LOG_PATH[:] = [os.open(where, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)], [where]
+        for x in ('one', 'two'):
+            try:
+                raise ValueError(x)
+            except ValueError as e:
+                window_fault(e, before, told.append)
+        os.close(_LOG[0])
+    finally:
+        _LOG[:], _LOG_PATH[:] = logs
+    log_text = _read_bytes(where).decode()
+    t.check('... and one of the window itself goes there too, each time, and is said once', told == [
+        T('It was not completed.') + '\n\n' + F('The log, {0}, says why.', where)] and 'ValueError: one' in log_text and 'ValueError: two' in log_text)
+
+
 def selftest_half(t):
     '''What the half that does it takes from a window, and what it does not.'''
     global FRONT, LANGUAGE
@@ -20411,6 +20471,7 @@ def selftest_half(t):
     os.unlink(big)
     t.check('... and is stopped from the window, where it only reads', rc == 1 and time.monotonic() - start_ < 20 and
             (not said or said[-1].get('end') == 1))
+    _half_fault(t, asked)
     if os.geteuid() != 0:
         rc, said = _half(good)
         t.check('... and what needs the rights of root does nothing without them',
@@ -22069,6 +22130,11 @@ def run_command(name, args):
     except KeyboardInterrupt:
         log(f'{name}: stopped by the person')
         say(T('Stopped.'))
+        return 1
+    except Exception as e:  # (never a silent end, nor one that only a terminal shows: the window does not see what Python prints)
+        why = log_fault(name, e)
+        say(T('It was not completed.'))
+        say(why)
         return 1
 
 
