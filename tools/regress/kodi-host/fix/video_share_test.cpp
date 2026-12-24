@@ -101,6 +101,7 @@ struct CURL
     if (session.failOnUrl)
       throw std::logic_error("Unexpected URL parsing");
   }
+  bool operator==(const CURL&) const = default;
   string Get() const { return path; }
   string GetRedacted() const { return {}; }
   string GetUserName() const { return path.find('@') != string::npos ? path.substr(6, 1) : ""; }
@@ -135,6 +136,7 @@ namespace URIUtils
 {
 string SubstitutePath(const string& value) { return session.substituted ? "" : value; }
 bool IsPlugin(const string& value) { return value.starts_with("plugin://"); }
+bool IsProtocol(const string& value, const string& type) { return value.starts_with(type + "://"); }
 bool PathEquals(const string& a, const string& b, bool = false) { return a == b; }
 void AddSlashAtEnd(string& s)
 {
@@ -458,6 +460,7 @@ struct CGUIMediaWindow : CGUIWindow
   Value filter{"movie"};
   int id{WINDOW_VIDEO_NAV}, m_iLastControl{};
   bool m_listingCancelled{}, m_backgroundLoad{true}, m_canFilterAdvanced{};
+  unsigned int m_profileGeneration{}, m_itemsProfile{};
   string m_strFilterPath, m_startDirectory;
   struct Filter { void Reset() {} } m_filter;
   CGUIMediaWindow()

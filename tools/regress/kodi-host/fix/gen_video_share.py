@@ -72,7 +72,8 @@ def generate():
         "history": part(history, "const std::string& CDirectoryHistory::CPathHistoryItem::GetPath(",
                         "bool CDirectoryHistory::IsMusicSearchUrl(") +
                    body(history, "std::string CDirectoryHistory::preparePath("),
-        "browser": part(window, "struct CGUIMediaWindow::VideoShare", "CGUIMediaWindow::CGUIMediaWindow(")
+        "browser": body(window, "bool SameNavigationPath(")
+                   + part(window, "struct CGUIMediaWindow::VideoShare", "CGUIMediaWindow::CGUIMediaWindow(")
                    + message(window) + directory(window) + update(window)
                    + body(window, "void CGUIMediaWindow::OnInitWindow(")
                    + body(window, "bool CGUIMediaWindow::GetDirectoryItems(")
