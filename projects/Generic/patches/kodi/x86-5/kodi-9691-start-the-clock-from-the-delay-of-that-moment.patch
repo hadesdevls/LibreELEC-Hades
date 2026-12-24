@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:49:57 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Start the clock from the delay of that
+ moment
+
+The audio thread tells the player that it is ready with the delay that
+its stream has then. The player starts the clock once the video is ready
+too, from that delay. An output that is kept open takes silence all the
+while, a period after another, so what it has before the sound goes up
+and down by a period (50 ms of PCM, 11 to 32 ms of passthrough): the
+sound started anywhere within that of the picture, ahead or late, by how
+long the video took.
+
+Ask for the delay again as the clock starts, with GetStartDelay(), less
+what the stream was given since. The player does not wait for it: where
+the audio thread has its stream in use, the delay of the message counts,
+as before.
+---
+ xbmc/cores/VideoPlayer/AudioSinkAE.cpp      | 26 +++++++++++++++++++++
+ xbmc/cores/VideoPlayer/AudioSinkAE.h        |  9 +++++++
+ xbmc/cores/VideoPlayer/IVideoPlayer.h       |  4 ++++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp      |  9 ++++++-
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp |  2 +-
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.h   |  1 +
+ 6 files changed, 49 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/AudioSinkAE.cpp b/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
+index 2331e126c855d486bb5397a04a84a6808acaae69..6017bfc61bf5cb78ac97400517e85efdadf67a3d 100644
+--- a/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
++++ b/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
+@@ -54,6 +54,7 @@ bool CAudioSinkAE::Create(const DVDAudioFrame &audioframe, AVCodecID codec, bool
+   // if passthrough isset do something else
+   std::unique_lock lock(m_critSection);
+   m_bClosing = false; // (Hades)
++  m_cachedToStart.reset(); // (Hades)
+   unsigned int options = needresampler && !audioframe.passthrough ? AESTREAM_FORCE_RESAMPLE : 0;
+   options |= AESTREAM_PAUSED;
+ 
+@@ -90,6 +91,7 @@ void CAudioSinkAE::Destroy(bool finish)
+   }
+ 
+   m_pAudioStream = NULL;
++  m_cachedToStart.reset(); // (Hades)
+   m_sampleRate = 0;
+   m_iBitsPerSample = 0;
+   m_bPassthrough = false;
+@@ -229,6 +231,7 @@ void CAudioSinkAE::Pause()
+ void CAudioSinkAE::Resume()
+ {
+   std::unique_lock lock(m_critSection);
++  m_cachedToStart.reset(); // (Hades)
+   if (m_pAudioStream)
+     m_pAudioStream->Resume();
+   if (m_bPaused && m_playingPts != DVD_NOPTS_VALUE && m_pClock)
+@@ -248,11 +251,34 @@ double CAudioSinkAE::GetDelay()
+   return delay * DVD_TIME_BASE;
+ }
+ 
++double CAudioSinkAE::GetDelayToStart()
++{
++  std::unique_lock lock(m_critSection);
++  if (m_pAudioStream)
++    m_cachedToStart = m_pAudioStream->GetCacheTime();
++  return GetDelay();
++}
++
++// Hades: the stream waits, for as long as the video takes to be ready, and the output meanwhile takes
++// silence, a period after another where it is kept alive: what it has before the sound changes all
++// the time, by up to a period (50 ms). The delay of the start message was the one of another moment,
++// and the sound started anywhere within a period of the picture, ahead or late.
++std::optional<double> CAudioSinkAE::GetStartDelay()
++{
++  std::unique_lock lock(m_critSection, std::try_to_lock);
++  if (!lock || !m_pAudioStream || !m_bPaused || !m_cachedToStart)
++    return std::nullopt;
++  // (what was added to the stream after that message goes after the sound whose time it gave)
++  const double added = m_pAudioStream->GetCacheTime() - *m_cachedToStart;
++  return (m_pAudioStream->GetStartDelay() - added) * DVD_TIME_BASE;
++}
++
+ void CAudioSinkAE::Flush()
+ {
+   m_bAbort = true;
+ 
+   std::unique_lock lock(m_critSection);
++  m_cachedToStart.reset(); // (Hades)
+   if (m_pAudioStream)
+   {
+     m_pAudioStream->Flush();
+diff --git a/xbmc/cores/VideoPlayer/AudioSinkAE.h b/xbmc/cores/VideoPlayer/AudioSinkAE.h
+index 2d04e881ac04f79bac30af0c89180e98bbd9d2e5..41aa322d1244c4ba9c3cfb9befe29b60d0a67be7 100644
+--- a/xbmc/cores/VideoPlayer/AudioSinkAE.h
++++ b/xbmc/cores/VideoPlayer/AudioSinkAE.h
+@@ -15,6 +15,7 @@
+ 
+ #include <atomic>
+ #include <mutex>
++#include <optional>
+ 
+ #include "PlatformDefs.h"
+ 
+@@ -45,6 +46,12 @@ public:
+   double GetCacheTotal(); // returns total time a stream can buffer
+   double GetMaxDelay(); // returns total time of audio in AE for the stream
+   double GetDelay(); // returns the time it takes to play a packet if we add one at this time
++  //! Hades: GetDelay() as the player is told that the stream is ready to start (SYNC_WAITSYNC)
++  double GetDelayToStart();
++  //! Hades: that delay as it is now, for the thread of the player that starts the clock from it; the
++  //! output puts nothing more before the sound (IAEStream::GetStartDelay()). nullopt without a stream
++  //! that waits for its start, and while the audio thread uses it: nothing waits here
++  std::optional<double> GetStartDelay();
+   double GetSyncError();
+   void SetSyncErrorCorrection(double correction);
+ 
+@@ -89,6 +96,8 @@ protected:
+   //! Hades: the DTS repetition period of the stream passed through (CAEStreamInfo::m_dtsPeriod)
+   unsigned int m_dtsPeriod{0};
+   bool m_bPaused;
++  //! Hades: what the stream had cached at GetDelayToStart(), s, until it starts
++  std::optional<double> m_cachedToStart;
+ 
+   std::atomic_bool m_bAbort;
+   std::atomic_bool m_bClosing{false}; // (Hades: AbortForClose())
+diff --git a/xbmc/cores/VideoPlayer/IVideoPlayer.h b/xbmc/cores/VideoPlayer/IVideoPlayer.h
+index 214877a871c474b7ceb188e53445efb712f4b11f..62801ed87d483904ff5971acf506555cc7406cd7 100644
+--- a/xbmc/cores/VideoPlayer/IVideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/IVideoPlayer.h
+@@ -10,6 +10,7 @@
+ 
+ #include "DVDClock.h"
+ 
++#include <optional>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -128,6 +129,9 @@ public:
+   virtual std::string GetPlayerInfo() = 0;
+   virtual int GetAudioChannels() = 0;
+   virtual double GetCurrentPts() = 0;
++  //! Hades: the delay of SStartMsg (cachetime) as it is now, for a clock that starts from it at once;
++  //! nullopt where it is not known better than that
++  virtual std::optional<double> GetStartDelay() { return std::nullopt; }
+   bool IsStalled() const override = 0;
+   virtual bool IsPassthrough() const = 0;
+   virtual float GetDynamicRangeAmplification() const = 0;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index bf27c35588fee497f2b9ae504fc2e416d1383324..8fbf4a732b85b3d5f003bc45dcb81f0666476043 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -3909,7 +3909,14 @@ void CVideoPlayer::HandlePlaySpeed()
+         if (m_pInputStream->IsRealtime())
+           clock = m_CurrentAudio.starttime - m_CurrentAudio.cachetotal - DVD_MSEC_TO_TIME(400);
+         else
+-          clock = m_CurrentAudio.starttime - m_CurrentAudio.cachetime;
++        {
++          // Hades: the delay as it is now, not as it was when the audio was ready
++          std::optional<double> delay;
++          if (m_playSpeed != DVD_PLAYSPEED_PAUSE &&
++              m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_WAITSYNC)
++            delay = m_VideoPlayerAudio->GetStartDelay();
++          clock = m_CurrentAudio.starttime - delay.value_or(m_CurrentAudio.cachetime);
++        }
+ 
+         if (m_CurrentVideo.starttime != DVD_NOPTS_VALUE && (m_CurrentVideo.packets > 0))
+         {
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index 4830b4571523d397f533e23e2b3aac0638204873..cb068d911e3b5627058baf90bd7d53cbae188f64 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -1072,7 +1072,7 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
+       SStartMsg msg;
+       msg.player = VideoPlayer_AUDIO;
+       msg.cachetotal = m_audioSink.GetMaxDelay() * DVD_TIME_BASE;
+-      msg.cachetime = m_audioSink.GetDelay();
++      msg.cachetime = m_audioSink.GetDelayToStart(); // (Hades: GetStartDelay())
+       msg.timestamp =
+           (audioframe.hasTimestamp || m_hasAudioTimestamp) ? audioframe.pts : DVD_NOPTS_VALUE;
+       m_messageParent.Put(std::make_shared<CDVDMsgType<SStartMsg>>(CDVDMsg::PLAYER_STARTED, msg));
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
+index 4a38c23e420ed68841f2b474032680857ac317dd..2d0c0669f5bb929eb791e4ca67ff9123d3e2f875 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
+@@ -73,6 +73,7 @@ public:
+   std::string GetPlayerInfo() override;
+   int GetAudioChannels() override;
+ 
++  std::optional<double> GetStartDelay() override { return m_audioSink.GetStartDelay(); } // (Hades)
+   double GetCurrentPts() override
+   {
+     std::unique_lock lock(m_info_section);
