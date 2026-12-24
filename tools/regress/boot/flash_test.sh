@@ -57,7 +57,7 @@ trap 'rm -rf -- "$T"' EXIT
 # REGRESS_BOOT_JOBS defaults to one. The partition runner sets it explicitly.
 BOOT_HERE=$(dirname -- "$0") || exit 2
 source "$BOOT_HERE/mutation_pool.sh" || exit 2
-boot_setup 56 54 "$BOOT_HERE/flash.expected" || { echo "Cannot prepare boot tests" >&2; exit 2; }
+boot_setup 57 55 "$BOOT_HERE/flash.expected" || { echo "Cannot prepare boot tests" >&2; exit 2; }
 
 # the functions of the init under test ($1) into $2
 extract() {
@@ -986,6 +986,22 @@ cases() {
   r4=$?
   [ $r1 = 0 ] && [ $r2 = 0 ] && [ $r3 = 0 ] && [ $r4 = 0 ]
   check "37 a medium put in the place of the drive ($r1 $r2 $r3 $r4)" $?
+
+  echo "38. The space for films of the disk (its partition named hades-films, which any program may write) with the"
+  echo "    identifiers of the boot partition and of the storage in it: never taken for them, there or not"
+  laptop DMA-FQ; stick; partition sda 3 1a2b3c4d-0003-4000-8000-00000000aa03
+  echo PARTNAME=hades-films >> "$R/sys/class/block/sda3/uevent"
+  printf '%s\n' '/dev/sda3: LABEL="LIBREELEC" UUID="2611-1611" TYPE="vfat"' '/dev/sda3: LABEL="STORAGE" UUID="x" TYPE="ext4"' >> "$R/blkid"
+  echo now > "$R/when"
+  run 'boot=UUID=2611-1611; disk=UUID=x; hades_find_disks && mount_flash'
+  has "returned 0" && has "boot=/dev/sda1 disk=/dev/sda2 "
+  r1=$?
+  sed -i '/sda1/d' "$R/blkid"
+  run 'boot=UUID=2611-1611; disk=UUID=x; hades_find_disks && mount_flash'
+  ! has "returned 0" && ! has "boot=/dev/sda3" && no_flash_mount
+  r2=$?
+  [ $r1 = 0 ] && [ $r2 = 0 ]
+  check "38 the space for films is not the system ($r1 $r2)" $?
 }
 
 echo "init: $INIT"
@@ -1059,6 +1075,7 @@ mutation 53 "a disk without a medium waited for" 's/^      \[ "\$(cat "\$b\/size
 mutation 54 "a list that cannot be read taken for no list" 's/^    "entries unreadable")$/    "entries never")/'
 mutation 55 "a list that cannot be read not asked for again" 's/^    \[ "\$a" = "entries unreadable" \] \&\& \[ \$try -lt 2 \] || break$/    break/'
 mutation 56 "what the kernel said kept by the name of the partition only" 's/^  \[ -n "\$q" \] \&\& k="\$p@\$q"$/  k=$p/'
+mutation 57 "the space for films taken for the system" 's/^    hades_films_is "\$d" || echo "\$d"$/    echo "$d"/'
 boot_finish flash || exit 2
 [ $TREE_FAILS = 0 ] && [ $MUT_MISSED = 0 ] && [ $NOTRUN = 0 ] && { echo "FLASH PASSED"; exit 0; }
 [ $TREE_FAILS = 0 ] && [ $MUT_MISSED = 0 ] && { echo "FLASH PASSED, BUT $NOTRUN CHECK(S) NOT RUN"; exit 1; }

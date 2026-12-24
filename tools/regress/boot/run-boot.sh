@@ -202,7 +202,8 @@
 #                fs-resize in a first start; the hard reset made before the seal (the key slot carried across, the file
 #                of the drive's secrets written over before mke2fs, what failed told to Kodi), and the file of the drive's
 #                secrets that scripts/mkimage puts in the image; (3.0) with what is decided kept by the hades-verity of
-#                the tree; each of its 72 mutations must fail a check
+#                the tree; the space for films of its disk, which the seal lets be written; each of its 83 mutations
+#                must fail a check
 #   bootfonts    (2.0) the fonts of the theme of GRUB (packages/tools/grub/theme/hades/fonts) are what
 #                make-boot-theme.py makes of Jost and of Liberation Mono (the archive of liberation-fonts-ttf, checked
 #                against its PKG_SHA256): the theme made again and its fonts compared byte for byte, both ways
@@ -285,7 +286,7 @@
 #                entry that is still the one that was allowed goes to the seal, 10 at most; the restart goes where the
 #                person chose, and every other variable stays as it was; taking a system away. (3.0) The menu of the systems of the
 #                computer: turned on and off with a request, who is asked, made anew only when something changed, what
-#                is told when a system does not start by itself, nothing changed in another computer; each of its 30
+#                is told when a system does not start by itself, nothing changed in another computer; (3.0) the partitions that the seal lets be written, the space for films with them; each of its 32
 #                mutations must fail
 #   systemsmenu  the menu of the systems of this computer (hades-systems-menu of projects/Generic/filesystem), on a boot
 #                partition that is a folder, with the menus of today and the theme of the tree (systems_menu_test.py):
@@ -1073,7 +1074,7 @@ stage_flash() {
   rg_log "$L" bash "$HERE/flash_test.sh" "$bb" "$T/$I"
   v=$(rg_pass "$L" '^FLASH PASSED$' '^  FAIL ')
   rg_item flash "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in $(seq 1 56); do
+  for m in $(seq 1 57); do
     m=M$m
     if grep -a -q "^mutation $m (.*) caught" "$L"; then rg_item flash.mut.$m PASSED "$(grep -a -m1 "^mutation $m " "$L" | cut -c1-150)"
     else rg_item flash.mut.$m FAILED "$(grep -a -m1 "^mutation $m " "$L" || echo 'no line of it')"; fi
@@ -1625,7 +1626,7 @@ stage_sealinit() {
     $S/menus/menus-older-text
   v=$(rg_pass "$L" '^seal-init: [0-9]+ checks passed, 0 failed$' '^FAIL |^MUTATION ')
   rg_item sealinit "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in $(seq 1 79); do
+  for m in $(seq 1 83); do
     if grep -a -q "^mutation M$m caught" "$L"; then rg_item sealinit.mut.M$m PASSED "$(grep -a -m1 "^mutation M$m caught" "$L" | cut -c1-150)"
     else rg_item sealinit.mut.M$m FAILED "$(grep -a -m1 "MUTATION M$m " "$L" || echo 'no line of it')"; fi
   done
@@ -1874,7 +1875,7 @@ stage_bootallow() {
     "$T/$P" "$MN/today" "$RG_W/boot-allow"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item boot-allow "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
-  for m in $(seq 1 30); do
+  for m in $(seq 1 32); do
     if grep -a -q "^ok: mutation A$m caught" "$L"; then rg_item boot-allow.mut.A$m PASSED "$(grep -a -m1 "^ok: mutation A$m caught" "$L" | cut -c5-150)"
     else rg_item boot-allow.mut.A$m FAILED "$(grep -a -m1 "mutation A$m " "$L" || echo 'no line of it')"; fi
   done

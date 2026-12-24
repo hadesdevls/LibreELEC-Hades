@@ -1924,7 +1924,17 @@ hades_devs_with() {
     dev = $1; sub(/:$/, "", dev)
     if (match($0, " " key "=\"[^\"]*\"") && tolower(substr($0, RSTART + length(key) + 3, RLENGTH - length(key) - 4)) == want)
       print dev
-  }'
+  }' | while read -r d; do
+    hades_films_is "$d" || echo "$d"
+  done
+}
+
+# The space for films that the installer made after the storage, on the disk of this system: a partition named so in its
+# table (which nothing writes while the system is sealed). It is a drive of the person's, which any program may write: what
+# it carries is never taken for the boot partition nor for the storage.
+HADES_FILMS_NAME=hades-films
+hades_films_is() {
+  [ "$(sed -n 's/^PARTNAME=//p' "$HADES_BOOT_SYS/class/block/${1#/dev/}/uevent" 2>/dev/null)" = "$HADES_FILMS_NAME" ]
 }
 
 # the PARTUUID of the partition $1 (/dev/...), lower case, as the kernel tells it
@@ -5607,6 +5617,29 @@ hades_writable_partitions() {
   echo $kept | tr ' ' ','
 }
 
+# The PARTUUID of the space for films of this system (hades_films_is), which the seal lets be written in every start, as a USB
+# drive is; nothing where its disk has none, or more than one, or where another partition of the computer has that PARTUUID.
+# Its name is left in /dev/.hades_films: 95-udevil-mount.rules mounts it as a USB drive also on a disk of the PC, of which
+# it mounts no other partition with write access unless the settings say so.
+hades_films_partition() {
+  local d p u films="" n=0
+  [ -n "$HADES_FLASH_DEV" ] || return 0
+  d=$(hades_disk_of_part "$HADES_FLASH_DEV")
+  for p in "$HADES_BOOT_SYS/block/$d"/*; do
+    [ -e "$p/partition" ] && hades_films_is "${p##*/}" && { films=${p##*/}; n=$((n + 1)); }
+  done
+  [ $n = 1 ] || return 0
+  u=$(hades_partuuid "$films")
+  [ -n "$u" ] || return 0
+  n=0
+  for p in "$HADES_BOOT_SYS"/class/block/*; do
+    [ "$(hades_partuuid "${p##*/}")" = "$u" ] && n=$((n + 1))
+  done
+  [ $n = 1 ] || return 0
+  echo "$films" 2>/dev/null >/dev/.hades_films
+  echo "$u"
+}
+
 # The yes of a person at the computer (usr/lib/libreelec/hades-confirm) to what $1 names (once, always, menu, any,
 # approved, older, installer, line, nokey, sealfail, writable, shell, rescue, internal, boot, script; $2: what it is
 # about), on the screen and in the language of Kodi, for 60 seconds: the power button of the computer, or a code of
@@ -6926,7 +6959,8 @@ hades_decisions_again() {
 # start (hades_stop), never a start without the seal that nobody asked for.
 hades_seal_prepare() {
   local f=/sys/kernel/security st cur win list others slot="" lock=confidentiality writable="" keep_slot keep_dir state why
-  local storage=/sysroot/storage base rec=hades-sb-key fp="" said
+  local storage=/sysroot/storage base rec=hades-sb-key fp="" said films
+  films=$(hades_films_partition)
   if [ "$HADES_INSTALLER" = yes ]; then
     # (the installer writes any disk of this computer, and its line gives a console of root: allowed at the computer,
     # or the computer turns off)
@@ -7031,6 +7065,8 @@ hades_seal_prepare() {
     # a clean start, whose storage has no list of them: what was allowed stays for the next one)
     [ "$HADES_ENTRY_HIDES" = no ] && [ "$HADES_LINE_DEFAULT" = yes ] && [ -z "$HADES_CLEAN" ] &&
       writable=$(hades_writable_partitions)
+    # and the space for films (the seal takes 16 at most: one more would stop the start)
+    [ -n "$films" ] && [ "$(echo "$writable" | tr ',' '\n' | grep -c .)" -lt 16 ] && writable=$films${writable:+,$writable}
     HADES_SEAL_LINE="flash=/sysroot/flash firmware=/sysroot/usr/lib/kernel-overlays/base/lib/firmware storage=$base${slot:+ slot=$slot}${HADES_DRIVE_FILE:+ drive=$HADES_DRIVE_FILE}${list:+ bootnext=$list}${writable:+ writable=$writable}"
     HADES_SEAL_LOCK=$lock
     # locked down from here on: kernel-overlays-setup and the rest of the init run nothing of the storage before it

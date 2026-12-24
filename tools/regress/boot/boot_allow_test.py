@@ -104,13 +104,15 @@ class Case:
 
     def __init__(self, name, requests=None, before="", yes=False, options=BASE, order=None, asked=(), seal="0003,0000",
                  allowed=None, results=(), next_=None, left=(), log=None, flash_fails=False, frozen=False, uefi=True,
-                 menus="same", link=False, old=False, sb=False, menu=None):
+                 menus="same", link=False, old=False, sb=False, menu=None, films="", others="", writable=""):
         self.name, self.requests, self.before, self.yes, self.options = name, requests or {}, before, yes, options
         self.order = sorted(options) if order is None else order
         self.asked, self.seal, self.results, self.next, self.left = list(asked), seal, list(results), next_, set(left)
         self.allowed = before if allowed is None else allowed
         self.log, self.flash_fails, self.frozen, self.uefi, self.menus = log, flash_fails, frozen, uefi, menus
         self.link, self.old, self.sb, self.menu = link, old, sb, menu or Menu()
+        # (the space for films of the disk, the partitions of the PC made writable, and what the seal lets be written)
+        self.films, self.others, self.writable = films, others, writable
 
 
 class Menu:
@@ -153,6 +155,7 @@ NOT_SYSTEMS = "systems: not a request (taken as nothing)"
 WINDOWS_NEW = option("Windows Boot Manager", "windows", r"\EFI\Microsoft\Boot\bootmgfw.efi") + b"BCDOBJECT"
 AS_IT_IS = dict(before=STEAM_KEPT, seal="0003,0000,0001")
 
+PARTS = ["1a2b3c4d-0000-4000-8000-%012x" % (0xf0 + n) for n in range(17)]
 CASES = [
     Case("nothing asked for, nothing allowed"),
     Case("asked for, a yes: kept, and the computer restarts into it", {"boot": allow(1, STEAM)}, yes=True,
@@ -160,6 +163,13 @@ CASES = [
     Case("asked for, a no: nothing changes, and the settings say so", {"boot": allow(1, STEAM)}, asked=["boot SteamOS"],
          results=[NOT_ALLOWED]),
     Case("a start after it was allowed: the seal names it, nothing asked", before=STEAM_KEPT, seal="0003,0000,0001"),
+    Case("the space for films: the seal lets it be written, in the entry that hides the disks too", films=PARTS[0], writable=PARTS[0]),
+    Case("the space for films and a partition of the PC", films=PARTS[0], others=PARTS[1], writable=",".join(PARTS[:2])),
+    Case("a partition of the PC alone", others=PARTS[1], writable=PARTS[1]),
+    Case("the space for films and 15 partitions of the PC: as many as the seal takes", films=PARTS[0], others=",".join(PARTS[1:16]),
+         writable=",".join(PARTS[:16])),
+    Case("the space for films and 16 of the PC: those 16, as before", films=PARTS[0], others=",".join(PARTS[1:17]),
+         writable=",".join(PARTS[1:17])),
     Case("two allowed", before=FEDORA_KEPT + STEAM_KEPT, seal="0003,0000,0001,0002"),
     Case("no Windows", before=STEAM_KEPT, options={1: STEAM, 3: HADES}, seal="0003,0001"),
     Case("the entry changed since: not to the seal", before=STEAM_KEPT, options={**BASE, 1: STEAM_NEW}),
@@ -389,12 +399,16 @@ MUTATIONS = [
      {UPDATES[1]}),
     ("A30", "a start menu that was cut loses its entries", "          END { exit inside }' $b/grub.cfg >$b/grub.cfg.new && grep -q '^menuentry ' $b/grub.cfg.new && sync",
      "          END { exit 0 }' $b/grub.cfg >$b/grub.cfg.new && sync", {UPDATES[2]}),
+    ("A31", "the space for films is not named to the seal", "&& writable=$films${writable:+,$writable}\n", "&& :\n",
+     {c.name for c in CASES if c.films and c.films in c.writable}),
+    ("A32", "one more than the seal takes", ' && [ "$(echo "$writable" | tr \',\' \'\\n\' | grep -c .)" -lt 16 ] && writable=',
+     " && writable=", {"the space for films and 16 of the PC: those 16, as before"}),
     ("A14", "a request that stays", "  rm -f /sysroot/storage/.hades-requests/boot\n", "", None),
 ]
 
 STAND_INS = r'''
 LIVE=$LIVE_START FLASH_NETBOOT="" HADES_INSTALLER="" HADES_FIRST_START="" HADES_SEAL_SKIP="" HADES_SEAL_LINE="" HADES_SYS_UP=""
-HADES_LINE=in_menus HADES_LINE_DEFAULT=yes HADES_ENTRY_HIDES=yes HADES_RESET_DONE="" HADES_RESET_RESULT="" HADES_REQ_RESTART=""
+HADES_LINE=in_menus HADES_LINE_DEFAULT=yes HADES_ENTRY_HIDES=$ENTRY_HIDES HADES_RESET_DONE="" HADES_RESET_RESULT="" HADES_REQ_RESTART=""
 HADES_RESTART_SAY="" HADES_MENUS_BEFORE=same HADES_LIVE_STORAGE=@/live HADES_SB_SLOT=/storage/slot HADES_SB_SLOT_DIR=/storage
 HADES_DRIVE_FILE=""
 mount() {
@@ -457,7 +471,8 @@ hades_drive_keep() { :; }
 hades_drive_first() { :; }
 hades_clean_start() { :; }
 hades_autorun() { :; }
-hades_writable_partitions() { :; }
+hades_writable_partitions() { echo "$OTHERS_MADE"; }
+hades_films_partition() { echo "$FILMS_SPACE"; }
 hades_key_copies() { :; }
 hades_live_storage() { return 1; }
 '''
@@ -597,7 +612,8 @@ def run(case, functions, script, where):
     try:
         done = subprocess.run([str(INITRAMFS), "sh", str(folder / "start")], cwd=folder,
                               env={"PATH": str(WORK / "bin-initramfs"), "LC_ALL": "C",
-                                   "SECURE_BOOT": "yes" if case.sb else "no", "LIVE_START": "yes" if menu.live else "no", "SYSTEM_UP": "efivars" if case.uefi else ""},
+                                   "SECURE_BOOT": "yes" if case.sb else "no", "FILMS_SPACE": case.films, "OTHERS_MADE": case.others,
+                                   "ENTRY_HIDES": "no" if case.others else "yes", "LIVE_START": "yes" if menu.live else "no", "SYSTEM_UP": "efivars" if case.uefi else ""},
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
     finally:
         mode = flash.stat().st_mode & boot.stat().st_mode & 0o777
@@ -658,6 +674,9 @@ def run(case, functions, script, where):
         line = (lines(folder / "line") or [""])[0]
         found = re.findall(r"(?:^| )bootnext=(\S*)", line)
         seal = found[0] if len(found) == 1 else "" if not found and line.startswith("flash=") else "bad line " + line
+        writable = "".join(re.findall(r" writable=(\S*)$", line))
+        if writable != case.writable:
+            wrong.append("the seal lets these be written: %r" % writable)
         if line and seal and not re.fullmatch(r"[0-9A-F]{4}(,[0-9A-F]{4}){0,9}", seal):
             wrong.append("the kernel would not take the list of the seal")
         if lines(folder / "sys/kernel/security/hades/seal") != (["check " + line] if line else []):
@@ -765,8 +784,8 @@ def main():
             print("FAIL: mutation %s (%s) does not apply: %d places" % (name, what, source.count(old)))
             failed += 1
             continue
-        # (A1 to A15 are of the systems that are allowed, the others of the menu: each is seen by the cases of its part)
-        part = [c for c in CASES if of_the_menu(c.name) == (int(name[1:]) > 15)]
+        # (A1 to A15, A31 and A32 are of what goes to the seal, the others of the menu: each is seen by the cases of its part)
+        part = [c for c in CASES if of_the_menu(c.name) == (15 < int(name[1:]) < 31)]
         caught = {case.name for case, wrong in every(source.replace(old, new), name, part) if wrong}
         good = caught == expected if expected else bool(caught)
         failed += not good

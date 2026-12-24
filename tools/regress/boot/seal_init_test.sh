@@ -26,6 +26,9 @@
 #             new, kept on the boot partition once allowed (the decision hades-writable, in two copies), and taken away
 #             from it without a question when the list no longer names them; a list that is a link is not read. What a
 #             release before 3.0 kept (one plain file) counts without Secure Boot; with it, it is asked for again.
+#   films     (3.0) hades_films_partition: the space for films of the disk that the boot partition is on, the one partition
+#             with its name there, that no other partition of the computer shares its PARTUUID with: its PARTUUID, which
+#             the seal lets be written, and its name for udev; nothing in every other case, nor from another disk.
 #   shell     hades_shell_allowed: a console of root before the seal only where starts without the seal were allowed
 #             (hades-unsealed, the same way), or after a yes at the computer (shell, or rescue at an error), asked once in a start;
 #             none while hades-confirm cannot run.
@@ -91,20 +94,21 @@ cp "$VERITY" "$W/bin/hades-verity" || exit 1
 R=$W/root
 FN=$W/functions.sh
 FNS="hades_confirm_flash hades_with_efivars hades_decision hades_flash_open hades_decision_keep hades_decision_lines
-  hades_decision_drop hades_protection hades_protection_set hades_protection_keep hades_off hades_unsealed_always hades_menu_lines hades_line_check hades_first_start hades_writable_partitions hades_shell_allowed hades_drive_wipe hades_drive_keep hades_drive_first hades_sb_slot_state hades_hard_reset hades_reset_hide"
+  hades_decision_drop hades_protection hades_protection_set hades_protection_keep hades_off hades_unsealed_always hades_menu_lines hades_line_check hades_first_start hades_writable_partitions hades_films_partition hades_films_is hades_partuuid hades_disk_of_part hades_shell_allowed hades_drive_wipe hades_drive_keep hades_drive_first hades_sb_slot_state hades_hard_reset hades_reset_hide"
 
 # the functions of the init $1 into $FN, their absolute paths under $R; 1 when one is missing or a path is left
 extract() {
   local fn
   {
-    grep -E '^(HADES_KERNEL_LINE|HADES_FIRST_MARK|HADES_FIRST_START|HADES_EFIVARS|HADES_UNSEALED_TEXT|HADES_UNSEALED_IS|HADES_UNSEALED_OLD|HADES_PARTS_LIST|HADES_DRIVE_REL|HADES_DRIVE_SIZE|HADES_DRIVE_FILE|HADES_DRIVE_HOW_FILE|HADES_SB_SLOT_DIR|HADES_SB_SLOT|HADES_SB_MAGIC|HADES_RESET_MARK|HADES_RESET_DONE|HADES_RESET_RESULT|HADES_PROTECTION_READ|HADES_PROTECTION_OLD|HADES_LEVEL|HADES_NOTICES|HADES_ASK)=' "$1"
+    grep -E '^(HADES_KERNEL_LINE|HADES_FIRST_MARK|HADES_FIRST_START|HADES_EFIVARS|HADES_UNSEALED_TEXT|HADES_UNSEALED_IS|HADES_UNSEALED_OLD|HADES_PARTS_LIST|HADES_DRIVE_REL|HADES_DRIVE_SIZE|HADES_DRIVE_FILE|HADES_DRIVE_HOW_FILE|HADES_SB_SLOT_DIR|HADES_SB_SLOT|HADES_SB_MAGIC|HADES_RESET_MARK|HADES_RESET_DONE|HADES_RESET_RESULT|HADES_PROTECTION_READ|HADES_PROTECTION_OLD|HADES_FILMS_NAME|HADES_BOOT_SYS|HADES_LEVEL|HADES_NOTICES|HADES_ASK)=' "$1"
     for fn in $FNS; do
       awk -v f="$fn" '$0 == f "() {" {on = 1} on {print} on && /^}$/ {exit}' "$1"
     done
   } | sed -e 's|/proc/cmdline|$R/proc/cmdline|g' -e 's|/proc/mounts|$R/proc/mounts|g' -e 's|/sys/class/block/|$R/sys/class/block/|g' \
           -e 's|\([ =">]\)/tmp/|\1$R/tmp/|g' -e 's|^HADES_EFIVARS=/|HADES_EFIVARS=$R/|' -e 's|>/dev/kmsg|>>$R/kmsg|g' \
           -e 's|/sysroot/|$R/sysroot/|g' -e 's|\([ ="]\)/flash|\1$R/flash|g' -e 's|\([ ="]\)/storage|\1$R/storage|g' \
-          -e 's|>/dev/console|>$R/console|g' -e 's|=/dev/\.hades_drive_how$|=$R/dev/.hades_drive_how|' > "$FN"
+          -e 's|>/dev/console|>$R/console|g' -e 's|=/dev/\.hades_drive_how$|=$R/dev/.hades_drive_how|' \
+          -e 's|^HADES_BOOT_SYS=/sys$|HADES_BOOT_SYS=$R/sys|' -e 's|>/dev/\.hades_films$|>$R/dev/.hades_films|' > "$FN"
   for fn in $FNS; do
     grep -q "^$fn() {\$" "$FN" || return 1
   done
@@ -373,6 +377,38 @@ checks() { # the checks, on the init $1
   check "writable 12 with Secure Boot and no key to sign it with: not in force, said" " writable $D1 yes" \
     "$(wr) $(asked | sed 's/|.*//') $(grep -q 'this computer has no key to sign it with' "$R/kmsg" && echo yes)"
   rm "$R/secureboot"
+
+  # films
+  disk() { # <disk> <n> <PARTUUID> [name]: a partition of a disk
+    local p=$1$2
+    case "$1" in *[0-9]) p=$1p$2 ;; esac
+    mkdir -p "$R/sys/block/$1/$p" "$R/sys/class/block/$p"
+    echo "$2" > "$R/sys/block/$1/$p/partition"
+    printf 'MAJOR=8\nPARTN=%s\nPARTUUID=%s\n%s' "$2" "$3" "${4:+PARTNAME=$4
+}" > "$R/sys/class/block/$p/uevent"
+  }
+  films() { # [boot partition]: what it says, and the name that udev gets
+    rm -f "$R/dev/.hades_films"
+    start "HADES_FLASH_DEV=$1; echo \"films=\$(hades_films_partition)\""
+    echo "$(out films= | sed 's/^films=//') $(cat "$R/dev/.hades_films" 2>/dev/null || echo none)"
+  }
+  F1=1a2b3c4d-0000-4000-8000-0000000000f1 F2=1a2b3c4d-0000-4000-8000-0000000000f2
+  setup
+  disk sda 1 d1-1; disk sda 2 d1-2 storage; disk sda 3 "$(echo $F1 | tr 'a-f' 'A-F')" hades-films
+  disk nvme0n1 1 d2-1; disk nvme0n1 2 d2-2; disk nvme0n1 3 d2-3 "Basic data partition"
+  check "films 1 the one of its disk, its PARTUUID in lower case, its name for udev" "$F1 sda3" "$(films /dev/sda1)"
+  check "films 2 a system on another disk: not that one" " none" "$(films /dev/nvme0n1p1)"
+  check "films 3 no boot partition of its own (started from the network)" " none" "$(films "")"
+  disk nvme0n1 3 $F2 hades-films
+  check "films 4 each system its own, also on a disk of the PC" "$F2 nvme0n1p3" "$(films /dev/nvme0n1p1)"
+  disk sda 4 $D1 hades-films
+  check "films 5 two with that name on the disk: none" " none" "$(films /dev/sda1)"
+  rm -r "$R/sys/block/sda/sda4" "$R/sys/class/block/sda4"
+  disk nvme0n1 2 $F1
+  check "films 6 its PARTUUID on another partition too: none" " none" "$(films /dev/sda1)"
+  disk nvme0n1 2 d2-2
+  disk sda 3 $F1 hades-films2
+  check "films 7 a name that only begins like it" " none" "$(films /dev/sda1)"
 
   # shell
   sh_ok() { start 'hades_shell_allowed '"${1:-}"'; echo "shell=$?"; hades_shell_allowed; echo "again=$?"'; echo "$(out shell=) $(out again=) $(asked)"; }
@@ -776,6 +812,10 @@ M76|s/^      hades_protection_set "\$(echo "\$t" | grep -x 'ask on')"$/      had
 M77|/^hades_protection() {$/,/^}$/s/^      HADES_ASK=yes$/      :/
 M78|s/^  if hades_off \&\& \[ "\$1" != clean \]; then$/  if hades_off; then/
 M79|/^hades_unsealed_always() {$/,/^}$/s/^      HADES_UNSEALED_IS=yes$/      :/
+M80|/^hades_films_partition() {$/,/^}$/s/^  for p in "\$HADES_BOOT_SYS\/block\/\$d"\/\*; do$/  for p in "$HADES_BOOT_SYS"\/block\/*\/*; do/
+M81|/^hades_films_partition() {$/,/^}$/s/^  \[ \$n = 1 \] || return 0$/  [ $n -gt 0 ] || return 0/
+M82|s/^  \[ "\$(sed -n 's\/^PARTNAME=\/\/p' \(.*\))" = "\$HADES_FILMS_NAME" \]$/  sed -n 's\/^PARTNAME=\/\/p' \1 | grep -q "$HADES_FILMS_NAME"/
+M83|s/^  echo "\$films" 2>\/dev\/null >\/dev\/.hades_films$/  :/
 MUT
 echo "seal-init: $TOTAL_PASS checks passed, $TOTAL_FAILS failed"
 [ $TOTAL_FAILS = 0 ]
