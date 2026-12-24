@@ -369,15 +369,23 @@ bool XFILE::CFile::Rename(const std::string& from, const std::string& to)
   g.files.erase(from);
   return true;
 }
-ssize_t XFILE::CFile::LoadFile(const std::string& path, std::vector<uint8_t>& data)
+bool XFILE::CFile::Open(const std::string& path, unsigned int)
 {
   ++g.fileOps;
   ++g.fileReads;
-  const auto it = g.files.find(path);
-  if (it == g.files.end())
-    return -1;
-  data.assign(it->second.begin(), it->second.end());
-  return static_cast<ssize_t>(data.size());
+  m_path = path;
+  m_at = 0;
+  return g.files.count(path) > 0;
+}
+int64_t XFILE::CFile::GetLength()
+{
+  return static_cast<int64_t>(g.files.at(m_path).size());
+}
+ssize_t XFILE::CFile::Read(void* data, size_t size)
+{
+  const size_t got = g.files.at(m_path).copy(static_cast<char*>(data), size, m_at);
+  m_at += got;
+  return static_cast<ssize_t>(got);
 }
 bool XFILE::CFile::OpenForWrite(const std::string& path, bool)
 {

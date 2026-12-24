@@ -147,6 +147,8 @@ public:
 
 namespace XFILE
 {
+constexpr unsigned int READ_TRUNCATED = 0x01;
+
 //! The files of the test, in memory (mode48_choice.cpp)
 class CFile
 {
@@ -154,7 +156,9 @@ public:
   static bool Exists(const std::string& path, bool useCache = true);
   static bool Delete(const std::string& path);
   static bool Rename(const std::string& from, const std::string& to);
-  ssize_t LoadFile(const std::string& path, std::vector<uint8_t>& data);
+  bool Open(const std::string& path, unsigned int flags);
+  int64_t GetLength();
+  ssize_t Read(void* data, size_t size);
   bool OpenForWrite(const std::string& path, bool overwrite = false);
   ssize_t Write(const void* data, size_t size);
   void Close();
@@ -162,6 +166,7 @@ public:
 private:
   std::string m_path;
   bool m_open{false};
+  size_t m_at{0};
 };
 } // namespace XFILE
 
