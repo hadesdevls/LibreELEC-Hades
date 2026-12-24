@@ -63,7 +63,10 @@ ROOT = pathlib.Path(sys.argv[1])
 SKIN = ROOT / "addons/skin.estuary"
 XML = SKIN / "xml"
 DIALOG = "DialogPlayerProcessInfo.xml"
-LANGS = ("en_gb", "es_es", "es_ar", "es_mx", "de_de", "ru_ru")
+# The languages in which every name has to fit as it is. In another one (HADES_LANGS="fr_fr", one at a time: the rows of
+# a column are those of one language) a name that does not fit scrolls, and nothing else can be cut either.
+FIT = ("en_gb", "es_es", "es_ar", "es_mx", "de_de", "ru_ru")
+LANGS = tuple(os.environ.get("HADES_LANGS", "").split()) or FIT
 ROWS = ("HadesPanelRow", "HadesPanelRowFlash", "HadesPanelRowWide", "HadesPanelRowText")
 KEEP = 4  # the widest texts kept of each part of a label at each step (widths add up: the widest whole is among them)
 fails = []
@@ -692,8 +695,8 @@ def load_po(path):
 
 CORE = load_po(ROOT / "addons/resource.language.en_gb/resources/strings.po") or {}
 # (the strings of Hades in Kodi's core in the other languages, which go over the language add-ons)
-OVERLAY = {l: load_po(ROOT / ("system/language-overlay/resource.language.%s/strings.po" % l)) or {} for l in LANGS}
-SKINPO = {l: load_po(SKIN / ("language/resource.language.%s/strings.po" % l)) or {} for l in LANGS}
+OVERLAY = {l: load_po(ROOT / ("system/language-overlay/resource.language.%s/strings.po" % l)) or {} for l in {*LANGS, "en_gb"}}
+SKINPO = {l: load_po(SKIN / ("language/resource.language.%s/strings.po" % l)) or {} for l in {*LANGS, "en_gb"}}
 print("strings: core %d, the skin's %s" % (len(CORE), ", ".join("%s %d" % (l, len(SKINPO[l])) for l in LANGS)))
 used_strings = set()
 
@@ -1035,11 +1038,14 @@ for r in dialog.iter("control"):
 
 labels = [c for c in dialog.iter("control") if c.get("type") in ("label", "button", "fadelabel", "textbox")]
 SPEAKER_NAME = re.compile(r"(FL|FR|FC|FLC|FRC|LFE|SL|SR|BL|BR|BC|TFL|TFC|TFR|TC|TSL|TSR|TBL|TBC|TBR)")
+WIDE = "[\u3041-\u30ff\u3400-\u9fff\uf900-\ufaff][\u3001\u3002\u300d\uff09\u30fc\u3083\u3085\u3087\u3063\u30e3\u30e5\u30e7\u30c3]*"
 measured = 0
 over_msgs = set()
 closest = (0, 0.0, 0.0, "", "")
 skipped = []
 scrolling = set()
+# what scrolls in any language: the title and the lines below it, the profile, and the name that a tuner gives itself
+MAY_SCROLL = re.compile(r"the panel$|HadesPanelRow \$LOCALIZE\[19006\] in page 5551$")
 used_text = ""
 for c in labels:
     t = c.get("type")
@@ -1075,14 +1081,14 @@ for c in labels:
         for s in texts(text, lang, font):
             for line in clean(s).split("[CR]"):
                 if wrap:
-                    words, lines, cur = line.split(" "), [], ""
-                    for wd in words:
-                        cand = (cur + " " + wd) if cur else wd
-                        if measure(cand, font) > limit and cur:
+                    lines, cur = [], ""
+                    # (a line wraps at a space, or between two letters of Chinese or Japanese: NextWrapPosition())
+                    for wd in re.findall(r" *(?:%s|(?:(?!%s)[^ ])+)" % (WIDE, WIDE), line):
+                        if cur and measure(cur + wd, font) > limit:
                             lines.append(cur)
-                            cur = wd
+                            cur = wd.lstrip(" ")
                         else:
-                            cur = cand
+                            cur += wd
                     lines.append(cur)
                     lh = line_height(font)
                     maxl = int(-(-height_of(c) // lh)) if height_of(c) else len(lines)
@@ -1104,9 +1110,9 @@ for c in labels:
                 w = measure(line, font)
                 if limit - w < closest[1] or not closest[3]:
                     closest = (0, limit - w, w, lang, line)
-                if w > limit + 0.01 and scrolls:
+                if w > limit + 0.01 and scrolls and (lang not in FIT or MAY_SCROLL.match(where(c))):
                     scrolling.add("%s: %.1f px in %.1f (%s): %s" % (where(c), w, limit, font, line[:90]))
-                elif w > limit + 0.01:
+                elif w > limit + 0.01 and (lang in FIT or t != "button"):  # (which scrolls while it has the focus)
                     bad.setdefault(lang, "%.1f px in a label of %.1f px (%s): %s" % (w, limit, font, line[:170]))
     if bad:
         langs = sorted(bad)
@@ -1114,8 +1120,8 @@ for c in labels:
                               else "; ".join("%s %s" % (l, bad[l]) for l in langs))
         over_msgs.add(msg)
         fail(msg)
-print("labels measured: %d (6 languages, every text each can show); wider than their label: %d; not measured: %s" % (
-    measured, len(over_msgs), ", ".join("%d %s" % (skipped.count(k), k) for k in sorted(set(skipped))) or "none"))
+print("labels measured: %d (%d languages, every text each can show); wider than their label: %d; not measured: %s" % (
+    measured, len(LANGS), len(over_msgs), ", ".join("%d %s" % (skipped.count(k), k) for k in sorted(set(skipped))) or "none"))
 print("labels that scroll where their text is wider (read in full): %d" % len(scrolling))
 # a button with a second label (label2, drawn right-aligned in the same box, CGUIButtonControl::ProcessText()): where
 # the two meet, Kodi cuts both (CGUILabel::CheckAndCorrectOverlap()), so the widest text of each, together, must fit
@@ -1135,7 +1141,7 @@ for c in dialog.iter("control"):
         a = max(texts(c.findtext("label"), lang, font), key=lambda s: measure(clean(s), font))
         b = max(texts(l2, lang, font), key=lambda s: measure(clean(s), font))
         wa, wb = measure(clean(a), font), measure(clean(b), font)
-        if wa + wb > limit + 0.01:
+        if wa + wb > limit + 0.01 and lang in FIT:  # (the first one scrolls while the button has the focus)
             fail("button %s, %s: its label and label2 take %.1f px together in %.1f (%s): %s | %s" % (
                 c.get("id"), lang, wa + wb, limit, font, clean(a)[:80], clean(b)[:80]))
 print("buttons with a second label, both measured together: %d" % pairs)

@@ -149,6 +149,18 @@ for f in [H + 'DialogHadesPlayerInfo.xml', H + 'HadesIncludes.xml'] + [ESTUARY +
 
 # two texts of the same place, shown by the same conditions, are drawn one over the other ("not known" over the value that
 # is known: its condition has to be the opposite one)
+def when_of(c):
+    return tuple(sorted((v.text or '').strip() for v in c.findall('visible')))
+
+
+def box(c):
+    try:
+        x, y, w, h = (float(c.findtext(k)) for k in ('left', 'top', 'width', 'height'))
+    except (TypeError, ValueError):
+        return None
+    return x, y, x + w, y + h
+
+
 def over_another(xml):
     root = ET.fromstring(xml)
     for q in root.iter():
@@ -159,10 +171,17 @@ def over_another(xml):
             if c.get('type') != 'label' or not (c.findtext('label') or '').strip():
                 continue
             at = tuple((c.findtext(k) or '').strip() for k in ('left', 'top', 'right', 'bottom', 'align'))
-            when = tuple(sorted((v.text or '').strip() for v in c.findall('visible')))
+            when = when_of(c)
             if (at, when) in places:
                 yield places[at, when], c.findtext('label')
             places[at, when] = c.findtext('label')
+        # and a text on a group of figures that is shown when it is: "not known" on the figures that are known
+        boxes = [(c, box(c), when_of(c)) for c in q.findall('control') if c.get('type') in ('label', 'group')]
+        for i, (c, b, when) in enumerate(boxes):
+            for d, e, other in boxes[i + 1:]:
+                if (b and e and when and when == other and c.get('type') != d.get('type') and
+                        b[0] < e[2] and e[0] < b[2] and b[1] < e[3] and e[1] < b[3]):
+                    yield tuple(next((x.text for x in y.iter('label') if (x.text or '').strip()), '') for y in (c, d))
 
 
 for f in (H + 'DialogHadesPlayerInfo.xml', ESTUARY + 'DialogPlayerProcessInfo.xml'):

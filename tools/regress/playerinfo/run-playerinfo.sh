@@ -16,7 +16,8 @@
 #               validate_hades_dialog.py (the generated pages); the shapes of system/hades are those of the Hades skin
 #   skinpasses  the row of the GPU time of the passes (hades.dv.passes) in the generated dialog and in Estuary's file,
 #               and every text of the panel fits its label as Kodi measures it, in en_gb, es_es, es_ar, es_mx, de_de
-#               and ru_ru (skin_check.py: FreeType through ctypes, the fonts of the tree)
+#               and ru_ru (skin_check.py: FreeType through ctypes, the fonts of the tree); and in each of the other
+#               languages that the image has the letters of, with both skins, nothing is cut: what does not fit scrolls
 #   focus       the way of the focus in the pages of Estuary, of system/hades and of the Hades skin of this tree, as
 #               Kodi moves it (focus_check.py): what closes the panel, "?" and the rows that it leads to, the buttons,
 #               and the words of each term; and tools/hades-playerinfo/explain-rows.py --check (each row with the term
@@ -244,6 +245,18 @@ sc_mutant() {
     "$what: exit $(rg_exit "$L"), $n failed checks; $(grep -a -m1 -E "^FAIL.*${re}" "$L" | cut -c1-120)"
   rg_rm "$M"
 }
+# each_language <tree> <name>: skin_check.py on the tree in every language that the image has the letters of, one at a time;
+# how many there are, and those that failed
+each_language() {
+  local D=$RG_W/logs/$2
+  rg_fresh "$D"
+  ls "$K/system/language-overlay" | sed -n 's/^resource\.language\.//p' | grep -v -x -E 'am_et|hi_in|ml_in|my_mm|si_lk|ta_in|te_in|th_th' |
+    xargs -P "$RG_JOBS" -I{} sh -c "HADES_LANGS={} $RG_PY '$HERE/skin_check.py' '$1' > '$D/{}.log' 2>&1 < /dev/null"
+  EACH=$(ls "$D" | wc -l)
+  CUT=$(cd "$D" && grep -L -x 'SKIN-CHECK ALL PASSED' ./*.log | sed 's/^..//; s/\.log$//' | tr '\n' ' ')
+}
+# language_mutant <item> <python: s2 made of s, Estuary's DialogPlayerProcessInfo.xml> <what> <ERE of a FAIL line> <language>
+language_mutant() { HADES_LANGS=$5 sc_mutant "$1" "$2" "$3, in $5" "$4" addons/skin.estuary/xml/DialogPlayerProcessInfo.xml; }
 stage_skinpasses() {
   setup
   local L=$RG_W/logs/skin-check.log v r1 i1 r2 M
@@ -267,6 +280,15 @@ stage_skinpasses() {
   rg_log "$L" $RG_PY "$HERE/skin_check.py" "$J"
   v=$(rg_pass "$L" '^SKIN-CHECK ALL PASSED')
   rg_item skin-check-hades "$(rg_say "$v")" "with the letter of the Hades skin: $(rg_rest "$v"); $(grep -a -c '^FAIL' "$L") texts cut"
+  # every other language, in both: nothing is cut in any
+  local EACH CUT
+  each_language "$K" languages
+  rg_item skin-check-languages "$([ "$EACH" -ge 60 ] && [ -z "$CUT" ] && echo PASSED || echo FAILED)" "$EACH languages, one by one; with something cut: ${CUT:-none}"
+  each_language "$J" languages-hades
+  rg_item skin-check-languages-hades "$([ "$EACH" -ge 60 ] && [ -z "$CUT" ] && echo PASSED || echo FAILED)" "$EACH languages, with the letter of the Hades skin; with something cut: ${CUT:-none}"
+  language_mutant skin-check-language-cut 's2 = s.replace("<scroll>true</scroll>", "")' "the texts that do not fit cut instead of scrolled" 'px in a label of' fr_fr
+  language_mutant skin-check-language-room 's2 = s.replace(" + !String.IsEqual(Window(Home).Property(hades.out.signal),dv) + String.IsEmpty(Window(Home).Property(hades.out.cll))", " + String.IsEmpty(Window(Home).Property(hades.out.cll))")' \
+    "that the video has no light data beside that Dolby Vision has its own" 'reaches' fr_fr
   # a copy with that letter at 30 px must be found to cut
   $RG_PY - "$J/addons/skin.estuary/xml/Font.xml" <<'PY'
 import re, sys
