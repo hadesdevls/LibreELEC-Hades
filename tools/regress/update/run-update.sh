@@ -135,11 +135,11 @@ must_fail() {
 # 9730 changes the client of 9200, and 9731 texts of 9613; the patches made on top of these leave with them: 9720 (on
 # 9200), 9740, 9790, 9791, 9795 and 9798 (on 9731), 9796 and 9797 (on 9730), and 9867 (on 9798))
 # (and 9870 to 9873, 9907 and 9923, on the client as these leave it; 9910, 9911, 9913, 9921, 9922, 9924, 9925, 9927 to 9929,
-# 9931, 9933, 9935, 9945, 9946 and 9955, on the pages and the texts of 9795, 9798 and 9893; 9944, on the Spanish of 9867)
+# 9931, 9933, 9935, 9945, 9946, 9955 and 9965, on the pages and the texts of 9795, 9798 and 9893; 9944, on the Spanish of 9867)
 WITHOUT="9200 9201 9610 9612 9613 9730 9731 9720 9740 9790 9791 9795 9796 9797 9798 9867 9870 9871 9872 9873 9893 9907 9910 9911 9913 9921
-  9922 9923 9924 9925 9927 9928 9929 9931 9933 9935 9944 9945 9946 9955"
+  9922 9923 9924 9925 9927 9928 9929 9931 9933 9935 9944 9945 9946 9955 9965"
 # (made on top of the pages and the texts of the patches that these tests leave out, and nothing that they look at)
-LATER="9910 9911 9913 9921 9922 9924 9925 9927 9928 9929 9931 9933 9935 9944 9945 9946 9955"
+LATER="9910 9911 9913 9921 9922 9924 9925 9927 9928 9929 9931 9933 9935 9944 9945 9946 9955 9965"
 # (a third argument: one patch more, which must fail alone too: <name>.without-<patch>; a fourth: the patches made on
 # top of it, which leave with it; a fifth: the start of the names of its own checks, one of which must fail then)
 addon_stage() {
@@ -173,8 +173,19 @@ addon_stage() {
 # (9730: the folder of the trust read and written only as a folder of its own; 9796, 9797, 9873 and 9907 are made on top
 # of it, and 9910 to 9929, but 9923, on the texts of these)
 stage_client() { addon_stage client client_test.py 9730 "9796 9797 9873 9893 9907 $LATER" 'trust folder: '; }
-# (9923: a policy that the storage cannot keep)
-stage_ui() { addon_stage ui ui_test.py 9923 "" 'policy not kept: '; }
+# (9923: a policy that the storage cannot keep; 9965: what is new in a version, for the page of a phone)
+stage_ui() {
+  local T=$RG_W/ui-notes v why
+  addon_stage ui ui_test.py 9923 "" 'policy not kept: '
+  rg_fresh "$T"
+  why=$(settings_tree "$T/addon" "$REGRESS_LE_REF" 9965) || { rg_item ui.without-9965 FAILED "$why"; rg_rm "$T"; return 1; }
+  mkdir -p "$T/ref" "$T/tmp" && cp "$HERE/ref/1.3.2/"* "$T/ref/" && cp "$HERE/ui_test.py" "$T/"
+  echo 'export TMPDIR=/storage/tmp; exec /usr/bin/python3 -I -B /storage/ui_test.py /storage/addon /storage/ref' > "$T/run.sh"
+  rg_log "$RG_W/logs/ui-notes.log" in_image "$T"
+  v=$(must_fail "$RG_W/logs/ui-notes.log")
+  rg_item ui.without-9965 "$(rg_say "$v")" "without LibreELEC-settings-9965 alone: $(rg_rest "$v")"
+  rg_rm "$T"
+}
 
 stage_network() {
   local T=$RG_W/network L v m prog why F=resources/lib/hades_update.py

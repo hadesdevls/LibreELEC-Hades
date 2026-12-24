@@ -225,10 +225,10 @@ def releases(serial, items):
     return data, one_sig('b', b'hades-update-releases-1\n', data, 'hades-update-releases-signature-1')
 
 
-def manifest(serial, e):
+def manifest(serial, e, **more):
     data = json.dumps({'format': 'hades-update-manifest-1', 'channel': 'stable', 'serial': serial,
                        'issued': '2026-12-20T00:00:00Z', 'expires': '2099-12-20T00:00:00Z',
-                       'release': {k: e[k] for k in ('version', 'serial', 'min_serial', 'arch', 'file')}}).encode()
+                       'release': {k: e[k] for k in ('version', 'serial', 'min_serial', 'arch', 'file')} | more}).encode()
     return data, one_sig('b', b'hades-update-manifest-1\n', data, 'hades-update-signature-1')
 
 
@@ -527,6 +527,18 @@ RAN.clear()
 u.hades_look_for_phone()
 check('phone: a newer version, said to the phone only', told() == {'state': 'newer', 'version': '2.0.1'} and SHOWN == []
       and RAN == [], (told(), SHOWN))
+NEWS = 'https://example.invalid/releases/tag/v2.0.1'
+SERVED[BASE + 'hades-manifest.json'], SERVED[BASE + 'hades-manifest.json.sig'] = manifest(11, E201, notes=NEWS)
+u.hades_look_for_phone()
+check('phone: and what is new in it, as its signed manifest says', told() == {
+    'state': 'newer', 'version': '2.0.1', 'notes': NEWS} and SHOWN == [], (told(), SHOWN))
+SERVED[BASE + 'hades-manifest.json'] = SERVED[BASE + 'hades-manifest.json'].replace(b'/v2.0.1', b'/v9.9.9')
+u.hades_look_for_phone()
+check('phone: nothing of a manifest that is not the signed one', told().get('state') == 'failed' and 'notes' not in told(), told())
+SERVED[BASE + 'hades-manifest.json'], SERVED[BASE + 'hades-manifest.json.sig'] = manifest(11, E201, notes='http://example.invalid/')
+u.hades_look_for_phone()
+check('phone: nor an address that is not https', told().get('state') == 'failed' and 'notes' not in told(), told())
+SERVED[BASE + 'hades-manifest.json'], SERVED[BASE + 'hades-manifest.json.sig'] = manifest(11, E201, notes=NEWS)
 hu.fetch = cut
 u.hades_look_for_phone()
 check('phone: no answer of the channel, said to the phone with its reason and not on the screen',
@@ -543,7 +555,7 @@ check('phone: installed, with its signed manifest and without another question',
     os.path.join(u.LOCAL_UPDATE_DIR, 'hades-manifest.json')) and not any(s[0] in ('yesno', 'select') for s in SHOWN)
       and any('reboot' in str(r) for r in RAN) and told()['state'] == 'getting', (told(), RAN, SHOWN))
 u.hades_look_for_phone()
-check('phone: then it waits for the next start', told() == {'state': 'waiting', 'version': '2.0.1'}, told())
+check('phone: then it waits for the next start', told() == {'state': 'waiting', 'version': '2.0.1', 'notes': NEWS}, told())
 RAN.clear()
 u = fresh_module('phone-newest', serial=2000199)
 u.hades_look_for_phone()
