@@ -1,0 +1,200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 06:36:42 +0000
+Subject: [PATCH] [Hades][GBM] A kernel option that the card may have on by
+ itself
+
+The Dolby Vision tunnel of a Radeon RX 400 or RX 500 is on by itself now,
+and that of a Vega or a Radeon VII is not. The boot menus then have three
+answers: on, off, and nobody chose.
+
+What an option is where nobody chose is asked of the kernel, in the
+property HADES_BOOT_OPTION_DEFAULT of the connector, so that no card is
+known by its name here. The setting shows it, and has it for its own
+default, so a reset of the settings goes back to what the card does by
+itself. A choice is written to the boot menus as on or off, also where it
+is what the card does anyway: it then outlives a change of that default.
+
+A connector without that property, as those of Intel, is as before.
+---
+ xbmc/windowing/gbm/BootOptions.cpp  | 23 ++++++++++++++------
+ xbmc/windowing/gbm/BootOptions.h    | 12 ++++++++---
+ xbmc/windowing/gbm/drm/BootOption.h | 33 +++++++++++++++++++++++------
+ 3 files changed, 53 insertions(+), 15 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/BootOptions.cpp b/xbmc/windowing/gbm/BootOptions.cpp
+index 8e6a076e8f2988d12c66c74ea926679c5f69bd65..4b35a42f8792c303bdc1006afc2dd978d4879441 100644
+--- a/xbmc/windowing/gbm/BootOptions.cpp
++++ b/xbmc/windowing/gbm/BootOptions.cpp
+@@ -137,11 +137,16 @@ BO::State CBootOptions::Ask(const BO::Option& option, std::string& said)
+   return BO::StateOf(status, output);
+ }
+ 
+-void CBootOptions::Show(const BO::Option& option, bool on)
++void CBootOptions::Show(const BO::Option& option, bool on, bool byItself)
+ {
+   const auto component = CServiceBroker::GetSettingsComponent();
+   const auto settings = component ? component->GetSettings() : nullptr;
+-  if (!settings || !settings->GetSetting(option.setting) || settings->GetBool(option.setting) == on)
++  const auto setting = settings ? settings->GetSetting(option.setting) : nullptr;
++  if (!setting || setting->GetType() != SettingType::Boolean)
++    return;
++  // (first the default: a setting that has its default follows it, without a word to anybody)
++  std::static_pointer_cast<CSettingBool>(setting)->SetDefault(byItself);
++  if (settings->GetBool(option.setting) == on)
+     return;
+   t_showing = true;
+   settings->SetBool(option.setting, on);
+@@ -205,14 +210,20 @@ void CBootOptions::Read(CDRMConnector& connector)
+               named->setting);
+     return;
+   }
+-  Show(*named, BO::ShownOn(state));
++  // ... and what the card does by itself, which counts where nobody chose
++  std::string byItself;
++  if (const auto value = connector.ReadPropertyValue(BO::DEFAULT_PROPERTY))
++    if (const auto enumName = connector.GetPropertyEnumName(BO::DEFAULT_PROPERTY, *value))
++      byItself = *enumName;
++  m_byItself = BO::ByItself(byItself);
++  Show(*named, BO::ShownOn(state, m_byItself), m_byItself);
+   m_offered = named;
+   CLog::Log(LOGINFO,
+             "BootOption: {} names {} ({}): the setting \"{}\" is offered; the boot menus start the "
+             "system with it "
+-            "{}, and the running kernel has it {}",
++            "{}, the card has it {} by itself, and the running kernel has it {}",
+             connector.GetName(), named->kernel, BO::PROPERTY, named->setting, BO::NameOf(state),
+-            Running(*named));
++            m_byItself ? "on" : "off", Running(*named));
+   if (state == BO::State::MIXED || state == BO::State::OTHER)
+     CLog::Log(LOGWARNING,
+               "BootOption: the entries of the boot menus do not all have {} the same way ({}): the "
+@@ -258,7 +269,7 @@ void CBootOptions::OnSettingChanged(const std::shared_ptr<const CSetting>& setti
+   const BO::State state = Ask(*option, said);
+   CLog::Log(LOGINFO, "BootOption: the boot menus now have {} {} ({})", option->kernel,
+             BO::NameOf(state), said);
+-  Show(*option, BO::ShownOn(state));
++  Show(*option, BO::ShownOn(state, m_byItself), m_byItself);
+ }
+ 
+ int CBootOptions::Run(const std::vector<std::string>& arguments,
+diff --git a/xbmc/windowing/gbm/BootOptions.h b/xbmc/windowing/gbm/BootOptions.h
+index 388a983789fd92bcb13be17aa0bc10f2b77f12e4..6004f641ec534f6e12ebb4af728d6f2961228dd7 100644
+--- a/xbmc/windowing/gbm/BootOptions.h
++++ b/xbmc/windowing/gbm/BootOptions.h
+@@ -40,12 +40,16 @@ public:
+   void Unregister();
+ 
+   //! When the output is read: the option that its connector names, what the boot menus say of it
+-  //! (the setting is set to that), and what the running kernel has; all of it in kodi.log
++  //! (the setting is set to that, and its default to what the card has by itself), and what the
++  //! running kernel has; all of it in kodi.log
+   void Read(CDRMConnector& connector);
+ 
+   //! The setting is offered on the output that Kodi uses
+   bool Offers(std::string_view setting) const;
+ 
++  //! What the card of the output that Kodi uses does with the option where nobody chose
++  bool ByItself() const { return m_byItself; }
++
+   void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
+ 
+   //! Runs a program of the system without a shell, in the C locale and with only its own PATH; its
+@@ -56,12 +60,14 @@ public:
+                  std::string& errors);
+ 
+ private:
+-  //! The setting of the option shows on or off, without acting on it
+-  void Show(const BOOT_OPTION::Option& option, bool on);
++  //! The setting of the option shows on or off, without acting on it; its default is what the card
++  //! does by itself, so that a reset of the settings goes back to that
++  void Show(const BOOT_OPTION::Option& option, bool on, bool byItself);
+   //! What the boot menus say of the option now
+   static BOOT_OPTION::State Ask(const BOOT_OPTION::Option& option, std::string& said);
+ 
+   std::atomic<const BOOT_OPTION::Option*> m_offered{nullptr};
++  std::atomic<bool> m_byItself{false};
+   bool m_registered{false};
+ };
+ 
+diff --git a/xbmc/windowing/gbm/drm/BootOption.h b/xbmc/windowing/gbm/drm/BootOption.h
+index f25e653e8874494cd707d37f41891a5dcaa4fbfe..9b49b73f80338770f2dfb09c8750c9acaf5d0311 100644
+--- a/xbmc/windowing/gbm/drm/BootOption.h
++++ b/xbmc/windowing/gbm/drm/BootOption.h
+@@ -19,8 +19,14 @@
+  * immutable property HADES_BOOT_OPTION, whatever its value is now, and the setting is shown where
+  * the connector of the output has it. Its value is the one of the boot menus, which keep it
+  * ("internal-disks option NAME [on|off]" reads and writes it there): it applies from the next
+- * start. What the running kernel has is in /sys/module. This file holds what decides, with nothing
+- * of Kodi in it, so that it can be tested on the host.
++ * start. What the running kernel has is in /sys/module.
++ * Where nobody chose, the menus say "default", and the kernel does what it does with that display
++ * core by itself: the tunnel is on by itself on Polaris, where people have seen it work, and off on
++ * Vega M, Vega and Radeon VII. The kernel says which in the immutable property
++ * HADES_BOOT_OPTION_DEFAULT of the same connector (linux-9905), so nothing here knows a card by its
++ * name: the setting then shows that, and has it for its own default. What a person chooses is
++ * written as such ("on", "off"), also where it is what the card does by itself.
++ * This file holds what decides, with nothing of Kodi in it, so that it can be tested on the host.
+  */
+ 
+ #include <array>
+@@ -35,6 +41,8 @@ namespace KODI::WINDOWING::GBM::BOOT_OPTION
+ 
+ //! The property of the connector, and the program that reads and writes the boot menus
+ inline constexpr const char* PROPERTY = "HADES_BOOT_OPTION";
++//! ... and what the kernel does with the option there where nobody chose, "off" or "on"
++inline constexpr const char* DEFAULT_PROPERTY = "HADES_BOOT_OPTION_DEFAULT";
+ inline constexpr const char* PROGRAM = "/usr/lib/libreelec/internal-disks";
+ 
+ struct Option
+@@ -93,8 +101,9 @@ enum class State
+ {
+   ON,
+   OFF,
++  DEFAULT, //!< nobody chose: as the card has it by itself (ByItself())
+   MIXED, //!< on in some of the entries that start the system and not in others (a menu changed by hand)
+-  OTHER, //!< a line with the word twice, or with another value than 0 or 1
++  OTHER, //!< a line with the word twice, or with a value that the option does not have
+   UNAVAILABLE, //!< no boot menu, or one that this system does not make (exit status 10, 11)
+   FAILED, //!< the program could not be run, or said something else
+ };
+@@ -107,6 +116,8 @@ inline const char* NameOf(State state)
+       return "on";
+     case State::OFF:
+       return "off";
++    case State::DEFAULT:
++      return "default";
+     case State::MIXED:
+       return "mixed";
+     case State::OTHER:
+@@ -131,6 +142,8 @@ inline State StateOf(int exitStatus, std::string_view output)
+     return State::ON;
+   if (line == "off")
+     return State::OFF;
++  if (line == "default")
++    return State::DEFAULT;
+   if (line == "mixed")
+     return State::MIXED;
+   if (line == "other")
+@@ -138,10 +151,18 @@ inline State StateOf(int exitStatus, std::string_view output)
+   return State::FAILED;
+ }
+ 
+-//! What the setting shows for a state: on only where every entry starts the system with it
+-inline bool ShownOn(State state)
++//! What the card does by itself, from the name of the value of DEFAULT_PROPERTY; off where the
++//! connector has no such property (the options of Intel, which are off by themselves)
++inline bool ByItself(std::string_view value)
+ {
+-  return state == State::ON;
++  return value == "on";
++}
++
++//! What the setting shows for a state: on only where every entry starts the system with it, or
++//! where nobody chose and the card has it on by itself
++inline bool ShownOn(State state, bool byItself)
++{
++  return state == State::ON || (state == State::DEFAULT && byItself);
+ }
+ 
+ //! The setting is offered where the connector names the option, and the menus can be told and
