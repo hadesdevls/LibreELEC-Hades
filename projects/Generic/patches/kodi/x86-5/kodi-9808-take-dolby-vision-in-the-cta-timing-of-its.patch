@@ -1,0 +1,250 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:46:07 +0000
+Subject: [PATCH] [Hades][GBM] Take Dolby Vision in the CTA timing of its mode
+
+i915, xe and amdgpu refuse native Dolby Vision in a mode without a CTA
+VIC, and a display may list the same size at the same refresh rate
+twice: its own timing, often the one of the menus, with another blanking
+or the opposite sync polarity, and the CTA one. Kodi looks at the size
+and the rate only, so a film at the rate of the menus stayed in the
+first and lost Dolby Vision although the display had a mode for it.
+
+The other one is taken now for native Dolby Vision. Nothing changes in a
+mode that has its VIC, where the display lists no other, on NVIDIA, or
+for any other video.
+
+The idea of using the listed CTA timing comes from CroqueMr's CB1.
+---
+ xbmc/windowing/Resolution.cpp         | 41 ++++++++++++++--
+ xbmc/windowing/Resolution.h           |  4 ++
+ xbmc/windowing/WinSystem.h            |  3 ++
+ xbmc/windowing/gbm/WinSystemGbm.cpp   | 11 +++++
+ xbmc/windowing/gbm/WinSystemGbm.h     |  1 +
+ xbmc/windowing/gbm/drm/CMakeLists.txt |  1 +
+ xbmc/windowing/gbm/drm/CtaTiming.h    | 68 +++++++++++++++++++++++++++
+ 7 files changed, 125 insertions(+), 4 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/drm/CtaTiming.h
+
+diff --git a/xbmc/windowing/Resolution.cpp b/xbmc/windowing/Resolution.cpp
+index 2e6d72f247c5c80facf90d18af2f5e81e00ff8ab..9ec228c1a9029afc94b9a3e13c771cc63c8121cc 100644
+--- a/xbmc/windowing/Resolution.cpp
++++ b/xbmc/windowing/Resolution.cpp
+@@ -269,9 +269,10 @@ RESOLUTION CResolutionUtils::ChooseBestResolution(float fps,
+   // a transport mode (3840x2160 at 23.976 to 60 Hz), also for a stream of another resolution:
+   // only the size changes, to the transport mode with the refresh rate chosen above, among the
+   // modes the whitelist allows. The cadence is never changed.
+-  if (nativeDV && !is3D)
+-    FindDVTransportResolution(
+-        CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(res).fRefreshRate, true, res);
++  if (nativeDV && !is3D &&
++      FindDVTransportResolution(
++          CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(res).fRefreshRate, true, res))
++    TakeDVTiming(res);
+ #endif
+ 
+   // Hades: "Video at its own rate with VRR" at "Where the display has no mode at the video's rate":
+@@ -425,6 +426,37 @@ bool CResolutionUtils::FindDVTransportResolution(float refresh, bool useWhitelis
+   return false;
+ }
+ 
++void CResolutionUtils::TakeDVTiming(RESOLUTION& resolution)
++{
++  auto* winSystem = CServiceBroker::GetWinSystem();
++  auto& gfx = winSystem->GetGfxContext();
++  const RESOLUTION_INFO now = gfx.GetResInfo(resolution);
++  if (winSystem->TakesDVTiming(now))
++    return;
++  // (not the whitelist: it names a mode by its size and refresh rate, which are the same)
++  std::vector<RESOLUTION> modes;
++  gfx.GetAllowedResolutions(modes);
++  for (const RESOLUTION r : modes)
++  {
++    const RESOLUTION_INFO info = gfx.GetResInfo(r);
++    if (info.iScreenWidth == now.iScreenWidth && info.iScreenHeight == now.iScreenHeight &&
++        MathUtils::FloatEquals(info.fRefreshRate, now.fRefreshRate, 0.01f) &&
++        IsDVTransportResolution(r) && winSystem->TakesDVTiming(info))
++    {
++      CLog::Log(LOGINFO,
++                "[DV] {} ({}) in place of {} ({}): the driver takes native Dolby Vision only in a "
++                "CTA timing, and that one is not",
++                info.strMode, r, now.strMode, resolution);
++      resolution = r;
++      return;
++    }
++  }
++  CLog::Log(LOGINFO,
++            "[DV] {} has no CTA timing, and the display lists none of its size and refresh rate: the "
++            "driver may refuse native Dolby Vision in it",
++            now.strMode);
++}
++
+ RESOLUTION CResolutionUtils::ChooseDVResolutionWithoutAdjustment(bool nativeDV)
+ {
+   auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+@@ -433,7 +465,8 @@ RESOLUTION CResolutionUtils::ChooseDVResolutionWithoutAdjustment(bool nativeDV)
+   if (nativeDV)
+   {
+     RESOLUTION res = current;
+-    FindDVTransportResolution(refresh, false, res);
++    if (FindDVTransportResolution(refresh, false, res))
++      TakeDVTiming(res);
+     return res;
+   }
+   // The GUI mode, as CGraphicContext::SetFullScreenVideo() restores it when playback stops. Kodi
+diff --git a/xbmc/windowing/Resolution.h b/xbmc/windowing/Resolution.h
+index ba49838023db778fdccbea29e11bc7ab1930c1ae..1e8efe46a10c790f14db8b6aea896d2b375dcc7c 100644
+--- a/xbmc/windowing/Resolution.h
++++ b/xbmc/windowing/Resolution.h
+@@ -158,6 +158,10 @@ public:
+   //! when useWhitelist is false). Returns whether resolution is (now) a transport mode. Hades:
+   //! one of 1920x1080 only where none of 3840x2160 is there.
+   static bool FindDVTransportResolution(float refresh, bool useWhitelist, RESOLUTION& resolution);
++  //! Hades: a transport mode in whose timing the driver refuses native output (CtaTiming.h) is
++  //! replaced by the mode of the same size and refresh rate that it takes, where the display lists
++  //! one; otherwise it stays.
++  static void TakeDVTiming(RESOLUTION& resolution);
+   //! The mode for a new stream when the refresh-rate adjustment is off: the current one, the
+   //! transport mode with its refresh rate for native Dolby Vision, and the GUI mode again for
+   //! another stream after one that got such a mode.
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index 9f1909344ff75bb90d762f25311e1d07d7937d9f..7e94f802e73146abb118307235de120df1b8e0e1 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -240,6 +240,9 @@ public:
+   //! that are about what is sent to such a display are shown; a display that does not have it
+   //! never sees them.
+   virtual bool SupportsDVDisplay() const { return false; }
++  //! \brief Hades: the driver of the output takes native Dolby Vision in the timing of this mode
++  //! (one of the size and refresh rate of its transport); true where it does not ask for one.
++  virtual bool TakesDVTiming(const RESOLUTION_INFO& res) const { return true; }
+   /*!
+    * \brief Whether the picture that is presented is somewhere else than in the window framebuffer
+    *
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 921edc29b23bfb6dabea912b8752cbddbb799c6a..efcde27b4a94bcf0431b9e6c767ab5f9c5109b6e 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -29,6 +29,7 @@
+ #include "dialogs/GUIDialogTextViewer.h"
+ #include "dialogs/GUIDialogYesNo.h"
+ #include "dialogs/HadesPanelActions.h"
++#include "drm/CtaTiming.h"
+ #include "drm/DRMAtomic.h"
+ #include "drm/DRMDisplayWatch.h"
+ #include "drm/DRMMonitorConfirm.h"
+@@ -10193,6 +10194,16 @@ bool CWinSystemGbm::SupportsDVMenusChoice() const
+ #endif
+ }
+ 
++bool CWinSystemGbm::TakesDVTiming(const RESOLUTION_INFO& res) const
++{
++  // (nvidia-drm takes a mode without a CTA VIC, and says VIC 0 in the AVI InfoFrame)
++  CDRMConnector* connector = m_DRM ? m_DRM->GetConnector() : nullptr;
++  const int index = res.strId.empty() ? -1 : std::atoi(res.strId.c_str());
++  return !connector || !connector->SupportsProperty("DVBRIDGE_DV_STANDARD_LAB") || index < 0 ||
++         index >= connector->GetModesCount() ||
++         CTA_TIMING::HasTunnelVic(*connector->GetModeForIndex(index));
++}
++
+ bool CWinSystemGbm::SupportsDVDisplay() const
+ {
+ #ifdef HAVE_DVBRIDGE
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 429f1357a3dba1a355ea3caf54662b0719b5f61b..fb5ecc4ebeee5ac502dfebfab6bf0100ba2fe4bb 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -437,6 +437,7 @@ public:
+   //! Hades: the display declares Dolby Vision (its display information, as the Dolby Vision
+   //! decisions read it)
+   bool SupportsDVDisplay() const override;
++  bool TakesDVTiming(const RESOLUTION_INFO& res) const override;
+ 
+   // holding the returned reference defers video plane teardown until it is released
+   std::shared_ptr<CVideoLayerBridge> GetVideoLayerBridge() const { return m_videoLayerBridge; }
+diff --git a/xbmc/windowing/gbm/drm/CMakeLists.txt b/xbmc/windowing/gbm/drm/CMakeLists.txt
+index 2094b542fe88954c48258e2fa68abc2a650596b4..0800f5d9e5cdddd7481b0cb5a568c9ee982420e7 100644
+--- a/xbmc/windowing/gbm/drm/CMakeLists.txt
++++ b/xbmc/windowing/gbm/drm/CMakeLists.txt
+@@ -34,6 +34,7 @@ if(ENABLE_DVBRIDGE)
+   list(APPEND HEADERS DVBridgeRefused.h
+                       DVDualMode.h
+                       OutputHandover.h
++                      CtaTiming.h
+                       DVHdmi14b.h
+                       LibdrmKms.h
+                       OutputState.h
+diff --git a/xbmc/windowing/gbm/drm/CtaTiming.h b/xbmc/windowing/gbm/drm/CtaTiming.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f287df38d0f78577aec1bb980ef723460e57f368
+--- /dev/null
++++ b/xbmc/windowing/gbm/drm/CtaTiming.h
+@@ -0,0 +1,68 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <array>
++#include <cstdint>
++
++/*
++ * Hades: whether a mode is one that the Dolby Vision tunnel of i915, xe and amdgpu takes: the
++ * kernel names it in the AVI InfoFrame by its CTA VIC, and refuses native output in a mode without
++ * one. A display may list the same size at the same refresh rate twice: its own detailed timing,
++ * often the preferred one that the menus use, with another blanking or the opposite sync polarity,
++ * and the CTA one. (The idea of taking the listed CTA timing comes from CroqueMr's CB1.)
++ * Pure: a test builds it on the host.
++ */
++namespace CTA_TIMING
++{
++struct Timing
++{
++  uint32_t clock; //!< kHz
++  uint16_t hdisplay, hsyncStart, hsyncEnd, htotal;
++  uint16_t vdisplay, vsyncStart, vsyncEnd, vtotal;
++};
++
++//! CTA-861: VIC 32, 33, 34, 31, 16 and 93 to 97, all of them with both sync polarities positive
++inline constexpr std::array<Timing, 10> TUNNEL{{
++    {74250, 1920, 2558, 2602, 2750, 1080, 1084, 1089, 1125},
++    {74250, 1920, 2448, 2492, 2640, 1080, 1084, 1089, 1125},
++    {74250, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125},
++    {148500, 1920, 2448, 2492, 2640, 1080, 1084, 1089, 1125},
++    {148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125},
++    {297000, 3840, 5116, 5204, 5500, 2160, 2168, 2178, 2250},
++    {297000, 3840, 4896, 4984, 5280, 2160, 2168, 2178, 2250},
++    {297000, 3840, 4016, 4104, 4400, 2160, 2168, 2178, 2250},
++    {594000, 3840, 4896, 4984, 5280, 2160, 2168, 2178, 2250},
++    {594000, 3840, 4016, 4104, 4400, 2160, 2168, 2178, 2250},
++}};
++inline constexpr uint32_t POSITIVE_SYNCS = 0x1 | 0x4; //!< DRM_MODE_FLAG_PHSYNC and PVSYNC
++
++//! The mode (a drmModeModeInfo) has the timing of a VIC of the tunnel, as drm_match_cea_mode()
++//! compares it: the clock in whole picoseconds, at 1000/1001 of it too (not at 25 and 50 Hz), the
++//! rest exactly
++template<typename Mode>
++bool HasTunnelVic(const Mode& mode)
++{
++  if (!mode.clock || mode.flags != POSITIVE_SYNCS || mode.hskew || mode.vscan > 1)
++    return false;
++  const auto picoseconds = [](uint32_t kHz) { return 1000000000U / kHz; };
++  for (const auto& t : TUNNEL)
++  {
++    if (mode.hdisplay != t.hdisplay || mode.hsync_start != t.hsyncStart ||
++        mode.hsync_end != t.hsyncEnd || mode.htotal != t.htotal || mode.vdisplay != t.vdisplay ||
++        mode.vsync_start != t.vsyncStart || mode.vsync_end != t.vsyncEnd || mode.vtotal != t.vtotal)
++      continue;
++    const bool ntsc = t.htotal != 2640 && t.htotal != 5280;
++    if (picoseconds(mode.clock) == picoseconds(t.clock) ||
++        (ntsc && picoseconds(mode.clock) == picoseconds((t.clock * 1000 + 500) / 1001)))
++      return true;
++  }
++  return false;
++}
++} // namespace CTA_TIMING
