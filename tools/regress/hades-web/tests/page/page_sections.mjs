@@ -819,6 +819,8 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       await press(page, 'tests');
       await press(page, 'test.lut');
       check(await reads(page, '.note', T['lut.now.tvled']), 'calibration: with native Dolby Vision it says why no file acts');
+      // (why, which comes with the news of the picture, may be there before the files, which are asked for)
+      await reads(page, '.cards [role=radio] b', 'Night.cal');
       check(await names(1) === `${T['lut.none']},C5 Cinema 2.4.cube,Night.cal` && await chosen(1) === 'C5 Cinema 2.4.cube', `calibration: what can be for SDR: ${await names(1)}`);
       check(await names(2) === `${T['lut.none']},C5 HDR.cube,Night.cal` && await chosen(2) === T['lut.none'], `calibration: and for HDR: ${await names(2)}`);
       check(await page.run(`[...document.querySelectorAll('.sheet [role=switch]')].at(-1).disabled`), 'calibration: with and without it, not where it does not act');
