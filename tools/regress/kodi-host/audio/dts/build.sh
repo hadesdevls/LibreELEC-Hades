@@ -65,7 +65,10 @@ elif (( $# == 7 )); then
           /^bool VideoPlayerCodec::PacketIsBeforeSeek(/,/^}$/p' \
     "$pap/VideoPlayerCodec.cpp" > "$D/reader.inc"
   # Use the raw branch of ReadSamples, down to the return to the player.
-  sed -n '/^uint8_t \*CAudioDecoder::GetRawData(/,/^}$/p
+  sed -n '/^#define READ_/p' "$pap/ICodec.h" > "$D/status.inc"
+  sed -n '/^#define STATUS_/p; /^#define RET_/p' "$pap/AudioDecoder.h" >> "$D/status.inc"
+  sed -n '/^int64_t CAudioDecoder::Seek(/,/^}$/p
+          /^uint8_t \*CAudioDecoder::GetRawData(/,/^}$/p
           /^int CAudioDecoder::ReadSamples(/,/^}$/ {
             /^  if (m_codec->m_format.m_dataFormat != AE_FMT_RAW)/,/^  else$/d
             p

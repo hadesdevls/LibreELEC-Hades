@@ -35,6 +35,8 @@ EXPECTED = {
     'music-container': {28: 'end'},
     'music-io': {25: 'end'},
     'music-seek': {36: 'after seek'},
+    'music-resume': {36: 'resume state'},
+    'music-rejected': {36: 'failed seek'},
     'music-track': {37: 'next track'},
     'music-refused': {39: 'not accepted'},
 }

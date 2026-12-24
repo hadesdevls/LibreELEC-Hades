@@ -38,9 +38,7 @@ void require(bool value, const std::string& text)
 // The same generated TrueHD units and DTS frames as the transport tests.
 #include "samples.inc"
 
-enum { READ_SUCCESS, READ_ERROR, READ_EOF };
-enum { RET_SUCCESS, RET_ERROR, RET_SLEEP };
-enum { STATUS_NO_FILE, STATUS_QUEUING, STATUS_QUEUED, STATUS_PLAYING, STATUS_ENDING, STATUS_ENDED };
+#include "status.inc"
 
 struct Input
 {
@@ -60,6 +58,7 @@ struct Demux
   unsigned discarded = 0;
   unsigned other = 0;
   bool timestamp = false;
+  bool seekable = true;
   DemuxPacket* Read()
   {
     ++reads;
@@ -99,6 +98,8 @@ struct Demux
   }
   bool SeekTime(int, bool)
   {
+    if (!seekable)
+      return false;
     index = 0;
     return true;
   }
@@ -177,6 +178,7 @@ struct VideoPlayerCodec
   Input* m_pInputStream;
   std::atomic<bool>* m_readAbort;
   int m_nAudioStream = 0;
+  int64_t m_TotalTime = 1000;
   unsigned m_nDecodedLen = 0;
   DVDAudioFrame m_audioFrame{};
   bool m_rawEnded = false;
@@ -209,6 +211,11 @@ struct CAudioDecoder
   explicit CAudioDecoder(VideoPlayerCodec* c) : m_codec(c) {}
   uint8_t* GetRawData(int& size);
   int ReadSamples(int);
+  int64_t Seek(int64_t ms);
+  struct
+  {
+    void Clear() {}
+  } m_pcmBuffer;
 };
 
 #include "decode.inc"
@@ -258,6 +265,10 @@ struct Player
   Packets receive()
   {
     CAudioDecoder audio(&reader);
+    return receive(audio);
+  }
+  Packets receive(CAudioDecoder& audio)
+  {
     Packets packets;
     for (unsigned count = 0; !audio.m_eof && count < 1000; ++count)
     {
@@ -451,9 +462,24 @@ void progress()
     input.packets = generate(HD, 2);
     input.timestamp = true;
     Player p(HD, input);
-    require(p.receive() == input.packets && p.codec.ends == 1, "before seek");
-    require(p.reader.Seek(120), "seek");
-    require(p.receive() == Packets{input.packets[1]} && p.codec.ends == 2, "after seek");
+    // A request may arrive after the decoder has reached the end but
+    // before the player has retired this stream. Use the same decoder.
+    CAudioDecoder audio(&p.reader);
+    require(p.receive(audio) == input.packets && p.codec.ends == 1 &&
+                audio.m_status == STATUS_ENDED, "before seek");
+    require(audio.Seek(120) && audio.m_status == STATUS_PLAYING && !audio.m_eof, "resume state");
+    require(p.receive(audio) == Packets{input.packets[1]} && p.codec.ends == 2, "after seek");
+
+    // Repeat before polling the final output buffer.
+    require(audio.Seek(120) && audio.ReadSamples(1024) == RET_SUCCESS, "seek");
+    int size = 0;
+    require(audio.GetRawData(size) && size > 0 && audio.ReadSamples(1024) == RET_SLEEP &&
+                audio.m_status == STATUS_ENDING, "ending");
+    input.seekable = false;
+    require(!audio.Seek(0) && audio.m_status == STATUS_ENDING && audio.m_eof, "failed seek");
+    input.seekable = true;
+    require(audio.Seek(0) && audio.m_status == STATUS_PLAYING && !audio.m_eof, "resume ending");
+    require(p.receive(audio) == input.packets && p.codec.ends == 4, "new data");
   });
   check("track change", []
   {
