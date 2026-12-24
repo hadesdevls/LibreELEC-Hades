@@ -701,6 +701,69 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       await does(far, 'hand: a finger that passes over the line', [], () => page.drag([on], [[on[0] + 70, on[1]]]), 700);
       return [page];
     },
+    /**
+     * A connection that is cut while a finger is at something, and a film that goes to another place: what was put last is
+     * put when the player is back, if that is soon, and what is shown stays until there is something else
+     */
+    async handlost(far, browser) {
+      const page = await enters(far, await browser.page(), 3), there = {curves: hand.kept(0), now: 1}, top = 'main [data-id="top"]';
+      const player = hand.player(far, 0, there);
+      film(far);
+      await house(far, browser, 0, a => ({...a, 210: byHand(0, there), 137: {...a[137], controls: a[137].controls.map(c => ({...c, here: false}))}}));
+      player({}, {hand: {}});
+      const cuts = async () => {
+        far.say('porter off');
+        await page.until(`document.querySelector('.lost:not([hidden])')`, 6000);
+      };
+      const back = async () => {
+        far.say('porter on');
+        await page.until(`document.querySelector('.lost[hidden]')`, 9000);
+      };
+      const says = `document.querySelector('${top} output')?.textContent`, put = o => o.filter(q => q[0] === 'handput');
+      await opens(page, 'hand');
+      await press(page, 'hand.of.fit');
+      await page.until(`document.querySelector('${top} input')`);
+      await cuts();
+      await slide(page, `${top} input`, 1);
+      await sleep(200);
+      await slide(page, `${top} input`, 2.4);
+      await sleep(2500);
+      check(await page.run(says) === '2.4 %', `handlost: it stays where the finger left it: ${await page.run(says)}`);
+      await does(far, 'handlost: the last value, once, when the player is back', o => same(put(o), [['handput', 'screen.top', '2.4']]), back, 1500);
+      await cuts();
+      await slide(page, `${top} input`, 3);
+      await sleep(20500);
+      await does(far, 'handlost: nothing of long ago', o => !put(o).length, back, 1500);
+      check(await page.until(`${says} === '0.0 %'`), `handlost: and it is as the player has it: ${await page.run(says)}`);
+
+      // ---- a slider, that shows what the player says as soon as no finger is at it
+      const black = `main [data-id="black"]`, was = `window.was`;
+      await press(page, 'hand.of.screen');
+      await page.until(`document.querySelector('${black} input')`);
+      await cuts();
+      await slide(page, `${black} input`, .5);
+      await page.run(`${was} = [document.querySelector('${black} output').textContent], new MutationObserver(() => ${was}.push(document.querySelector('${black} output').textContent)).observe(document.querySelector('${black}'), {subtree: true, childList: true, characterData: true, attributes: true}), 1`);
+      await sleep(1700);
+      await does(far, 'handlost: another one', o => same(put(o).map(q => q[2]), ['0.5']), back, 1000);
+      check((await page.run(was)).every(v => v === '+0.5 %'), `handlost: it does not go back to go there again: ${await page.run(was)}`);
+
+      // ---- the lines of a film that is searched
+      await press(page, 'hand.of.film');
+      const shown = `[...document.querySelectorAll('main .bend .dot')].some(d => /on your display/.test(d.getAttribute('aria-valuetext')))`;
+      check(await page.until(shown), 'handlost: what a point does, on this display');
+      far.kodi('comes 213 nothing');
+      check((await later(far, 1500)).some(o => o[0] === 'handlines') && await page.run(shown), 'handlost: with no picture for a moment, what there is stays');
+      far.tell('pic', 3, pic({v: 6, route: 'dvtv'}));
+      check(await page.until(`!(${shown})`), 'handlost: and goes where Hades does not fit the film');
+
+      // ---- why something does nothing, only where it is known
+      const why = JSON.stringify(T['hand.why.tv']), told = `document.querySelector('main').innerText.includes(${why})`;
+      far.tell('pic', 3, pic({v: 7, route: 'dvtv'}));
+      check(await page.until(told), 'handlost: the TV makes it');
+      far.tell('pic', 3, pic({v: 8, route: ''}));
+      check(await page.until(`!(${told})`), 'handlost: nothing is said of a film that has no picture yet');
+      return [page];
+    },
     /** What the display does not get right: its values, the white over greys that are put up for it, the greys and the colours of a meter */
     async display(far, browser) {
       const page = await enters(far, await browser.page(), 3), {fine} = {fine: name => `main [data-id="${name}"]`};
@@ -2022,6 +2085,11 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
     'curve-three-beside': ['hand', 'bend.js', `[...beside, i].slice(-2)`, `[...beside, i]`, /hand: beside: /],
     'curve-with-nothing-on': ['hand', 'bend.js', `if (can() && rises`, `if (rises`, /goes nowhere until it is kept/],
     'curve-fixed-jumps': ['hand', 'bend.js', `fixed ? line ? nits(along(line, pq(from))) : Math.min(to, reach())`, `fixed ? to`, /with the light that it had/],
+    'again-never': ['handlost', 'kit.js', `await run(...mine) === 'lost' && await`, `await run(...mine) === 'never' && await`, /the last value, once/],
+    'again-always': ['handlost', 'kit.js', `const AGAIN_MS = 20000;`, `const AGAIN_MS = 60000;`, /nothing of long ago/],
+    'again-let-go': ['handlost', 'kit.js', `performance.now() > until && !go.waits()`, `performance.now() > until`, /does not go back/],
+    'lines-gone': ['handlost', 'bend.js', `if (typeof came === 'string')`, `if (typeof came === 'number')`, /what there is stays/],
+    'why-not-known': ['handlost', 'why.js', `|| !state.pic?.route ||`, `||`, /has no picture yet/],
     'curve-under-finger': ['handfinger', 'bend.js', `e.pointerType !== 'mouse'`, `false`, /passes over the line/],
     'chosen-out-of-sight': ['handfinger', 'kit.js', `      requestAnimationFrame(show);`, `      show;`, /the curve that is chosen is in sight/],
     'few-first': ['settings', 'find.js', `? 2.5 : 0`, `? 0 : 0`, /before what is for few|it goes to it/],

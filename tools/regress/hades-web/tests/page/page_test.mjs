@@ -693,7 +693,7 @@ async function run(name, change) {
     far.say('porter on');
     await sleep(300);
     for (const page of await SCENARIOS[name](far, browser))
-      check(page.errors.length === 0 || (name === 'lost' && page.errors.every(e => /ERR_|status of 50\d/.test(e))), `errors: ${name}: ${page.errors.slice(0, 3).join(' | ')}`);
+      check(page.errors.length === 0 || (['lost', 'handlost'].includes(name) && page.errors.every(e => /ERR_|status of 50\d/.test(e))), `errors: ${name}: ${page.errors.slice(0, 3).join(' | ')}`);
   } catch (error) {
     check(false, `${name}: ${error.message}`);
   }
