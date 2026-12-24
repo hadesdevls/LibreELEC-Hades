@@ -1,0 +1,456 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 03:28:30 +0000
+Subject: [PATCH] [Hades][Skin] Never open a keyboard from a row of Home
+
+A row of Home lists a folder of an add-on by itself, as soon as it
+has the focus. Where that folder asks what to search, the keyboard
+of the add-on opened over Home with nobody having asked for it,
+and again each time that the row was filled. On the search page,
+a search that asked for more than its words did the same.
+
+Every listing of a row now runs as one in the background, with words
+or without them: whatever else the add-on asks for is answered as if
+the keyboard had been closed, however often it asks, also once its
+folder is done or the row is gone. A run is told by its script, so the
+same add-on still shows its keyboard to a user who opens it meanwhile.
+
+The row says that the folder asks what to search, and not that it is
+empty. "More..." is left out only for a search with words, whose full
+list would ask for them again, and stays on every other row.
+
+Fixes: 2ccdca3ee1a7 ("[Hades][Python] Give an add-on the words that were already typed")
+Fixes: 248e03677fe1 ("[Hades][Skin] Put any folder of an add-on on Home")
+---
+ xbmc/filesystem/PluginDirectory.cpp           |  4 +
+ xbmc/filesystem/PluginRequest.h               |  2 +-
+ .../listproviders/DirectoryProvider.cpp       |  4 +-
+ xbmc/interfaces/generic/ScriptText.cpp        | 81 ++++++++++++++-----
+ xbmc/interfaces/generic/ScriptText.h          | 27 ++++++-
+ xbmc/windows/GUIWindowHadesSearch.cpp         |  8 +-
+ xbmc/windows/HomeEditor.cpp                   |  2 +-
+ xbmc/windows/HomeSources.cpp                  | 19 +++--
+ xbmc/windows/HomeSources.h                    |  6 +-
+ 9 files changed, 109 insertions(+), 44 deletions(-)
+
+diff --git a/xbmc/filesystem/PluginDirectory.cpp b/xbmc/filesystem/PluginDirectory.cpp
+index 751671d644b1e902f7595a26a86db208dbababaf..9272707aea694b20a5a86a4a4ad5fc24ed8e7965 100644
+--- a/xbmc/filesystem/PluginDirectory.cpp
++++ b/xbmc/filesystem/PluginDirectory.cpp
+@@ -28,7 +28,9 @@
+ #include "utils/log.h"
+ #include "video/VideoInfoTag.h"
+ 
++#include <memory>
+ #include <mutex>
++#include <optional>
+ #include <utility>
+ 
+ using namespace XFILE;
+@@ -133,6 +135,8 @@ bool CPluginDirectory::StartScript(const CURL& url, bool resume)
+ 
+   // run the script, with the text that the user already gave for it, if any
+   m_text = m_request ? m_request->text : CScriptText::Take(path);
++  if (m_request && !m_text)
++    m_text = std::make_shared<CScriptText>(std::nullopt, 60s, CScriptText::Run::BACKGROUND);
+   CScriptText::Starting(addon->ID(), m_text);
+   const bool success = RunScript(this, addon, url, resume);
+   if (m_text)
+diff --git a/xbmc/filesystem/PluginRequest.h b/xbmc/filesystem/PluginRequest.h
+index 61762c79ed40ba3ec74f10f7a298bf3c219da8bc..d2a0846e705d96163bb51cdb4f73e70128c0cf74 100644
+--- a/xbmc/filesystem/PluginRequest.h
++++ b/xbmc/filesystem/PluginRequest.h
+@@ -33,7 +33,7 @@ struct CPluginRequest
+ 
+   std::atomic_bool wanted{true};
+   Clock::time_point deadline{Clock::time_point::max()};
+-  std::shared_ptr<CScriptText> text;
++  std::shared_ptr<CScriptText> text; //!< without it, a request of the add-on for text is declined
+ 
+   std::atomic<State> state{State::LOADING};
+   std::vector<std::shared_ptr<const CFileItem>> items;
+diff --git a/xbmc/guilib/listproviders/DirectoryProvider.cpp b/xbmc/guilib/listproviders/DirectoryProvider.cpp
+index 0d6c065b01ebf0fd114fdd70ab74f778ce5b8339..a2989c3712b28417e6a58c91915de9b990b8ba49 100644
+--- a/xbmc/guilib/listproviders/DirectoryProvider.cpp
++++ b/xbmc/guilib/listproviders/DirectoryProvider.cpp
+@@ -561,7 +561,7 @@ bool CDirectoryProvider::Update(bool forceRefresh)
+     m_currentTargetLabel = "videos";
+     m_currentLimit = 15;
+     // The full list of a search asks for its text again: the window that has the text opens it.
+-    if (m_request && m_request->text)
++    if (m_request && m_request->text && m_request->text->HasText())
+       m_currentBrowse = BrowseMode::NEVER;
+     fireJob = m_request != nullptr;
+   }
+@@ -650,7 +650,7 @@ void CDirectoryProvider::Reset()
+     {
+       m_request->wanted = false;
+       if (m_request->text)
+-        m_request->text->End();
++        m_request->text->Leave();
+       m_request.reset();
+     }
+     m_ask = true;
+diff --git a/xbmc/interfaces/generic/ScriptText.cpp b/xbmc/interfaces/generic/ScriptText.cpp
+index d325cbf26c4905609865809fde2b36ccf73b36b7..da35e0d164d67bde077a411f6a91c2ec24d4be9e 100644
+--- a/xbmc/interfaces/generic/ScriptText.cpp
++++ b/xbmc/interfaces/generic/ScriptText.cpp
+@@ -26,8 +26,8 @@ std::vector<std::shared_ptr<CScriptText>> running;
+ 
+ std::atomic_int CScriptText::m_waiting{0};
+ 
+-CScriptText::CScriptText(std::optional<std::string> text, std::chrono::seconds limit)
+-  : m_text(std::move(text)), m_end(Clock::now() + limit)
++CScriptText::CScriptText(std::optional<std::string> text, std::chrono::seconds limit, Run run)
++  : m_text(std::move(text)), m_end(Clock::now() + limit), m_background(run == Run::BACKGROUND)
+ {
+ }
+ 
+@@ -59,12 +59,20 @@ void CScriptText::Drop(const CScriptText* text)
+ void CScriptText::Starting(const std::string& addonId, const std::shared_ptr<CScriptText>& text)
+ {
+   std::lock_guard guard(lock);
+-  std::erase_if(running, [&addonId](const auto& item)
+-                { return item->m_addonId == addonId || item->Expired(); });
+-  if (text && !text->m_asked && !text->Expired())
++  std::erase_if(running,
++                [&addonId](const auto& item)
++                {
++                  const bool same = item->m_addonId == addonId;
++                  if (!item->m_background || item->m_over)
++                    return same || item->Expired();
++                  item->m_followed |= same;
++                  return false;
++                });
++  if (text && (text->m_background || (!text->m_used && !text->Expired())))
+   {
+     text->m_addonId = addonId;
+     text->m_scriptId.reset();
++    text->m_over = text->m_followed = false;
+     running.push_back(text);
+   }
+   m_waiting = static_cast<int>(running.size());
+@@ -81,11 +89,24 @@ void CScriptText::Started(int scriptId)
+ }
+ 
+ void CScriptText::End()
++{
++  std::lock_guard guard(lock);
++  if (std::ranges::none_of(running, [this](const auto& item) { return item.get() == this; }))
++    return;
++  // The script can go on after its folder is done, and ask then. Its id stays its own until the
++  // add-on runs again.
++  if (m_background && !m_followed)
++    m_over = true;
++  else
++    Drop(this);
++}
++
++void CScriptText::Leave()
+ {
+   std::lock_guard guard(lock);
+   if (offered.second.get() == this)
+     offered = {};
+-  Drop(this);
++  m_background = m_used = true;
+ }
+ 
+ CScriptText::Reply CScriptText::Answer(std::string_view addonId,
+@@ -94,28 +115,44 @@ CScriptText::Reply CScriptText::Answer(std::string_view addonId,
+                                        std::string& text)
+ {
+   std::unique_lock guard(lock);
+-  const auto find = [addonId]() -> std::shared_ptr<CScriptText>
+-  {
+-    const auto it = std::ranges::find(running, addonId, &CScriptText::m_addonId);
+-    return it == running.end() ? nullptr : *it;
+-  };
++  std::shared_ptr<CScriptText> item;
+   started.wait_for(guard, START_LIMIT,
+-                   [&find]
++                   [&]
+                    {
+-                     const auto item = find();
+-                     return !item || item->m_scriptId.has_value();
++                     bool starting = false;
++                     for (const auto& other : running)
++                     {
++                       if (other->m_addonId != addonId)
++                         continue;
++                       if (other->m_scriptId == scriptId)
++                         item = other;
++                       starting |= !other->m_scriptId;
++                     }
++                     return item || !starting;
+                    });
+-
+-  const auto item = find();
+-  if (!item || !item->m_scriptId || *item->m_scriptId != scriptId)
++  if (!item)
+     return Reply::KEYBOARD;
+ 
+-  // The first request ends it, whatever comes of it.
+-  Drop(item.get());
+-  if (hidden || item->Expired())
+-    return Reply::KEYBOARD;
++  // The words are for the first request, whatever comes of it.
++  const bool first = !std::exchange(item->m_used, true) && !item->Expired();
++  if (!item->m_background)
++  {
++    if (hidden || !first)
++    {
++      Drop(item.get());
++      return Reply::KEYBOARD;
++    }
++    // The user is there for whatever else a run with words asks for. One that was only made to
++    // find out has nothing else to ask the user.
++    if (item->m_text)
++      Drop(item.get());
++    else
++      item->m_background = true;
++  }
++  if (hidden)
++    return Reply::DECLINED;
+   item->m_asked = true;
+-  if (!item->m_text)
++  if (!first || !item->m_text)
+     return Reply::DECLINED;
+   text = *item->m_text;
+   return Reply::TEXT;
+diff --git a/xbmc/interfaces/generic/ScriptText.h b/xbmc/interfaces/generic/ScriptText.h
+index f787d5700732d3d3300f72911e3058c9fb22a859..42845802fdb44cd5efe7972d90c480812449919f 100644
+--- a/xbmc/interfaces/generic/ScriptText.h
++++ b/xbmc/interfaces/generic/ScriptText.h
+@@ -21,10 +21,13 @@
+  - The text belongs to one run. It is given to the interpreter of that run, and to no other.
+  - It is given once. A hidden field never gets it, and ends it.
+  - It ends with the run, at its time limit, when it is withdrawn, or when the same add-on starts
+-   another run.
++   another run for the user.
+ 
+  In every other case the plug-in shows its keyboard as always. Made without a text, it only finds
+- out whether the run asks for one: the request is answered as if the user had pressed Back.
++ out whether the run asks for one: every request is answered as if the user had pressed Back.
++
++ A run in the background, which fills a list that the user may not even be looking at, never opens
++ a keyboard. What it asks for beyond the words it was given, if any, is answered the same way.
+  */
+ class CScriptText
+ {
+@@ -38,7 +41,13 @@ public:
+     DECLINED //!< no text, as if the keyboard had been closed
+   };
+ 
+-  CScriptText(std::optional<std::string> text, std::chrono::seconds limit);
++  enum class Run
++  {
++    OPEN, //!< the user opened it, and can type what it asks for
++    BACKGROUND
++  };
++
++  CScriptText(std::optional<std::string> text, std::chrono::seconds limit, Run run = Run::OPEN);
+ 
+   //! \brief Keep it for the next run of this exact address, made by whichever window opens it.
+   static void Offer(const std::string& url, const std::shared_ptr<CScriptText>& text);
+@@ -55,9 +64,12 @@ public:
+   //! \brief The run of this text started as this script, or could not start (a negative id).
+   void Started(int scriptId);
+ 
+-  //! \brief The run is over, or nobody wants its answer any more.
++  //! \brief The run is over.
+   void End();
+ 
++  //! \brief Nobody wants the answer of the run any more. It goes on in the background, to its end.
++  void Leave();
++
+   /*!
+    \brief A script asks for text.
+    \param addonId, scriptId the script that asks
+@@ -69,6 +81,9 @@ public:
+   //! \brief Whether any text waits for a request. Cheap: nothing else is worked out without one.
+   static bool Waiting() { return m_waiting > 0; }
+ 
++  //! \brief Whether there are words to give, and not only a request to find out about.
++  bool HasText() const { return m_text.has_value(); }
++
+   //! \brief Whether the run asked, and this answered.
+   bool Asked() const { return m_asked; }
+ 
+@@ -80,6 +95,10 @@ private:
+   const Clock::time_point m_end;
+   std::string m_addonId;
+   std::optional<int> m_scriptId; //!< none while it starts
++  bool m_background;
++  bool m_used{false}; //!< there was a request, or there will be no answer for one
++  bool m_over{false}; //!< in the background: the script can still be running
++  bool m_followed{false}; //!< in the background: the add-on started another run
+   std::atomic_bool m_asked{false};
+ 
+   static std::atomic_int m_waiting;
+diff --git a/xbmc/windows/GUIWindowHadesSearch.cpp b/xbmc/windows/GUIWindowHadesSearch.cpp
+index 971aab27447ce4219d07ceea6a251f0746501712..06c4aa87ff4abc41abd47754e14b040e544ac401 100644
+--- a/xbmc/windows/GUIWindowHadesSearch.cpp
++++ b/xbmc/windows/GUIWindowHadesSearch.cpp
+@@ -13,7 +13,6 @@
+ #include "guilib/GUIWindowManager.h"
+ #include "guilib/WindowIDs.h"
+ #include "input/actions/Action.h"
+-#include "interfaces/generic/ScriptText.h"
+ #include "utils/Variant.h"
+ 
+ #include <algorithm>
+@@ -155,8 +154,7 @@ void CGUIWindowHadesSearch::Start(size_t index)
+   const auto& source = result.source;
+   result.started = true;
+   if (source.answer == Note::SAME)
+-    result.row.Start(*list, GetID(), source.url, {}, true,
+-                     std::make_shared<CScriptText>(m_words, Row::LIMIT));
++    result.row.Start(*list, GetID(), source.url, {}, true, m_words);
+   else
+     result.row.Start(*list, GetID(), FillAnswer(source.answer, m_words), {}, true);
+ }
+@@ -187,7 +185,9 @@ void CGUIWindowHadesSearch::Update()
+       ++loading;
+     }
+ 
+-    const auto state = result.row.GetState();
++    auto state = result.row.GetState();
++    if (state == Row::State::ASKS)
++      state = Row::State::EMPTY; // It is a search already.
+     std::string name(StateName(state));
+     std::string message = StateText(state);
+     int action = 0;
+diff --git a/xbmc/windows/HomeEditor.cpp b/xbmc/windows/HomeEditor.cpp
+index 4880b136c9a58058e957c4062f7818ccccb58d23..9f376fd9f76ea96b76dad3ff05ae7cc954c190ac 100644
+--- a/xbmc/windows/HomeEditor.cpp
++++ b/xbmc/windows/HomeEditor.cpp
+@@ -71,7 +71,7 @@ std::shared_ptr<Listing> List(const std::string& url)
+           BUSY_DELAY, true))
+   {
+     request.wanted = false;
+-    request.text->End();
++    request.text->Leave();
+     return {};
+   }
+   return listing;
+diff --git a/xbmc/windows/HomeSources.cpp b/xbmc/windows/HomeSources.cpp
+index 26ec89d3d2e82f1dee45942a72ecf4fae41b0d09..645a461b5c82b335dcf6c8515a488f54050e6f66 100644
+--- a/xbmc/windows/HomeSources.cpp
++++ b/xbmc/windows/HomeSources.cpp
+@@ -540,7 +540,7 @@ void Row::Start(CGUIBaseContainer& list,
+                 const std::string& url,
+                 const Answer& shown,
+                 bool ask,
+-                std::shared_ptr<CScriptText> text)
++                std::optional<std::string> words)
+ {
+   if (m_active)
+     Stop(&list, window);
+@@ -551,7 +551,8 @@ void Row::Start(CGUIBaseContainer& list,
+   {
+     m_request = std::make_shared<CPluginRequest>();
+     m_request->deadline = m_start + LIMIT;
+-    m_request->text = std::move(text);
++    m_request->text = std::make_shared<CScriptText>(std::move(words), LIMIT,
++                                                    CScriptText::Run::BACKGROUND);
+   }
+   list.SetListProvider(std::make_unique<CDirectoryProvider>(
+       url, window, m_request,
+@@ -563,8 +564,7 @@ void Row::Stop(CGUIBaseContainer* list, int window)
+   if (m_request)
+   {
+     m_request->wanted = false;
+-    if (m_request->text)
+-      m_request->text->End();
++    m_request->text->Leave();
+     m_request.reset();
+   }
+   m_active = m_shown = m_taken = false;
+@@ -589,12 +589,14 @@ Row::State Row::GetState() const
+   if (!m_request)
+     return State::READY;
+   const auto now = Clock::now();
++  const auto& text = *m_request->text;
++  const bool asks = text.Asked() && !text.HasText();
+   switch (m_request->state.load())
+   {
+     case CPluginRequest::State::READY:
+       return State::READY;
+     case CPluginRequest::State::EMPTY:
+-      return State::EMPTY;
++      return asks ? State::ASKS : State::EMPTY;
+     case CPluginRequest::State::LOADING:
+       if (now < m_request->deadline)
+         return m_shown ? State::READY : (now - m_start < SLOW ? State::LOADING : State::SLOW);
+@@ -603,7 +605,7 @@ Row::State Row::GetState() const
+       break;
+   }
+   // The earlier answer is still there.
+-  return m_shown ? State::READY : State::FAILED;
++  return m_shown ? State::READY : (asks ? State::ASKS : State::FAILED);
+ }
+ 
+ bool Row::Loading() const
+@@ -630,6 +632,7 @@ std::string_view StateName(Row::State state)
+     case Row::State::READY:
+       return "ready";
+     case Row::State::EMPTY:
++    case Row::State::ASKS:
+       return "empty";
+     case Row::State::FAILED:
+       return "failed";
+@@ -647,6 +650,8 @@ std::string StateText(Row::State state)
+       return Text(66009);
+     case Row::State::EMPTY:
+       return Text(66011);
++    case Row::State::ASKS:
++      return Text(66018);
+     case Row::State::FAILED:
+       return Text(66010);
+     default:
+@@ -831,7 +836,7 @@ void CGUIWindowHome::UpdateRow()
+   const auto state = m_row.GetState();
+   if (auto answer = m_row.TakeAnswer())
+     m_answers.insert_or_assign(m_sourceKey, Answer{std::move(answer), Row::Clock::now()});
+-  else if (state == Row::State::EMPTY)
++  else if (state == Row::State::EMPTY || state == Row::State::ASKS)
+     m_answers.erase(m_sourceKey);
+   if (state == m_rowState)
+     return;
+diff --git a/xbmc/windows/HomeSources.h b/xbmc/windows/HomeSources.h
+index 0d2913b2629259d1edac911890c41bc46aead73c..a7a0eb31670b926ae3000f753ab4d9f11cfe0b8e 100644
+--- a/xbmc/windows/HomeSources.h
++++ b/xbmc/windows/HomeSources.h
+@@ -19,7 +19,6 @@
+ 
+ class CFileItem;
+ class CGUIBaseContainer;
+-class CScriptText;
+ struct CPluginRequest;
+ 
+ /*!
+@@ -130,6 +129,7 @@ public:
+     SLOW,
+     READY,
+     EMPTY,
++    ASKS, //!< empty, as the add-on asked for text
+     FAILED
+   };
+ 
+@@ -139,14 +139,14 @@ public:
+    \brief Fill the list.
+    \param shown an earlier answer, shown until there is another
+    \param ask whether to ask the add-on, or only show that answer
+-   \param text the words for the add-on, if it asks for them
++   \param words for the add-on, if it asks for them. No keyboard opens, with or without them.
+    */
+   void Start(CGUIBaseContainer& list,
+              int window,
+              const std::string& url,
+              const Answer& shown,
+              bool ask,
+-             std::shared_ptr<CScriptText> text = {});
++             std::optional<std::string> words = {});
+   //! \brief Empty the list, and leave the add-on without waiting for it.
+   void Stop(CGUIBaseContainer* list, int window);
+ 
