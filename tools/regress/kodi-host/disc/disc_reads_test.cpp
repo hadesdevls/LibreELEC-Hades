@@ -229,7 +229,8 @@ struct Player
 struct Application
 {
   Player CurrentUnstackedItem() const { return {}; }
-  void StopPlaying() {}
+  void StopPlaying() { ++stopped; }
+  int stopped{0};
 } g_application;
 
 const std::thread::id mainThread{std::this_thread::get_id()};
@@ -356,6 +357,7 @@ public:
 
   std::string tray;
   bool audio{false};
+  bool played{false}; // what plays is on the disc
   Gate reading;
   std::atomic<int> reads{0}, readsOnMain{0};
 
@@ -375,7 +377,7 @@ private:
   void FillBlurayPlaylistStatus(const std::string& devicePath, uint64_t generation);
   std::vector<std::string> GetDiscMountPoints(const std::string& translatedDevicePath);
   static void SendSourcesUpdate();
-  bool IsPlayingFromDrive(const std::string&) const { return false; }
+  bool IsPlayingFromDrive(const std::string&) const { return played; }
   void ResetDriveCaches(const std::string&) {}
   void RemoveDiscInfo(const std::string&) {}
   std::set<std::string> GetRemovableDrivePaths() const { return {}; }
@@ -515,6 +517,7 @@ void Playlist()
   media->DiscGone();
   media->m_platformStorage->Mount("");
   Check(!media->HasMediaBlurayPlaylist() && jobs->Idle(), "it goes with the disc");
+  Check(media->GetDiskUniqueId(FILM, true).empty() && jobs->Idle(), "and so does its name");
   const int alone{jobs->submitted};
   media->HasMediaBlurayPlaylist();
   Check(jobs->submitted == alone, "a disc that is not mounted yet is not looked for at every frame");
@@ -551,6 +554,11 @@ void Arrival()
   Check(Until([] { return media->reads == 1; }), "and is as soon as it is");
   Check(jobs->Idle() && media->GetDiskUniqueId(FILM, true) == ID && media->reads == 1 && media->readsOnMain == 0,
         "it is known when it is played");
+  media->m_platformStorage->Mount("");
+  media->DiscArrived();
+  Check(media->GetDiskUniqueId(FILM, true).empty(), "the next disc does not take its name, even if nobody saw it leave");
+  media->m_platformStorage->Mount(FILM);
+  jobs->Idle();
 
   Fresh();
   media->DiscArrived();
@@ -612,6 +620,31 @@ void Tray()
   const int pumps{media->m_platformStorage->pumps};
   media->ProcessEvents();
   Check(media->m_platformStorage->pumps == pumps + 1, "what happened meanwhile is looked at the next time");
+
+  // Asked twice while it moves, as when a button is pressed again: it goes one way
+  Fresh();
+  moved = 0;
+  g_application.stopped = 0;
+  media->m_platformStorage->Mount(FILM);
+  media->m_platformStorage->unmounting.Close();
+  media->OperateTray("", open, true);
+  media->OperateTray("", open, true);
+  Until([] { return media->m_platformStorage->unmounting.Waiting() > 0; });
+  media->m_platformStorage->unmounting.Open();
+  Check(jobs->Idle() && moved == 1, "asked again while it moves, the tray does not turn back");
+  media->OperateTray("", open, true);
+  Check(jobs->Idle() && moved == 2, "and it moves the next time");
+  Check(g_application.stopped == 0, "what plays from elsewhere goes on");
+  media->played = true;
+  media->OperateTray("", open, false);
+  Check(jobs->Idle() && g_application.stopped == 0, "closing it stops nothing");
+  media->OperateTray("", open, true);
+  Check(jobs->Idle() && g_application.stopped == 1, "what plays from the disc stops before the tray opens");
+
+  const uint64_t inside{media->DiscGeneration((folder / "sr0").string())};
+  media->OperateTray("", [](IDiscDriveHandler&, const std::string&) { return false; }, true);
+  Check(jobs->Idle() && media->DiscGeneration((folder / "sr0").string()) == inside,
+        "a drive that keeps its disc has not lost it");
 }
 
 void Drive()

@@ -9526,6 +9526,12 @@ MUTANTS += [
     m('disc-events-wait-for-the-unmount-before', MMGR, [('lock(m_CritSecStorageProvider, std::try_to_lock);\n', 'lock(m_CritSecStorageProvider);\n')], {'discreads': 1}),
     m('disc-drive-asked-under-the-lock-before', 'xbmc/storage/DetectDVDType.cpp', [('  const DriveState polledState{PollDriveState()};\n', ''), ('switch (polledState)', 'switch (PollDriveState())')], {'discreads': 1}),
     # (2.1) a photo with an ICC profile converted to sRGB, photoicc/
+    m('disc-gone-name-kept', MMGR, [('    ++m_discInfoGeneration;\n    m_mapDiscInfo.clear();\n  }\n  ResetBlurayPlaylistStatus();\n', '  }\n  ResetBlurayPlaylistStatus();\n')], {'discreads': 2}),
+    m('disc-new-one-takes-the-last-name', MMGR, [('void CMediaManager::DiscArrived()\n{\n  DiscGone();\n', 'void CMediaManager::DiscArrived()\n{\n')], {'discreads': 1}),
+    m('disc-tray-turns-back', MMGR, [('    if (!m_trayBusy.insert(trayDevicePath).second)', '    if (m_trayBusy.insert(trayDevicePath).second && false)')], {'discreads': '-'}),
+    m('disc-tray-moves-once', MMGR, [('        m_trayBusy.erase(trayDevicePath);\n', '')], {'discreads': '-'}),
+    m('disc-tray-opens-while-it-plays', MMGR, [('    g_application.StopPlaying();\n', '')], {'discreads': 1}),
+    m('disc-kept-counted-as-gone', MMGR, [('        if (operation(*handler, trayDevicePath))\n', '        if (operation(*handler, trayDevicePath) || true)\n')], {'discreads': 1}),
     m('photoicc-as-srgb-before', FIMG, [('  if (!srgb || IsSRGB(profile.get(), srgb.get()))\n    return;\n', '  return;\n')], {'photoicc': 2}),
     m('photoicc-srgb-converted-too', FIMG, [('if (!srgb || IsSRGB(profile.get(), srgb.get()))', 'if (!srgb)')], {'photoicc': 1}),
     m('photoicc-stride-of-the-width', FIMG, [('static_cast<cmsUInt32Number>(linesize)}', 'static_cast<cmsUInt32Number>(width * 4)}')], {'photoicc': 1}),
