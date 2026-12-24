@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# confirm_init_test.sh <busybox> <init> <work folder> <hades-verity>
+# confirm_init_test.sh <busybox> <init> <work folder> <hades-verity> <functions>
 #
 # (2.0) What the init counts of the attempts at the code of hades-confirm: hades_confirm and its helpers in
 # packages/sysutils/busybox/scripts/init, with the busybox given: the one of the initramfs, which runs the init (it has
@@ -29,12 +29,15 @@
 #   9  a yes after wrong codes: the count of the boot partition and the start's own back to 0
 #  11  the count of a release before 3.0: read, and gone once the one of now says it, or at a yes
 #  10  what the program is given: 60 seconds, the name of what is asked, and the release
+#  12  (3.0) the question drawn too, where a screen can be drawn and the system has what draws it; the text of the console
+#      alone in any other case. The language is what the functions of the screens say (functions, screen_lang)
 # Then each mutation of the init (MUTATIONS) must fail a check: "mutation Mn caught", or "MUTATION Mn not caught". The
 # last line: "confirm-init: N checks passed, M failed".
 set -u
 export LC_ALL=C
-BB=${1:-} INIT=${2:-} W=${3:-} VERITY=${4:-}
-[ -x "$BB" ] && [ -f "$INIT" ] && [ -x "$VERITY" ] || { echo "usage: $0 <busybox> <init> <work folder> <hades-verity>"; exit 2; }
+BB=${1:-} INIT=${2:-} W=${3:-} VERITY=${4:-} FUNCTIONS=${5:-}
+[ -x "$BB" ] && [ -f "$INIT" ] && [ -x "$VERITY" ] && [ -f "$FUNCTIONS" ] ||
+  { echo "usage: $0 <busybox> <init> <work folder> <hades-verity> <functions>"; exit 2; }
 case "$W" in /*/*) ;; *) echo "FAIL 0 the work folder must be an absolute path: $W"; exit 1 ;; esac
 PASS=0 FAILS=0 QUIET=0
 ok() { PASS=$((PASS + 1)); [ $QUIET = 1 ] || echo "ok   $1"; }
@@ -50,8 +53,10 @@ R=$W/root
 FN=$W/functions.sh
 FNS="hades_confirm_flash hades_flash_open hades_decision_drop hades_confirm_wrong hades_confirm_count hades_confirm_count_old
   hades_confirm_lang hades_confirm"
+SCREEN_FNS="screen_lang_chosen screen_lang"
 
-# the functions of the init $1 into $FN, their absolute paths under $R; 1 when one is missing or a path is left
+# the functions of the init $1 and of the functions $2 into $FN, their absolute paths under $R; 1 when one is missing or
+# a path is left
 extract() {
   local fn
   {
@@ -59,9 +64,13 @@ extract() {
     for fn in $FNS; do
       awk -v f="$fn" '$0 == f "() {" {on = 1} on {print} on && /^}$/ {exit}' "$1"
     done
+    for fn in $SCREEN_FNS; do
+      awk -v f="$fn" '$0 == f "() {" {on = 1} on {print} on && /^}$/ {exit}' "$2"
+    done
   } | sed -e 's|/proc/mounts|$R/proc/mounts|g' -e 's|/sysroot/|$R/sysroot/|g' -e 's|echo /flash$|echo $R/flash|' \
-          -e 's| /storage/| $R/storage/|g' -e 's|=/tmp/|=$R/tmp/|g' > "$FN"
-  for fn in $FNS; do
+          -e 's| /storage/| $R/storage/|g' -e 's|=/tmp/|=$R/tmp/|g' -e 's| /flash/EFI| $R/flash/EFI|g' \
+          -e 's|"/sysroot\$SCREEN_KIT"|"$R/sysroot$SCREEN_KIT"|' > "$FN"
+  for fn in $FNS $SCREEN_FNS; do
     grep -q "^$fn() {\$" "$FN" || return 1
   done
   ! grep -v '^ *#' "$FN" | sed 's|\$R/[^ "]*||g' | grep -E '/(proc|sysroot|flash|storage|tmp)([/ "]|$)' | grep -q .
@@ -100,6 +109,10 @@ umount() { :; }
 clear() { :; }
 sync() { :; }
 hades_seal_say() { echo "\$1" >> \$R/kmsg; }
+SCREEN_KIT=/usr/share/hades-picture
+screen_can() { [ -e \$R/can ]; }
+hades_screen_ask() { echo ask >> \$R/screen; }
+hades_screen_answered() { echo answered >> \$R/screen; }
 hades_system() {
   local n
   echo "\$*" >> \$R/args
@@ -127,10 +140,10 @@ ALLOWED='hades-confirm: allowed with the code, typed on event2'
 POWERED='hades-confirm: allowed with the power button of the computer (event0)'
 NOTYET='hades-confirm: not allowed in 60 s'
 
-checks() { # the checks, on the init $1
+checks() { # the checks, on the init $1 and the functions $2
   "$BB" sh -n "$1" > "$W/syntax.log" 2>&1 && ok "the whole init parses with the busybox sh" ||
     fail "the init does not parse: $(head -n 2 "$W/syntax.log")"
-  extract "$1" || { fail "the functions, or their paths ($FN)"; return; }
+  extract "$1" "$2" || { fail "the functions, or their paths ($FN)"; return; }
   # 1
   setup sysroot ro; answer 1 0 'wrong 0' "$ALLOWED"; start 'hades_confirm once; echo "rc=$?"'
   check "1 asked with 3 attempts, the start's limit" "--tries 3 --locked start" "$(arg 1 | grep -o -- '--tries [0-9]* --locked [a-z]*')"
@@ -198,6 +211,7 @@ checks() { # the checks, on the init $1
            "flash es_ar <setting id=\"locale.language\">resource.language.es_ar</setting>" \
            "sysroot en_gb <setting id=\"locale.language\">resource.language.../../x</setting>" \
            "sysroot en_gb <setting id=\"locale.language\">resource.language.a_b_c_d</setting>" \
+           "sysroot en_gb <setting id=\"locale.language\">resource.language.es_es_mx</setting>" \
            "sysroot en_gb <setting id=\"locale.language\">resource.language.es_es;reboot</setting>" \
            "sysroot en_gb <setting id=\"locale.other\">resource.language.es_es</setting>"; do
     set -- $c
@@ -236,19 +250,44 @@ checks() { # the checks, on the init $1
   check "10 the kernel log" "asked: older (LibreELEC-Hades-2.0.1.tar); $NOTYET" "$(cat "$R/kmsg")"
   setup sysroot ro; answer 1 1 'wrong 0' "$NOTYET"; start 'hades_confirm othersb "Another build" 34679,34681'
   check "10 what the person should know besides" "--detail Another build --facts 34679,34681 --lang en_gb" "$(arg 1 | grep -o -- '--detail .* --lang [^ ]*')"
+  # 12
+  drawn() { # <what there is: kit, module, can>...: whether the program is told to draw
+    setup sysroot ro; answer 1 0 'wrong 0' "$ALLOWED"
+    local x
+    for x; do
+      case $x in
+        kit) mkdir -p "$R/sysroot/usr/share/hades-picture" ;;
+        module) mkdir -p "$R/sysroot/usr/lib/libreelec"; : > "$R/sysroot/usr/lib/libreelec/hades_screen.py" ;;
+        can) : > "$R/can" ;;
+      esac
+    done
+    start 'hades_confirm once'
+    echo "$(arg 1 | grep -o -- '--locked .*') $(tr '\n' ' ' < "$R/screen")"
+  }
+  check "12 the question drawn too, the screen of before put aside and what follows told" "--locked start --drawn yes ask answered " "$(drawn kit module can)"
+  check "12 no screen can be drawn: the console alone" "--locked start ask answered " "$(drawn kit module)"
+  check "12 a system without what is drawn with" "--locked start ask answered " "$(drawn module can)"
+  check "12 a system without the program that draws it" "--locked start ask answered " "$(drawn kit can)"
 }
 
 echo "== the init"
-checks "$INIT"
+checks "$INIT" "$FUNCTIONS"
 TOTAL_PASS=$PASS TOTAL_FAILS=$FAILS
-# mutations: <name>|<sed program on the init>
+# mutations: <name>|<sed program on the init, or on the functions for a name with an L>
 QUIET=1
 while IFS='|' read -r m prog; do
   [ -n "$m" ] || continue
-  sed -e "$prog" "$INIT" > "$W/init.$m"
-  if cmp -s "$W/init.$m" "$INIT"; then echo "MUTATION $m (its text is no longer in the init) not caught"; TOTAL_FAILS=$((TOTAL_FAILS + 1)); continue; fi
+  cp "$INIT" "$W/init.$m"
+  cp "$FUNCTIONS" "$W/functions.$m"
+  case $m in
+    L*) sed -e "$prog" "$FUNCTIONS" > "$W/functions.$m" ;;
+    *) sed -e "$prog" "$INIT" > "$W/init.$m" ;;
+  esac
+  if cmp -s "$W/init.$m" "$INIT" && cmp -s "$W/functions.$m" "$FUNCTIONS"; then
+    echo "MUTATION $m (its text is no longer in the script) not caught"; TOTAL_FAILS=$((TOTAL_FAILS + 1)); continue
+  fi
   PASS=0 FAILS=0
-  checks "$W/init.$m" > "$W/mut.log" 2>&1
+  checks "$W/init.$m" "$W/functions.$m" > "$W/mut.log" 2>&1
   if [ $FAILS -gt 0 ]; then
     echo "mutation $m caught ($FAILS checks)"
   else
@@ -261,7 +300,6 @@ M3|s/^    hades_confirm_count 0 || hades_seal_say/    : || hades_seal_say/
 M4|s/^    HADES_CONFIRM_START=\$((HADES_CONFIRM_START + wrong))$/    :/
 M5|s/^  if \[ \$((10 - total)) -le \$tries \]; then$/  if false; then/
 M6|s/^    tries=0$/    :/
-M7|s/^    \[a-z\]\[a-z\]_\[a-z\]\[a-z\] | \[a-z\]\[a-z\]\[a-z\]_\[a-z\]\[a-z\]) echo "\$l" ;;$/    *) echo "$l" ;;/
 M8|s/^    \*) wrong=\$tries ;;$/    *) wrong=0 ;;/
 M9|s/^    \[0-9\]) \[ "\$wrong" -le \$tries \] || wrong=\$tries ;;$/    [0-9]) ;;/
 M10|s/^  \[ -z "\$ro" \] || mount -o remount,ro "\$d"$/  :/
@@ -269,9 +307,13 @@ M11|s/^    HADES_CONFIRM_START=0$/    :/
 M12|s/hades-confirm 60 --what/hades-confirm 30 --what/
 M13|s/^  if \[ \$((10 - total)) -le \$tries \]; then$/  if [ $((10 - total)) -lt $tries ]; then/
 M14|s/^    n=\$(dd if="\$f" bs=8 count=1 2>\/dev\/null)$/    n=$(head -c 8 "$f" 2>\/dev\/null)/
-M15|s/^    if \[ -f "\$f" \] && \[ ! -L "\$f" \]; then$/    if [ -f "$f" ]; then/
 M16|s/^    n=\$(hades-verity get "\$d" \$HADES_CONFIRM_COUNT) || n=""$/    n=$(hades-verity get "$d" $HADES_CONFIRM_COUNT) || n=0/
 M17|s/^  hades_flash_open rm -f "\$f"$/  :/
+M18|s/ \&\& \[ -d "\/sysroot\$SCREEN_KIT" \]//
+M19|s/^    drawn=" --drawn yes"$/    :/
+M20|s/^  if screen_can \&\& /  if /
+L1|s/^    \*\[!a-z_@\]\* | .*) ;;$/    not-a-language) ;;/
+L2|s/^    if \[ -f "\$f" \] \&\& \[ ! -L "\$f" \]; then$/    if [ -f "$f" ]; then/
 MUT
 echo "confirm-init: $TOTAL_PASS checks passed, $TOTAL_FAILS failed"
 [ $TOTAL_FAILS = 0 ]

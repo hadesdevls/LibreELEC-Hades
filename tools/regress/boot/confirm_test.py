@@ -771,7 +771,7 @@ def strings_and_init(say):
     say(names == set(mod.WHAT), f'the init asks what the program knows, each of it: {sorted(names)}')
     say(not re.search(r'hades_confirm "[A-Za-z ]', init), 'the init asks no sentence of its own')
     say(re.search(r'hades-confirm 60 --what "\$1" --detail "\$2" --facts "\$3" \\\n\s+--lang "\$\(hades_confirm_lang\)" '
-                  r'--tries \$tries --locked \$why >\$log 2>&1', init) is not None,
+                  r'--tries \$tries --locked \$why\$drawn >\$log 2>&1', init) is not None,
         'the init asks for 60 seconds, with what, the release, the language and the attempts')
     # (what the settings tell a person to do there is what the screen asks, #31667: the power button, or the code and
     # then OK or Enter, which the code needs, within the seconds of the init)
@@ -858,8 +858,8 @@ MUTANTS = {
     'F4 the size of the screen not looked at': ('            fits = got_rows >= rows and got_columns >= columns\n',
                                                 '            fits = True\n'),
     'F5 the font put back only when the question ends': (
-        "    try:\n        return ask(devices, screen, q, args['seconds'], out, clock)\n    finally:\n        font.back()\n",
-        "    status = ask(devices, screen, q, args['seconds'], out, clock)\n    font.back()\n    return status\n"),
+        "    try:\n        return ask(devices, screen, q, args['seconds'], out, clock, drawn)\n    finally:\n        font.back()\n",
+        "    status = ask(devices, screen, q, args['seconds'], out, clock, drawn)\n    font.back()\n    return status\n"),
     'F6 no way back where the font of before cannot be set': (
         "                self.op(KD_FONT_OP_SET_DEFAULT)  # (the kernel's font for this screen: the one it started with)\n",
         '                pass\n'),

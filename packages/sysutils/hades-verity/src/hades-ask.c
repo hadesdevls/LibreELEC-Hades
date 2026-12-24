@@ -13,11 +13,14 @@
  *     attempt right once in 4096, and has 3 attempts; after them only the power button answers.
  * While it asks, Ctrl+Alt+Del and SysRq do nothing: a device that types cannot start the computer again for 3 more.
  *
- * usage: hades-ask SECONDS once|always [CONSOLE INPUT CLASS PROC]
+ * usage: hades-ask [--text TEXT] [--scene LINES] SECONDS once|always [CONSOLE INPUT CLASS PROC]
  *   always: a second code is shown too, for a yes that is kept (the power button says yes for this start)
+ *   TEXT: the question, for the console; without it, the init has written it there before
+ *   LINES: the question as a scene of hades-picture (packages/sysutils/hades-picture/src/screens.h), whose line "ask"
+ *          is where the arrows go: it is drawn over the text of the console, which is written all the same and shows
+ *          wherever the screen cannot be drawn, or ends before its time. The arrows go to it through a pipe alone
  *   CONSOLE INPUT CLASS PROC: /dev/console, /dev/input, /sys/class/input and /proc, for the tests
- * The question goes to the console before it (the init writes it). Exit status: 0 yes, for this start; 3 yes, always;
- * 1 not in time; 64 used wrongly.
+ * Exit status: 0 yes, for this start; 3 yes, always; 1 not in time; 64 used wrongly.
  */
 
 #define _GNU_SOURCE
@@ -27,6 +30,7 @@
 #include <linux/input.h>
 #include <linux/kd.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -34,12 +38,17 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/random.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #define LENGTH 6
 #define TRIES 3
 #define DEVICES 64
+#ifndef PICTURE
+#define PICTURE "/usr/bin/hades-picture"
+#endif
+#define UP_MS 3000 /* the longest wait for the screen to be drawn, or to end */
 
 /* left, up, right, down: the key of each, and the arrow on the screen (UTF-8) */
 static const int KEY[4] = { KEY_LEFT, KEY_UP, KEY_RIGHT, KEY_DOWN };
@@ -241,6 +250,157 @@ static void arrows(const int *code, int n)
 		fprintf(console, "%s%s", i == 0 ? "" : i % 3 ? "  " : "     ", ARROW[code[i]]);
 }
 
+/* ---- the question on a screen of its own (hades-picture screen -) */
+
+static struct {
+	pid_t pid; /* 0: none */
+	int in, out;
+} screen;
+
+/* a line that the program of the screen says: "up", once it is drawn. False when it said nothing in time, or ended */
+static bool screen_says(int ms)
+{
+	struct pollfd p = { .fd = screen.out, .events = POLLIN };
+	char s[16];
+
+	return poll(&p, 1, ms) > 0 && read(screen.out, s, sizeof(s)) > 0;
+}
+
+/* the console shows its text again: the program of the screen has ended, or does not answer */
+static void screen_gone(void)
+{
+	pid_t pid;
+
+	if (!screen.pid)
+		return;
+	kill(screen.pid, SIGKILL);
+	waitpid(screen.pid, NULL, 0);
+	close(screen.in);
+	close(screen.out);
+	screen.pid = 0;
+	pid = fork();
+	if (!pid) {
+		execl(PICTURE, "hades-picture", "text", NULL);
+		_exit(127);
+	}
+	if (pid > 0)
+		waitpid(pid, NULL, 0);
+}
+
+static void screen_send(const char *s)
+{
+	size_t n = strlen(s);
+	ssize_t k;
+
+	while (screen.pid && n) {
+		k = write(screen.in, s, n);
+		if (k < 0 && errno == EINTR)
+			continue;
+		if (k <= 0) {
+			screen_gone();
+			return;
+		}
+		s += k;
+		n -= k;
+	}
+}
+
+static void screen_start(void)
+{
+	int in[2], out[2];
+
+	signal(SIGPIPE, SIG_IGN);
+	if (pipe2(in, O_CLOEXEC))
+		return;
+	if (pipe2(out, O_CLOEXEC)) {
+		close(in[0]);
+		close(in[1]);
+		return;
+	}
+	screen.pid = fork();
+	if (!screen.pid) {
+		if (dup2(in[0], 0) == 0 && dup2(out[1], 1) == 1)
+			execl(PICTURE, "hades-picture", "screen", "-", NULL);
+		_exit(127);
+	}
+	close(in[0]);
+	close(out[1]);
+	screen.in = in[1];
+	screen.out = out[0];
+	if (screen.pid < 0) {
+		screen.pid = 0;
+		close(in[1]);
+		close(out[0]);
+	}
+}
+
+/* the arrows of a code as a line of the scene, and how many were typed: of them, those that are right */
+static size_t screen_code(char *s, size_t max, const int *code, const int *typed, int n)
+{
+	static const char *const name[4] = { "L", "U", "R", "D" };
+	size_t len = snprintf(s, max, "keys\t");
+	int i, right = 0;
+
+	for (i = 0; i < LENGTH; i++)
+		len += snprintf(s + len, max - len, "%s%s", i ? " " : "", name[code[i]]);
+	while (right < n && typed[right] == code[right])
+		right++;
+	return len + snprintf(s + len, max - len, "\ntyped\t%d\t%d\n", n, right);
+}
+
+/* the scene, with what is asked for where its line "ask" is. What is typed shows on the code that it is so far: with two
+ * of them, on the second only while it is right there and wrong on the first */
+static void screen_show(const char *scene, const int *once, const int *ever, const int *typed, int n, int tries, int seconds)
+{
+	const char *ask = strstr(scene, "\nask\n");
+	char s[8192];
+	size_t len;
+	bool second = ever && n && memcmp(typed, once, n * sizeof(*typed)) && !memcmp(typed, ever, n * sizeof(*typed));
+
+	if (!screen.pid || !ask || strlen(scene) > 4096)
+		return;
+	len = snprintf(s, sizeof(s), "%.*s\n", (int)(ask - scene), scene);
+	if (!tries) {
+		len += snprintf(s + len, sizeof(s) - len, "cardline\t31670\n");
+	} else {
+		if (tries < TRIES)
+			len += snprintf(s + len, sizeof(s) - len, "cardline\t31669\t%d\n", tries);
+		len += snprintf(s + len, sizeof(s) - len, "cardline\t34738\n");
+		len += screen_code(s + len, sizeof(s) - len, once, typed, second ? 0 : n);
+		if (ever) {
+			len += snprintf(s + len, sizeof(s) - len, "card\tenter\tplain\ncardline\t34768\n");
+			len += screen_code(s + len, sizeof(s) - len, ever, typed, second ? n : 0);
+		}
+	}
+	snprintf(s + len, sizeof(s) - len, "%scount\t%d\nshow\n", ask + 5, seconds);
+	screen_send(s);
+}
+
+/* the end: what is on the displays stays there for the next screen */
+static void screen_end(void)
+{
+	screen_send("end next\n");
+	if (!screen.pid)
+		return;
+	/* (it closes its side once it has let go of the displays) */
+	while (screen_says(UP_MS))
+		;
+	{
+		int i, status;
+
+		for (i = 0; i < UP_MS / 20; i++) {
+			if (waitpid(screen.pid, &status, WNOHANG) == screen.pid) {
+				close(screen.in);
+				close(screen.out);
+				screen.pid = 0;
+				return;
+			}
+			usleep(20000);
+		}
+	}
+	screen_gone();
+}
+
 static double now(void)
 {
 	struct timespec t;
@@ -251,8 +411,8 @@ static double now(void)
 
 int main(int argc, char **argv)
 {
-	const char *input = "/dev/input", *class = "/sys/class/input", *proc = "/proc";
-	int once[LENGTH], ever[LENGTH], typed[LENGTH], n = 0, tries = TRIES, shown = -1, answer = 1, seconds, left, i, k;
+	const char *input = "/dev/input", *class = "/sys/class/input", *proc = "/proc", *text = NULL, *scene = NULL;
+	int once[LENGTH], ever[LENGTH], typed[LENGTH] = {0}, n = 0, tries = TRIES, shown = -1, answer = 1, seconds, left, i, k;
 	bool always, changed = true;
 	char cad[16] = "", sysrq[16] = "";
 	struct input_event e[32];
@@ -260,8 +420,13 @@ int main(int argc, char **argv)
 	double end;
 	ssize_t got;
 
+	while (argc > 2 && (!strcmp(argv[1], "--text") || !strcmp(argv[1], "--scene"))) {
+		*(argv[1][2] == 't' ? &text : &scene) = argv[2];
+		argc -= 2;
+		argv += 2;
+	}
 	if ((argc != 3 && argc != 7) || (seconds = atoi(argv[1])) <= 0 || (strcmp(argv[2], "once") && strcmp(argv[2], "always"))) {
-		fputs("usage: hades-ask SECONDS once|always\n", stderr);
+		fputs("usage: hades-ask [--text TEXT] [--scene LINES] SECONDS once|always\n", stderr);
 		return 64;
 	}
 	always = !strcmp(argv[2], "always");
@@ -278,6 +443,21 @@ int main(int argc, char **argv)
 	}
 	set(proc, "ctrl-alt-del", "0", cad, sizeof(cad));
 	set(proc, "sysrq", "0", sysrq, sizeof(sysrq));
+	/* (the screen before the text, which would show for a moment otherwise) */
+	if (tries) {
+		draw(once);
+		do
+			draw(ever);
+		while (!memcmp(once, ever, sizeof(once)));
+	}
+	if (scene) {
+		screen_start();
+		screen_show(scene, once, always ? ever : NULL, typed, 0, tries, seconds);
+		if (screen.pid && !screen_says(UP_MS))
+			screen_gone();
+	}
+	if (text)
+		fprintf(console, "\033[H\033[J\n%s\n", text);
 	big_font();
 	end = now() + seconds;
 	while (answer == 1) {
@@ -287,10 +467,6 @@ int main(int argc, char **argv)
 		refresh(input, class);
 		if (changed) {
 			if (tries) {
-				draw(once);
-				do
-					draw(ever);
-				while (!memcmp(once, ever, sizeof(once)));
 				fputs("\nTo allow it, press the power button of the computer, or type these arrows on a keyboard or a\n"
 				      "remote, and then OK or Enter:\n\n      ", console);
 				arrows(once, LENGTH);
@@ -305,6 +481,12 @@ int main(int argc, char **argv)
 			}
 			changed = false;
 			shown = -1;
+		}
+		/* (the screen has ended, and the console shows its text: it is left at that) */
+		if (screen.pid && waitpid(screen.pid, NULL, WNOHANG) == screen.pid) {
+			close(screen.in);
+			close(screen.out);
+			screen.pid = 0;
 		}
 		if (left != shown) {
 			shown = left;
@@ -330,7 +512,7 @@ int main(int argc, char **argv)
 				break;
 			}
 			for (k = 0; k < (int)(got / sizeof(*e)) && answer == 1; k++) {
-				int key = e[k].code, a;
+				int key = e[k].code, a, was = n;
 
 				if (e[k].type != EV_KEY || key > KEY_MAX)
 					continue;
@@ -364,14 +546,21 @@ int main(int argc, char **argv)
 						changed = true;
 						fprintf(console, "\n\nThat was not the code. %s\n",
 							--tries ? "Here is a new one." : "No attempt is left with the arrows.");
+						draw(once);
+						do
+							draw(ever);
+						while (!memcmp(once, ever, sizeof(once)));
 					}
 				}
+				if (scene && answer == 1 && (n != was || changed))
+					screen_show(scene, once, always ? ever : NULL, typed, n, tries, seconds);
 				shown = -1;
 			}
 		}
 	}
 	fputs("\n", console);
 	fflush(console);
+	screen_end();
 	font_back();
 	set(proc, "ctrl-alt-del", cad, NULL, 0);
 	set(proc, "sysrq", sysrq, NULL, 0);

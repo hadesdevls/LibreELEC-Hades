@@ -1603,10 +1603,10 @@ stage_keycopies() {
 # counts of the attempts (confirm_init_test.sh), and their mutations
 stage_confirm() {
   local bb L v m S=$RG_W/confirm T=$RG_W/le-confirm I=packages/sysutils/busybox/scripts/init
-  local C=projects/Generic/filesystem/usr/lib/libreelec/hades-confirm
+  local C=projects/Generic/filesystem/usr/lib/libreelec/hades-confirm F=packages/sysutils/busybox/scripts/functions
   # (the busybox of the initramfs, which runs the init: it has fewer applets and options than the system's)
   bb=${REGRESS_LE_BUILD:-}/initramfs/usr/bin/busybox
-  rg_le_tree "$T" $C $I $HADES_VERITY
+  rg_le_tree "$T" $C $I $F $HADES_VERITY
   if [ ! -x "$bb" ] || [ ! -f "$T/$C" ] || [ ! -f "$T/$I" ]; then
     rg_item confirm FAILED "no busybox of the initramfs, or no hades-confirm or init at $REGRESS_LE_REF"; return 1
   fi
@@ -1634,10 +1634,10 @@ stage_confirm() {
   else rg_item confirm.without-9798 FAILED "it does not reverse"; fi
   L=$RG_W/logs/confirm-init.log
   verity_here "$T" $S/hades-verity || { rg_item confirm-init FAILED "hades-verity does not compile"; return 1; }
-  rg_log "$L" bash "$HERE/confirm_init_test.sh" "$bb" "$T/$I" $S/init $S/hades-verity
+  rg_log "$L" bash "$HERE/confirm_init_test.sh" "$bb" "$T/$I" $S/init $S/hades-verity "$T/$F"
   v=$(rg_pass "$L" '^confirm-init: [1-9][0-9]* checks passed, 0 failed$' '^FAIL |^MUTATION ')
   rg_item confirm-init "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 M14 M15 M16 M17; do
+  for m in M1 M2 M3 M4 M5 M6 M8 M9 M10 M11 M12 M13 M14 M16 M17 M18 M19 M20 L1 L2; do
     if grep -a -q "^mutation $m caught" "$L"; then rg_item confirm-init.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
     else rg_item confirm-init.mut.$m FAILED "$(grep -a -m1 "MUTATION $m " "$L" || echo 'no line of it')"; fi
   done

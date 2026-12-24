@@ -650,11 +650,27 @@ hades_system_umount() {
 }
 
 # The question about a system that this kernel cannot check, by the initramfs alone (hades-ask): $1 what it is about, on
-# lines of its own; $2 once, or always where the answer may be kept. 0: once; 3: always; else no
+# lines of its own; $2 once, or always where the answer may be kept; $3, $4: the title and the line of its screen.
+# 0: once; 3: always; else no
 hades_ask_here() {
-  clear >/dev/console 2>/dev/null
-  { echo; echo "$1"; } >/dev/console
-  hades-ask $HADES_SYSTEM_ASK "$2"
+  local rc
+  hades_screen_ask
+  if screen_can; then
+    screen_new side "$(screen_lang)"
+    screen_line title $3
+    screen_line line $4
+    screen_line card enter on
+    [ "$4" = 34774 ] || screen_line cardtitle 34767
+    screen_line ask
+    hades-ask --text "$1" --scene "$SCREEN_HEAD" $HADES_SYSTEM_ASK "$2"
+  else
+    clear >/dev/console 2>/dev/null
+    { echo; echo "$1"; } >/dev/console
+    hades-ask $HADES_SYSTEM_ASK "$2"
+  fi
+  rc=$?
+  case $rc in 0 | 3) hades_screen_answered ;; esac
+  return $rc
 }
 
 hades_system_mount() {
@@ -679,7 +695,7 @@ An update was cut short, and the system of before could not be put back."
       [ "$LIVE" = yes ] && keep=once
       hades_ask_here "LibreELEC Hades cannot check the system on this drive ($IMAGE_SYSTEM): $HADES_SYSTEM_WHY.$cut
 If you changed it, or put another build here, you can start it. If you did not, write the drive again with the
-installer. Nothing of it runs before a yes." $keep
+installer. Nothing of it runs before a yes." $keep 34765 34766
       rc=$?
       case $rc in
         0) HADES_SYSTEM_IS=once ;;
@@ -708,7 +724,7 @@ hades_system_keep() {
   if [ -f /flash/HADES-SB.CER ] && hades_sb_key; then
     why="the boot partition could not be written"
     if mount -o remount,rw /flash; then
-      echo "Keeping that this system starts always..."
+      screen_can || echo "Keeping that this system starts always..."
       why=$(hades-verity seal "/flash/$IMAGE_SYSTEM" "$HADES_SB_KEY" /flash/HADES-SB.CER 2>&1)
       rc=$?
       sync
@@ -724,7 +740,7 @@ hades_system_keep() {
     HADES_SYSTEM_IS=once
     echo "$HADES_SYSTEM_IS" >/dev/.hades_system
     hades_system_say "that this system starts always could not be kept (${why#hades-verity: }): the next start asks again"
-    echo "It could not be kept that this system starts always (${why#hades-verity: }): the next start asks again."
+    screen_can || echo "It could not be kept that this system starts always (${why#hades-verity: }): the next start asks again."
   fi
   return 0
 }
@@ -1125,7 +1141,7 @@ hades_roll_system() {
   if [ "$HADES_DRIVE_SB" = yes ] && ! hades_unsealed_always; then
     if ! hades_ask_here "An update was cut short. To go back to the system of before, a program of the system on this drive has
 to run, and LibreELEC Hades cannot check that system: $HADES_SYSTEM_WHY.
-Without a yes nothing of it runs, and the new system stays." once; then
+Without a yes nothing of it runs, and the new system stays." once 34724 34774; then
       hades_sb_say "going back: the system on the boot partition cannot be checked ($HADES_SYSTEM_WHY), and running it was not allowed at the computer"
       return 1
     fi
@@ -2387,7 +2403,7 @@ hades_drive_pick() {
 }
 
 # What a disk is, for a person: its maker and model, its serial number, its size, its name and how it is attached (the
-# disk of the partition $1)
+# disk of the partition $1); with "lines", as a card of a screen
 hades_drive_about() {
   local d b m s u t="" z
   d=$(hades_disk_of_part "$1")
@@ -2412,6 +2428,12 @@ hades_drive_about() {
   z=$(awk -v s="$(cat "$b/size" 2>/dev/null)" 'BEGIN { printf "%.1f GB", (s + 0) * 512 / 1e9 }')
   m=$(echo $m)
   s=$(echo $s)
+  if [ "$2" = lines ]; then
+    echo "card${SCREEN_TAB}drive${SCREEN_TAB}plain"
+    echo "cardtitle$SCREEN_TAB$(screen_text "${m:+$m, }$z")"
+    [ -z "$s" ] || echo "cardline${SCREEN_TAB}34736$SCREEN_TAB$(screen_word "$s")"
+    return 0
+  fi
   echo "${m:-model not known}, serial number ${s:-not known}, $z ($d${t:+, $t})"
 }
 
@@ -2421,26 +2443,52 @@ hades_drive_about() {
 # the arrows that the screen shows, within HADES_DRIVE_ASK seconds allow it (hades-ask: the power key or the Enter of a
 # device plugged into the computer do not, as whatever brought the drive could bring that too).
 hades_drive_confirm() {
-  local p said=""
-  clear >/dev/console 2>/dev/null
-  {
-    echo
-    echo "LibreELEC Hades cannot tell that this drive is the one this computer started before: $3."
+  local p said="" rc
+  if screen_can; then
+    screen_new side
+    screen_line title 34734
+    screen_line line 34735
     for p in $1 $2; do
       case " $said " in
         *" $(hades_disk_of_part "$p") "*) ;;
         *)
-          echo "  Disk: $(hades_drive_about "$p")"
+          SCREEN_HEAD="$SCREEN_HEAD$(hades_drive_about "$p" lines)
+"
           said="$said $(hades_disk_of_part "$p")"
           ;;
       esac
     done
-    [ -n "$1" ] && echo "  Boot partition: $1 (PARTUUID $(hades_partuuid "$1"))"
-    [ -n "$2" ] && echo "  Storage: $2 (PARTUUID $(hades_partuuid "$2"))"
-    echo "If this is your LibreELEC Hades, allow it below. If you did not connect this drive, unplug it now. Nothing on it"
-    echo "runs before a yes."
-  } >/dev/console
+    screen_line card enter on
+    screen_line cardtitle 34737
+    screen_line ask
+    screen_line card off plain
+    screen_line cardline 34739
+    hades-ask --text "$(hades_drive_text "$@")" --scene "$SCREEN_HEAD" $HADES_DRIVE_ASK once
+    rc=$?
+    [ $rc != 0 ] || hades_screen_back
+    return $rc
+  fi
+  clear >/dev/console 2>/dev/null
+  { echo; hades_drive_text "$@"; } >/dev/console
   hades-ask $HADES_DRIVE_ASK once
+}
+
+hades_drive_text() {
+  local p said=""
+  echo "LibreELEC Hades cannot tell that this drive is the one this computer started before: $3."
+  for p in $1 $2; do
+    case " $said " in
+      *" $(hades_disk_of_part "$p") "*) ;;
+      *)
+        echo "  Disk: $(hades_drive_about "$p")"
+        said="$said $(hades_disk_of_part "$p")"
+        ;;
+    esac
+  done
+  [ -n "$1" ] && echo "  Boot partition: $1 (PARTUUID $(hades_partuuid "$1"))"
+  [ -n "$2" ] && echo "  Storage: $2 (PARTUUID $(hades_partuuid "$2"))"
+  echo "If this is your LibreELEC Hades, allow it below. If you did not connect this drive, unplug it now. Nothing on it"
+  echo "runs before a yes."
 }
 
 # The drive of this start, once it is chosen (boot= and disk= name its partitions by their device, hades_find_disks):
@@ -6056,26 +6104,14 @@ hades_confirm_count_old() {
   hades_flash_open rm -f "$f"
 }
 
-# the language of Kodi (locale.language of its settings), for the screen; en_gb where it says none. (Only a regular
-# file that is not a link, its first MiB: the busybox of the initramfs has no head -c.)
+# the language of the question: the one of the screens (screen_lang, /functions)
 hades_confirm_lang() {
-  local f l=""
-  for f in /sysroot/storage/.kodi/userdata/guisettings.xml /storage/.kodi/userdata/guisettings.xml; do
-    if [ -f "$f" ] && [ ! -L "$f" ]; then
-      l=$(dd if="$f" bs=1048576 count=1 2>/dev/null |
-        sed -n 's/.*<setting id="locale\.language"[^>]*>resource\.language\.\([a-z_]*\)<\/setting>.*/\1/p' | head -n 1)
-      break
-    fi
-  done
-  case "$l" in
-    [a-z][a-z]_[a-z][a-z] | [a-z][a-z][a-z]_[a-z][a-z]) echo "$l" ;;
-    *) echo en_gb ;;
-  esac
+  screen_lang
 }
 
 # $1: what is asked; $2: what it is about; $3: more of what the person should know (hades-confirm, --facts)
 hades_confirm() {
-  local rc m bound="" total tries why wrong log=/tmp/hades-confirm.log
+  local rc m bound="" total tries why wrong drawn="" log=/tmp/hades-confirm.log
   # (every protection off, chosen at this computer: nothing is asked, as in LibreELEC. A start with nothing of the
   # person's is no permission: it is not offered then, hades_clean_start)
   if hades_off && [ "$1" != clean ]; then
@@ -6095,15 +6131,20 @@ hades_confirm() {
     tries=0
     why=count
   fi
-  # (at an update, before hades_system_up: /dev and /proc for that one program)
+  # (at an update, before hades_system_up: /dev and /proc for that one program, and /sys, by which it draws its screen)
   if [ -z "$HADES_SYS_UP" ]; then
-    for m in dev proc; do
+    for m in dev proc sys; do
       mount --bind /$m /sysroot/$m && bound="$m $bound"
     done
   fi
-  clear
+  hades_screen_ask
+  if screen_can && [ -d "/sysroot$SCREEN_KIT" ] && [ -f /sysroot/usr/lib/libreelec/hades_screen.py ]; then
+    drawn=" --drawn yes"
+  else
+    clear
+  fi
   hades_system /usr/bin/python3 -I /usr/lib/libreelec/hades-confirm 60 --what "$1" --detail "$2" --facts "$3" \
-    --lang "$(hades_confirm_lang)" --tries $tries --locked $why >$log 2>&1
+    --lang "$(hades_confirm_lang)" --tries $tries --locked $why$drawn >$log 2>&1
   rc=$?
   for m in $bound; do
     umount /sysroot/$m 2>/dev/null
@@ -6126,6 +6167,7 @@ hades_confirm() {
   hades_seal_say "asked: $1${2:+ ($2)}; $(tail -n 1 $log 2>/dev/null)"
   rm -f $log
   clear
+  hades_screen_answered
   return $rc
 }
 

@@ -123,7 +123,7 @@ setup() {
 }
 # one start: the stand-ins, the functions, then $1
 start() {
-  rm -f "$R/kmsg" "$R/asked" "$R/mounts.log" "$R/system.log" "$R/orders"
+  rm -f "$R/kmsg" "$R/asked" "$R/mounts.log" "$R/system.log" "$R/orders" "$R/dd.log"
   cat > "$R/run.sh" << EOF
 R=$R
 LIVE=no
@@ -458,6 +458,8 @@ checks() { # the checks, on the init $1
     awk -v f="$fn" '$0 == f "() {" {on = 1} on {print} on && /^}$/ {exit}' "$init"
   done | sed -e 's|=/tmp/|=$R/tmp/|' -e 's|/sysroot/\$m|$R/sysroot/$m|g' -e 's| /sysroot/storage| $R/sysroot/storage|' -e 's| /storage| $R/storage|' > "$W/confirm.sh"
   grep -E '^HADES_CONFIRM_(COUNT|COUNT_OLD|START)=' "$init" >> "$W/confirm.sh"
+  # (its language and its screen are the matter of confirm_init_test.sh)
+  printf '%s\n' 'screen_lang() { echo en_gb; }' 'screen_can() { false; }' 'hades_screen_ask() { :; }' 'hades_screen_answered() { :; }' >> "$W/confirm.sh"
   kinds=$(grep -v '^ *#' "$init" | grep -o 'hades_confirm [a-z][a-z]*' | sort -u | sed 's/.* //')
   asks() { # each question: how many times the program ran, and what came of it
     local k

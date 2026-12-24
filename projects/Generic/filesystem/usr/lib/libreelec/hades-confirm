@@ -19,15 +19,19 @@ question may take: what is left of the 3 of a start and of the 10 since a person
 counts on the boot partition. Without any, only the power button counts, to the end of the wait. A key that was held
 down already must be let go and pressed again; a key held down does not repeat.
 
-The code is written to /dev/console only: never to the standard output or error, which the init keeps in its log, and
-never to a file. The texts are those of the settings add-on in the language of Kodi (--lang), else in English.
+The code is written to /dev/console only, and through a pipe to the program that draws the screen (--drawn): never to
+the standard output or error, which the init keeps in its log, and never to a file. The texts are those of the settings add-on in the language of Kodi (--lang), else in English.
 
 The screen is the console of the kernel, whose font below 3840x2160 is VGA8x16 (get_default_font, lib/fonts/fonts.c):
 small on a TV seen from across the room. For the question the font is the kernel's TER16x32, twice as tall and as
 wide, where the font is shorter and the screen holds the question in it; after it, the font of before is put back as
 it was. Where any of that fails, the question is shown in the font that is there.
 
+With --drawn yes, the question is drawn too (hades_screen.py), over what the console shows all the same: where it
+cannot be drawn, that is what the person sees.
+
 usage: hades-confirm SECONDS --what WHAT [--detail TEXT] [--facts N,N...] [--lang LANG] [--tries N] [--locked WHY]
+                     [--drawn yes]
        hades-confirm say N [--detail TEXT] [--lang LANG]      one text of the screen in that language, on the standard
                                                               output (for the lines that the init only says)
   WHAT    what is asked: once, always, menu, any, approved, older, installer, line, nokey, sealfail, writable, shell,
@@ -239,6 +243,42 @@ class Texts:
             except (TypeError, ValueError):
                 continue
         return ''
+
+
+class Drawn:
+    """the same question on a screen of its own (hades_screen.py), over what the console shows all the same: what is
+    asked, how to allow it, the code with what is typed of it, and the seconds. Without it (console None: a question
+    that only the console shows), nothing"""
+
+    NAME = dict(zip(ARROWS.values(), 'LURD'))
+    KEYS_TITLE, HOW = 34775, 34738
+
+    def __init__(self, screen, what, detail, locked, facts, seconds):
+        self.screen, self.locked, self.seconds = screen, locked, seconds
+        self.ends = ENDS[what in TURNS_OFF]
+        self.head = [('title', self.KEYS_TITLE),
+                     ('line', WHAT[what]) + ((clean(detail, 300 if what in LONG else 100) or '?',) if what in DETAILED else ())]
+        self.head += [('line', n) for n in facts]
+
+    def show(self, q):
+        if self.screen is None:
+            return
+        if q.code is not None:
+            right = 0
+            while right < len(q.typed) and q.typed[right] == q.code[right]:
+                right += 1
+            card = [('card', 'enter', 'on')]
+            card += [('cardline', 31669, q.left)] if q.wrong else []
+            card += [('cardline', self.HOW), ('keys', ' '.join(self.NAME[a] for a in q.code)), ('typed', len(q.typed), right)]
+        else:
+            card = [('card', 'button', 'on'), ('cardline', LOCKED[self.locked])]
+        self.screen.show(*self.head, *card, ('card', 'info', 'plain'),
+                         ('cardline', self.ends[0] if q.code is not None else self.ends[1], self.seconds),
+                         ('count', self.seconds), layout='side')
+
+    def end(self):
+        if self.screen is not None:
+            self.screen.end('next')
 
 
 def clean(text, most=100):
@@ -530,7 +570,7 @@ class Devices:
         return events
 
 
-def ask(devices, screen, q, seconds, out, clock=time.monotonic):
+def ask(devices, screen, q, seconds, out, clock=time.monotonic, drawn=None):
     """the wait: 0 and how it was allowed, 1 none in time, 2 no device can answer; the wrong codes go to out first"""
     end = clock() + seconds
     shown = None
@@ -572,8 +612,12 @@ def ask(devices, screen, q, seconds, out, clock=time.monotonic):
                     break
                 if (len(q.typed), q.wrong) != was:
                     screen.line(q, shown)
+                    if drawn is not None:
+                        drawn.show(q)
     screen.console.write('\033[H\033[J')
     screen.console.flush()
+    if drawn is not None:
+        drawn.end()
     out.write('wrong %d\n' % q.wrong)
     if status == 1 and q.wrong:
         said += ' (%d wrong code%s)' % (q.wrong, '' if q.wrong == 1 else 's')
@@ -583,14 +627,14 @@ def ask(devices, screen, q, seconds, out, clock=time.monotonic):
 
 
 def arguments(argv):
-    """{seconds, what, detail, facts, lang, tries, locked}, or None"""
+    """{seconds, what, detail, facts, lang, tries, locked, drawn}, or None"""
     if not argv or not argv[0].isdigit():
         return None
     got = {'seconds': int(argv[0]), 'what': None, 'detail': '', 'facts': [], 'lang': 'en_gb', 'tries': TRIES,
-           'locked': 'start'}
+           'locked': 'start', 'drawn': ''}
     rest = argv[1:]
     while rest:
-        if len(rest) < 2 or rest[0] not in ('--what', '--detail', '--facts', '--lang', '--tries', '--locked'):
+        if len(rest) < 2 or rest[0] not in ('--what', '--detail', '--facts', '--lang', '--tries', '--locked', '--drawn'):
             return None
         name, value = rest[0][2:], rest[1]
         if name == 'tries':
@@ -620,14 +664,19 @@ def say(argv, out, folder=LANGUAGES):
     return 0
 
 
-def confirm(args, console, devices, out, clock=time.monotonic, draw=new_code, folder=LANGUAGES, font=None):
-    """the question that the arguments say, on the console, answered by the devices"""
+def confirm(args, console, devices, out, clock=time.monotonic, draw=new_code, folder=LANGUAGES, font=None, drawn=None):
+    """the question that the arguments say, on the console, answered by the devices; drawn: the Screen of hades_screen.py
+    to draw it on too"""
     q = Question(args['tries'], draw)
+    if drawn is not None:
+        # (before the text, which would show for a moment otherwise)
+        drawn = Drawn(drawn, args['what'], args['detail'], args['locked'], args['facts'], args['seconds'])
+        drawn.show(q)
     screen = Screen(console, Texts(args['lang'], folder), args['what'], args['detail'], args['locked'], args['facts'])
     font = font or Font(console)
     font.bigger(screen.rows(args['seconds']), WIDTH)
     try:
-        return ask(devices, screen, q, args['seconds'], out, clock)
+        return ask(devices, screen, q, args['seconds'], out, clock, drawn)
     finally:
         font.back()
 
@@ -646,7 +695,16 @@ def main():
             sys.exit(2)
         console = open(os.devnull, 'w')
         args['tries'] = 0  # (a code that cannot be shown: only the power button)
-    sys.exit(confirm(args, console, Devices(), sys.stdout))
+    drawn = None
+    if args['drawn'] == 'yes':
+        # (by its name alone, in the read-only system: this program runs isolated)
+        sys.path.insert(0, '/usr/lib/libreelec')
+        try:
+            import hades_screen
+            drawn = hades_screen.Screen(args['lang'])
+        except ImportError:
+            pass
+    sys.exit(confirm(args, console, Devices(), sys.stdout, drawn=drawn))
 
 
 if __name__ == '__main__':
