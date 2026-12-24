@@ -12,8 +12,10 @@
 #include <fmt/std.h>
 enum { LOGDEBUG, LOGINFO, LOGWARNING, LOGERROR, LOGFATAL, LOGNONE };
 constexpr unsigned int LOGAUDIO = 1u << 9, LOGAVTIMING = 1u << 10, LOGFFMPEG = 1u << 11, LOGVIDEO = 1u << 12;
-inline std::vector<std::pair<int, std::string>>& TestLog() { static std::vector<std::pair<int, std::string>> l; return l; }
-inline std::mutex& TestLogLock() { static std::mutex m; return m; }
+// Never destroyed: a worker of the job manager says that it ends after it has left the manager's list, so
+// that line can come while the program is ending
+inline std::vector<std::pair<int, std::string>>& TestLog() { static auto& l = *new std::vector<std::pair<int, std::string>>; return l; }
+inline std::mutex& TestLogLock() { static auto& m = *new std::mutex; return m; }
 template<typename T> decltype(auto) TestLogArg(T&& t)
 {
   if constexpr (std::is_enum_v<std::decay_t<T>>) return static_cast<int>(t);
