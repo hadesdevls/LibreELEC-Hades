@@ -94,6 +94,7 @@ MUTANTS = {
     'half': ('core', H + 'History.h', 'while (batch && !m_changes.empty() && m_changes.front().batch == batch);', 'while (false);',
              '^FAIL: undo: never half'),
     'json-deep': ('json', J, 'if (m_parse.size() >= MAX_DEPTH)', 'if (false)', 'SANITIZER'),
+    'json-twice': ('json', J, '    m_parse.back()->erase(m_key);\n', '', 'SANITIZER'),
     'json-moment': ('json', H + 'Orders.h', 'Needs::NOTHING, 0, 0, MOST_MOMENT}', 'Needs::NOTHING, 0, 0, MOST_FILE}', '^FAIL: size: a moment'),
     'json-bytes': ('json', H + 'Told.h', '      CJSONVariantWriter::Write(TidyAll(value, std::numeric_limits<size_t>::max()), out, true))', '      false)',
                    '^FAIL: names: of bytes'),

@@ -105,7 +105,7 @@ build() {
     more="$O/Variant.o $O/JSONVariantParser.o $O/JSONVariantWriter.o"
     # shellcheck disable=SC2086
     printf '%s\n' Variant JSONVariantParser JSONVariantWriter |
-      xargs -P "$RG_JOBS" -I{} g++ $F -w -c "$T/xbmc/utils/{}.cpp" -o "$O/{}.o" || return 1
+      xargs -P "$RG_JOBS" -I{} g++ $F -DNDEBUG -w -c "$T/xbmc/utils/{}.cpp" -o "$O/{}.o" || return 1
   fi
   if [ "$*" = impostor_test ]; then
     more="$O/ProjectorLink.o $O/ProjectorPanel.o"

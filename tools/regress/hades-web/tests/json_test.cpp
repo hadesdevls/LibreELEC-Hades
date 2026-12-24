@@ -70,8 +70,10 @@ static void Random(long rounds, uint64_t seed, std::vector<std::string> good)
     if (!CJSONVariantParser::Parse(text, one))
       continue;
     ++read;
-    std::string out;
-    if (!CJSONVariantWriter::Write(one, out, true) || !IsUtf8(out) || !CJSONVariantParser::Parse(out, again) || !(again == one) || JsonOf(one) != out ||
+    std::string out, same;
+    // (by what is written, and by what another reader says: -0 is read as a signed 0, and written as 0)
+    if (!CJSONVariantWriter::Write(one, out, true) || !IsUtf8(out) || !Is(out, text.c_str()) || !CJSONVariantParser::Parse(out, again) ||
+        !CJSONVariantWriter::Write(again, same, true) || same != out || JsonOf(one) != out ||
         !IsUtf8(JsonToTell(one)) || !nlohmann::json::accept(JsonToTell(one)))
       Check(false, "random: " + std::to_string(i) + " of " + std::to_string(seed) + ": " + text.substr(0, 200) + " is " + out.substr(0, 200));
   }
@@ -102,6 +104,17 @@ int main(int count, char** files)
     many += "[[]],{\"a\":[]},";
   CVariant all;
   Check(CJSONVariantParser::Parse(many + "\"" + std::string(5000, '[') + "\"]", all) && all.size() == 10001, "deep: many, side by side");
+
+  // the same name twice: the last one, whatever the first was
+  for (const std::string first : {"null", "1", "\"x\"", "[1,[2]]", "{\"b\":{\"c\":3}}"})
+    for (const std::string last : {"null", "2", "\"y\"", "[]", "[1,[],[]]", "{\"b\":1,\"c\":{}}", "{\"a\":null,\"a\":[{},[]]}"})
+    {
+      CVariant twice;
+      std::string out;
+      Check(CJSONVariantParser::Parse("[{\"a\":" + first + ",\"a\":" + last + ",\"d\":[" + first + "," + last + "]}]", twice) &&
+                CJSONVariantWriter::Write(twice, out, true) && Is(out, "[{\"a\":" + last + ",\"d\":[" + first + "," + last + "]}]"),
+            "twice: " + first + " and " + last + ": " + out);
+    }
 
   // what is good is as it was
   Check(count >= 6, "same: no files");
