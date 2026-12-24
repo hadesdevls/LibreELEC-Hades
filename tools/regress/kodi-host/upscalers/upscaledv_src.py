@@ -169,7 +169,7 @@ native = cc[de + 2:] if de > 0 else ''
 need('return !window || !window->SupportsNativeDVOutput()' in native and 'pscale' not in code(native),
      'native: a change of the upscaler settings is no reason to configure the renderer again (DVBridgeConfigChanged())')
 tn = cf.find('window->TakeUpscaler(nativeUp', nb) if nb >= 0 else -1
-need(tn > nb and re.search(r'm_upscaleSettingsAsked = UpscaleSettings\(\);\n\s*m_upscalePicture\.SetParams\(picture\);\n'
+need(tn > nb and re.search(r'm_upscaleSettingsAsked = UpscaleSettings\(VideoOf\(picture\)\);\n\s*m_upscalePicture\.SetParams\(picture\);\n'
                            r'\s*const char\* nativeWhy = nullptr;\n'
                            r'\s*const bool nativeUp = WantsNativeUpscale\(picture, &nativeWhy\);', cf[nb:tn]) is not None,
      'native: Configure() keeps the settings and the picture with which it hands the upscaler over')

@@ -181,8 +181,27 @@ int main()
     for (size_t i = 0; i < P::Settings().size(); ++i)
       all += (i ? "+" : "") + P::Settings()[i] + "=1";
     Need(Reads(all), "a profile of every setting that a profile sets is read");
-    Need(P::Settings().size() == P::MAX_SETTINGS && P::Settings().size() == 19,
-         "a profile sets each of the 19 settings at most once (MAX_SETTINGS)");
+    Need(P::Settings().size() == P::MAX_SETTINGS && P::Settings().size() == 24,
+         "a profile sets each of the 24 settings at most once (MAX_SETTINGS)");
+    // (what profiles of before may have set, whatever is added: read as it was, and written the same)
+    const std::string before =
+        "v1;Everything of before,dv,*,*,videoscreen.hadesdvcm40=1+videoscreen.hadesdvnotrims=1"
+        "+videoscreen.hadesdvtrimpass=1+videoscreen.hadesdvtrimpasshdr=1+videoscreen.hadesdvblacklift=1"
+        "+videoscreen.hadesdvbrighter=1+videoscreen.hadesdvexpand=1+videoscreen.hadesdvbrighterstart=1"
+        "+videoscreen.hadesdvbrighteramount=1+videoscreen.hadesdvllcurve=1+videoscreen.hadesdvhdr10curve=1"
+        "+videoscreen.hadesdvsdrcurve=1+videoscreen.hadeshdr10brightness=1+videoscreen.hadeshdr10highlights=1"
+        "+videoscreen.hadeshdr10specks=1+videoscreen.hadeschromaedges=1+videoscreen.hadesdeband=1"
+        "+videoscreen.hadessharpness=1+videoplayer.stretch43=1";
+    const auto kept = P::Parse(before);
+    Need(kept && kept->front().sets.size() == 19 && P::Serialize(*kept) == before,
+         "a profile kept before the upscalers were of one is read as it was");
+    const std::string larger = "v2;Old series,sdr,*,*,720:576:25000:i,videoplayer.hadesupscalersd=3+videoplayer.hadesupscalerhd=1"
+                               "+videoplayer.hadesupscalerfast=-1+videoplayer.hadesupscaleranime=7"
+                               "+videoplayer.hqscalers=0";
+    const auto upscaled = P::Parse(larger);
+    Need(upscaled && upscaled->front().sets.size() == 5 && upscaled->front().sets[2].value == -1,
+         "how a picture is made larger is of a profile: the four upscalers (\"as the others\" too) and from how much "
+         "larger on Kodi's own scalers take it");
     Need(!Reads(std::string(P::MAX_TEXT + 1, 'v')), "a text longer than the limit is refused");
   }
 

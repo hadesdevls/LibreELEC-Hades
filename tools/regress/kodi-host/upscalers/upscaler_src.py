@@ -50,11 +50,26 @@ lr = read('xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp')
 um = body(lr, 'int CLinuxRendererGLES::UpscaleMethod(')
 us = body(lr, 'KODI::UPSCALER::Settings CLinuxRendererGLES::UpscaleSettings(')
 uf = body(lr, 'float CLinuxRendererGLES::UpscaleFps(')
-need('s.fast = settings->GetInt(CSettings::SETTING_VIDEOPLAYER_HADESUPSCALERFAST);' in us and
+BY = r'SettingsBy\(\s*\[&\]\(const char\* (\w+)\)\s*\{\s*const auto profile = KODI::SETTINGS::PROFILES::Override\(\1, %s\);' \
+     r'\s*return profile \? \*profile : settings->GetInt\(\1\);\s*\}\);'
+need(re.search(BY % 'video', us) is not None and
      re.search(r'return m_fps > 0\.0f \? m_fps : m_upscaleConfigFps\.load\(', uf) is not None and
-     re.search(r'U::Choose\(UpscaleSettings\(\),[^;]*PlayingAnimation\(\)\.load\([^)]*\), UpscaleFps\(\), from\);', um,
+     re.search(r'U::Choose\(UpscaleSettings\(VideoOf\(picture\)\),[^;]*PlayingAnimation\(\)\.load\([^)]*\), UpscaleFps\(\), from\);', um,
                re.S) is not None,
-     'the renderer reads the setting for videos above 30 fps and gives the choice the rate')
+     'the renderer takes the four settings, each from the picture profile of the video of the picture where it sets it, '
+     'and gives the choice the rate')
+need('return picture.doviVideo ? picture.doviVideo : DVBRIDGE::VideoNumber();' in body(lr, 'unsigned int VideoOf('),
+     'the video of a picture is the one it was decoded with')
+hq = body(lr, 'int CLinuxRendererGLES::ScalersFrom(')
+ex = body(lr, 'void CLinuxRendererGLES::ExtrasTake(')
+need('PROFILES::Override(id, DVBRIDGE::VideoNumber()))\n    return *profile;' in hq and
+     'if (scalePercent < ScalersFrom())\n    return 0.0f;' in body(lr, 'float CLinuxRendererGLES::ScalingAboveThreshold(') and
+     lr.count('SETTING_VIDEOPLAYER_HQSCALERS') == 1 and
+     re.search(r'm_scalersFrom = ScalersFrom\(\);\n\s*m_scalingMethodGui = m_videoSettings\.m_ScalingMethod;', lr) is not None
+     and re.search(r'if \(m_scalersFrom >= 0 && ScalersFrom\(\) != m_scalersFrom\)\n\s*\{\n\s*m_reloadShaders = true;\n'
+                   r'\s*m_scalingMethodGui = VS_SCALINGMETHOD_MAX;', ex) is not None,
+     "from how much larger on Kodi's good scalers work: that of the picture profile first, and the scaler chosen again "
+     'when it changes')
 ma = body(lr, 'void CLinuxRendererGLES::ManageRenderArea(')
 need(re.search(r'm_upscaleDrawn\.Drawn\(m_destRect\.Width\(\), m_destRect\.Height\(\),\s*std::chrono::duration_cast<std::chrono::milliseconds>\(\s*'
                r'std::chrono::steady_clock::now\(\)\.time_since_epoch\(\)\)\s*\.count\(\)\);\s*'
@@ -80,10 +95,16 @@ need('m_upscaleConfigFps.store(fps, std::memory_order_relaxed);' in cf,
 
 vs = read('xbmc/video/dialogs/GUIDialogVideoSettings.cpp')
 sn = body(vs, 'bool UpscalerSettingNow(')
-need('s.fast = settings->GetInt(CSettings::SETTING_VIDEOPLAYER_HADESUPSCALERFAST);' in sn and
+need(re.search(BY % r'DVBRIDGE::VideoNumber\(\)', sn) is not None and
      re.search(r'cache\.GetVideoFps\(\), &from\);', sn) is not None and
      re.search(r'case U::From::FAST:\n\s*id = CSettings::SETTING_VIDEOPLAYER_HADESUPSCALERFAST;', sn) is not None,
-     'the player information reads the same setting with the rate of the video, and names it')
+     'the player information takes the same settings with the rate of the video, and names the one that decides')
+sel = body(vs, 'void CGUIDialogVideoSettings::SelectUpscaler(')
+need('return UpscalerValueName(value);' in body(vs, 'std::string CGUIDialogVideoSettings::UpscalerChoiceName(') and
+     re.search(r'settings->Save\(\);.*if \(decision && decision->profile >= 0 && '
+               r'KODI::SETTINGS::PROFILES::ValueFor\(\*decision, id\)\)\n\s*KODI::MESSAGING::HELPERS::ShowOKDialogText\(.*'
+               r'GetHadesString\(60661, 52661\), decision->name', sel, re.S) is not None,
+     'it says the upscaler that the video has; one chosen there that a picture profile goes before is said')
 
 vp = read('xbmc/cores/VideoPlayer/VideoPlayer.cpp')
 need(re.search(r'settings->GetString\(CSettings::SETTING_VIDEOPLAYER_HADESUPSCALERANIMEFOLDER\)', vp) is not None and

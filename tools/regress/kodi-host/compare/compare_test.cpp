@@ -88,6 +88,17 @@ int main()
   Check(reached(Route::HDR10_ADAPTED) == "101" && reached(Route::HDR_AS_SDR) == "101",
         "HDR mapped: its edges and its sharpness");
   Check(unknown, "any may, where the output is not known");
+  // (3.0) how it is made larger: the upscalers in every output but the transport, Kodi's own scalers where Kodi draws
+  bool upscaled = true, kodis = true;
+  for (const Route r : {Route::DV_STANDARD, Route::DV_LOW_LATENCY, Route::DV_AS_HDR10, Route::DV_AS_SDR,
+                        Route::HDR10_ADAPTED, Route::HDR_AS_SDR, Route::AS_IT_IS, Route::HDR_TUNNEL})
+  {
+    for (const char* id : {"hd", "sd", "fast", "anime"})
+      upscaled = upscaled && C::Reaches(r, std::string("videoplayer.hadesupscaler") + id) == (r != Route::HDR_TUNNEL);
+    kodis = kodis && C::Reaches(r, "videoplayer.hqscalers") == (r == Route::AS_IT_IS);
+  }
+  Check(upscaled, "an upscaler reaches every picture that is drawn here, native Dolby Vision too");
+  Check(kodis, "from how much larger on Kodi's good scalers work: only where Kodi draws the picture");
   Check(!C::Reaches(Route::UNKNOWN, "audiooutput.volumesteps"), "a setting that is not of the picture never does");
 
   Check(!Same(Route::DV_AS_SDR, {{"hadesdvsdrcurve", 1}}, {{"hadesdvsdrcurve", 2}}),

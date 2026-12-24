@@ -250,6 +250,53 @@ int main()
     Need(g.Width() == 1920 && g.Height() == 1080, "a larger size is taken at once");
   }
 
+  // (3.0) the four settings as whoever asks gives them, and which of them can change what a video has
+  {
+    const U::Settings s = U::SettingsBy([](const std::string& id)
+                                        { return id.ends_with("hd") ? 1 : id.ends_with("sd") ? 2 : id.ends_with("anime") ? 7 : 4; });
+    Need(s.hd == 1 && s.sd == 2 && s.anime == 7 && s.fast == 4, "each setting takes its own value");
+    const auto of = [](const U::Settings& w, int width, int height, bool animation, float fps)
+    {
+      std::string text;
+      for (const U::From from : {U::From::HD, U::From::SD, U::From::ANIME, U::From::FAST})
+        text += U::IsFor(from, w, width, height, animation, fps) ? '1' : '0';
+      return text;
+    };
+    const U::Settings none;
+    U::Settings anime, fast;
+    anime.anime = U::ACNET;
+    fast.fast = U::OFF;
+    Need(of(none, 1920, 800, false, 23.976f) == "1000" && of(none, 720, 576, false, 25.0f) == "0100",
+         "a film: the setting of its size and no other");
+    Need(of(none, 1920, 1080, true, 23.976f) == "1010" && of(anime, 1920, 1080, true, 59.94f) == "0010",
+         "animation: also its own, and only that one once it has a choice of its own");
+    Need(of(none, 1280, 720, false, 59.94f) == "0101" && of(fast, 1280, 720, false, 59.94f) == "0001" &&
+             of(fast, 1280, 720, false, 25.0f) == "0100",
+         "above 30 frames per second: also theirs, and only that one once it has a choice of its own");
+    Need(of(none, 720, 480, true, 59.94f) == "0111", "a fast animation without a choice for either: three may change it");
+    // (it says yes exactly where another value changes the choice)
+    bool same = true;
+    for (const int a : {U::SAME_AS_OTHERS, 0, 7})
+      for (const int f : {U::SAME_AS_OTHERS, 0, 4})
+        for (const bool animation : {false, true})
+          for (const float fps : {24.0f, 60.0f})
+            for (const int width : {1920, 720})
+              for (const U::From from : {U::From::HD, U::From::SD, U::From::ANIME, U::From::FAST})
+              {
+                const U::Settings w{1, 2, a, f};
+                bool changes = false;
+                for (int v = 0; v < 8; ++v)
+                {
+                  U::Settings other = w;
+                  (from == U::From::HD ? other.hd : from == U::From::SD ? other.sd : from == U::From::ANIME ? other.anime
+                                                                                                            : other.fast) = v;
+                  changes = changes || U::Choose(other, width, 540, animation, fps) != U::Choose(w, width, 540, animation, fps);
+                }
+                same = same && changes == U::IsFor(from, w, width, 540, animation, fps);
+              }
+    Need(same, "a setting is said to be for a video exactly where a value of it changes the upscaler");
+  }
+
   // the genres of animation
   Need(U::IsAnimation({"Drama", "Animation"}), "Animation among other genres");
   Need(U::IsAnimation({" anime "}), "anime with spaces and without case");
