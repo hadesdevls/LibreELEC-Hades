@@ -1,0 +1,59 @@
+From 534ab5573a194ad96c0b5bfd6ba4c1f9adf07aec Mon Sep 17 00:00:00 2001
+From: Eric Botcazou <ebotcazou@adacore.com>
+Date: Mon, 14 Dec 2026 19:43:25 +0100
+Subject: [PATCH] Fix incorrect memcmp folding with reverse SSO
+
+This is a regression introduced in GCC 11 by the optimization added for
+PR tree-opt/78257: the memcmp folding encodes the initializer by invoking
+native_encode_initializer without checking that it is stored in the native
+storage order but, as pointed out in the audit trail, the fix needs to deal
+with the nested case, so probably belongs in native_encode_initializer.
+
+gcc/
+	PR tree-optimization/127925
+	* fold-const.cc (native_encode_initializer) <CONSTRUCTOR>: Return 0
+	if the constructor's type has the reverse storage order.
+
+gcc/testsuite/
+	* gcc.dg/sso-24.c: New test.
+(cherry picked from commit 534ab5573a194ad96c0b5bfd6ba4c1f9adf07aec)
+---
+ gcc/fold-const.cc             |  2 ++
+ gcc/testsuite/gcc.dg/sso-24.c | 17 +++++++++++++++++
+ 2 files changed, 19 insertions(+)
+ create mode 100644 gcc/testsuite/gcc.dg/sso-24.c
+
+diff --git a/gcc/fold-const.cc b/gcc/fold-const.cc
+--- a/gcc/fold-const.cc
++++ b/gcc/fold-const.cc
+@@ -7979,6 +7979,8 @@ native_encode_initializer (tree init, unsigned char *ptr, int len,
+       return r;
+     case CONSTRUCTOR:
+       tree type = TREE_TYPE (init);
++      if (AGGREGATE_TYPE_P (type) && TYPE_REVERSE_STORAGE_ORDER (type))
++	return 0;
+       HOST_WIDE_INT total_bytes = int_size_in_bytes (type);
+       if (total_bytes < 0)
+ 	return 0;
+diff --git a/gcc/testsuite/gcc.dg/sso-24.c b/gcc/testsuite/gcc.dg/sso-24.c
+new file mode 100644
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/sso-24.c
+@@ -0,0 +1,17 @@
++/* PR middle-end/127925 */
++
++/* { dg-do run } */
++
++struct __attribute__((scalar_storage_order("big-endian"))) S
++{
++  unsigned int x;
++};
++
++static const struct S s = { 0x11223344u };
++
++int main (void)
++{
++  if (__builtin_memcmp(&s, "\x11\x22\x33\x44", 4) != 0)
++    __builtin_abort ();
++  return 0;
++}
