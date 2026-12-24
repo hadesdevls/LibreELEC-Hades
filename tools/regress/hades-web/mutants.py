@@ -137,7 +137,7 @@ MUTANTS = {
     'numbers-curve': ('numbers', N, '(inSeen + here / 2.0) / inAll', 'inSeen / inAll', '^FAIL: curve: what became'),
     'numbers-codes': ('numbers', N, 'sum[i] += small.light[static_cast<size_t>(std::clamp(code[i], 0, CODES - 1))];',
                       'sum[i] += static_cast<float>(code[i]) / (CODES - 1);', '^FAIL: small: '),
-    'numbers-clipped': ('numbers', N, '    small.peak = static_cast<float>(std::max(peakNits, SMALL_WHITE * 1.5) / SMALL_WHITE);\n', '',
+    'numbers-clipped': ('numbers', N, '    small.peak = static_cast<float>(SmallTop(peakNits));\n', '',
                         '^FAIL: small: the peak of HDR'),
     'numbers-primaries': ('numbers', N, 'const Mat3 to = RgbToXyz(s.primaries);', 'const Mat3 to = RgbToXyz(Primaries::P3D65);', '^FAIL: small: a red'),
     'psk': ('core', H + 'Noise.cpp', 'if (!CRYPTO::Hkdf(m_chain, m_psk, out)', 'if (!CRYPTO::Hkdf(m_chain, Key{}, out)',

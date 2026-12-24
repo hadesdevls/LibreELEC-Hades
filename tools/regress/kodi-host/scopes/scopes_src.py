@@ -418,10 +418,11 @@ need('bool dvbridge_render_aside(struct dvbridge_renderer *aside, const struct d
 need('constexpr unsigned int SETTINGS_SAVED = std::numeric_limits<unsigned int>::max();' in
      read('xbmc/settings/HadesProfilesKodi.h') and
      re.search(r'std::optional<int> Override\(const char\* setting, unsigned int video\)\n\{\n'
+               r'  if \(t_asIf && video != SETTINGS_SAVED\)\n  \{\n(?:    .*\n)+  \}\n'
                r'  std::unique_lock lock\(g_lock\);\n  if \(video == SETTINGS_SAVED\)\n'
                r'    return g_trial\.Shows\(\) \? ValueFor\(\*g_trial\.Base\(\), setting\) : std::nullopt;\n', HPK) is not None,
      'the settings saved asked of the profiles: none of a profile\'s (SETTINGS_SAVED), or (3.0) what was there before '
-     'a value that is being tried')
+     'a value that is being tried; and never what a line of the page asks as if there was another profile (CAsIf)')
 need('m_dvConvertWithout.mapping = profiled ? make(true, nullptr) : dvbridge_hdr10_mapping{};' in WS and
      'm_dvConvertWithout.mapping = profiled ? m_dvConvertMake(true, nullptr) : dvbridge_hdr10_mapping{};' in WS and
      'm_dvLowLatencyWithout.profiled = profiled && mapping.enabled;' in WS,

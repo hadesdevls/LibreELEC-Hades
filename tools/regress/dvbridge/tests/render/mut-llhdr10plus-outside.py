@@ -4,8 +4,8 @@
 # said so
 PAIRS = [('    return r->low_latency && !r->ll_pattern && r->base_transfer == DVBRIDGE_BASE_PQ && h->present && h->curve &&\n',
           '    return !r->ll_pattern && r->base_transfer == DVBRIDGE_BASE_PQ && h->present && h->curve &&\n'),
-         ('        trim_prepare(r, &r->ll_mapping, metadata, bytes, &trim);\n    }\n',
-          '        trim_prepare(r, &r->ll_mapping, metadata, bytes, &trim);\n'
+         ('        r->from.trims = trim_prepare(r, &r->ll_mapping, metadata, bytes, &trim);\n    }\n',
+          '        r->from.trims = trim_prepare(r, &r->ll_mapping, metadata, bytes, &trim);\n'
           '    } else if (ll_curve_usable(r)) {\n'
           '        ll_color = pl_color_map_default_params;\n'
           '        r->ll_curve_tried = true;\n'

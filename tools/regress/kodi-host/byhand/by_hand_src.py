@@ -102,7 +102,7 @@ for sid in FILM:
 # the display's
 hand = read('xbmc/windowing/gbm/PictureByHand.h')
 values = re.findall(r'^      \{"([a-z]+)", -?[\d.]+f', body(hand, 'inline const std::array<FineValue, 11>& FineValues()'), re.M)
-words = re.findall(r'\{(\d+), (\d+), "[^"]*"\}', body(dialog, 'constexpr std::array<FineWords, 11> FINE_WORDS'))
+words = re.findall(r'\{(\d+), (\d+), "[^"]*"\}', body(read('xbmc/windowing/gbm/PictureByHandKodi.h'), 'constexpr std::array<FineWord, 11> FINE_WORDS'))
 need(len(values) == 11 and [int(w[0]) for w in words] == list(range(66785, 66796)), 'the fine adjustment has other sliders than values')
 EXPECT = {'black': 'Black', 'white': 'White', 'gamma': 'Gamma', 'red': 'Red, in the light', 'green': 'Green, in the light',
           'blue': 'Blue, in the light', 'redlow': 'Red, in the dark', 'greenlow': 'Green, in the dark', 'bluelow': 'Blue, in the dark',
@@ -169,7 +169,7 @@ need(context.count('BY_HAND::Into(') == 3, 'the shape is not given to the three 
 
 # the words that the code asks for
 used = set()
-for rel in ('xbmc/dialogs/GUIDialogHadesPicture.cpp', 'xbmc/windowing/gbm/PictureByHand.h', 'xbmc/settings/PictureDefaults.h',
+for rel in ('xbmc/dialogs/GUIDialogHadesPicture.cpp', 'xbmc/windowing/gbm/PictureByHand.h', 'xbmc/windowing/gbm/PictureByHandKodi.h', 'xbmc/settings/PictureDefaults.h',
             'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp', 'xbmc/video/dialogs/GUIDialogVideoSettings.cpp', 'system/settings/settings.xml',
             'addons/skin.estuary/xml/DialogPlayerProcessInfo.xml'):
     used |= {int(n) for n in re.findall(r'(?<![\d.#])(66(?:7[3-9]|8\d)\d)(?!\d)', read(rel))}

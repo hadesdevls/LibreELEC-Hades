@@ -3814,7 +3814,7 @@ MUTANTS = [
         '          <and>\n            <condition>HAVE_GBM</condition>\n            <condition>HAS_GLES</condition>\n'
         '          </and>\n        </requirement>\n        <level>2</level>\n        <default>5</default>')], {'by_hand_src': 1}),
     m('hand-profile-without-blue', 'xbmc/settings/HadesProfiles.h', [('      "videoscreen.hadessatblue",\n', '')], {'by_hand_src': 2}),
-    m('hand-slider-swapped', 'xbmc/dialogs/GUIDialogHadesPicture.cpp',
+    m('hand-slider-swapped', 'xbmc/windowing/gbm/PictureByHandKodi.h',
       [('{66788, 66799,', '{66791, 66799,')], {'by_hand_src': 3}),
     m('hand-window-over-the-film', 'addons/skin.estuary/xml/Includes_SettingsDialog.xml',
       [(' | [Window.IsActive(hadespicture) + Player.HasVideo]', '')], {'by_hand_src': 1}),
