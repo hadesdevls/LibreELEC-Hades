@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 06:05:00 +0000
+Subject: [PATCH] [Hades][Web] Offer native Dolby Vision made smaller on the
+ page
+
+The shape of the screen can be set from a phone, so the new option of it
+is there too, among its values: set, undone and taken back to the whole
+picture with the rest. It is the only one that is on or off, and is told
+to the page as 1 or 0.
+---
+ xbmc/network/hadesweb/WebHand.cpp | 18 ++++++++++++------
+ 1 file changed, 12 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/network/hadesweb/WebHand.cpp b/xbmc/network/hadesweb/WebHand.cpp
+index b0924da1424a064a492960cea66ce083c4c38065..9eee6fa3b3c7ebb9b8dd23bd9b1debaab6354b0e 100644
+--- a/xbmc/network/hadesweb/WebHand.cpp
++++ b/xbmc/network/hadesweb/WebHand.cpp
+@@ -64,13 +64,13 @@ constexpr int LIGHTS = 97; //!< greys of a line that the page draws, evenly spac
+ constexpr size_t MOST_BESIDE = 2; //!< profiles whose lines are drawn beside
+ 
+ //! What there is for each display, in the order in which History() keeps it after which display it is
+-constexpr std::array<const char*, 11> OF_DISPLAY{
++constexpr std::array<const char*, 12> OF_DISPLAY{
+     CSettings::SETTING_VIDEOSCREEN_HADESFINESDR,        CSettings::SETTING_VIDEOSCREEN_HADESFINEHDR,
+     CSettings::SETTING_VIDEOSCREEN_HADESGREYSDR,        CSettings::SETTING_VIDEOSCREEN_HADESGREYHDR,
+     CSettings::SETTING_VIDEOSCREEN_HADESDISPLAYCOLOURS, CSettings::SETTING_VIDEOSCREEN_HADESSCREENSHAPE,
+     CSettings::SETTING_VIDEOSCREEN_HADESSCREENAT,       CSettings::SETTING_VIDEOSCREEN_HADESEDGETOP,
+     CSettings::SETTING_VIDEOSCREEN_HADESEDGEBOTTOM,     CSettings::SETTING_VIDEOSCREEN_HADESEDGELEFT,
+-    CSettings::SETTING_VIDEOSCREEN_HADESEDGERIGHT};
++    CSettings::SETTING_VIDEOSCREEN_HADESEDGERIGHT,      CSettings::SETTING_VIDEOSCREEN_HADESSCREENDV};
+ 
+ //! The shape of the screen, in the words of the window of the TV: the name that a phone gives to each value, the most that
+ //! it can be, and what it says and helps with
+@@ -82,13 +82,15 @@ struct OfScreen
+   uint32_t label;
+   uint32_t help;
+ };
+-constexpr std::array<OfScreen, 6> SCREEN_VALUES{{
++constexpr double TOGGLE = 1; //!< (the most of the only one that is on or off)
++constexpr std::array<OfScreen, 7> SCREEN_VALUES{{
+     {"shape", CSettings::SETTING_VIDEOSCREEN_HADESSCREENSHAPE, SCREEN_SHAPE::MAX_SHAPE, 66832, 66833},
+     {"at", CSettings::SETTING_VIDEOSCREEN_HADESSCREENAT, 2, 66836, 66851},
+     {"top", CSettings::SETTING_VIDEOSCREEN_HADESEDGETOP, SCREEN_SHAPE::MAX_EDGE / 10.0, 66852, 66856},
+     {"bottom", CSettings::SETTING_VIDEOSCREEN_HADESEDGEBOTTOM, SCREEN_SHAPE::MAX_EDGE / 10.0, 66853, 66856},
+     {"left", CSettings::SETTING_VIDEOSCREEN_HADESEDGELEFT, SCREEN_SHAPE::MAX_EDGE / 10.0, 66854, 66856},
+     {"right", CSettings::SETTING_VIDEOSCREEN_HADESEDGERIGHT, SCREEN_SHAPE::MAX_EDGE / 10.0, 66855, 66856},
++    {"smaller", CSettings::SETTING_VIDEOSCREEN_HADESSCREENDV, TOGGLE, 66876, 66877},
+ }};
+ 
+ CWinSystemGbmGLESContext* Window()
+@@ -163,7 +165,9 @@ void Put(const std::shared_ptr<CSettings>& settings, const Order& order, const C
+       return answer(Result::NOT_THAT);
+     id = one->setting;
+     const bool edge = one->most == SCREEN_SHAPE::MAX_EDGE / 10.0;
+-    value = edge ? BY::Number(*number, 1) : std::to_string(std::lround(*number));
++    value = edge                  ? BY::Number(*number, 1)
++            : one->most == TOGGLE ? (*number < 0.5 ? "false" : "true")
++                                  : std::to_string(std::lround(*number));
+   }
+   else if (name == "colours")
+   {
+@@ -221,7 +225,8 @@ void Put(const std::shared_ptr<CSettings>& settings, const Order& order, const C
+   if (id && !PutIn(settings, id, value))
+     return answer(Result::NOT_THAT);
+   for (const char* one : none)
+-    PutIn(settings, one, "0");
++    if (!PutIn(settings, one, "0"))
++      PutIn(settings, one, "false");
+   History().Did({0, false, HAND_CHANGED, before, State(settings)}, Clock());
+   Changed();
+   answer(Result::DONE);
+@@ -561,7 +566,8 @@ CVariant Screen(const std::shared_ptr<CSettings>& settings)
+     one["k"] = value.name;
+     one["n"] = Text(value.label);
+     one["h"] = Text(value.help);
+-    one["v"] = setting ? BY::NumberOf(setting->ToString()).value_or(0.0) : 0.0;
++    const std::string now = setting ? setting->ToString() : "";
++    one["v"] = now == "true" ? 1.0 : BY::NumberOf(now).value_or(0.0);
+     one["hi"] = value.most;
+     values.push_back(std::move(one));
+   }
