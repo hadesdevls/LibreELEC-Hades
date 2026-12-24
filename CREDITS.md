@@ -69,6 +69,7 @@ Patch names such as `kodi-9110` or `linux-9935` are files of the version in whos
 
 ### Network, files and the system
 
+- **Ero Carrera and contributors** wrote [pefile](https://github.com/erocarrera/pefile/tree/4b3b1e2e568a88d4f1897d694d684f23d9e270c4) (MIT), which systemd's `ukify` uses to read and write PE files.
 - **Rudi Heitbaum**: FTP sources with a user and password that no longer stop at the first seek with curl 8.23 ([Kodi pull request 30391](https://github.com/xbmc/xbmc/pull/30391)).
 - **Daniil Gentili**: an HLS stream that loads only the variant it plays ([Kodi pull request 30046](https://github.com/xbmc/xbmc/pull/30046)), with its FFmpeg part written again for FFmpeg 9.1.
 - **Portisch**: a font file with one broken face keeps the others ([Kodi pull request 30317](https://github.com/xbmc/xbmc/pull/30317)), and network shares that are not reopened while the system goes to sleep ([Kodi pull request 30662](https://github.com/xbmc/xbmc/pull/30662)); and his fix of Samba that closes a connection to a server that stopped answering within 1 second (Samba commit `933f1fbc0fb1`, after an idea of Ralph Boehme), taken before a release of Samba has it.
