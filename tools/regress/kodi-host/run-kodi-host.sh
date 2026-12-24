@@ -800,6 +800,9 @@ build() {
             -I "$X/cores/VideoPlayer/VideoRenderers" "$S/scopes/${t}_test.cpp" -o "$D/t" ;;
       profilesio) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/scopes/profilesio_test.cpp -o $D/t ;;
       chosen) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/profiles/chosen_test.cpp -o $D/t ;;
+      profileconsent)
+        $RG_PY "$S/profiles/filmfiles_gen.py" "$K" "$D/consent.cpp" consent &&
+          $CXX ${WERR:-} -Wshadow $SAN -fno-omit-frame-pointer -no-pie -DHAVE_DVBRIDGE -I"$X" "$D/consent.cpp" -o "$D/t" ;;
       profileowner)
         $RG_PY "$S/profiles/filmfiles_gen.py" "$K" "$D/owner.cpp" owner &&
           $CXX ${WERR:-} -Wshadow $SAN -fno-omit-frame-pointer -no-pie -DHAVE_DVBRIDGE -I"$X" "$D/owner.cpp" -o "$D/t" ;;
@@ -1439,7 +1442,7 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
 run() {
   local t=$1 K=$2 D=$3 e
   case $t in
-    skinchoice|libraryselection|picturelayers|steporder|filmfiles|profilepreview|profileframe|profileowner) timeout 12 "$D/t" ;;
+    skinchoice|libraryselection|picturelayers|steporder|filmfiles|profilepreview|profileframe|profileowner|profileconsent) timeout 12 "$D/t" ;;
     alsawrites) ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=1:quarantine_size_mb=24" timeout 60 "$D/t" ;;
     eac3packets|dtspackets|matpackets|musicpackets|flacseek) ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=1" timeout 35 "$D/t" ;;
     display) $RG_PY "$H/output/display_test.py" "$K" "$(cat "$D/ffmpeg")" "$D" ;;
@@ -1985,6 +1988,8 @@ check_built() {
     v=$(rg_exact_checks "$L" 108 0 "ALL PASSED: 108 of 108")
   elif [ "$t" = profileeditor ]; then
     v=$(rg_exact_checks "$L" 72 0 "ALL PASSED: 72 of 72")
+  elif [ "$t" = profileconsent ]; then
+    v=$(rg_exact_checks "$L" 73 0 "PROFILE CONSENT PASSED (0 failed)")
   elif [ "$t" = profileowner ]; then
     v=$(rg_exact_checks "$L" 53 0 "PROFILE OWNER PASSED (0 failed)")
   elif [ "$t" = profileframe ]; then
@@ -2181,6 +2186,9 @@ mutant_item() { # <mutant> <test> <expected>
       elif [ "$t" = profileeditor ]; then
         v=$(rg_exact_checks "$D/run.log" 72 "$want" "NOT ALL PASSED: $want of 72 failed" \
               "$H/profiles/editor.tsv" "$name")
+      elif [ "$t" = profileconsent ]; then
+        v=$(rg_exact_checks "$D/run.log" 73 "$want" "PROFILE CONSENT FAILED ($want failed)" \
+              "$H/profiles/consent.tsv" "$name")
       elif [ "$t" = profileowner ]; then
         v=$(rg_exact_checks "$D/run.log" 53 "$want" "PROFILE OWNER FAILED ($want failed)" \
               "$H/profiles/owner.tsv" "$name")
@@ -3533,8 +3541,8 @@ STAGES="$STAGES deeprgb"
 # (profiles/filmfiles_test.cpp), editor ownership across dialogs and imports (profiles/editor_test.cpp),
 # and their mutants
 stage_profiles() {
-  check profiles profiles_src chosen chosen_src filmfiles profilevideo profileundo profileeditor profilecompare profilepreview profileframe profileowner
-  mutants profiles profiles_src chosen chosen_src filmfiles profilevideo profileundo profileeditor profilecompare profilepreview profileframe profileowner
+  check profiles profiles_src chosen chosen_src filmfiles profilevideo profileundo profileeditor profilecompare profilepreview profileframe profileowner profileconsent
+  mutants profiles profiles_src chosen chosen_src filmfiles profilevideo profileundo profileeditor profilecompare profilepreview profileframe profileowner profileconsent
   mutants_clean
 }
 STAGES="$STAGES profiles"

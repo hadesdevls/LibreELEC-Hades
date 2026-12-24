@@ -3,6 +3,19 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+// Unit tests for the owner's final handoff. The separate consent test
+// exercises the real modal question and the input observer.
+class CGUIDialogYesNo
+{
+public:
+  static auto Confirm(KODI::SETTINGS::PROFILES::PREVIEW::CProfileOwner& owner,
+                      uint64_t action,
+                      uint64_t now)
+  {
+    return owner.ConfirmOnTV(action, now);
+  }
+};
+
 // An in-process viewer and the TV clock. The render, publication, grants,
 // profile and file selection logic come from Kodi. No devices or network.
 namespace
@@ -14,6 +27,7 @@ using Client = Owner::Client;
 struct Window
 {
   I::CReaders& registry;
+  uint64_t BeginPlayerInfo() { return registry.Begin(); }
   auto AcquirePlayerInfo() { return registry.Acquire(); }
   uint64_t FinishPlayerInfo(uint64_t epoch, bool settled, const I::PresentedProfile* frame = nullptr)
   {
@@ -45,16 +59,25 @@ struct TestTV : Viewer
     Submit();
   }
 
-  static void Interrupt(Window* home, Owner* m_profileOwner, std::optional<uint64_t> outputEpoch)
+  static void Interrupt(Window* home,
+                        Owner* m_profileOwner,
+                        std::optional<uint64_t> outputEpoch,
+                        [[maybe_unused]] bool force = true)
   {
     // OWNER_INTERRUPT
+  }
+
+  static uint64_t Begin(Window* home, [[maybe_unused]] Owner* m_profileOwner)
+  {
+    // OWNER_PUBLISH
+    return detailsEpoch;
   }
 
   void Publish(bool settled = true)
   {
     const auto now = std::chrono::steady_clock::time_point{std::chrono::milliseconds{tick}};
     const auto readerProfile = display.Collect(video, tick);
-    const auto detailsEpoch = home.Begin();
+    const auto detailsEpoch = Begin(&window, display.m_profileOwner);
     auto* destination = &window;
     auto* m_profileOwner = display.m_profileOwner;
     Send(destination, m_profileOwner, now, detailsEpoch, settled, readerProfile);
@@ -166,12 +189,12 @@ void Permission()
             !owner.Change({}, Action::PREVIEW, action, tv.tick) && tv.View(),
         "a second viewer cannot read, switch or disconnect the first");
   Check(!tv.Change(static_cast<Action>(18), action) && !tv.Change(Action::PROPOSE, action) &&
-            !owner.ConfirmOnTV(action, tv.tick), "no arbitrary action or confirmation of A");
+            !CGUIDialogYesNo::Confirm(owner, action, tv.tick), "no arbitrary action or confirmation of A");
   const auto preview = tv.Change(Action::PREVIEW, action);
   const auto alternate = P::DecisionOf(tv.video);
   tv.Publish();
   Check(preview && alternate != tv.pictureNow.current && !tv.View() &&
-            !tv.Change(Action::PROPOSE, preview) && !owner.ConfirmOnTV(preview, tv.tick),
+            !tv.Change(Action::PROPOSE, preview) && !CGUIDialogYesNo::Confirm(owner, preview, tv.tick),
         "the selection alone cannot be offered for saving");
   tv.display.Reload();
   tv.Submit(true);
@@ -194,15 +217,15 @@ void Permission()
   const auto proposed = tv.Change(Action::PROPOSE, preview);
   const auto result = tv.View();
   Check(proposed && result && result->pending && !tv.Change(Action::PROPOSE, proposed) &&
-            !owner.ConfirmOnTV(preview, tv.tick) && P::DecisionOf(tv.video) == alternate &&
+            !CGUIDialogYesNo::Confirm(owner, preview, tv.tick) && P::DecisionOf(tv.video) == alternate &&
             V::ForRender(tv.video).sequence == serial && D::rereads == reloads &&
             !Choice() && writes == before, "a suggestion never edits the file or reloads B");
   tv.Publish(false);
-  Check(!tv.View() && !owner.ConfirmOnTV(proposed, tv.tick),
+  Check(!tv.View() && !CGUIDialogYesNo::Confirm(owner, proposed, tv.tick),
         "the confirmation waits for another complete sample");
   tv.Publish();
-  const auto verified = owner.ConfirmOnTV(proposed, tv.tick);
-  Check(verified && verified->decision == alternate && !owner.ConfirmOnTV(proposed, tv.tick) &&
+  const auto verified = CGUIDialogYesNo::Confirm(owner, proposed, tv.tick);
+  Check(verified && verified->decision == alternate && !CGUIDialogYesNo::Confirm(owner, proposed, tv.tick) &&
             !tv.owner.Open() && !V::Active() && !Choice() && writes == before &&
             P::DecisionOf(tv.video) == tv.pictureNow.current,
         "only the TV receives the exact offer once without writing a preference");
@@ -218,7 +241,7 @@ void Permission()
 void ConfirmedChoice()
 {
   TestTV tv;
-  const auto choice = tv.owner.ConfirmOnTV(tv.Change(Action::PROPOSE, tv.Preview()), tv.tick);
+  const auto choice = CGUIDialogYesNo::Confirm(tv.owner, tv.Change(Action::PROPOSE, tv.Preview()), tv.tick);
   Choose(none);
   const auto snapshot = files;
   uint64_t generation = choice ? choice->context.account : 0;
@@ -239,7 +262,7 @@ void ConfirmedChoice()
   const auto temporary = names.Change(Action::PREVIEW, names.Start(2));
   names.Show();
   const auto ticket = names.Change(Action::PROPOSE, temporary);
-  const auto exact = names.owner.ConfirmOnTV(ticket, names.tick);
+  const auto exact = CGUIDialogYesNo::Confirm(names.owner, ticket, names.tick);
   generation = exact ? exact->context.account : 0;
   Check(exact && !exact->selected.variant.empty() && names.pictureNow.current->profile == 0 &&
             P::ChooseForFile(exact->selected, generation) && P::DecisionOf(names.video)->profile == 1 &&
@@ -248,7 +271,7 @@ void ConfirmedChoice()
   TestTV edited;
   const auto offer = edited.Change(Action::PROPOSE, edited.Preview());
   P::CProfilesSettings::OnSettingChanged(std::make_shared<const P::CSetting>());
-  Check(offer && !edited.owner.ConfirmOnTV(offer, edited.tick) && edited.Back() && files.empty(),
+  Check(offer && !CGUIDialogYesNo::Confirm(edited.owner, offer, edited.tick) && edited.Back() && files.empty(),
         "the rule editor supersedes a pending offer");
 }
 
@@ -291,7 +314,7 @@ void Reversal()
   const auto offer = tv.Change(Action::PROPOSE, next);
   const auto back = tv.Change(Action::RESTORE, offer);
   tv.Show();
-  Check(next && offer && back && !tv.owner.ConfirmOnTV(offer, tv.tick) &&
+  Check(next && offer && back && !CGUIDialogYesNo::Confirm(tv.owner, offer, tv.tick) &&
             !tv.Change(Action::PREVIEW, undo) && tv.View() && !tv.View()->pending &&
             !tv.View()->preview && !Choice() && files.empty(), "a second gesture cancels a suggestion");
   const auto pending = tv.Change(Action::PREVIEW, back);
@@ -313,7 +336,7 @@ void Withdraw(F change, const char* label)
   const auto offer = tv.Change(Action::PROPOSE, preview);
   change(tv);
   const bool closed = tv.Back();
-  Check(preview && offer && closed && !tv.owner.ConfirmOnTV(offer, tv.tick) &&
+  Check(preview && offer && closed && !CGUIDialogYesNo::Confirm(tv.owner, offer, tv.tick) &&
             !tv.Change(Action::RESTORE, offer) && writes == before && files.empty(), label);
 }
 
@@ -371,7 +394,7 @@ void LocalChoice()
   const auto offer = tv.Change(Action::PROPOSE, tv.Preview());
   auto generation = tv.pictureNow.context.account;
   const bool local = P::ChooseForFile(none, generation);
-  Check(offer && local && !tv.owner.ConfirmOnTV(offer, tv.tick) && !tv.owner.Open() &&
+  Check(offer && local && !CGUIDialogYesNo::Confirm(tv.owner, offer, tv.tick) && !tv.owner.Open() &&
             !V::Active() && Choice() == none && P::DecisionOf(tv.video)->profile == -1,
         "an explicit movie choice wins over the suggestion");
   TestTV changed;

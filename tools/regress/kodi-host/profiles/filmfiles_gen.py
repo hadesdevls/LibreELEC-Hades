@@ -39,7 +39,7 @@ insert('OUTPUT_STORE', output.replace('void DVBRIDGE::', 'void '))
 insert('OPEN_STORES', 'const auto directory = CSpecialProtocol::ProfileDirectory();\n'
        '  D::FileOpened(key, directory);\n  P::FileOpened(key, directory, parent);')
 if len(sys.argv) == 4:
-    assert sys.argv[3] in ('preview', 'frame', 'owner')
+    assert sys.argv[3] in ('preview', 'frame', 'owner', 'consent')
     assert src.count('int main()') == 1
     src = src.replace('int main()', 'int FileChecks()')
     src += Path(__file__).with_name('preview_test.cpp').read_text(encoding='utf-8')
@@ -56,7 +56,7 @@ if len(sys.argv) == 4:
         cue = ws.partition(head)[2].partition('{')[2].partition('  //')[0]
         insert(name, cue.rstrip())
 
-    if sys.argv[3] in ('frame', 'owner'):
+    if sys.argv[3] in ('frame', 'owner', 'consent'):
         assert src.count('int main()') == 1
         src = src.replace('int main()', 'int PreviewChecks()')
         src += Path(__file__).with_name('frame_test.cpp').read_text(encoding='utf-8')
@@ -85,12 +85,81 @@ if len(sys.argv) == 4:
                                           'if (verdict == CDVPresentStall::Verdict::STALLED)'))
         insert('PROFILE_WAIT', section('WaitDVBridgeFlip', '  if (!m_dvAheadPending)\n    return;', None))
         insert('PROFILE_OBSERVE', section('PublishPlayerInfo', 'modeHz, decision.get());', '\n#endif'))
-        if sys.argv[3] == 'owner':
+        if sys.argv[3] in ('owner', 'consent'):
             assert src.count('int main()') == 1
             src = src.replace('int main()', 'int FrameChecks()')
-            src += Path(__file__).with_name('owner_test.cpp').read_text(encoding='utf-8')
+            owner = Path(__file__).with_name('owner_test.cpp').read_text(encoding='utf-8')
+            if sys.argv[3] == 'owner':
+                src += owner
+            else:
+                # Share the simulated living room, not the owner's direct unit-test entry.
+                src += extract(owner, '// An in-process viewer', 'void Permission()') + '\n}\n'
+                src += Path(__file__).with_name('consent_test.cpp').read_text(encoding='utf-8')
+                key = (root / 'settings/HadesProfileKey.h').read_text(encoding='utf-8')
+                assert key.count('steady_clock::now()') == 1
+                insert('PROFILE_KEY', key.split('#pragma once', 1)[1]
+                       .replace('steady_clock::now()', 'InputTime()'))
+                handler = (root / 'platform/linux/input/LibInputHandler.cpp').read_text(encoding='utf-8')
+                event = handler.split('void CLibInputHandler::ProcessEvent(', 1)[1].split('\n}', 1)[0]
+                insert('KEY_INPUT', extract(event, 'libinput_event_type type =', '  switch (type)'))
+                h = (root / 'dialogs/GUIDialogYesNo.h').read_text(encoding='utf-8')
+                c = (root / 'dialogs/GUIDialogYesNo.cpp').read_text(encoding='utf-8')
+                # Exercise the ordinary add-on entry, both questions and their actual
+                # modal loops. Keep graphics, time and the delivery of UI messages local.
+                def method(text, name):
+                    start = text.index(name)
+                    return text[start:text.index('\n}', start) + 2]
+
+                manager = (root / 'guilib/GUIWindowManager.cpp').read_text(encoding='utf-8')
+                header = (root / 'guilib/GUIWindowManager.h').read_text(encoding='utf-8')
+                dialog = (root / 'guilib/GUIDialog.cpp').read_text(encoding='utf-8')
+                box = (root / 'dialogs/GUIDialogBoxBase.cpp').read_text(encoding='utf-8')
+                win = (root / 'guilib/GUIWindow.cpp').read_text(encoding='utf-8')
+                addon = (root / 'interfaces/legacy/Dialog.cpp').read_text(encoding='utf-8')
+                api = addon.split('int Dialog::yesNoCustomInternal(', 1)[1].split('\n    }', 1)[0]
+                assert 'WINDOW_DIALOG_YES_NO' in api and 'return pDialog->ShowAndGetInput(' in api
+                insert('ADDON_CALL', api[api.index('CGUIDialogYesNo* pDialog'):].replace(
+                    'throw WindowException("Error: Window is null");', 'return -1;'))
+                insert('PRIVATE_API', h.split('\nprivate:\n', 1)[1].split('\n};', 1)[0])
+                insert('PICTURE_API', extract(h, '  //! Called locally on the TV thread', '  void Render() override;')
+                       + '\n  void Render();')
+                insert('PICTURE_DIALOG', extract(c, 'struct CGUIDialogYesNo::PictureQuestion',
+                                                 'bool CGUIDialogYesNo::OnMessage('))
+                insert('PICTURE_CLICK', method(c, 'bool CGUIDialogYesNo::OnMessage(') + '\n'
+                       + method(c, 'bool CGUIDialogYesNo::OnBack(') + '\n'
+                       + method(c, 'void CGUIDialogYesNo::OnInitWindow('))
+                insert('PICTURE_RESET', extract(c, 'void CGUIDialogYesNo::Reset()',
+                                                '    const KODI::MESSAGING::HELPERS::DialogYesNoMessage& options)')
+                       .rsplit('CGUIDialogYesNo::DialogResult CGUIDialogYesNo::ShowAndGetInput(', 1)[0])
+                insert('ADD_DIALOGS', '\n'.join(line for line in manager.splitlines()
+                                                if 'Add(new CGUIDialogYesNo' in line))
+                insert('DESTROY_DIALOGS', '\n'.join(line for line in manager.splitlines()
+                                                    if 'DestroyWindow(WINDOW_DIALOG_YES_NO)' in line
+                                                    or 'DestroyWindow(WINDOW_DIALOG_HADES_PROFILE_CONFIRM)' in line))
+                insert('SNAPSHOT', extract(method(box, 'void CGUIDialogBoxBase::OnDeinitWindow('),
+                                           '  {\n    std::unique_lock lock', '  CGUIDialog::OnDeinitWindow('))
+                insert('UNREGISTER', extract(method(dialog, 'void CGUIDialog::OnDeinitWindow('),
+                                             '  if (m_active)', '  CGUIWindow::OnDeinitWindow('))
+                close = method(win, 'void CGUIWindow::Close_Internal(')
+                insert('CLOSE_ANIMATION', extract(close, '  if (!m_active)', '  forceClose |=')
+                       + '\n' + close[close.index('  if (!forceClose'):close.index('      if (enableSound')]
+                       + close[close.index('      QueueAnimation'):].rsplit('\n}', 1)[0]
+                       .replace('0, 0, nextWindowID', '0, 0, 0'))
+                insert('WINDOW_LIFETIME', '\n'.join([
+                    '#define WINDOW_ID_MASK' + header.split('#define WINDOW_ID_MASK', 1)[1].splitlines()[0],
+                    method(box, 'unsigned int CGUIDialogBoxBase::GetClosed('),
+                    method(dialog, 'void CGUIDialog::Open_Internal(').replace('CGUIDialog::', 'CGUIDialogBoxBase::'),
+                    method(manager, 'void CGUIWindowManager::RegisterDialog('),
+                    method(manager, 'void CGUIWindowManager::RemoveDialog('),
+                    method(manager, 'int CGUIWindowManager::GetTopmostDialog(bool modal,'),
+                    method(manager, 'bool CGUIWindowManager::IsWindowActive(int id,'),
+                    method(manager, 'void CGUIWindowManager::DeInitialize(').split('  UnloadNotOnDemandWindows();')[0] + '}']))
             insert('OWNER_INTERRUPT', section('PublishDVInfo', '      published = value;\n    }\n  }',
                                               '// Details use the source and output just published.'))
+            opening = section('PublishPlayerInfo',
+                              '// when the last reader has left or while the video is changing.\n',
+                              '  if (detailsEpoch != m_detailsHomeEpoch)')
+            insert('OWNER_PUBLISH', opening)
             insert('OWNER_RECEIVE', section('PublishPlayerInfo',
                                             'const bool settled = m_playSummary.GetState() == KODI::UTILS::PLAYBACK_SUMMARY::State::READY;',
                                             '\n  }'))
