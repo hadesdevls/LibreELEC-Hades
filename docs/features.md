@@ -139,6 +139,14 @@ The rows with a technical term (FEL, L1, L5, dialogue level, FRL and others) exp
 
 **Where.** *Dolby Vision for older TVs (HDMI 1.4b)*. Shown only for a TV that asks for it. Off by default. If the colors look wrong, turn it off.
 
+### Dolby Vision at 1080p
+
+**What it does.** Sends Dolby Vision at 1920×1080 where there is no 4K mode for the video. Without it, such a video plays as HDR10.
+
+**You would want it** if your display or your connection has Dolby Vision but stops at 1080p, or if your TV takes Dolby Vision in 4K only up to 30 Hz and the video is at 50 or 60 Hz.
+
+**Where.** *Settings > System > Dolby Vision > Dolby Vision at 1080p*, Expert, off by default. When you turn it on, a test pattern plays for a few seconds and Hades asks whether you see it well. If the screen stays dark, do nothing: everything goes back by itself and the setting stays off. Your Yes is kept for that display. Since 3.0; not tried on hardware yet.
+
 ### The output of one video
 
 **What it does.** Chooses, for the video that plays, how it goes out: as the settings say, as native Dolby Vision, as HDR10 or HDR10+, without Dolby Vision, or "As SDR (without HDR)", for a projector or a TV whose SDR picture you prefer for that film. An HLG video gets the choice too ("HLG as Dolby Vision", "Without Dolby Vision", "As SDR"). The choice is remembered for the file.

@@ -271,6 +271,20 @@ Dolby Vision TVs of 2016 (the LG OLEDs of that year among them) and some later o
 
 **Whether a TV takes it cannot be checked from the player**, and nobody in this project has such a TV: if the picture comes out with wrong colors, turn the setting off. `kodi.log` says when native Dolby Vision goes out with this signaling, and the Dolby Vision page of the player information has a row for it. With the setting off nothing changes: such a display gets HDR10, as before.
 
+## Dolby Vision at 1920x1080
+
+Since 3.0, "Dolby Vision at 1080p" (`videoscreen.hadesdv1080`, Expert, off by default) lets native output go out at 1920x1080 where the output has no 3840x2160 mode for the video.
+
+**Why it is a valid signal.** ETSI GS CCM 001 numbers the pixels of the picture that is sent, whatever its size (6.4.1: pixel *i* of a picture *W* wide is *W·y + x*), and lays the metadata packets out by that number (6.4.3). Nothing in it ties the tunnel to 3840x2160, and the kernel drivers accept the 1920x1080 modes of CTA-861. A reader written from the text of the norm, apart from the packer, reads back every 1920x1080 frame of the tests, metadata and picture.
+
+**What is drawn.** The picture is composed as for 3840x2160, scaled into 1920x1080 and packed for that size, always through the converted transport. The active area of the metadata (level 5) counts from the edges of the picture that is sent, so it is worked out for 1920x1080. The menus and subtitles that go over the picture take the same size.
+
+**When it is used.** Only for the Standard signal, only on a display whose person said Yes, and only where the modes that may be used (the whitelist, or all) have no 3840x2160 one at the rate of the video that the display takes for Dolby Vision. The refresh rate stays the one that the video gets. A display whose block leaves 2160p60 out gets 50 and 60 Hz videos at 1080p this way, and 24 to 30 Hz ones at 2160p, as before.
+
+**The trial.** Turning the setting on sets it back to off, plays the Dolby Vision test pattern at 1920x1080 and asks, once the first native frame went out, whether it shows. Only a Yes within 15 seconds turns the setting on, and it is written to `hades-dv-displays.txt` in the profile with the display (16 digits of the SHA-256 of its EDID). A No, no answer, Back, a display that goes or changes, a pattern without native output in 20 seconds, or Kodi or the PC stopping in the middle leave it off. What the trial allows is a value in memory that ends with it.
+
+**What stays at 3840x2160.** Low-Latency, the HDMI 1.4b signaling, HDR10 and HLG over the tunnel, the composer's own transport and Dolby Vision for the menus. With the setting off, native output is decided and drawn as before: the setting is read once for each video, and the file is not opened.
+
 ## HDR10+
 
 An HDR10+ video is HDR10 with dynamic metadata for each picture (SMPTE ST 2094-40, which FFmpeg reads from each HEVC and AV1 picture). Kodi itself sends only the HDR10 part. Hades sends the HDR10+ vendor-specific InfoFrame of each picture with the frame that shows it, through one DRM property, `HDR10PLUS_VSIF`, that this project's patches give each driver (`linux-9952` in DRM, `linux-9953` for amdgpu, `linux-9954` for i915 and xe, `nvidia-open-kernel-modules-9020`). It goes in the commit of the frame's flip: it never adds a commit, never changes the cadence and never makes a change of mode, and the HDR InfoFrame is not touched. The drivers write it when the commit is made, not in step with the flip, so a change may reach the display a frame early or late (not verified).
