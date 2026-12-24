@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:16:39 +0000
+Subject: [PATCH] [Hades][Web] Keep a subtitle without looking at what plays
+
+A subtitle that a phone chose is brought and kept by another thread, and
+that one read what plays to know where to keep it, while the application
+may be changing it for the next film. It is given a copy now, made by
+the application once the file is there and the film is still the same.
+
+Fixes: fc19f566ccb2 ("[Hades][Web] Change the tracks and subtitles, and sleep at an hour")
+---
+ xbmc/network/hadesweb/WebFilm.cpp         | 31 ++++++++++++++++-------
+ xbmc/video/dialogs/GUIDialogSubtitles.cpp | 14 +++++++---
+ xbmc/video/dialogs/GUIDialogSubtitles.h   |  5 ++++
+ 3 files changed, 38 insertions(+), 12 deletions(-)
+
+diff --git a/xbmc/network/hadesweb/WebFilm.cpp b/xbmc/network/hadesweb/WebFilm.cpp
+index 3d3ccb6ff4fbc6001428305921b135b479df1561..f84f31d7181b71516ad7ea9e6379b3553b8c207f 100644
+--- a/xbmc/network/hadesweb/WebFilm.cpp
++++ b/xbmc/network/hadesweb/WebFilm.cpp
+@@ -215,17 +215,30 @@ void TakeSubtitle(int which, const CAnswer& answer)
+         CURL url(item->GetURL());
+         if (url.GetOption("action").empty())
+           url.SetOption("action", "download");
+-        CFileItemList items;
+-        XFILE::CDirectory::GetDirectory(url.Get(), items, "", XFILE::DIR_FLAG_DEFAULTS);
+-        // (not for the next film, if this one ended meanwhile)
+-        const bool good = !items.IsEmpty() && film == g_application.CurrentFileItem().GetPath() &&
+-                          CGUIDialogSubtitles::Keep(items, item->GetLabel());
+-        answer(good ? Result::DONE : Result::NOTHING);
++        const auto items = std::make_shared<CFileItemList>();
++        XFILE::CDirectory::GetDirectory(url.Get(), *items, "", XFILE::DIR_FLAG_DEFAULTS);
++        // (what plays is of the application: it may change while another thread reads what it is)
+         OnApplication(
+-            [serial]
++            [serial, items, item, answer, film]
+             {
+-              if (g_search.serial == serial)
+-                g_search.taking = -1;
++              const auto done = [serial, answer](bool good)
++              {
++                answer(good ? Result::DONE : Result::NOTHING);
++                if (g_search.serial == serial)
++                  g_search.taking = -1;
++              };
++              // (not for the next film, if this one ended meanwhile)
++              if (items->IsEmpty() || film != g_application.CurrentFileItem().GetPath())
++                return done(false);
++              // (where it is kept may be in the network: the picture does not wait for that)
++              CServiceBroker::GetJobManager()->Submit(
++                  [items, item, done, video = std::make_shared<CFileItem>(g_application.CurrentFileItem()),
++                   part = std::make_shared<CFileItem>(g_application.CurrentUnstackedItem())]
++                  {
++                    const bool good = CGUIDialogSubtitles::Keep(*items, item->GetLabel(), *video, *part);
++                    OnApplication([done, good] { done(good); });
++                  },
++                  CJob::PRIORITY_NORMAL);
+             });
+       },
+       CJob::PRIORITY_NORMAL);
+diff --git a/xbmc/video/dialogs/GUIDialogSubtitles.cpp b/xbmc/video/dialogs/GUIDialogSubtitles.cpp
+index 70f01616419253d7ea2fad6f7e2b5d4104e94da1..a9870aaff40b66014ddb1bd12a78e9ed684759c3 100644
+--- a/xbmc/video/dialogs/GUIDialogSubtitles.cpp
++++ b/xbmc/video/dialogs/GUIDialogSubtitles.cpp
+@@ -563,12 +563,20 @@ void CGUIDialogSubtitles::OnDownloadComplete(const CFileItemList *items, const s
+ }
+ 
+ bool CGUIDialogSubtitles::Keep(const CFileItemList& items, const std::string& language)
++{
++  return Keep(items, language, g_application.CurrentFileItem(), g_application.CurrentUnstackedItem());
++}
++
++bool CGUIDialogSubtitles::Keep(const CFileItemList& items,
++                               const std::string& language,
++                               const CFileItem& video,
++                               const CFileItem& part)
+ {
+   bool kept = false;
+   SUBTITLE_STORAGEMODE storageMode = (SUBTITLE_STORAGEMODE) CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_SUBTITLES_STORAGEMODE);
+ 
+   // Get (unstacked) path
+-  std::string strCurrentFile = g_application.CurrentUnstackedItem().GetSubtitleAnchorPath();
++  std::string strCurrentFile = part.GetSubtitleAnchorPath();
+ 
+   std::string strDownloadPath = "special://temp";
+   std::string strDestPath;
+@@ -597,9 +605,9 @@ bool CGUIDialogSubtitles::Keep(const CFileItemList& items, const std::string& la
+       strCurrentFilePath = URIUtils::GetDirectory(strCurrentFile);
+ 
+     // Handle stacks
+-    if (g_application.CurrentFileItem().IsStack() && items.Size() > 1)
++    if (video.IsStack() && items.Size() > 1)
+     {
+-      CStackDirectory::GetPaths(g_application.CurrentFileItem().GetDynPath(), vecFiles);
++      CStackDirectory::GetPaths(video.GetDynPath(), vecFiles);
+       // Make sure (stack) size is the same as the size of the items handed to us, else fallback to single item
+       if (items.Size() != static_cast<int>(vecFiles.size()))
+       {
+diff --git a/xbmc/video/dialogs/GUIDialogSubtitles.h b/xbmc/video/dialogs/GUIDialogSubtitles.h
+index 1316e932f1ab9bd61afb5bf5418f3914545ec8f4..0e2045ca617d72c08e6d1fcdd3a9a74d57f9b720 100644
+--- a/xbmc/video/dialogs/GUIDialogSubtitles.h
++++ b/xbmc/video/dialogs/GUIDialogSubtitles.h
+@@ -46,6 +46,11 @@ public:
+    \return whether one was kept
+   */
+   static bool Keep(const CFileItemList& items, const std::string& language);
++  //! ... for this video, of which part is what plays: for a thread that may not look at what the application plays
++  static bool Keep(const CFileItemList& items,
++                   const std::string& language,
++                   const CFileItem& video,
++                   const CFileItem& part);
+ 
+ protected:
+   void Process(unsigned int currentTime, CDirtyRegionList &dirtyregions) override;
