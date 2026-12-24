@@ -14,6 +14,7 @@ import {write, update as writing, afterwards} from './write.js';
 import {update as trial} from './trial.js';
 import {act} from './act.js';
 import {begin as drop} from './dropped.js';
+import {update as plugged} from './plugged.js';
 import {t, computer, begin as language} from './text.js';
 
 const STORE = 'hades-web-section';
@@ -50,6 +51,7 @@ const shell = {
   projector: () => state.projector?.brand ? brought(import('./projector.js')).then(m => m?.projector(shell))
     : shell.open('settings', 'system.projector'),
   calibration: file => brought(import('./calibration.js')).then(m => m?.calibration(shell, file)),
+  meter: file => brought(import('./meter.js')).then(m => m?.meter(shell, file)),
   room: files => brought(import('./room.js')).then(m => m?.correction(shell, files)),
 };
 const brought = one => one.catch(() => say(t('part.no')));
@@ -168,6 +170,7 @@ watch(() => {
     return;
   const black = !!document.querySelector('.dark');
   writing();
+  plugged(shell);
   if (black)
     afterwards(dark);
 });

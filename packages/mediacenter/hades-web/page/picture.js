@@ -12,6 +12,7 @@ import {profiles, controls, isFirst, chips, hold, saving, route, advanced, inUse
 import {rules} from './rules.js';
 import {halves} from './halves.js';
 import {plays} from './now.js';
+import {words as ofMeter} from './plugged.js';
 import {act} from './act.js';
 import {t} from './text.js';
 
@@ -118,14 +119,17 @@ function tests(shell, node) {
     names.querySelector('.sel')?.scrollIntoView({block: 'nearest'});
   }});
   const more = el('div', {class: 'group', hidden: true}, el('div', {class: 'opener'}, all.node, names), sides.node);
+  const meter = row({icon: 'meter', name: t('meter'), help: t('meter.short'), run: () => shell.meter()});
   node.append(el('div', {class: 'two t'}, part(t('test.title'), cap(t('test.what')), now, more, list),
     part(t('test.screen'), cap(t('test.screen.why')), el('div', {class: 'group'},
       row({icon: 'picture', name: t('test.peak'), help: t('test.peak.why'),
         run: () => shell.open('settings', 'system.dolbyvision/videoscreen.hadesdvhdr10peak')}).node,
-      row({icon: 'picture', name: t('test.lut'), help: t('test.lut.why'), run: () => shell.calibration()}).node,
+      meter.node, row({icon: 'picture', name: t('test.lut'), help: t('test.lut.why'), run: () => shell.calibration()}).node,
       row({icon: 'screen', name: t('test.display'), help: t('test.display.why'), run: () => shell.open('settings', 'system.display')}).node,
       row({icon: 'beam', name: t('projector'), help: t('projector.why'), run: shell.projector}).node))));
   return {update() {
+    hide(meter.node, !state.meter);
+    meter.set({help: ofMeter()});
     const on = state.pic?.pattern || 0, is = state.now || {};
     for (const r of rows)
       r.one.set({'aria-pressed': String(r.n === on), class: r.n === on ? 'row sel' : 'row'});

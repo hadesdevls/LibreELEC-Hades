@@ -4,7 +4,7 @@
 // Finding a setting by what one sees or hears ("dark", "voices"), not only by its name. In every setting that the page
 // can change, and in the parts of the page. Its words of everyday are in lang/: find.words, one line for each thing.
 import {el, set, fill, icon, sheet, shut} from './dom.js';
-import {level} from './link.js';
+import {state, level} from './link.js';
 import {row} from './kit.js';
 import {settingsList} from './settings.js';
 import {t} from './text.js';
@@ -28,6 +28,7 @@ const places = shell => [
   [t('signal'), t('find.signal'), shell.signal, 3],
   [t('projector'), t('find.projector'), shell.projector, 3],
   [t('lut.title'), t('find.calibration'), () => shell.calibration(), 3],
+  ...state.meter ? [[t('meter'), t('find.meter'), () => shell.meter(), 3]] : [],
   [t('lips'), t('find.lips'), () => shell.open('sound'), 3],
   [t('equalizer'), t('find.equalizer'), () => shell.open('sound'), 3],
   [t('speakers'), t('find.speakers'), () => shell.open('sound'), 3],

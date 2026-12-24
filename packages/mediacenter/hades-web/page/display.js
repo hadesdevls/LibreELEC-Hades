@@ -11,6 +11,7 @@ import {help} from './setting.js';
 import {halves} from './halves.js';
 import {because} from './why.js';
 import {act} from './act.js';
+import {words as ofMeter} from './plugged.js';
 import {t} from './text.js';
 
 const LIGHT = ['black', 'white', 'gamma'], WHITE = ['temperature', 'tint'], HIGH = ['red', 'green', 'blue'], LOW = ['redlow', 'greenlow', 'bluelow'];
@@ -134,7 +135,10 @@ export function display(shell, node, have) {
   }), of = el('p', {class: 'cap', dir: 'auto'}), other = el('div'), sides = halves();
   const back = button({name: t('hand.all.back'), icon: 'undo', class: 'btn wide', run: () =>
     sure(t('hand.all.back'), t(kind === 'sdr' ? 'hand.all.sdr' : 'hand.all.hdr'), t('hand.back'), () => put(kind, ''))});
-  node.append(kinds.node, of, other, says.fine, el('div', {class: 'wide2'},
+  // (what it does by itself is what the rest of this is for by hand)
+  const meter = row({icon: 'meter', name: t('meter'), help: t('meter.short'), run: () => shell.meter()});
+  const measured = el('div', {class: 'group'}, meter.node);
+  node.append(measured, kinds.node, of, other, says.fine, el('div', {class: 'wide2'},
     el('div', {}, part(t('hand.light'), some(LIGHT)), part(t('white'), some(WHITE), guide, high, low)),
     el('div', {}, part(t('hand.check'), el('div', {class: 'group'}, sides.node, row({icon: 'picture', name: t('tests'), help: t('test.what'),
       run: () => shell.open('picture', 'tests')}).node)), part(t('greys'), says.greys, greys),
@@ -165,6 +169,8 @@ export function display(shell, node, have) {
     const now = have.now();
     if (!now)
       return;
+    hide(measured, !state.meter);
+    meter.set({help: ofMeter()});
     paint(now);
     guided();
     sides.update();
