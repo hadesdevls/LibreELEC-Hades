@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 05:06:31 +0000
+Subject: [PATCH] [Hades][DVBridge] Compare the two ways of drawing Low-Latency
+
+With the transport that the settings start with, a frame with nothing
+over it is drawn directly without measuring anything: in that transport
+the direct way is a part of the composed one. Low-Latency never goes out
+in it, and now that it has a direct way of its own it took the rule along
+with it, on graphics where the composed way may be the faster one.
+
+Compare the two for Low-Latency, as for a picture converted to BT.2020.
+---
+ xbmc/windowing/gbm/DVPathChoice.h              | 15 +++++++++++++++
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp |  9 +++++----
+ 2 files changed, 20 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/DVPathChoice.h b/xbmc/windowing/gbm/DVPathChoice.h
+index 1febe369f654db2627ff0fd1a7e031a8a7e43834..6b450b6b5f0ccfbd9cb774cd76206f305f33bb40 100644
+--- a/xbmc/windowing/gbm/DVPathChoice.h
++++ b/xbmc/windowing/gbm/DVPathChoice.h
+@@ -935,6 +935,21 @@ private:
+   double m_since = 0; //!< when it was first drawn
+ };
+ 
++/*!
++ * \brief Whether a frame with nothing over it goes out in the source transport, whose direct way
++ *        is a part of its composed one: it is drawn so without comparing the two
++ *
++ * \param wanted the transport that the settings ask for is that one
++ * \param lowLatency the frame is drawn in Low-Latency, which never goes out in it: its direct way
++ *        packs the mapped picture as it is drawn, as that of a picture converted to BT.2020, and
++ *        which of the two takes less depends on the graphics
++ * \param fits the picture is drawn at its own size, or scaled in its own representation
++ */
++constexpr bool DVSourceWay(bool wanted, bool lowLatency, bool fits)
++{
++  return wanted && !lowLatency && fits;
++}
++
+ //! A number for a text (FNV-1a), to tell what is known of one GPU, driver and build from what
+ //! is known of another
+ inline uint64_t DVPathKey(const std::string& text)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index f4167b8a3fd510892c76de568772d377cd85e65c..fcafc106f3f9ac401d0335141d48dadefeba79a7 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -10440,10 +10440,11 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+   // of the ways that are compared (a picture that is not at its own size goes out converted).
+   // (Hades: or one that the bridge scales up in the composer's representation, which goes out in
+   // that transport too: dvbridge_source_scale())
+-  const bool sourceWay = m_dvBridge->SourceTransportWanted() &&
+-                         ((geometry.width == geometry.source_width &&
+-                           geometry.height == geometry.source_height) ||
+-                          m_dvBridge->SourceScales(geometry));
++  const bool sourceWay =
++      DVSourceWay(m_dvBridge->SourceTransportWanted(), m_dvBridge->LowLatency(),
++                  (geometry.width == geometry.source_width &&
++                   geometry.height == geometry.source_height) ||
++                      m_dvBridge->SourceScales(geometry));
+   const bool direct = sourceWay ? m_dvEngine.path != CDVEngineSettings::Path::COMPOSED
+                                 : m_dvPath.Now()[layered].Direct(foreseen);
+   // (the two ways of drawing its load are being compared: its time says nothing of its level)
