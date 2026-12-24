@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Thu, 8 Oct 2026 13:28:03 +0100
+Subject: [PATCH] [Video] Export a movie's art and cast once, not with each
+ asset.
+
+An export wrote the movie's art and the thumbs of its cast again for
+each of its versions and extras. In separate files the art went beside
+each one, where a scan then found it as that version's or extra's own,
+and the cast went into a folder beside each, a disc's dozens of extras
+each writing it again. In a single file a version's art could replace
+the movie's.
+
+Write beside a version or an extra only its own art, and the cast and,
+in a single file, the art files only with the movie.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 6e35f24ecb59bf9e1caa5656f20ab75f5834e30d)
+
+Hades: with the names of this branch.
+---
+ xbmc/video/VideoDatabase.cpp | 13 ++++++++++---
+ 1 file changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index 8c2232cd98ee672db25c8b7d78cc169d895ea9d6..a497dad08051ba5cd4eab7e5922afb21bac8b6be 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -11763,8 +11763,14 @@ void CVideoDatabase::ExportToXML(const std::string &path, bool singleFile /* = t
+         // strip paths to make them relative
+         if (StringUtils::StartsWith(movie.m_strTrailer, movie.m_strPath))
+           movie.m_strTrailer = movie.m_strTrailer.substr(movie.m_strPath.size());
++        // Separate files hold the art of a version or an extra beside it, where a scan finds it as
++        // that asset's own, so only its own is written there. The movie's is written with the movie,
++        // which in a single file is also where the files for its art are, so they are written once.
++        const bool isDefault{movie.IsDefaultVideoVersion()};
+         ART::Artwork artwork;
+-        if (GetArtForAsset(pDS3->fv("videoVersionIdFile").get_asInt(), ArtFallbackOptions::PARENT,
++        if (GetArtForAsset(pDS3->fv("videoVersionIdFile").get_asInt(),
++                           singleFile || isDefault ? ArtFallbackOptions::PARENT
++                                                   : ArtFallbackOptions::NONE,
+                            artwork) &&
+             !artwork.empty() && singleFile)
+         {
+@@ -11847,7 +11853,7 @@ void CVideoDatabase::ExportToXML(const std::string &path, bool singleFile /* = t
+           }
+         }
+ 
+-        if (images && !bSkip)
++        if (images && !bSkip && (isDefault || !singleFile))
+         {
+           ART::AdditionalIdentifiers identifiers{ART::AdditionalIdentifiers::NONE};
+           if (singleFile)
+@@ -11876,7 +11882,8 @@ void CVideoDatabase::ExportToXML(const std::string &path, bool singleFile /* = t
+               CLog::Log(LOGDEBUG, "Exported artwork '{}' to '{}' - overwrite {}", type, savedThumb,
+                         overwrite);
+           }
+-          if (actorThumbs)
++          // The cast is the movie's, so is written once, with the movie
++          if (actorThumbs && isDefault)
+             ExportActorThumbs(actorsDir, singlePath, movie, !singleFile, overwrite);
+         }
+ 
