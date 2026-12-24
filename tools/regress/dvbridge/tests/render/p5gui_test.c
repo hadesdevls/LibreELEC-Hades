@@ -2131,8 +2131,10 @@ static void FoldThreshold(struct gl* g, struct fold_gl* f, const struct picture*
              memcmp(out[0].sent, out[1].sent, sizeof(out[0].sent)) ? "DIFFER" : "the same", out[1].inplace);
     Check(out[0].packed && out[1].packed && out[1].inplace && !mismatched && inside[0] > 0 &&
               (c == 1 || inside[1] > 0) && !memcmp(out[0].sent, out[1].sent, sizeof(out[0].sent)) &&
-              // (c 0: the top bar drawn over, not the bottom one; c 1: the bottom bar drawn over, not the top one)
-              out[0].sent[2] == (c ? 276u : 0u) && out[0].sent[3] == (c ? 0u : 276u),
+              // (c 0: the top bar drawn over, not the bottom one, from row 99: 84, a step of 32 rows of the bar's 276
+              // that holds it; c 1: the bottom bar drawn over, not the top one, down to row 2002, of the block of 16
+              // that ends at 2016: 116, the step of 32 rows that holds it)
+              out[0].sent[2] == (c ? 276u : 84u) && out[0].sent[3] == (c ? 116u : 276u),
           line);
     glDeleteTextures(1, &gui);
   }
