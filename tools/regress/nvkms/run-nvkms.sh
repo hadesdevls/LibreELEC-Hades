@@ -48,9 +48,13 @@
 #           set against the exact ones of BT.2020, BT.709 and BT.601 over the RGB cube (linux/csc_matrix.py): a grey
 #           neutral at every level, black, white and grey on their codes, the worst colour within a bound. In the open
 #           modules and in nvidia-legacy-open. And the other way: each coefficient as NVIDIA has it, caught by a rule.
+#   outputlink NV_OUTPUT_LINK of nvidia-drm, how NVKMS drives a display now, with the colorimetry, the range and the signal
+#           (output_link.py, output_link_test.c): GetHadesOutputLink() of the tree run on heads of SDR, HDR10, HLG, HDR10+
+#           and Dolby Vision, over TMDS, FRL and DisplayPort; and when nvidia-drm asks for it. In the open modules and in
+#           nvidia-legacy-open. And the other way: 15 variants of the code, each caught by a check.
 # usage: run-nvkms.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
 # Needs REGRESS_SOURCES (nvidia-open-kernel-modules/nvidia-open-kernel-modules-<version>.tar.gz, and for contenttype,
-# underscan and cscmatrix nvidia-legacy-open/nvidia-legacy-open-<version>.tar.gz; colorformat only the latter), and for stereocta
+# underscan, cscmatrix and outputlink nvidia-legacy-open/nvidia-legacy-open-<version>.tar.gz; colorformat only the latter), and for stereocta
 # REGRESS_INPUTS. Writes only under
 # $REGRESS_WORK/nvkms.
 set -uo pipefail
@@ -135,7 +139,8 @@ nvtree() {
 # head says
 build_rm() {
   gcc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-function -I "$1/src/nvidia-modeset/include" \
-    -I "$1/src/common/sdk/nvidia/inc" -I "$1/src/common/inc" -I "$1/kernel-open/common/inc" -o "$2" \
+    -I "$1/src/common/sdk/nvidia/inc" -I "$1/src/common/inc" -I "$1/kernel-open/common/inc" \
+    -I "$1/src/nvidia-modeset/interface" -o "$2" \
     "$HERE/${3:-vrr_rm_test.c}"
 }
 
@@ -723,4 +728,46 @@ stage_cscmatrix() {
   cm_one packages/graphics/nvidia-legacy-open nvidia-legacy-open cscmatrix.legacy
 }
 
-rg_main "vrrrm frlkeep contenttype stereocta colorformat underscan mode48hz cscmatrix" "$@"
+# ol_one <package> <its sources' name> <item>: output_link.py on the tree with the patches, and on its mutants
+ol_one() {
+  local P=$1 PKG=$2 it=$3 L T n names total=0 caught=0 missed=
+  T=$NV/all-$it
+  L=$RG_W/logs/tree-$it.log
+  if ! rg_log "$L" nvtree "$T" '^$'; then
+    rg_item $it FAILED "no source with the patches: $(rg_last "$L")"
+    rg_item $it.mutants FAILED "no source with the patches"
+    return 1
+  fi
+  echo "$(grep -a '^NVTREE' "$L")"
+  L=$RG_W/logs/$it.log
+  rg_log "$L" $RG_PY "$HERE/output_link.py" check "$T"
+  if [ "$(rg_exit "$L")" = 0 ] && [ "$(rg_san "$L")" = 0 ] && grep -a -q '^output link of .*: [1-9][0-9]* checks, 0 failed$' "$L"; then
+    rg_item $it PASSED "$(grep -a -m1 '^output link of' "$L")"
+  else
+    rg_item $it FAILED "exit $(rg_exit "$L"); $(grep -a '^FAILED' "$L" | head -n 5 | tr '\n' ';') $(rg_last "$L")"
+  fi
+  names=$($RG_PY "$HERE/output_link.py" mutants "$T") || names=
+  for n in $names; do
+    total=$((total + 1))
+    L=$RG_W/logs/$it-$n.log
+    rg_log "$L" $RG_PY "$HERE/output_link.py" check "$T" "$n"
+    if [ "$(rg_exit "$L")" = 1 ] && [ "$(rg_san "$L")" = 0 ] && grep -a -q '^FAILED ' "$L" &&
+       ! grep -a -q -E '^FAILED (not built|no verdict)' "$L"; then
+      caught=$((caught + 1))
+    else
+      missed="$missed $n"
+    fi
+  done
+  if [ "$total" -ge 15 ] && [ "$caught" = "$total" ]; then
+    rg_item $it.mutants PASSED "$caught of $total mutants caught by a check: $(echo $names)"
+  else
+    rg_item $it.mutants FAILED "caught $caught of $total; not caught:${missed:- none}"
+  fi
+  rg_rm "$T"
+}
+stage_outputlink() {
+  ol_one packages/graphics/nvidia-open-kernel-modules nvidia-open-kernel-modules outputlink
+  ol_one packages/graphics/nvidia-legacy-open nvidia-legacy-open outputlink.legacy
+}
+
+rg_main "vrrrm frlkeep contenttype stereocta colorformat underscan mode48hz cscmatrix outputlink" "$@"
