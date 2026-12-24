@@ -9578,4 +9578,17 @@ MUTANTS += [
     m('emoji-hidden-mark-as-a-space-before', FTTF, [('  if (glyph.m_glyphPosition.x_advance == 0 && c.m_left == c.m_right)\n    return 0.0f;\n', '')], {'emojifont': 1}),
     m('emoji-no-font-of-symbols', FTTF, [('    if (XFILE::CFile::Exists(SYMBOLS_FONT))\n      m_files.emplace_back(SYMBOLS_FONT);\n', '')], {'emojifont': 5}),
     m('emoji-border-of-the-size-of-the-picture', FTTF, [('  if (emoji && m_stroker && !isEmptyGlyph)', '  if (false)')], {'emojifont': 1}),
+    # (2.1) fast forward and rewind from a pause, own/pausedseek.py
+    m('paused-seek-nothing-before', 'xbmc/application/Application.cpp', [('''if (!wasPaused || (appPlayer->IsPlayingVideo() && !appPlayer->IsPlayingGame() &&
+                       !appPlayer->IsInMenu()))''', 'if (!wasPaused)')], {'pausedseek': 13}),
+    m('paused-seek-of-music', 'xbmc/application/Application.cpp', [('(appPlayer->IsPlayingVideo() && !appPlayer->IsPlayingGame() &&', '(!appPlayer->IsPlayingGame() &&')], {'pausedseek': 1}),
+    m('paused-seek-in-a-menu', 'xbmc/interfaces/builtins/PlayerBuiltins.cpp', [(' && !appPlayer->IsInMenu())', ')')], {'pausedseek': 1}),
+    m('paused-seek-from-speed-zero', 'xbmc/application/Application.cpp', [('        if (playSpeed == 0)\n          playSpeed = 1;\n', '')], {'pausedseek': 11}),
+    m('paused-seek-trigger-at-rest', 'xbmc/application/Application.cpp', [('        if (iSpeed == 1 && wasPaused)\n          return false;\n', '')], {'pausedseek': 3}),
+    m('paused-seek-sounds-left-on', 'xbmc/application/Application.cpp', [('        if (wasPaused && gui)\n', '        if (false && gui)\n', 2)], {'pausedseek': 2}),
+    m('paused-seek-not-told', 'xbmc/cores/VideoPlayer/VideoPlayer.cpp', [('    notifications.resumed = true;', '    ;')], {'pausedseek': 8}),
+    m('paused-seek-told-twice', 'xbmc/cores/VideoPlayer/VideoPlayer.cpp', [('newSpeed != DVD_PLAYSPEED_PAUSE && !unpausedToNormal)\n    notifications.resumed', 'newSpeed != DVD_PLAYSPEED_PAUSE)\n    notifications.resumed')], {'pausedseek': 5}),
+    m('paused-seek-queue-of-the-forward-before', 'xbmc/cores/VideoPlayer/VideoPlayer.cpp', [('speed == DVD_PLAYSPEED_NORMAL || speed == DVD_PLAYSPEED_PAUSE || isTempoSpeed', 'speed == DVD_PLAYSPEED_NORMAL || isTempoSpeed')], {'pausedseek': 4}),
+    m('paused-seek-to-the-next-keyframe', 'xbmc/cores/VideoPlayer/VideoPlayer.cpp', [('mode.backward = m_playSpeed < 0 || speed == DVD_PLAYSPEED_PAUSE;', 'mode.backward = m_playSpeed < 0;')], {'pausedseek': 1}),
+    m('paused-seek-button-plays-before', 'addons/skin.estuary/xml/VideoOSD.xml', [('<onclick>PlayerControl(Rewind)</onclick>', '<onclick condition="Player.Paused">PlayerControl(Play)</onclick>\n\t\t\t\t\t\t<onclick condition="!Player.Paused">PlayerControl(Rewind)</onclick>')], {'pausedseek_skin': 1}),
 ]

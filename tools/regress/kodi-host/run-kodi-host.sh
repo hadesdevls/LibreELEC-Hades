@@ -4475,5 +4475,49 @@ stage_emojifont() {
 }
 STAGES="$STAGES emojifont"
 
+# (2.1) fast forward and rewind from a pause: the actions of CApplication, the built-in function and the change of speed of
+# CVideoPlayer on a modeled file (own/pausedseek.py), the buttons of both skins (own/pausedseek_skin.py), and their mutants
+eval "build_before_pausedseek() $(declare -f build | tail -n +2)"
+build() {
+  case $1 in
+    pausedseek)
+      mkdir -p "$3" && {
+        $RG_PY "$H/own/pausedseek.py" "$2" > "$3/t.cpp" && $CXX ${WERR:-} $SAN "$3/t.cpp" -o "$3/t"
+      } > "$3/build.log" 2>&1 < /dev/null ;;
+    pausedseek_skin)
+      local f
+      mkdir -p "$3" && cp "$H/own/pausedseek_skin.py" "$3/t" &&
+        for f in VideoOSD Includes_HadesPlayback; do
+          git -C "$REGRESS_LE_GIT" show "$REGRESS_LE_REF:packages/mediacenter/kodi-theme-Hades/overlay/xml/$f.xml" \
+            > "$3/$f.xml" || return 1
+        done ;;
+    *) build_before_pausedseek "$@" ;;
+  esac
+}
+eval "run_before_pausedseek() $(declare -f run | tail -n +2)"
+run() {
+  case $1 in
+    pausedseek) timeout 60 "$3/t" ;;
+    pausedseek_skin) $RG_PY "$3/t" "$2" "$3" ;;
+    *) run_before_pausedseek "$@" ;;
+  esac
+}
+eval "pass_re_before_pausedseek() $(declare -f pass_re | tail -n +2)"
+pass_re() {
+  case $1 in
+    pausedseek) echo '^PAUSEDSEEK: 28 checks, 0 failed$' ;;
+    pausedseek_skin) echo '^PAUSEDSEEK-SKIN PASSED$' ;;
+    *) pass_re_before_pausedseek "$@" ;;
+  esac
+}
+eval "fail_re_before_pausedseek() $(declare -f fail_re | tail -n +2)"
+fail_re() { case $1 in pausedseek|pausedseek_skin) echo '^FAIL: ' ;; *) fail_re_before_pausedseek "$@" ;; esac; }
+stage_pausedseek() {
+  check pausedseek pausedseek_skin
+  mutants pausedseek pausedseek_skin
+  mutants_clean
+}
+STAGES="$STAGES pausedseek"
+
 . "$RG_LIB/run_parts.sh"
 rg_parts_main audio mode48 "$STAGES" "$@"
