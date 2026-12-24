@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Run the Intel HDMI hotplug and blocking repair paths with a simulated receiver."""
+
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+DISPLAY = Path("drivers/gpu/drm/i915/display")
+FILES = ("intel_ddi.c", "intel_hdmi.c", "intel_display_driver.c", "intel_display_types.h",
+         "intel_hdmi_scdc_settle.h")
+
+
+def check(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def restore(tree, clean, tmp):
+    """Reconstruct the five sources in Generic kernel recipe order."""
+    dest = tmp / DISPLAY
+    dest.mkdir(parents=True)
+    for name in FILES[:-1]:
+        shutil.copyfile(clean / DISPLAY / name, dest / name)
+    for folder in ("packages/linux/patches", "projects/Generic/patches/linux"):
+        for arch in ("", "x86", "default"):
+            for patch in sorted((tree / folder / arch).glob("*.patch")):
+                parts = re.split(rb"^(?=--- (?:a/\S+|/dev/null)\n\+\+\+ b/)", patch.read_bytes(),
+                                 flags=re.M)
+                for part in parts[1:]:
+                    change = re.split(rb"^diff --git ", part, maxsplit=1, flags=re.M)[0]
+                    for name in FILES:
+                        rel = str(DISPLAY / name).encode()
+                        if b"+++ b/" + rel + b"\n" not in change:
+                            continue
+                        check(change.startswith((b"--- a/" + rel + b"\n", b"--- /dev/null\n")),
+                              f"Unexpected header in {patch}")
+                        subprocess.run(["patch", "--batch", "--forward", "--fuzz=0", "-p1",
+                                        "--no-backup-if-mismatch", "--silent"], input=change,
+                                       cwd=tmp, check=True)
+    return dest
+
+
+def one(source, pattern):
+    matches = re.findall(pattern, source, re.M | re.S)
+    check(len(matches) == 1, f"{len(matches)} matches for {pattern!r}")
+    return matches[0]
+
+
+def fn(src, name):
+    return one(src, r"^(?:static )?(?:bool|int|void|long|enum drm_connector_status)\s+" +
+               name + r"\([^;{}]*\)\n\{.*?^\}")
+
+
+def extract(folder):
+    ddi, hdmi, driver, types, _ = [(folder / name).read_text() for name in FILES]
+    pm = "to_intel_atomic_state(state)->resume_outputs = true;"
+    check(driver.count(pm) == 1 and pm in fn(driver, "intel_display_driver_pm_resume"),
+          "Resume must be marked at system restore only")
+    check("bool resume_outputs;" in types and "bool hdmi_resumed;" in types,
+          "Missing resume state")
+    check("module_param(hdmi_resume_relink, uint, 0444);" in ddi,
+          "Unexpected resume parameter")
+    detect = fn(hdmi, "intel_hdmi_detect")
+    check("WRITE_ONCE(connector->hdmi_resumed, false);" in detect,
+          "A disconnect must end resume")
+    rise = one(detect, r"^\tif \(connector->hpd_down\).*?^\tconnector->hpd_held = false;")
+    check(detect.index(rise) < detect.index("intel_hdmi_set_edid(") <
+          detect.index("intel_hdmi_hpd_high("), "Include only the low period, not the EDID read")
+    en = fn(ddi, "intel_ddi_enable_hdmi")
+    check(en.index("intel_hdmi_relink_off(") < en.index("intel_hdmi_handle_sink_scrambling("),
+          "Keep the port off before programming the link")
+    enable = one(en, r"^\tWRITE_ONCE\(to_intel_connector\(connector\)->hdmi_resumed,.*?"
+                     r"output_set_up, true\);")
+    disable = one(fn(ddi, "intel_ddi_post_disable_hdmi"),
+                  r"^\t\tWRITE_ONCE\(connector->hdmi_resumed, false\);.*?output_off, true\);")
+    parts = [one(ddi, r"^static unsigned int hdmi_resume_relink;"),
+             one(ddi, r"^static unsigned int hdmi_relink_off_ms = \d+;"),
+             one(ddi, r"^static unsigned int scdc_settle_ms = \d+;"),
+             one(ddi, r"^static bool scdc_recheck = true;"),
+             one(hdmi, r"^static unsigned int hpd_hold_ms = \d+;"),
+             one(ddi, r"^#define HDMI_SCDC_LOOKS\s+\d+"),
+             one(ddi, r"^#define HDMI_SCDC_DEFERRED_LOOKS\s+\d+")]
+    parts.extend(fn(ddi, name) for name in
+                 ("intel_hdmi_since_relink", "intel_hdmi_relink_off", "hdmi_scdc_look_again",
+                  "intel_hdmi_scdc_settle", "intel_hdmi_relink_repair", "intel_hdmi_reset_link"))
+    parts.extend(fn(hdmi, name) for name in
+                 ("intel_hdmi_hpd_low", "intel_hdmi_hpd_hold", "intel_hdmi_hpd_high"))
+    parts.extend(("static void record_rise(struct intel_connector *connector)\n{\n" +
+                  "\tstruct intel_display *display = to_intel_display(connector);\n" + rise + "\n}",
+                  "static void record_disable(struct intel_connector *connector)\n{\n" +
+                  disable + "\n}",
+                  "static void record_enable(struct intel_connector *connector,\n"
+                  "        const struct intel_atomic_state *state, const struct intel_crtc_state *crtc_state)"
+                  "\n{\n" + enable + "\n}"))
+    return "\n\n".join(parts) + "\n"
+
+
+def main():
+    with tempfile.TemporaryDirectory() as path:
+        tmp = Path(path)
+        folder = restore(Path(os.environ["RG_TREE"]), Path(sys.argv[1]), tmp)
+        (tmp / "link.inc").write_text(extract(folder))
+        binary = tmp / "hdmi"
+        subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                        "-O2", "-I", str(tmp), "-I", str(folder),
+                        str(HERE / "hdmi_resume_test.c"), "-o", str(binary)], check=True)
+        subprocess.run([str(binary)], check=True, timeout=10)
+    print("PASS: Intel HDMI resume")
+
+
+if __name__ == "__main__":
+    main()

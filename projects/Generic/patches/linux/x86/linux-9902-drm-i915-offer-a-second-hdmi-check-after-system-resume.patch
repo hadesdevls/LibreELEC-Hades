@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:09:43 +0000
+Subject: [PATCH] drm/i915: offer a second HDMI check after system resume
+
+An Anthem AVM 90 dropped HPD 317 ms after the link was restored,
+held it low for about a second and cleared both TMDS bits. The
+receiver reported no signal after the immediate repair. Switching
+inputs triggered the slower path and brought the picture back.
+Thanks to corgeone for both traces and the suggestion to check again.
+
+Allow the two delays to be tried independently on a scrambled 1/40
+link restored after sleep. Measure low HPD before the EDID read and
+keep the extra time off local to a blocking repair. Preserve the
+retry limit and the existing behavior by default, including a TV's
+short response to a change of video mode.
+---
+ drivers/gpu/drm/i915/display/intel_ddi.c      | 51 +++++++++++++++++--
+ .../drm/i915/display/intel_display_driver.c   |  5 +-
+ .../drm/i915/display/intel_display_types.h    |  6 +++
+ drivers/gpu/drm/i915/display/intel_hdmi.c     |  8 +++
+ .../drm/i915/display/intel_hdmi_scdc_settle.h | 21 ++++++++
+ 5 files changed, 85 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_ddi.c b/drivers/gpu/drm/i915/display/intel_ddi.c
+index 64076d941edb25a69b2ab511e90c32c161703aeb..133fd5811d71dc1807925fdaf1284c6a9a1eff12 100644
+--- a/drivers/gpu/drm/i915/display/intel_ddi.c
++++ b/drivers/gpu/drm/i915/display/intel_ddi.c
+@@ -3270,6 +3270,7 @@ static void intel_ddi_post_disable_hdmi(struct intel_atomic_state *state,
+ 	if (old_conn_state->connector) {
+ 		struct intel_connector *connector = to_intel_connector(old_conn_state->connector);
+ 
++		WRITE_ONCE(connector->hdmi_resumed, false);
+ 		WRITE_ONCE(connector->output_off_at, jiffies);
+ 		WRITE_ONCE(connector->output_off, true);
+ 	}
+@@ -3562,6 +3563,9 @@ static void intel_ddi_enable_hdmi(struct intel_atomic_state *state,
+ 			    connector->base.id, connector->name);
+ 
+ 	/* Hades: when this output was last set up (intel_hdmi_scdc_settle.h) */
++	WRITE_ONCE(to_intel_connector(connector)->hdmi_resumed,
++		   state->resume_outputs && crtc_state->hdmi_high_tmds_clock_ratio &&
++		   crtc_state->hdmi_scrambling);
+ 	WRITE_ONCE(to_intel_connector(connector)->output_set_up_at, jiffies);
+ 	WRITE_ONCE(to_intel_connector(connector)->output_set_up, true);
+ 
+@@ -4982,11 +4986,20 @@ MODULE_PARM_DESC(scdc_settle_ms,
+ 	"explains, before its scrambled link is set up again (at a later look of scdc_recheck, a "
+ 	"second apart; default 500, 0: at once, as before; at most 10000)");
+ 
++static bool hdmi_scdc_look_again(int retries, bool deferred);
++
++static unsigned int hdmi_resume_relink;
++module_param(hdmi_resume_relink, uint, 0444);
++MODULE_PARM_DESC(hdmi_resume_relink,
++	"HDMI link reset by a receiver after system resume and 1-3 s of low HPD "
++	"(0: unchanged, 1: scdc_settle_ms, 2: hdmi_relink_off_ms, 3: both)");
++
+ /*
+  * Hades: intel_hdmi_reset_link() waits for a later look before its modeset, or makes it now
+  * (intel_hdmi_scdc_settle.h); @config: the sink's TMDS_Config, which does not match the link
+  */
+-static bool intel_hdmi_scdc_settle(struct intel_connector *connector, u8 config)
++static bool intel_hdmi_scdc_settle(struct intel_connector *connector, u8 config,
++				  bool *resume_off)
+ {
+ 	struct intel_display *display = to_intel_display(connector);
+ 	const unsigned int settle = min_t(unsigned int, READ_ONCE(scdc_settle_ms),
+@@ -4995,6 +5008,7 @@ static bool intel_hdmi_scdc_settle(struct intel_connector *connector, u8 config)
+ 	unsigned int since_back = 0, low = 0;
+ 	long set_up_to_drop = -1;
+ 	bool back = connector->hpd_back, answers, waits;
++	unsigned int resume = 0;
+ 
+ 	if (back) {
+ 		since_back = jiffies_to_msecs(jiffies - connector->hpd_back_at);
+@@ -5009,9 +5023,29 @@ static bool intel_hdmi_scdc_settle(struct intel_connector *connector, u8 config)
+ 			set_up_to_drop = jiffies_to_msecs(connector->hpd_down_at - set_up_at);
+ 	}
+ 	answers = intel_hdmi_hpd_drop_answers(set_up_to_drop);
+-	waits = intel_hdmi_scdc_settle_waits(settle, back, since_back, answers);
+-
+-	if (back && settle && !connector->hpd_back_said) {
++	if (hdmi_resume_relink && back)
++		resume = intel_hdmi_resume_relink(hdmi_resume_relink,
++				READ_ONCE(connector->hdmi_resumed), answers,
++				connector->hpd_held_ms,
++				!(config & (SCDC_TMDS_BIT_CLOCK_RATIO_BY_40 |
++					    SCDC_SCRAMBLING_ENABLE)));
++	/* Do not give up a repair for a look the hotplug will not get. */
++	if ((resume & INTEL_HDMI_RESUME_RECHECK) &&
++	    !hdmi_scdc_look_again(connector->hotplug_retries, true))
++		resume &= ~INTEL_HDMI_RESUME_RECHECK;
++	waits = intel_hdmi_scdc_settle_waits(settle, back, since_back,
++					    answers && !(resume & INTEL_HDMI_RESUME_RECHECK));
++	*resume_off = resume & INTEL_HDMI_RESUME_OFF;
++
++	if (resume && !connector->hpd_back_said) {
++		connector->hpd_back_said = true;
++		drm_info(display->drm,
++			 "[CONNECTOR:%d:%s] HDMI reset after resume, HPD low for %u ms, TMDS config 0x%02x, recheck %s, minimum off %u ms (hdmi_resume_relink)\n",
++			 connector->base.base.id, connector->base.name,
++			 connector->hpd_held_ms, config, str_yes_no(waits),
++			 *resume_off ? min_t(unsigned int, READ_ONCE(hdmi_relink_off_ms),
++					     INTEL_HDMI_RELINK_OFF_MAX_MS) : 0);
++	} else if (back && settle && !connector->hpd_back_said) {
+ 		connector->hpd_back_said = true;
+ 		if (waits)
+ 			drm_info(display->drm,
+@@ -5092,6 +5126,7 @@ static int intel_hdmi_reset_link(struct intel_encoder *encoder,
+ 	struct drm_connector_state *conn_state;
+ 	struct intel_crtc_state *crtc_state;
+ 	struct intel_crtc *crtc;
++	bool resume_off = false;
+ 	u8 config;
+ 	int ret;
+ 
+@@ -5153,7 +5188,7 @@ static int intel_hdmi_reset_link(struct intel_encoder *encoder,
+ 		return 0;
+ 
+ 	/* Hades: not yet where the sink's HPD has just come back (intel_hdmi_scdc_settle.h) */
+-	if (scdc_recheck && intel_hdmi_scdc_settle(connector, config))
++	if (scdc_recheck && intel_hdmi_scdc_settle(connector, config, &resume_off))
+ 		return 0;
+ 
+ 	/*
+@@ -5189,6 +5224,12 @@ static int intel_hdmi_reset_link(struct intel_encoder *encoder,
+ 		 crtc_state->hdmi_high_tmds_clock_ratio ? 40 : 10);
+ 	/* Hades: with the port kept off first, shortly after a relink (intel_hdmi_scdc_settle.h) */
+ 	intel_hdmi_relink_repair(connector);
++	/*
++	 * A deferred read, a matching link or the retry limit must never
++	 * leave a delay pending for an unrelated modeset.
++	 */
++	if (resume_off)
++		WRITE_ONCE(connector->relink_repair_due, true);
+ 	ret = intel_modeset_commit_pipes(display, BIT(crtc->pipe), ctx);
+ 	/* (the commit is blocking: its set up has taken the flag, or there was none) */
+ 	WRITE_ONCE(connector->relink_repair_due, false);
+diff --git a/drivers/gpu/drm/i915/display/intel_display_driver.c b/drivers/gpu/drm/i915/display/intel_display_driver.c
+index 204810a11e463c1e882449ad18bc37f3ca76cd76..3453877b165d944a92018eb7824a1fae1848dd35 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_driver.c
++++ b/drivers/gpu/drm/i915/display/intel_display_driver.c
+@@ -851,8 +851,11 @@ void intel_display_driver_pm_resume(struct intel_display *display)
+ 	intel_dp_mst_resume(display);
+ 
+ 	display->restore.modeset_state = NULL;
+-	if (state)
++	if (state) {
+ 		state->acquire_ctx = &ctx;
++		/* The same restore helper also runs after a GPU reset. */
++		to_intel_atomic_state(state)->resume_outputs = true;
++	}
+ 
+ 	drm_modeset_acquire_init(&ctx, 0);
+ 
+diff --git a/drivers/gpu/drm/i915/display/intel_display_types.h b/drivers/gpu/drm/i915/display/intel_display_types.h
+index 394b2318c6c4a22c29f115c1fc8a9b9494ccafd5..3b9ab67a90a4ffe2a1eb78ff0dd718120f435390 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_types.h
++++ b/drivers/gpu/drm/i915/display/intel_display_types.h
+@@ -656,6 +656,9 @@ struct intel_connector {
+ 	bool hpd_back;
+ 	bool hpd_back_said;
+ 	bool output_set_up;
++	/* Last HDMI enable restored a suspended link. Only a held HPD counts. */
++	bool hdmi_resumed;
++	unsigned int hpd_held_ms;
+ 	unsigned long hpd_down_at;
+ 	unsigned long hpd_back_at;
+ 	unsigned long output_set_up_at;
+@@ -817,6 +820,9 @@ struct intel_atomic_state {
+ 	 */
+ 	bool skip_intermediate_wm;
+ 
++	/* This commit restores the outputs after system sleep. */
++	bool resume_outputs;
++
+ 	bool rps_interactive;
+ 
+ 	struct work_struct cleanup_work;
+diff --git a/drivers/gpu/drm/i915/display/intel_hdmi.c b/drivers/gpu/drm/i915/display/intel_hdmi.c
+index d02d79dd529ad138d1412d0bb8c2d4b1f5a80fba..8338e2c28c3b91fe123c4e8d0187682384c4f6b5 100644
+--- a/drivers/gpu/drm/i915/display/intel_hdmi.c
++++ b/drivers/gpu/drm/i915/display/intel_hdmi.c
+@@ -4016,6 +4016,13 @@ intel_hdmi_detect(struct drm_connector *_connector, bool force)
+ 		goto out;
+ 	}
+ 
++	/*
++	 * Sample on the rising edge, before reading the EDID. Keep the
++	 * duration across probes for the same return of HPD.
++	 */
++	if (connector->hpd_down)
++		connector->hpd_held_ms = connector->hpd_held ?
++			jiffies_to_msecs(jiffies - connector->hpd_low_since) : 0;
+ 	if (connector->hpd_held)
+ 		drm_info(display->drm, "[CONNECTOR:%d:%s] HPD back after %u ms\n",
+ 			 connector->base.base.id, connector->base.name,
+@@ -4042,6 +4049,7 @@ out:
+ 	 * later the EDID is not read or unset then; the probe helper empties the EDID property)
+ 	 */
+ 	if (status != connector_status_connected) {
++		WRITE_ONCE(connector->hdmi_resumed, false);
+ 		drm_dvbridge_edid_read(NULL, 0, &connector->dv_sink);
+ 		connector->hdr10plus_sink = false;
+ 	}
+diff --git a/drivers/gpu/drm/i915/display/intel_hdmi_scdc_settle.h b/drivers/gpu/drm/i915/display/intel_hdmi_scdc_settle.h
+index 764a26f5ff71679d38ae926997d757913c171bf7..f391f876f0e92a4d64b16d140d2ffa4d09f63c80 100644
+--- a/drivers/gpu/drm/i915/display/intel_hdmi_scdc_settle.h
++++ b/drivers/gpu/drm/i915/display/intel_hdmi_scdc_settle.h
+@@ -41,6 +41,27 @@ static inline bool intel_hdmi_hpd_drop_answers(long set_up_to_drop_ms)
+ 	return set_up_to_drop_ms >= 0 && set_up_to_drop_ms <= INTEL_HDMI_HPD_ANSWER_MS;
+ }
+ 
++/*
++ * On resume the receiver can reset both TMDS bits after an entire
++ * second of low HPD. Its drop starts as soon as a TV's response to a
++ * video mode change. Limit the optional recovery to a link actually
++ * restored by system resume and a pulse held on that same connection.
++ */
++#define INTEL_HDMI_RESUME_RECHECK	1U
++#define INTEL_HDMI_RESUME_OFF		2U
++
++static inline unsigned int
++intel_hdmi_resume_relink(unsigned int policy, bool restored, bool answers,
++			 unsigned int held_ms, bool reset)
++{
++	if (!restored || !answers || !reset || held_ms < 1000 ||
++	    held_ms > INTEL_HDMI_HPD_ANSWER_MS ||
++	    policy > (INTEL_HDMI_RESUME_RECHECK | INTEL_HDMI_RESUME_OFF))
++		return 0;
++
++	return policy;
++}
++
+ /*
+  * The modeset that sets up the link again waits for a later look:
+  * @settle_ms: i915.scdc_settle_ms (0: never; above INTEL_HDMI_SCDC_SETTLE_MAX_MS, that)
