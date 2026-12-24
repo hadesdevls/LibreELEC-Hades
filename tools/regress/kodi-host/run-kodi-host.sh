@@ -258,6 +258,10 @@
 #             and comes back, a film, somebody who looks and the hours (projector_control_test.py driving
 #             projector_control_cli.cpp: ProjectorControl.cpp as it is, over projector_control_stub.py), once more under
 #             ThreadSanitizer
+#   byhand    3.0: the picture by hand: what the settings say of a display kept for each one (byhand/display_values_test.cpp:
+#             DisplayValues.h), and in the source (byhand/by_hand_src.py) every setting of the film an integer that starts at 0,
+#             in the profiles, in the window of the player and in what the player information says was changed; a slider for
+#             each value of the display; a change that reaches the picture of now; every word in the strings of four languages
 #   surface   1.3 (list point 89): the window's surface made again while Kodi runs (gbm_surface_test.cpp, with
 #             GBMUtils.cpp, DRMFramebuffer.h and the destroy callback of DRMUtils.cpp, against a GBM and a libdrm of
 #             the test that destroy every buffer with the EGL surface as Mesa and NVIDIA's egl-gbm do): the old
@@ -1354,6 +1358,9 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       # (2.0: the MMR table of the composer where the GPU's compiler makes its program the lighter one; with the source)
       mmr_table_choice) $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X $H/mmr_table_choice_test.cpp -o $D/t ;;
       lut_src) cp $H/lut_src_check.py $D/t ;;
+      # (3.0: the picture by hand: what is kept of each display, and in the source its settings, words and hooks)
+      display_values) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/byhand/display_values_test.cpp -o $D/t ;;
+      by_hand_src) cp $S/byhand/by_hand_src.py $D/t ;;
       content_type-old-rule) $CXX $SAN -DOLD_RULE -I $X $H/content_type_test.cpp -o $D/t ;;
       # (1.3: the primaries and the matrix of PQ or HLG that does not say them, utils/HdrColour.h; the rule before must
       # fail)
@@ -1695,6 +1702,7 @@ run() {
     projector_link|projector_panel|projector_control) timeout 600 $RG_PY $D/t $D/cli ;;
     projector_control-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 600 $RG_PY $D/t $D/cli ;;
     projector_src) $RG_PY $D/t $K $H/../../../packages/mediacenter/kodi-theme-Hades/overlay/xml ;;
+    by_hand_src) $RG_PY $D/t $K $H/../../../packages/mediacenter/kodi-theme-Hades/overlay/xml ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
     chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|relink_src|limited_range_src|hdr_type_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|playpage_src|declares_src|dv1080_src|hdr10plusdp_src|dvtrydisplay_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src|credentials_src|discimage_src|eac3set_src|onecon_src|knownredirect_src) $RG_PY $D/t $K ;;
@@ -1842,6 +1850,8 @@ pass_re() {
     vrr|vrr_gui|vrr_video|display_modes|display_lut|exact_rate|video_size|picture_timing|content_type|hdr_colour|hdr_type|buffer_wait|live_bitrate|disp_loss_order) echo '^PASSED$' ;;
     display_lut_loader|display_lut_loader-tsan|mmr_table_choice) echo '^PASSED$' ;;
     lut_src) echo '^LUT-SRC PASSED$' ;;
+    display_values) echo '^PASSED: 0 failed of ' ;;
+    by_hand_src) echo '^BY-HAND-SRC PASSED$' ;;
     info_refresh_src) echo '^INFO-REFRESH-SRC PASSED$' ;;
     keymap_check) echo '^KEYMAP-CHECK PASSED$' ;;
     lost_frames_src) echo '^LOST-FRAMES-SRC PASSED$' ;;
@@ -3391,6 +3401,13 @@ stage_projector() {
   mutants_clean
 }
 
+# 3.0: the picture by hand (what the bridge draws of it: tools/regress/dvbridge, stage hand)
+STAGES="$STAGES byhand"
+stage_byhand() {
+  check display_values by_hand_src
+  mutants display_values by_hand_src
+  mutants_clean
+}
 # 1.3: the window's surface made again while Kodi runs (GBMUtils.cpp, DRMFramebuffer.h, DRMUtils.cpp)
 STAGES="$STAGES surface"
 stage_surface() {

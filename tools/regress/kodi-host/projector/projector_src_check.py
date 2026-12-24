@@ -339,7 +339,7 @@ for name, place, layouts in (('Estuary', skin, ('DialogSettingsMiddle', 'DialogS
     aside = re.findall(r'<include condition="\$EXP\[(\w+)\]">%s</include>' % layouts[1], pages['DialogSettings.xml'])
     middle = re.findall(r'<include condition="!\$EXP\[(\w+)\]">%s</include>' % layouts[0], pages['DialogSettings.xml'])
     said = named.get(aside[0], '') if len(aside) == 1 else ''
-    check(aside == middle and re.search(r'(^|\| \[)Window\.IsActive\(hadesprojector\) \+ Player\.HasVideo(\]|$)', said),
+    check(aside == middle and re.search(r'(^|\| )\[Window\.IsActive\(hadesprojector\) \+ Player\.HasVideo\]( \||$)', said),
           f'{name}: at the side of the film while one plays, and in the middle where none does ({said})')
     for which in layouts:
         m = re.search(r'<include name="%s">(.*?)\n\t</include>' % which, pages['Includes_SettingsDialog.xml'], re.S)
