@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: letrec <letrec@gmail.com>
+Date: Tue, 8 Dec 2026 12:19:12 -0600
+Subject: [PATCH] [filesystem][CCircularCache] Reject reads after seek rollback
+ loses data
+
+A failed forward seek can let the writer overwrite the old read
+position. Reject reads until a successful seek or reset restores the
+cursor, rather than returning bytes from the wrong offset.
+
+(cherry picked from commit 36201a976db14b55f051d280be0736f8853f34da)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ xbmc/filesystem/CircularCache.cpp | 24 +++++++++++++++++++-----
+ xbmc/filesystem/CircularCache.h   |  1 +
+ xbmc/filesystem/FileCache.cpp     |  8 ++++++++
+ 3 files changed, 28 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/filesystem/CircularCache.cpp b/xbmc/filesystem/CircularCache.cpp
+index 2a1b26a589f5c91cd6041fb0ded4ac5e3c9cfb9e..8d444c2f57a021a5239e6c77e3ba5d191fd9a283 100644
+--- a/xbmc/filesystem/CircularCache.cpp
++++ b/xbmc/filesystem/CircularCache.cpp
+@@ -53,6 +53,7 @@ int CCircularCache::Open()
+   m_end = 0;
+   m_cur = 0;
+   m_hold = -1; // (Hades)
++  m_curValid = true;
+   return CACHE_RC_OK;
+ }
+ 
+@@ -154,6 +155,9 @@ int CCircularCache::ReadFromCache(char *buf, size_t len)
+ {
+   std::unique_lock lock(m_sync);
+ 
++  if (!m_curValid)
++    return CACHE_RC_ERROR;
++
+   size_t pos   = m_cur % m_size;
+   size_t front = (size_t)(m_end - m_cur);
+   size_t avail = std::min(m_size - pos, front);
+@@ -216,7 +220,7 @@ int64_t CCircularCache::Seek(int64_t pos)
+ 
+   // if seek is a bit over what we have, try to wait a few seconds for the data to be available.
+   // we try to avoid a (heavy) seek on the source
+-  if (pos >= m_end && pos < m_end + 100000)
++  if (pos > m_end && pos - m_end < 100000)
+   {
+     /* Make everything in the cache (back & forward) back-cache, to make sure
+      * there's sufficient forward space. Increasing it with only 100000 may not be
+@@ -236,11 +240,19 @@ int64_t CCircularCache::Seek(int64_t pos)
+                 __FUNCTION__, fmt::ptr(this), pos, m_end);
+ 
+       /* Restore the read position so callers that cannot reseek the source
+-       * keep reading correct data. If the buffer wrapped past it the data
+-       * is gone, and the beginning of the cache is the closest valid
+-       * position.
++       * keep reading correct data. If the buffer wrapped past it the bytes
++       * are gone; clamp m_cur to preserve buffer invariants and fail reads
++       * until a valid seek or reset.
+        */
+-      m_cur = std::max(originalCur, m_beg);
++      if (originalCur < m_beg)
++      {
++        m_cur = m_beg;
++        m_curValid = false;
++      }
++      else
++      {
++        m_cur = originalCur;
++      }
+       return CACHE_RC_ERROR;
+     }
+   }
+@@ -248,6 +260,7 @@ int64_t CCircularCache::Seek(int64_t pos)
+   if (pos >= m_beg && pos <= m_end)
+   {
+     m_cur = pos;
++    m_curValid = true;
+     return pos;
+   }
+ 
+@@ -257,6 +270,7 @@ int64_t CCircularCache::Seek(int64_t pos)
+ bool CCircularCache::Reset(int64_t pos)
+ {
+   std::unique_lock lock(m_sync);
++  m_curValid = true;
+   if (IsCachedPosition(pos))
+   {
+     m_cur = pos;
+diff --git a/xbmc/filesystem/CircularCache.h b/xbmc/filesystem/CircularCache.h
+index 53b37cd1cd9584366a57666114f4a663ea07476d..e3ee6be34076168b8f0e29164be3325fa69ecb1b 100644
+--- a/xbmc/filesystem/CircularCache.h
++++ b/xbmc/filesystem/CircularCache.h
+@@ -57,6 +57,7 @@ protected:
+ #ifdef TARGET_WINDOWS
+     HANDLE            m_handle;
+ #endif
++    bool m_curValid = true; /**< false when a failed seek wait overwrote m_cur */
+ };
+ 
+ } // namespace XFILE
+diff --git a/xbmc/filesystem/FileCache.cpp b/xbmc/filesystem/FileCache.cpp
+index 3aa4083f2e87dca2b7195835c23a0a876fe9d4dd..af0f00f77b7e137cfd18d75201ac099218396c84 100644
+--- a/xbmc/filesystem/FileCache.cpp
++++ b/xbmc/filesystem/FileCache.cpp
+@@ -869,6 +869,14 @@ retry:
+     return 0;
+   }
+ 
++  if (iRc == CACHE_RC_ERROR)
++  {
++    CLog::Log(LOGERROR, "CFileCache::{} - <{}> cache strategy returned error", __FUNCTION__,
++              m_sourcePath);
++    SetLastError(EIO);
++    return -1;
++  }
++
+   // unknown error code
+   CLog::Log(LOGERROR, "CFileCache::{} - <{}> cache strategy returned unknown error code {}",
+             __FUNCTION__, m_sourcePath, (int)iRc);
