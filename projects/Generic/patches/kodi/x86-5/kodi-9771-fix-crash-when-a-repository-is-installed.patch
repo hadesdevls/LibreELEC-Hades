@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: letrec cadr <letrec@gmail.com>
+Date: Tue, 15 Dec 2026 05:29:21 +0000
+Subject: [PATCH] [games] Fix crash when a repository is installed before game
+ services
+
+CRepository::OnPostInstall() unconditionally calls into game services,
+but those are only created in InitStageThree(). When the startup
+migration job installs a repository update, the post-install hook runs
+before that and dereferences a null unique_ptr, crashing the boot. On
+Android this was observed as a SIGSEGV boot loop, because every boot
+retries the migration and crashes the same way.
+
+The hook does not need the game services instance: the installable
+add-ons invalidation is static state, and the file extension provider
+exists since the service manager was constructed. Make the hook static
+and resolve the provider through the service broker, so it can safely
+run at any point in the application lifetime.
+
+(cherry picked from commit 4e62256bdea6fb8f383af066636f65a1e17dc390)
+---
+ xbmc/addons/Repository.cpp  | 2 +-
+ xbmc/games/GameServices.cpp | 4 +++-
+ xbmc/games/GameServices.h   | 5 ++++-
+ 3 files changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/addons/Repository.cpp b/xbmc/addons/Repository.cpp
+index eb91ac25591a75e36fbc5bd43e4bf5be108c07c6..d5bc405d1671532fdd1f1134a1c1ae90429c59d9 100644
+--- a/xbmc/addons/Repository.cpp
++++ b/xbmc/addons/Repository.cpp
+@@ -156,7 +156,7 @@ void CRepository::OnPostInstall(bool update, bool modal)
+ {
+   // The repo may contain game add-ons, which can introduce new file
+   // extensions to the list of known game extensions
+-  CServiceBroker::GetGameServices().OnAddonRepoInstalled();
++  KODI::GAME::CGameServices::OnAddonRepoInstalled();
+ }
+ 
+ bool CRepository::FetchChecksum(const std::string& url,
+diff --git a/xbmc/games/GameServices.cpp b/xbmc/games/GameServices.cpp
+index dd308e16f3e8c72f9cfc27c19496dfa3b126108a..30fc5ffbe32e6b56d2113874ada566cc587ade7c 100644
+--- a/xbmc/games/GameServices.cpp
++++ b/xbmc/games/GameServices.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "GameServices.h"
+ 
++#include "ServiceBroker.h"
+ #include "controllers/Controller.h"
+ #include "controllers/ControllerManager.h"
+ #include "cores/RetroPlayer/shaders/ShaderPresetFactory.h"
+@@ -87,5 +88,6 @@ void CGameServices::OnAddonRepoInstalled()
+   CGameUtils::UpdateInstallableAddons();
+ 
+   // Update game extensions
+-  m_fileExtensionProvider.RegisterGameExtensions(CGameUtils::GetGameExtensions());
++  CServiceBroker::GetFileExtensionProvider().RegisterGameExtensions(
++      CGameUtils::GetGameExtensions());
+ }
+diff --git a/xbmc/games/GameServices.h b/xbmc/games/GameServices.h
+index 6464afdc7cd0d57d90348316cbfd23846c7223e4..09dfc90a55c4248006420f706761468bc166b351 100644
+--- a/xbmc/games/GameServices.h
++++ b/xbmc/games/GameServices.h
+@@ -96,8 +96,11 @@ public:
+    *
+    * If the repo contains game add-ons, it can introduce new file extensions
+    * to the list of known game extensions.
++   *
++   * Static because repository add-ons can be installed by the startup
++   * migration job, before game services are created.
+    */
+-  void OnAddonRepoInstalled();
++  static void OnAddonRepoInstalled();
+ 
+ private:
+   // Construction parameters
