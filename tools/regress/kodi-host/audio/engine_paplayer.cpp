@@ -34,7 +34,7 @@ public:
   bool Init(const CFileItem&, unsigned int) override { return true; }
   bool Seek(int64_t ms) override
   {
-    next = ms * RATE / 1000;
+    next = ms * m_format.m_sampleRate / 1000;
     return true;
   }
   int ReadPCM(uint8_t*, size_t, size_t* actualsize) override
@@ -185,6 +185,8 @@ bool CAudioDecoder::Create(const CFileItem& item, int64_t seekOffset, int, const
   auto* codec = new TestCodec;
   codec->m_format.m_dataFormat = AE_FMT_FLOAT;
   codec->m_format.m_sampleRate = RATE;
+  if (item.HasProperty("test_rate"))
+    codec->m_format.m_sampleRate = static_cast<unsigned int>(item.GetProperty("test_rate").asInteger());
   if (item.GetPath() == "high-dsd.test" || item.GetPath() == "high-pcm.test")
   {
     codec->m_format.m_sampleRate = 352800;
@@ -412,4 +414,194 @@ TEST_F(MusicPlayerTest, APauseWhileTheStreamHoldsLessThanTheFade)
   EXPECT_LE(lostMs, Device::Get().periodMs + 5.0);
   EXPECT_EQ(twice, 0);
   EXPECT_EQ(Logged("faded itself out before its pause"), 1u);
+}
+
+// A CUE sheet describes consecutive intervals in one file. The decoder
+// supplies samples on both sides of each boundary in a single read.
+class CuePlayback : public MusicPlayerTest
+{
+protected:
+  static CFileItem Track(int start, int end, unsigned int rate = RATE,
+                         const std::string& path = "album.test")
+  {
+    CFileItem track(path);
+    track.SetStartOffset(start);
+    track.SetEndOffset(end);
+    track.SetProperty("item_start", start);
+    track.SetProperty("test_rate", rate);
+    return track;
+  }
+
+  struct Playlist : Callback
+  {
+    PAPlayer* player{nullptr};
+    std::vector<CFileItem> next;
+    std::vector<int64_t> started;
+    bool deferred{false};
+    std::atomic<unsigned int> pending{0};
+    unsigned int requests{0};
+    std::atomic<bool> ended{false};
+
+    void OnAVStarted(const CFileItem& item) override { started.push_back(item.GetStartOffset()); }
+    void OnPlayBackEnded() override { ended = true; }
+    void OnQueueNextItem() override
+    {
+      if (deferred)
+        ++pending;
+      else
+        Reply();
+    }
+    void Reply()
+    {
+      const auto index = requests++;
+      if (index < next.size())
+        player->QueueNextFile(next[index]);
+      else
+        player->OnNothingToQueueNotify();
+    }
+  };
+
+  void Play(CFileItem item, std::vector<CFileItem> next, long first, long end, bool deferred = false)
+  {
+    Playlist queue;
+    queue.deferred = deferred;
+    queue.next = std::move(next);
+    std::vector<int64_t> starts{item.GetStartOffset()};
+    for (const auto& track : queue.next)
+      starts.push_back(track.GetStartOffset());
+    {
+      PAPlayer player(queue);
+      queue.player = &player;
+      ASSERT_TRUE(player.OpenFile(item, CPlayerOptions{}));
+      EXPECT_TRUE(WaitFor([&] {
+        if (queue.pending.load())
+        {
+          --queue.pending;
+          queue.Reply();
+        }
+        return queue.ended.load();
+      }, 4000));
+      // A drain releases the stream before all mixed periods reach the
+      // device. Keep the output alive until the mixed tail has passed.
+      EXPECT_TRUE(WaitFor([] {
+        Device& device = Device::Get();
+        std::lock_guard<std::mutex> lock(device.lock);
+        const auto& pieces = device.pieces;
+        const auto last = std::find_if(pieces.rbegin(), pieces.rend(), Sounds);
+        return last != pieces.rend() && last - pieces.rbegin() >= 3;
+      }, 2000));
+      player.CloseFile();
+    }
+    EXPECT_EQ(queue.started, starts);
+    EXPECT_EQ(queue.requests, starts.size());
+
+    // Check the samples in device order. A leading or trailing silent
+    // period is allowed on the idle device, silence inside a song is not.
+    const auto expectedRate = item.GetProperty("test_rate").asInteger();
+    long cursor = first;
+    size_t quiet = 0;
+    size_t gaps = 0;
+    double error = 0;
+    for (const auto& piece : Device::Get().Pieces())
+    {
+      ASSERT_FALSE(piece.raw);
+      ASSERT_GE(piece.frameSize, 2 * sizeof(float));
+      ASSERT_EQ(piece.data.size() % piece.frameSize, 0u);
+      for (size_t offset = 0; offset < piece.data.size(); offset += piece.frameSize)
+      {
+        float l, r;
+        memcpy(&l, &piece.data[offset], sizeof(l));
+        memcpy(&r, &piece.data[offset + sizeof(l)], sizeof(r));
+        if (!l && !r)
+        {
+          if (cursor > first)
+            ++quiet;
+          continue;
+        }
+        ASSERT_EQ(piece.rate, expectedRate);
+        ASSERT_GT(r, 0.0001f);
+        ASSERT_TRUE(std::isfinite(l));
+        gaps += quiet;
+        quiet = 0;
+        const double n = l / r * SCALE / 2 - 1;
+        error = std::max(error, std::abs(n - cursor));
+        ++cursor;
+      }
+    }
+    printf("CUE expected [%ld,%ld), received %ld frames, largest error %.4f, silent frames %zu\n",
+           first, end, cursor - first, error, gaps);
+    EXPECT_EQ(cursor, end);
+    EXPECT_EQ(gaps, 0u);
+    EXPECT_LE(error, 0.125);
+  }
+};
+
+TEST_F(CuePlayback, ShorterThanTheInitialBuffer)
+{
+  Play(Track(1003, 1040), {}, 1003 * 48, 1040 * 48);
+}
+
+TEST_F(CuePlayback, StopInsideADecoderPacket)
+{
+  Play(Track(1003, 1746), {}, 1003 * 48, 1746 * 48);
+}
+
+TEST_F(CuePlayback, AdjacentTracksShareAPacket)
+{
+  auto first = Track(1000, 6333);
+  first.SetProperty("StartPercent", 93);
+  Play(first, {Track(6333, 6551)}, 5959 * 48, 6551 * 48);
+}
+
+TEST_F(CuePlayback, CompleteDevicePeriods)
+{
+  Play(Track(0, 1000), {}, 0, 48000);
+}
+
+TEST_F(CuePlayback, ShortSuccessiveSongs)
+{
+  Play(Track(1000, 1040), {Track(1040, 1120), Track(1120, 1173)}, 48000, 1173 * 48);
+}
+
+TEST_F(CuePlayback, AtTheEnd)
+{
+  auto track = Track(1000, 1333);
+  track.SetProperty("StartPercent", 100);
+  Playlist queue;
+  PAPlayer player(queue);
+  queue.player = &player;
+  ASSERT_TRUE(player.OpenFile(track, CPlayerOptions{}));
+  EXPECT_TRUE(WaitFor([&] { return queue.ended.load(); }, 4000));
+  player.CloseFile();
+  EXPECT_EQ(queue.requests, 1u);
+  unsigned int rate = 0;
+  EXPECT_TRUE(MusicPlayed(Device::Get().Pieces(), rate).empty());
+}
+
+TEST_F(CuePlayback, PlaylistAnswersOnAnotherThread)
+{
+  Play(Track(1000, 1740), {Track(1740, 2213), Track(2213, 2280)}, 48000, 2280 * 48, true);
+}
+
+TEST_F(CuePlayback, AdjacentTracksAtCdRate)
+{
+  // 44.1 frames per ms. The shared boundary falls between samples.
+  Play(Track(1013, 1746, 44100), {Track(1746, 2213, 44100)}, 44673, 97593);
+}
+
+TEST_F(CuePlayback, PercentAtCdRate)
+{
+  auto first = Track(1000, 1746, 44100);
+  first.SetProperty("StartPercent", 50);
+  Play(first, {}, 1373 * 441 / 10, 1746 * 441 / 10);
+}
+
+TEST_F(CuePlayback, HighResolutionEnd)
+{
+  Play(Track(413, 813, 192000), {}, 413 * 192, 813 * 192);
+}
+
+TEST_F(CuePlayback, ShortSongOnASeparateStreamWaitsForItsTurn)
+{
+  Play(Track(1000, 1740), {Track(1740, 1780, RATE, "disc-two.test")}, 48000, 1780 * 48);
 }

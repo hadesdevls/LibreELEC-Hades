@@ -29,7 +29,9 @@ public:
   CURL GetDynURL() const { return CURL(m_path); }
   int64_t GetStartOffset() const { return m_start; }
   void SetStartOffset(int64_t value) { m_start = value; }
-  int64_t GetEndOffset() const { return 0; }
+  int64_t GetEndOffset() const { return m_end; }
+  void SetEndOffset(int64_t value) { m_end = value; }
+  void SetProperty(const std::string& key, double value) { m_properties[key] = value; }
   bool HasMusicInfoTag() const { return false; }
   MUSIC_INFO::CMusicInfoTag* GetMusicInfoTag() { return &m_tag; }
   const MUSIC_INFO::CMusicInfoTag* GetMusicInfoTag() const { return &m_tag; }
@@ -43,6 +45,7 @@ public:
 private:
   std::string m_path;
   int64_t m_start{0};
+  int64_t m_end{0};
   MUSIC_INFO::CMusicInfoTag m_tag;
   std::map<std::string, CFileItemValue> m_properties;
 };
