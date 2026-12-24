@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 17:42:43 +0000
+Subject: [PATCH] [Hades][GUI] Let a skin leave ".." out of the lists with
+ covers
+
+".." is a card without a picture among the covers of a library. With
+<views hideparent="movies,tvshows"> in the XML of a window it is left
+out of the lists with that content. Back goes up as always, a list with
+nothing else keeps it, and in every other list, and in every other skin,
+the setting decides as before.
+---
+ xbmc/windows/GUIMediaWindow.cpp | 10 ++++++++++
+ xbmc/windows/GUIMediaWindow.h   |  1 +
+ 2 files changed, 11 insertions(+)
+
+diff --git a/xbmc/windows/GUIMediaWindow.cpp b/xbmc/windows/GUIMediaWindow.cpp
+index 689ea514740b6d9ab341553f6a84e1d36c80afc9..ed19a08459fa8700cf5a864bcdf11b34a44cf0ab 100644
+--- a/xbmc/windows/GUIMediaWindow.cpp
++++ b/xbmc/windows/GUIMediaWindow.cpp
+@@ -291,6 +291,10 @@ bool CGUIMediaWindow::Load(TiXmlElement *pRootElement)
+   TiXmlElement *element = pRootElement->FirstChildElement("views");
+   const char* const skipParent = element ? element->Attribute("skipparent") : nullptr;
+   m_skipParentItem = skipParent && StringUtils::EqualsNoCase(skipParent, "true");
++  const char* const hideParent = element ? element->Attribute("hideparent") : nullptr;
++  m_hideParentOf.clear();
++  if (hideParent)
++    m_hideParentOf = StringUtils::Split(hideParent, ",");
+   if (element && element->FirstChild())
+   { // format is <views>50,29,51,95</views>
+     const std::string &allViews = element->FirstChild()->ValueStr();
+@@ -1157,6 +1161,12 @@ bool CGUIMediaWindow::Update(const std::string &strDirectory, bool updateFilterP
+     return false;
+   }
+ 
++  // Hades: a skin can leave ".." out of what it draws with a cover each. Every GetDirectory() has said
++  // the content by now, and a list with nothing else gets it back (OnFilterItems())
++  if (!m_vecItems->IsEmpty() && m_vecItems->Get(0)->IsParentFolder() &&
++      std::ranges::find(m_hideParentOf, m_vecItems->GetContent()) != m_hideParentOf.end())
++    m_vecItems->Remove(0);
++
+   if (URIUtils::IsLibraryFolder(pathNoFilter) &&
+       m_vecItems->GetProperty("library.filter").asBoolean() &&
+       m_vecItems->GetPath() != pathNoFilter)
+diff --git a/xbmc/windows/GUIMediaWindow.h b/xbmc/windows/GUIMediaWindow.h
+index a2bd763dc10bca0c8d76e4de35aacc2e01cb9049..0bea05f59a4512c91939d7cb003ee71c5bf85b8f 100644
+--- a/xbmc/windows/GUIMediaWindow.h
++++ b/xbmc/windows/GUIMediaWindow.h
+@@ -218,6 +218,7 @@ protected:
+   };
+ 
+   bool m_skipParentItem{false}; //!< Hades: <views skipparent="true">
++  std::vector<std::string> m_hideParentOf; //!< Hades: <views hideparent="movies,tvshows">
+   bool m_isFirstEntry{false}; //!< Hades: no selection was known when the last one was restored
+ 
+   // save control state on window exit
