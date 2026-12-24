@@ -1,0 +1,3609 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:23:48 +0000
+Subject: [PATCH] [AE] Keep one equalizer choice for every PCM output
+
+The filters were tied to one opening of the device. Another rate or
+number of speakers, a device closed while idle, suspend or a restart of
+the output forgot them, and the user had to choose the file again. To
+withdraw them from sound that was already queued, every packet carried a
+second copy without filters, and the sink chose one of the two for each
+write, for the pause and for the resume.
+
+Keep the choice of the user in one place instead. Each opening makes its
+own filters from it, for its rate and speakers, while the output is set
+up. The mixer applies them to the program in place and exchanges them
+between two packets without waiting or allocating. Nothing has to be
+withdrawn, so the second copy goes away and the sink, the pause and the
+buffers work again as they do without an equalizer. Passthrough and sound
+that is encoded for a receiver never have filters.
+
+A filter that an output cannot carry leaves its sound unfiltered, and the
+dialog says so. The dialog also works without PCM playback, and turns the
+equalizer off and on without the file. A dialog or a file that a user
+left open cannot change the sound of the next one.
+
+This also removes the tickets, stamps and routes of the first design,
+which only its own tests still used.
+---
+ .../resources/strings.po                      |   6 +-
+ xbmc/cores/AudioEngine/CMakeLists.txt         |   5 +-
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 151 ++----
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  16 +-
+ .../Engines/ActiveAE/ActiveAEBuffer.cpp       |  42 --
+ .../Engines/ActiveAE/ActiveAEBuffer.h         |  12 -
+ .../Engines/ActiveAE/ActiveAEPcmMix.cpp       | 444 ------------------
+ .../Engines/ActiveAE/ActiveAEPcmMix.h         | 147 ------
+ .../Engines/ActiveAE/ActiveAESink.cpp         | 107 +----
+ .../Engines/ActiveAE/ActiveAESink.h           |  63 ---
+ xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp |  89 ++++
+ xbmc/cores/AudioEngine/Utils/AEPeqControl.h   |  73 +++
+ xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp  | 229 ++-------
+ xbmc/cores/AudioEngine/Utils/AEPeqImport.h    | 110 +----
+ .../AudioEngine/Utils/AEPeqProcessor.cpp      | 150 ++----
+ xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h |  61 +--
+ xbmc/cores/AudioEngine/Utils/AEPeqProfile.h   |  16 -
+ .../AudioEngine/Utils/test/CMakeLists.txt     |   1 +
+ .../Utils/test/TestAEPeqControl.cpp           | 148 ++++++
+ .../Utils/test/TestAEPeqImport.cpp            | 228 ++-------
+ .../Utils/test/TestAEPeqProcessor.cpp         | 220 +++------
+ xbmc/profiles/ProfileManager.cpp              |   2 +-
+ xbmc/settings/HadesEqualizer.cpp              | 153 +++---
+ xbmc/settings/HadesEqualizer.h                |   4 +
+ xbmc/settings/HadesPcmEditor.h                | 106 ++---
+ 25 files changed, 664 insertions(+), 1919 deletions(-)
+ delete mode 100644 xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp
+ delete mode 100644 xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AEPeqControl.h
+ delete mode 100644 xbmc/cores/AudioEngine/Utils/AEPeqProfile.h
+ create mode 100644 xbmc/cores/AudioEngine/Utils/test/TestAEPeqControl.cpp
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index b0a13d8773d576f441bfbbc819bfc280fdc6deec..ab7028aea45ac649485e85b52049170bf4f351b3 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -30995,7 +30995,7 @@ msgstr ""
+ #. Hades: PCM equalizer
+ #: xbmc/settings/HadesEqualizer.cpp
+ msgctxt "#65839"
+-msgid "Review the filters for each speaker. Changes last until the audio output closes or you sign out."
++msgid "Review the filters for each speaker. Changes last until you sign out. Passthrough audio stays unchanged."
+ msgstr ""
+ 
+ #. Hades: PCM equalizer
+@@ -31031,7 +31031,7 @@ msgstr ""
+ #. Hades: PCM equalizer
+ #: xbmc/settings/HadesEqualizer.cpp
+ msgctxt "#65845"
+-msgid "Start PCM playback to use the equalizer. Passthrough audio stays unchanged."
++msgid "Turn on equalizer"
+ msgstr ""
+ 
+ #. Hades: PCM equalizer
+@@ -31055,7 +31055,7 @@ msgstr ""
+ #. Hades: PCM equalizer
+ #: xbmc/settings/HadesEqualizer.cpp
+ msgctxt "#65849"
+-msgid "Audio output changed. Open the equalizer again."
++msgid "The filters do not work with this audio output. Sound plays without them."
+ msgstr ""
+ 
+ #. Hades: Confirm a picture profile on this TV
+diff --git a/xbmc/cores/AudioEngine/CMakeLists.txt b/xbmc/cores/AudioEngine/CMakeLists.txt
+index 008de52d4660cd89fbaf33b436d3a33dba2b5a8f..11bcca1db96ff3d3a4d64ab6875db720a857db95 100644
+--- a/xbmc/cores/AudioEngine/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/CMakeLists.txt
+@@ -3,7 +3,6 @@ set(SOURCES AEResampleFactory.cpp
+             Encoders/AEEncoderFFmpeg.cpp
+             Engines/ActiveAE/ActiveAE.cpp
+             Engines/ActiveAE/ActiveAEBuffer.cpp
+-            Engines/ActiveAE/ActiveAEPcmMix.cpp
+             Engines/ActiveAE/ActiveAEFilter.cpp
+             Engines/ActiveAE/ActiveAESink.cpp
+             Engines/ActiveAE/ActiveAEStream.cpp
+@@ -15,6 +14,7 @@ set(SOURCES AEResampleFactory.cpp
+             Utils/AEDeviceInfo.cpp
+             Utils/AELimiter.cpp
+             Utils/AEPackIEC61937.cpp
++            Utils/AEPeqControl.cpp
+             Utils/AEPeqDesign.cpp
+             Utils/AEPeqImport.cpp
+             Utils/AEPeqProcessor.cpp
+@@ -27,7 +27,6 @@ set(HEADERS AEResampleFactory.h
+             Encoders/AEEncoderFFmpeg.h
+             Engines/ActiveAE/ActiveAE.h
+             Engines/ActiveAE/ActiveAEBuffer.h
+-            Engines/ActiveAE/ActiveAEPcmMix.h
+             Engines/ActiveAE/ActiveAEDeviceChange.h
+             Engines/ActiveAE/ActiveAEFollowDisplay.h
+             Engines/ActiveAE/ActiveAEKeptOutputs.h
+@@ -59,10 +58,10 @@ set(HEADERS AEResampleFactory.h
+             Utils/AELimiter.h
+             Utils/AEPackIEC61937.h
+             Utils/AEPcmChannels.h
++            Utils/AEPeqControl.h
+             Utils/AEPeqDesign.h
+             Utils/AEPeqImport.h
+             Utils/AEPeqProcessor.h
+-            Utils/AEPeqProfile.h
+             Utils/AEPeqText.h
+             Utils/AERingBuffer.h
+             Utils/AEStreamData.h
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index dfc39599a138711c8cee65159a66d459f7ff79da..dddc81e297c3da9aef3fd01847175859763096ea 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -13,7 +13,6 @@
+ #include "ActiveAEFollowDisplay.h"
+ #include "ActiveAEKeptOutputs.h"
+ #include "ActiveAESettings.h"
+-#include "ActiveAEPcmMix.h"
+ #include "ActiveAESound.h"
+ #include "ActiveAEStream.h"
+ #include "ActiveAESyncLanding.h"
+@@ -22,7 +21,6 @@
+ #include "cores/AudioEngine/Encoders/AEEncoderFFmpeg.h"
+ #include "cores/AudioEngine/Interfaces/IAudioCallback.h"
+ #include "cores/AudioEngine/Utils/AEChannelsBeyondEld.h"
+-#include "cores/AudioEngine/Utils/AEPeqProfile.h"
+ #include "cores/AudioEngine/Utils/AEPcmChannels.h"
+ #include "cores/AudioEngine/Utils/AEStreamData.h"
+ #include "cores/AudioEngine/Utils/AEStreamInfo.h"
+@@ -51,12 +49,6 @@ using namespace ActiveAE;
+ 
+ using namespace std::chrono_literals;
+ 
+-void AE::PEQ::LeaveProfile()
+-{
+-  if (auto* engine = dynamic_cast<CActiveAE*>(CServiceBroker::GetActiveAE()))
+-    engine->PcmControl().LeaveProfile();
+-}
+-
+ namespace
+ {
+ constexpr float MAX_CACHE_LEVEL = 0.4f; // total cache time of stream in seconds;
+@@ -622,8 +614,7 @@ CActiveAE::CActiveAE() :
+   CThread("ActiveAE"),
+   m_controlPort("OutputControlPort", &m_inMsgEvent, &m_outMsgEvent),
+   m_dataPort("OutputDataPort", &m_inMsgEvent, &m_outMsgEvent),
+-  m_sink(&m_outMsgEvent),
+-  m_pcmControl(std::make_unique<CPcmControl>(m_sink))
++  m_sink(&m_outMsgEvent)
+ {
+   m_volume = 1.0;
+   m_volumeScaled = 1.0;
+@@ -646,21 +637,10 @@ CActiveAE::~CActiveAE()
+   m_settingsHandler.reset();
+ 
+   Dispose();
+-
+-  // The output queue may still own both versions of a PCM packet. Release
+-  // them while the source pool and any retired selection are still alive.
+-  m_sinkBuffers.reset();
+-  for (auto& pool : m_discardBufferPools)
+-  {
+-    auto* stage = dynamic_cast<CActiveAEBufferPoolResample*>(pool.get());
+-    if (stage && (!stage->m_inputSamples.empty() || !stage->m_outputSamples.empty()))
+-      stage->Flush();
+-  }
+ }
+ 
+ void CActiveAE::Dispose()
+ {
+-  m_pcmControl->Withdraw();
+   if (m_isWinSysReg)
+   {
+     CWinSystemBase *winsystem = CServiceBroker::GetWinSystem();
+@@ -2170,11 +2150,22 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+ 
+   // (Hades: every caller of Configure() goes to AE_TOP_ERROR on m_extError)
+   ResamplerFailed();
++  ConfigureEqualizer();
++}
++
++// Hades: the filters that the user chose, made for the rate and the speakers of the output that has
++// just been set up, before it plays anything. None for passthrough nor for sound that is encoded.
++void CActiveAE::ConfigureEqualizer()
++{
++  std::optional<AE::PEQ::Output> output;
+   if (m_mode == MODE_PCM && !m_extError)
+-    m_pcmControl->Publish(m_internalFormat, m_sinkFormat, m_settings.resampleQuality,
+-                          static_cast<unsigned int>(MAX_WATER_LEVEL * 1000));
+-  else
+-    m_pcmControl->Withdraw();
++  {
++    const auto& layout = m_internalFormat.m_channelLayout;
++    output.emplace(AE::PEQ::Output{m_internalFormat.m_sampleRate, {}});
++    for (unsigned int i = 0; i < layout.Count(); ++i)
++      output->speakers.push_back(layout[i]);
++  }
++  m_equalizer.Open(std::move(output), m_filters);
+ }
+ 
+ bool CActiveAE::ResamplerFailed()
+@@ -2445,8 +2436,8 @@ void CActiveAE::SFlushStream(CActiveAEStream *stream)
+ 
+ void CActiveAE::FlushEngine(bool discardOutput)
+ {
+-  if (m_pcmMix)
+-    m_pcmMix->Discontinuity();
++  if (m_filters)
++    m_filters->Discontinuity();
+   if (m_sinkBuffers)
+     m_sinkBuffers->Flush();
+   if (m_vizBuffers)
+@@ -2883,19 +2874,13 @@ void CActiveAE::DropRawHold(CActiveAEStream* stream, const char* why)
+ // Hades: a PCM stream of the video player paused with its sound kept (PcmPause.h)
+ bool CActiveAE::SinkHoldPcm(SinkHeldPcm& held,
+                             std::vector<uint8_t>& frames,
+-                            std::vector<uint8_t>& processed,
+                             std::deque<CSampleBuffer*>& unwritten)
+ {
+   Message* reply;
+   bool ok = false;
+   // (the sink stops waiting for room in the device, and writes nothing more of the engine's)
+-  std::shared_ptr<SinkPcmReplay> replay;
+-  if (m_pcmMix && m_pcmMix->AllowsPcm(m_pcmMix->Opening()))
+-    replay = std::make_shared<SinkPcmReplay>(m_pcmMix->History());
+   m_sink.WantHold();
+-  if (m_sink.m_controlPort.SendOutMessageSync(
+-          CSinkControlProtocol::HOLDPCM, &reply, 2s,
+-          replay ? new SinkPcmRequest(replay) : nullptr))
++  if (m_sink.m_controlPort.SendOutMessageSync(CSinkControlProtocol::HOLDPCM, &reply, 2s))
+   {
+     ok = reply->signal == CSinkControlProtocol::ACC && reply->data;
+     if (ok)
+@@ -2903,8 +2888,6 @@ bool CActiveAE::SinkHoldPcm(SinkHeldPcm& held,
+       memcpy(&held, reply->data, sizeof(held));
+       const uint8_t* data = reply->data + sizeof(held);
+       frames.assign(data, data + static_cast<size_t>(held.frames) * held.frameSize);
+-      if (replay && replay->bytes.size() == frames.size())
+-        processed = std::move(replay->bytes);
+     }
+     reply->Release();
+   }
+@@ -2994,8 +2977,7 @@ bool CActiveAE::HoldPcmStream(CActiveAEStream* stream)
+   SinkHeldPcm held;
+   std::vector<uint8_t> frames;
+   std::deque<CSampleBuffer*> unwritten;
+-  std::vector<uint8_t> processed;
+-  const bool sinkHeld = SinkHoldPcm(held, frames, processed, unwritten);
++  const bool sinkHeld = SinkHoldPcm(held, frames, unwritten);
+   const unsigned int frameSize = m_sinkFormat.m_frameSize;
+   bool unknown = sinkHeld && held.frameSize != frameSize;
+   const auto keep = [&](CSampleBuffer* buffer)
+@@ -3008,18 +2990,8 @@ bool CActiveAE::HoldPcmStream(CActiveAEStream* stream)
+           pkt.config.sample_rate != static_cast<int>(m_sinkFormat.m_sampleRate))
+         unknown = true;
+       else if (pkt.nb_samples > 0)
+-      {
+-        const size_t bytes = static_cast<size_t>(pkt.nb_samples) * frameSize;
+-        if (m_pcmMix)
+-        {
+-          const auto& next = buffer->ForPcmWrite(m_pcmMix->Opening());
+-          if (&next != &pkt && processed.empty())
+-            processed = frames;
+-          if (&next != &pkt || !processed.empty())
+-            processed.insert(processed.end(), next.data[0], next.data[0] + bytes);
+-        }
+-        frames.insert(frames.end(), pkt.data[0], pkt.data[0] + bytes);
+-      }
++        frames.insert(frames.end(), pkt.data[0],
++                      pkt.data[0] + static_cast<size_t>(pkt.nb_samples) * frameSize);
+     }
+     buffer->Return();
+   };
+@@ -3063,16 +3035,7 @@ bool CActiveAE::HoldPcmStream(CActiveAEStream* stream)
+     const unsigned int per = m_sinkFormat.m_frames;
+     const unsigned int count = (total + per - 1) / per;
+     auto copies = std::make_unique<CActiveAEBufferPool>(m_sinkFormat);
+-    const auto duration = count * (per * 1000 / m_sinkFormat.m_sampleRate);
+-    copies->Create(duration);
+-    std::unique_ptr<CPcmCopyPool> pairs;
+-    if (m_pcmMix && processed.size() == frames.size() &&
+-        m_pcmMix->AllowsPcm(m_pcmMix->Opening()))
+-    {
+-      pairs = std::make_unique<CPcmCopyPool>(m_sinkFormat, m_pcmMix->History());
+-      if (!pairs->Create(duration) || pairs->m_freeSamples.size() < count)
+-        pairs.reset();
+-    }
++    copies->Create(count * (per * 1000 / m_sinkFormat.m_sampleRate));
+     for (unsigned int done = 0; done < total;)
+     {
+       CSampleBuffer* copy = copies->GetFreeBuffer();
+@@ -3081,20 +3044,10 @@ bool CActiveAE::HoldPcmStream(CActiveAEStream* stream)
+              static_cast<size_t>(n) * frameSize);
+       copy->pkt->nb_samples = static_cast<int>(n);
+       copy->timestamp.reset();
+-      if (pairs)
+-      {
+-        auto* pair = pairs->GetFreeBuffer();
+-        memcpy(pair->pkt->data[0], processed.data() + static_cast<size_t>(done) * frameSize,
+-               static_cast<size_t>(n) * frameSize);
+-        pair->pkt->nb_samples = static_cast<int>(n);
+-        copy->PairPcm(*pair);
+-      }
+       hold.packets.push_back(copy);
+       done += n;
+     }
+     stream->m_rawCopyPools.push_back(std::move(copies));
+-    if (pairs)
+-      stream->m_rawCopyPools.push_back(std::move(pairs));
+   }
+   // (the pools of copies that all came back are let go)
+   std::erase_if(stream->m_rawCopyPools, [](const auto& copies)
+@@ -3635,7 +3588,7 @@ void CActiveAE::DrainSink()
+ 
+ void CActiveAE::UnconfigureSink()
+ {
+-  m_pcmControl->Withdraw();
++  m_equalizer.Open({}, m_filters);
+   // send message to sink
+   Message *reply;
+   if (m_sink.m_controlPort.SendOutMessageSync(CSinkControlProtocol::UNCONFIGURE, &reply, 2s))
+@@ -3731,8 +3684,8 @@ bool CActiveAE::LimitPauseFade(CActiveAEStream* stream)
+ 
+ bool CActiveAE::RunStages()
+ {
+-  if (m_pcmControl->Pending())
+-    m_pcmControl->Transfer(m_pcmMix);
++  if (m_equalizer.Pending())
++    m_equalizer.Exchange(m_filters);
+ 
+   bool busy = false;
+ 
+@@ -3978,10 +3931,10 @@ bool CActiveAE::RunStages()
+             for (int plane = 0; plane < packet.planes; ++plane)
+               std::memset(packet.data[plane], 0, frames * stride);
+           }
+-          else if (m_pcmMix)
++          else
+           {
+             // Contributions start at frame zero. A real zero in a recording
+-            // advances the filter. Padding for sync and GUI sounds do not.
++            // advances the filters. Padding for sync and GUI sounds do not.
+             programFrames = std::max(programFrames, queue.front()->pkt->nb_samples);
+           }
+ 
+@@ -4233,22 +4186,17 @@ bool CActiveAE::RunStages()
+             m_vizBuffers->Flush();
+         }
+ 
+-        CSoundPacket* alternate = nullptr;
+-        if (m_pcmMix && m_mode == MODE_PCM)
+-          alternate = m_pcmMix->Render(*out->pkt, std::min(programFrames, out->pkt->nb_samples),
+-                                       m_internalFormat, m_sinkFormat);
++        // Hades: the filters of the user (none by default) are for the program alone
++        if (m_filters)
++          m_filters->Process({reinterpret_cast<float* const*>(out->pkt->data),
++                              static_cast<size_t>(out->pkt->planes)},
++                             out->pkt->config.channels,
++                             std::min(programFrames, out->pkt->nb_samples));
+ 
+-        // Consume each GUI sound once. Both versions include the same
+-        // notifications, volume and mute, even when the output reopens.
+-        MixSounds(*out->pkt, alternate);
++        // mix gui sounds
++        MixSounds(*(out->pkt));
+         if (!m_sinkHasVolume || m_muted)
+-        {
+-          Deamplify(*out->pkt);
+-          if (alternate)
+-            Deamplify(*alternate);
+-        }
+-        if (alternate)
+-          m_pcmMix->Finish(*out);
++          Deamplify(*(out->pkt));
+ 
+         if (m_mode == MODE_TRANSCODE && m_encoder)
+         {
+@@ -5073,19 +5021,7 @@ CActiveAE::SyncResult CActiveAE::SyncStream(CActiveAEStream* stream)
+   return sync;
+ }
+ 
+-void CActiveAE::ReplacePcmMix(std::unique_ptr<CPcmMix> next)
+-{
+-  // Engine thread only. A sink can still have a reference to a queued
+-  // version. It must stop using it before the pool can be collected.
+-  if (m_pcmMix)
+-  {
+-    m_pcmMix->Revoke();
+-    m_discardBufferPools.push_back(std::move(m_pcmMix));
+-  }
+-  m_pcmMix = std::move(next);
+-}
+-
+-void CActiveAE::MixSounds(CSoundPacket& dstSample, CSoundPacket* alternate)
++void CActiveAE::MixSounds(CSoundPacket &dstSample)
+ {
+   if (m_sounds_playing.empty())
+     return;
+@@ -5148,18 +5084,9 @@ void CActiveAE::MixSounds(CSoundPacket& dstSample, CSoundPacket* alternate)
+       int nb_floats = mix_samples * dstSample.config.channels / dstSample.planes;
+ #if defined(HAVE_SSE) && defined(__SSE__)
+       CAEUtil::SSEMulAddArray(out, sample_buffer, volume, nb_floats);
+-      if (alternate)
+-        CAEUtil::SSEMulAddArray(reinterpret_cast<float*>(alternate->data[j]), sample_buffer,
+-                                volume, nb_floats);
+ #else
+       for (int k = 0; k < nb_floats; ++k)
+-        out[k] += sample_buffer[k] * volume;
+-      if (alternate)
+-      {
+-        auto* other = reinterpret_cast<float*>(alternate->data[j]);
+-        for (int k = 0; k < nb_floats; ++k)
+-          other[k] += sample_buffer[k] * volume;
+-      }
++        *out++ += *sample_buffer++ * volume;
+ #endif
+     }
+ 
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 4b4403124075984940c88306ca7b87dfe5c663b5..93612d384ef58cb419d925dc1d5cb12c89a7b65f 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -15,6 +15,7 @@
+ #include "cores/AudioEngine/Interfaces/AESound.h"
+ #include "cores/AudioEngine/Interfaces/AEStream.h"
+ #include "cores/AudioEngine/Utils/AEBackCentre.h"
++#include "cores/AudioEngine/Utils/AEPeqControl.h"
+ #include "guilib/DispResource.h"
+ #include "threads/SystemClock.h"
+ #include "threads/Thread.h"
+@@ -43,8 +44,6 @@ namespace ActiveAE
+ {
+ 
+ class CActiveAESound;
+-class CPcmMix;
+-class CPcmControl;
+ class CActiveAEStream;
+ class CActiveAESettings;
+ 
+@@ -327,7 +326,7 @@ public:
+   bool YieldDevice() override;
+   bool ReclaimDevice() override;
+   void OnSettingsChange();
+-  CPcmControl& PcmControl() { return *m_pcmControl; }
++  AE::PEQ::Control& Equalizer() { return m_equalizer; }
+ 
+   float GetVolume() override;
+   void SetVolume(const float volume) override;
+@@ -497,6 +496,7 @@ protected:
+                      const CAEChannelInfo& sent,
+                      const std::string& device);
+   void Configure(AEAudioFormat *desiredFmt = NULL);
++  void ConfigureEqualizer();
+   AEAudioFormat GetInputFormat(AEAudioFormat *desiredFmt = NULL);
+   CActiveAEStream* CreateStream(MsgStreamNew *streamMsg);
+   void DiscardStream(CActiveAEStream *stream);
+@@ -539,7 +539,6 @@ protected:
+   //! (HOLDPCM), in order; false when it did not
+   bool SinkHoldPcm(SinkHeldPcm& held,
+                    std::vector<uint8_t>& frames,
+-                   std::vector<uint8_t>& processed,
+                    std::deque<CSampleBuffer*>& unwritten);
+   void ClearDiscardedBuffers();
+   void SStopSound(CActiveAESound *sound);
+@@ -569,8 +568,7 @@ protected:
+ 
+   void ResampleSounds();
+   bool ResampleSound(CActiveAESound *sound);
+-  void ReplacePcmMix(std::unique_ptr<CPcmMix> next);
+-  void MixSounds(CSoundPacket& dstSample, CSoundPacket* alternate);
++  void MixSounds(CSoundPacket &dstSample);
+   void Deamplify(CSoundPacket &dstSample);
+ 
+   bool CompareFormat(const AEAudioFormat& lhs, const AEAudioFormat& rhs);
+@@ -637,7 +635,7 @@ protected:
+   mutable std::map<std::string, std::string> m_keptByUserTold;
+   bool m_bStateMachineSelfTrigger;
+   std::chrono::milliseconds m_extTimeout;
+-  bool m_extError;
++  bool m_extError{false};
+   //! The last InitSink() failed: the sink is opened again before anything is configured for
+   //! m_sinkFormat.
+   bool m_sinkInitFailed{false};
+@@ -688,8 +686,8 @@ protected:
+ 
+   // buffers
+   std::unique_ptr<CActiveAEBufferPoolResample> m_sinkBuffers;
+-  std::unique_ptr<CPcmMix> m_pcmMix;
+-  std::unique_ptr<CPcmControl> m_pcmControl;
++  AE::PEQ::Control m_equalizer; //!< Hades: the filters that the user chose, and off by default
++  std::unique_ptr<AE::PEQ::Processor> m_filters; //!< those that play, of the engine thread
+   std::unique_ptr<CActiveAEBufferPoolResample> m_vizBuffers;
+   std::unique_ptr<CActiveAEBufferPool> m_vizBuffersInput;
+   std::unique_ptr<CActiveAEBufferPool>
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+index 71d88b6b4ca40c0d66a963cfe257c30b24e93298..4e48bb76930a14ffe690200eb3abb6e2b31c3321 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+@@ -17,7 +17,6 @@
+ #include "utils/log.h"
+ 
+ #include <algorithm>
+-#include <cassert>
+ #include <memory>
+ #include <string>
+ 
+@@ -54,44 +53,9 @@ CSampleBuffer* CSampleBuffer::Acquire()
+   return this;
+ }
+ 
+-void CSampleBuffer::PairPcm(CSampleBuffer& alternative)
+-{
+-  assert(!m_alternative && this != &alternative && !alternative.m_alternative);
+-  m_alternative = &alternative;
+-}
+-
+-void CSampleBuffer::TransferPcm(CSampleBuffer& to)
+-{
+-  assert(!to.m_alternative);
+-  to.m_alternative = m_alternative;
+-  m_alternative = nullptr;
+-}
+-
+-CSoundPacket& CSampleBuffer::ForPcmWrite(uint64_t opening,
+-                                           std::shared_ptr<PcmHistory>* remember) const
+-{
+-  if (m_alternative && opening)
+-  {
+-    auto& other = *m_alternative->pkt;
+-    if (pkt->nb_samples == other.nb_samples && pkt->planes == other.planes &&
+-        pkt->config.fmt == other.config.fmt && pkt->config.sample_rate == other.config.sample_rate &&
+-        pkt->config.channels == other.config.channels &&
+-        pkt->config.channel_layout == other.config.channel_layout &&
+-        pkt->config.bits_per_sample == other.config.bits_per_sample &&
+-        m_alternative->pool->AllowsPcm(opening, remember))
+-      return other;
+-  }
+-  return *pkt;
+-}
+-
+ void CSampleBuffer::Return()
+ {
+   refCount--;
+-  if (refCount <= 0 && m_alternative)
+-  {
+-    m_alternative->Return();
+-    m_alternative = nullptr;
+-  }
+   if (pool && refCount <= 0)
+     pool->ReturnBuffer(this);
+ }
+@@ -411,12 +375,6 @@ bool CActiveAEBufferPoolResample::ResampleBuffers(std::optional<double> timestam
+ 
+       // calculate pts for last sample in m_procSample
+       int bufferedSamples = m_resampler->GetBufferedSamples();
+-      // Only a one-to-one format conversion can carry the other version.
+-      // Never pair across a delayed, partial, joined or rate-converted packet.
+-      if (in && in->HasPcmPair() && !m_fillPackets && !bufferedSamples && start == 0 &&
+-          m_resampleRatio == 1.0 && m_inputFormat.m_sampleRate == m_format.m_sampleRate &&
+-          out_samples > 0 && out_samples == in->pkt->nb_samples)
+-        in->TransferPcm(*m_procSample);
+       m_procSample->pkt_start_offset = m_procSample->pkt->nb_samples;
+       m_procSample->timestamp.reset();
+       if (m_lastSamplePts)
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+index 49b48abc4e2c26f0d6c037490a4ccf0601a5d72d..a00ca5438993f61d596d98c83d767106a64d8bca 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+@@ -46,20 +46,12 @@ public:
+ };
+ 
+ class CActiveAEBufferPool;
+-struct PcmHistory;
+ 
+ class CSampleBuffer
+ {
+ public:
+   CSampleBuffer() = default;
+   ~CSampleBuffer() = default;
+-  // An optional second version, already in the device format. It travels
+-  // with the original and is returned to its pool with the last reference.
+-  void PairPcm(CSampleBuffer& alternative);
+-  void TransferPcm(CSampleBuffer& to);
+-  CSoundPacket& ForPcmWrite(uint64_t opening,
+-                            std::shared_ptr<PcmHistory>* remember = nullptr) const;
+-  bool HasPcmPair() const { return m_alternative != nullptr; }
+   CSampleBuffer *Acquire();
+   void Return();
+   std::unique_ptr<CSoundPacket> pkt;
+@@ -72,9 +64,6 @@ public:
+   bool mixTail{false}; //!< Unmixed PCM suffix at the head of a stream queue.
+   double centerMixLevel;
+   double surroundMixLevel; //!< Hades: of the surround channels in a downmix
+-
+-private:
+-  CSampleBuffer* m_alternative{nullptr};
+ };
+ 
+ class CActiveAEBufferPool
+@@ -91,7 +80,6 @@ public:
+     return format.m_frames != 0 && HasPeriod(format);
+   }
+   virtual bool Create(unsigned int totaltime);
+-  virtual bool AllowsPcm(uint64_t, std::shared_ptr<PcmHistory>* = nullptr) const { return false; }
+   CSampleBuffer *GetFreeBuffer();
+   void ReturnBuffer(CSampleBuffer *buffer);
+   AEAudioFormat m_format;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp
+deleted file mode 100644
+index 9a0c34f9c2b78ef94fd375983f86ce458cae0041..0000000000000000000000000000000000000000
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp
++++ /dev/null
+@@ -1,444 +0,0 @@
+-/*
+- *  Copyright (C) 2026 Hades
+- *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
+- *
+- *  SPDX-License-Identifier: GPL-2.0-or-later
+- *  See LICENSES/README.md for more information.
+- */
+-
+-#include "ActiveAEPcmMix.h"
+-
+-#include "ActiveAESink.h"
+-
+-#include "cores/AudioEngine/AEResampleFactory.h"
+-#include "cores/AudioEngine/Utils/AEUtil.h"
+-
+-#include <algorithm>
+-#include <array>
+-#include <cstring>
+-
+-namespace ActiveAE
+-{
+-namespace
+-{
+-constexpr size_t MAX_PLANES = 16;
+-
+-bool Fits(const CSoundPacket& packet, int frames, int planes, size_t bytes)
+-{
+-  if (!packet.data || frames <= 0 || frames > packet.max_nb_samples || packet.planes != planes ||
+-      packet.linesize <= 0 || bytes > static_cast<size_t>(packet.linesize))
+-    return false;
+-  for (int i = 0; i < planes; ++i)
+-    if (!packet.data[i])
+-      return false;
+-  return true;
+-}
+-} // namespace
+-
+-CPcmMix::CPcmMix(std::unique_ptr<AE::PEQ::Processor> processor,
+-                 const AEAudioFormat& input,
+-                 const AEAudioFormat& device)
+-  : CPcmCopyPool(device, std::make_shared<PcmHistory>(processor->Destination().opening)),
+-    m_input(input),
+-    m_processor(std::move(processor))
+-{
+-}
+-
+-CPcmMix::~CPcmMix() = default;
+-
+-std::unique_ptr<CPcmMix> CPcmMix::Prepare(const AE::PEQ::Selection& selection,
+-                                         const AEAudioFormat& input,
+-                                         const AEAudioFormat& device,
+-                                         AEQuality quality,
+-                                         unsigned int durationMs,
+-                                         unsigned int rewindFrames)
+-{
+-  auto effect = AE::PEQ::Processor::Create(selection);
+-  if (!effect || (input.m_dataFormat != AE_FMT_FLOAT && input.m_dataFormat != AE_FMT_FLOATP) ||
+-      device.m_dataFormat == AE_FMT_RAW || device.m_dataFormat == AE_FMT_INVALID ||
+-      !input.m_frames || input.m_frames != device.m_frames || input.m_frames > 65536 ||
+-      input.m_sampleRate != device.m_sampleRate || !durationMs)
+-    return {};
+-
+-  const auto& target = effect->Destination();
+-  const auto channels = input.m_channelLayout.Count();
+-  const auto outChannels = device.m_channelLayout.Count();
+-  if (!channels || channels > MAX_PLANES || !outChannels || outChannels > MAX_PLANES ||
+-      target.sampleRate != input.m_sampleRate || target.layout.size() != channels ||
+-      !target.opening || target.account < 0)
+-    return {};
+-  for (unsigned int i = 0; i < channels; ++i)
+-    if (target.layout[i] != input.m_channelLayout[i] ||
+-        !device.m_channelLayout.HasChannel(target.layout[i]))
+-      return {};
+-
+-  // Bound the extra reservation separately. A rejected format leaves the
+-  // original stream and the device's own buffer limits alone.
+-  const uint64_t count = BufferCount(device, durationMs);
+-  if (!count || count > 8192 || count * device.m_frames * outChannels > 4 * 1024 * 1024)
+-    return {};
+-  auto mix = std::unique_ptr<CPcmMix>(new CPcmMix(std::move(effect), input, device));
+-  if (!mix->CActiveAEBufferPool::Create(durationMs))
+-    return {};
+-  for (const auto* entry : mix->m_allSamples)
+-  {
+-    const auto& packet = *entry->pkt;
+-    if (packet.bytes_per_sample <= 0 || packet.planes <= 0 ||
+-        !Fits(packet, device.m_frames, packet.planes,
+-              size_t{device.m_frames} * outChannels * packet.bytes_per_sample / packet.planes))
+-      return {};
+-  }
+-
+-  if (rewindFrames)
+-  {
+-    const auto& packet = *mix->m_allSamples.front()->pkt;
+-    if (packet.planes != 1 || device.m_frameSize != outChannels * packet.bytes_per_sample ||
+-        uint64_t{rewindFrames} * outChannels > 4 * 1024 * 1024)
+-      return {};
+-    mix->m_history->tail.Reset(device.m_frameSize, rewindFrames);
+-    mix->m_history->interrupted.reserve(static_cast<size_t>(device.m_frames) * device.m_frameSize);
+-  }
+-
+-  SampleConfig src{};
+-  src.fmt = CAEUtil::GetAVSampleFormat(input.m_dataFormat);
+-  src.channel_layout = CAEUtil::GetAVChannelLayout(input.m_channelLayout);
+-  src.channels = channels;
+-  src.sample_rate = input.m_sampleRate;
+-  src.bits_per_sample = CAEUtil::DataFormatToUsedBits(input.m_dataFormat);
+-  src.dither_bits = CAEUtil::DataFormatToDitherBits(input.m_dataFormat);
+-  mix->m_work = std::make_unique<CSoundPacket>(src, input.m_frames);
+-  const int planes = input.m_dataFormat == AE_FMT_FLOAT ? 1 : channels;
+-  if (!Fits(*mix->m_work, input.m_frames, planes,
+-            size_t{input.m_frames} * channels * sizeof(float) / planes))
+-    return {};
+-  if (input.m_channelLayout != device.m_channelLayout || input.m_dataFormat != device.m_dataFormat)
+-  {
+-    mix->m_convert = CAEResampleFactory::Create();
+-    const auto& dst = mix->m_allSamples.front()->pkt->config;
+-    if (!mix->m_convert ||
+-        !mix->m_convert->Init(dst, src, false, true, M_SQRT1_2, M_SQRT1_2,
+-                              &mix->m_format.m_channelLayout, quality, false, 0.0f))
+-      return {};
+-  }
+-  return mix;
+-}
+-
+-bool CPcmCopyPool::AllowsPcm(uint64_t opening, std::shared_ptr<PcmHistory>* remember) const
+-{
+-  if (opening != m_history->opening || !m_history->active->load(std::memory_order_acquire))
+-    return false;
+-  if (remember && *remember != m_history)
+-    *remember = m_history;
+-  return true;
+-}
+-
+-CSoundPacket* CPcmMix::Render(const CSoundPacket& original,
+-                              int programFrames,
+-                              const AEAudioFormat& input,
+-                              const AEAudioFormat& device)
+-{
+-  if (!AllowsPcm(Opening()))
+-    return nullptr;
+-  if (input.m_sampleRate != m_input.m_sampleRate || input.m_dataFormat != m_input.m_dataFormat ||
+-      input.m_channelLayout != m_input.m_channelLayout || input.m_frames != m_input.m_frames ||
+-      device.m_dataFormat != m_format.m_dataFormat || device.m_sampleRate != m_format.m_sampleRate ||
+-      device.m_channelLayout != m_format.m_channelLayout || device.m_frames != m_format.m_frames)
+-  {
+-    Revoke();
+-    return nullptr;
+-  }
+-  if (!programFrames)
+-    return nullptr;
+-
+-  auto& work = *m_work;
+-  const int n = original.nb_samples;
+-  if (n <= 0 || programFrames < 0 || programFrames > n || n > work.max_nb_samples ||
+-      m_freeSamples.empty() || original.config.fmt != work.config.fmt ||
+-      original.config.channels != work.config.channels ||
+-      original.config.sample_rate != work.config.sample_rate ||
+-      original.config.channel_layout != work.config.channel_layout)
+-  {
+-    Discontinuity();
+-    return nullptr;
+-  }
+-  const size_t length = static_cast<size_t>(n) * work.config.channels / work.planes;
+-  if (!Fits(original, n, work.planes, length * sizeof(float)))
+-  {
+-    Discontinuity();
+-    return nullptr;
+-  }
+-  std::array<AE::PEQ::Plane, MAX_PLANES> planes;
+-  for (int i = 0; i < work.planes; ++i)
+-  {
+-    planes[i].original = {reinterpret_cast<const float*>(original.data[i]), length};
+-    planes[i].processed = {reinterpret_cast<float*>(work.data[i]), length};
+-  }
+-  const auto& target = m_processor->Destination();
+-  auto stamp = m_processor->RenderProgram(target, std::span(planes).first(work.planes), n,
+-                                          programFrames);
+-  if (!stamp.Matches(target.account, target.opening))
+-    return nullptr;
+-  work.nb_samples = n;
+-  return &work;
+-}
+-
+-void CPcmMix::Finish(CSampleBuffer& original)
+-{
+-  auto& work = *m_work;
+-  const int frames = work.nb_samples;
+-  work.nb_samples = 0;
+-  if (frames <= 0 || frames != original.pkt->nb_samples || original.HasPcmPair() ||
+-      !AllowsPcm(Opening()))
+-    return;
+-  auto* next = GetFreeBuffer();
+-  if (!next)
+-  {
+-    Discontinuity();
+-    return;
+-  }
+-  auto& packet = *next->pkt;
+-  if (m_convert)
+-  {
+-    if (m_convert->Resample(packet.data, packet.max_nb_samples, work.data, frames, 1.0) != frames ||
+-        m_convert->GetBufferedSamples() != 0)
+-    {
+-      next->Return();
+-      Revoke();
+-      return;
+-    }
+-  }
+-  else
+-  {
+-    const size_t bytes = static_cast<size_t>(frames) * work.config.channels * sizeof(float) /
+-                         work.planes;
+-    for (int p = 0; p < work.planes; ++p)
+-      std::memcpy(packet.data[p], work.data[p], bytes);
+-  }
+-  packet.nb_samples = frames;
+-  original.PairPcm(*next);
+-}
+-
+-void CPcmControl::RevokeLocked()
+-{
+-  if (m_allowed)
+-    m_allowed->store(false, std::memory_order_release);
+-  m_allowed.reset();
+-  if (m_outgoing)
+-    m_outgoing->store(false, std::memory_order_release);
+-  m_outgoing.reset();
+-}
+-
+-void CPcmControl::LeaveProfile()
+-{
+-  // A pending worker does not own this lock. Reject its result even if
+-  // the same user logs back in before the owner processes the callback.
+-  std::lock_guard lock(m_lock);
+-  RevokeLocked();
+-  if (m_session)
+-    ++m_session;
+-}
+-
+-void CPcmControl::Withdraw()
+-{
+-  std::lock_guard lock(m_lock);
+-  RevokeLocked();
+-  m_route.reset();
+-}
+-
+-void CPcmControl::Publish(const AEAudioFormat& input,
+-                          const AEAudioFormat& device,
+-                          AEQuality quality,
+-                          unsigned int durationMs)
+-{
+-  if ((input.m_dataFormat != AE_FMT_FLOAT && input.m_dataFormat != AE_FMT_FLOATP) ||
+-      device.m_dataFormat == AE_FMT_RAW || device.m_dataFormat == AE_FMT_INVALID ||
+-      !input.m_sampleRate || input.m_sampleRate != device.m_sampleRate ||
+-      !input.m_frames || input.m_frames != device.m_frames || !durationMs)
+-    return Withdraw();
+-
+-  std::lock_guard lock(m_lock);
+-  if (m_route && m_route->input == input && m_route->device == device &&
+-      m_route->quality == quality && m_route->durationMs == durationMs)
+-    return;
+-  RevokeLocked();
+-  try
+-  {
+-    m_route = std::make_shared<const Route>(input, device, quality, durationMs);
+-  }
+-  catch (const std::bad_alloc&)
+-  {
+-    m_route.reset();
+-  }
+-}
+-
+-std::optional<AE::PEQ::Output> CPcmControl::Bind(int account)
+-{
+-  auto opening = m_sink.PcmOpening();
+-  std::shared_ptr<const Route> route;
+-  uint64_t session;
+-  {
+-    std::lock_guard lock(m_lock);
+-    route = m_route;
+-    session = m_session;
+-  }
+-  if (account < 0 || !session || !route || !opening ||
+-      opening->sampleRate != route->device.m_sampleRate ||
+-      opening->channels != route->device.m_channelLayout ||
+-      !m_sink.MatchesPcmOpening(opening->generation))
+-  {
+-    Unbind();
+-    return {};
+-  }
+-  if (session == m_boundSession && route == m_bound && m_output &&
+-      m_output->opening == opening->generation &&
+-      m_output->account == account)
+-    return m_output;
+-
+-  Unbind();
+-  AE::PEQ::Output target{account, opening->generation, opening->sampleRate, {}};
+-  const auto& layout = route->input.m_channelLayout;
+-  if (!layout.Count() || layout.Count() > MAX_PLANES)
+-    return {};
+-  for (unsigned int i = 0; i < layout.Count(); ++i)
+-  {
+-    if (!opening->channels.HasChannel(layout[i]))
+-      return {};
+-    target.layout.push_back(layout[i]);
+-  }
+-  m_choice.Bind(target);
+-  m_output = std::move(target);
+-  m_bound = std::move(route);
+-  m_boundSession = session;
+-  if (!Matches(account))
+-    Unbind();
+-  return m_output;
+-}
+-
+-void CPcmControl::Unbind()
+-{
+-  {
+-    std::lock_guard lock(m_lock);
+-    RevokeLocked();
+-  }
+-  m_choice.Bind({});
+-  m_output.reset();
+-  m_bound.reset();
+-}
+-
+-bool CPcmControl::Matches(int account) const
+-{
+-  if (!m_output || account != m_output->account)
+-    return false;
+-  std::lock_guard lock(m_lock);
+-  return m_bound && m_session == m_boundSession &&
+-         m_route == m_bound && m_sink.MatchesPcmOpening(m_output->opening);
+-}
+-
+-CPcmControl::Ticket CPcmControl::Begin(int account)
+-{
+-  return Matches(account) ? m_choice.Begin() : Ticket{};
+-}
+-
+-bool CPcmControl::Queue(const Selection& next)
+-{
+-  // Prepare without the handoff lock. A reopen, even with the same format,
+-  // must invalidate the work between the last UI read and this handoff.
+-  std::unique_ptr<CPcmMix> ready;
+-  if (next.Current())
+-  {
+-    try
+-    {
+-      const auto opening = m_sink.PcmOpening();
+-      if (!opening || opening->generation != m_output->opening)
+-        return false;
+-      ready = CPcmMix::Prepare(next, m_bound->input, m_bound->device, m_bound->quality,
+-                               m_bound->durationMs, opening->rewindFrames);
+-    }
+-    catch (const std::bad_alloc&)
+-    {
+-      return false;
+-    }
+-    if (!ready)
+-      return false;
+-  }
+-  std::lock_guard lock(m_lock);
+-  if (m_session != m_boundSession || m_bound != m_route ||
+-      !m_sink.MatchesPcmOpening(m_output->opening))
+-    return false;
+-  if (ready)
+-  {
+-    // The packets already queued were made with the previous version. Without
+-    // its preamp the original can be much louder, so let them play until this
+-    // version reaches the device. One the mixer never took has no packets.
+-    if (!Pending())
+-    {
+-      if (m_outgoing)
+-        m_outgoing->store(false, std::memory_order_release);
+-      m_outgoing = std::move(m_allowed);
+-    }
+-    m_allowed = ready->m_active;
+-  }
+-  else
+-    RevokeLocked();
+-  m_exchange.swap(ready);
+-  m_pending.store(true, std::memory_order_release);
+-  return true;
+-}
+-
+-bool CPcmControl::Confirm(int account,
+-                         const Ticket& ticket,
+-                         const AE::PEQ::Import::Candidate& candidate)
+-{
+-  return Matches(account) && m_choice.Pending(ticket) &&
+-         m_choice.Confirm(candidate, [this](const Selection& next) { return Queue(next); });
+-}
+-
+-bool CPcmControl::Disable(int account)
+-{
+-  if (!Matches(account) || !m_choice.Current())
+-    return false;
+-  if (!Queue(Selection{}))
+-    return false;
+-  return m_choice.Disable();
+-}
+-
+-bool CPcmControl::Undo(int account)
+-{
+-  return Matches(account) &&
+-         m_choice.Undo([this](const Selection& next) { return Queue(next); });
+-}
+-
+-bool CPcmControl::CanUndo(int account)
+-{
+-  return Matches(account) && m_choice.CanUndo();
+-}
+-
+-CPcmControl::Selection::View CPcmControl::Selected(int account)
+-{
+-  if (!Matches(account))
+-    return {};
+-  std::lock_guard lock(m_lock);
+-  if (m_session != m_boundSession || m_route != m_bound || !m_allowed ||
+-      !m_allowed->load(std::memory_order_acquire) || !m_sink.MatchesPcmOpening(m_output->opening))
+-    return {};
+-  return m_choice.Current();
+-}
+-
+-void CPcmControl::Transfer(std::unique_ptr<CPcmMix>& active)
+-{
+-  // Only the mixer touches the pool lists. Wait for queued packets by
+-  // deferring a swap, never by blocking playback. A withdrawn version has
+-  // already stopped at the point of delivery. The owner collects a free
+-  // pool on its next change, so repeated edits cannot grow a discard list.
+-  if (m_previous && m_previous->m_freeSamples.size() != m_previous->m_allSamples.size())
+-    return;
+-  std::unique_lock lock(m_lock, std::try_to_lock);
+-  if (!lock.owns_lock() || !Pending())
+-    return;
+-  if (m_exchange && !m_sink.MatchesPcmOpening(m_exchange->Opening()))
+-    m_exchange->Revoke();
+-  m_previous.swap(active);
+-  active.swap(m_exchange);
+-  m_pending.store(false, std::memory_order_release);
+-}
+-} // namespace ActiveAE
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h
+deleted file mode 100644
+index fde99cf225a2336a78c79a7b48149ec672848e48..0000000000000000000000000000000000000000
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h
++++ /dev/null
+@@ -1,147 +0,0 @@
+-/*
+- *  Copyright (C) 2026 Hades
+- *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
+- *
+- *  SPDX-License-Identifier: GPL-2.0-or-later
+- *  See LICENSES/README.md for more information.
+- */
+-
+-#pragma once
+-
+-#include "ActiveAEBuffer.h"
+-#include "cores/AudioEngine/Utils/AEPeqProcessor.h"
+-#include "cores/AudioEngine/Utils/PcmPause.h"
+-
+-#include <atomic>
+-#include <mutex>
+-
+-namespace ActiveAE
+-{
+-// Only the sink accesses the tail. It contains device bytes, never filter state.
+-// A replacement on the same device gets its own history and permission.
+-struct PcmHistory
+-{
+-  const uint64_t opening;
+-  const std::shared_ptr<std::atomic<bool>> active{std::make_shared<std::atomic<bool>>(true)};
+-  AE::PCMPAUSE::CWrittenTail tail;
+-  std::vector<uint8_t> interrupted;
+-};
+-
+-// Copies kept for a resume share the permission, but have their own packets.
+-// They cannot take packets away from the mixer while the player is paused.
+-class CPcmCopyPool : public CActiveAEBufferPool
+-{
+-public:
+-  CPcmCopyPool(const AEAudioFormat& device, std::shared_ptr<PcmHistory> history)
+-    : CActiveAEBufferPool(device), m_history(std::move(history))
+-  {
+-  }
+-  bool AllowsPcm(uint64_t opening, std::shared_ptr<PcmHistory>* remember = nullptr) const override;
+-  const std::shared_ptr<PcmHistory>& History() const { return m_history; }
+-
+-protected:
+-  const std::shared_ptr<PcmHistory> m_history;
+-};
+-
+-// Prepared away from playback. Only the mixer owns the filter history. The
+-// sink sees completed samples and a revocable permission for this opening.
+-class CPcmMix final : public CPcmCopyPool
+-{
+-public:
+-  static std::unique_ptr<CPcmMix> Prepare(const AE::PEQ::Selection& selection,
+-                                         const AEAudioFormat& input,
+-                                         const AEAudioFormat& device,
+-                                         AEQuality quality,
+-                                         unsigned int durationMs,
+-                                         unsigned int rewindFrames = 0);
+-  ~CPcmMix() override;
+-  void Revoke() { m_active->store(false, std::memory_order_release); }
+-  void Discontinuity() { m_processor->Discontinuity(); }
+-  CSoundPacket* Render(const CSoundPacket& original,
+-                       int programFrames,
+-                       const AEAudioFormat& input,
+-                       const AEAudioFormat& device);
+-  void Finish(CSampleBuffer& original);
+-  uint64_t Opening() const { return m_processor->Destination().opening; }
+-
+-private:
+-  CPcmMix(std::unique_ptr<AE::PEQ::Processor> processor,
+-          const AEAudioFormat& input,
+-          const AEAudioFormat& device);
+-  const AEAudioFormat m_input;
+-  std::unique_ptr<AE::PEQ::Processor> m_processor;
+-  std::unique_ptr<IAEResample> m_convert;
+-  std::unique_ptr<CSoundPacket> m_work;
+-  friend class CPcmControl;
+-  const std::shared_ptr<std::atomic<bool>> m_active{m_history->active};
+-};
+-
+-class CActiveAESink;
+-
+-// Account and import operations belong to the local profile owner. Only the
+-// immutable import ticket may leave it. The mixer never reads the selection.
+-class CPcmControl
+-{
+-public:
+-  explicit CPcmControl(const CActiveAESink& sink) : m_sink(sink) {}
+-  using Selection = AE::PEQ::Selection;
+-  using Ticket = Selection::Ticket;
+-
+-  std::optional<AE::PEQ::Output> Bind(int account);
+-  void Unbind();
+-  bool IsCurrent(const AE::PEQ::Output& output) const
+-  {
+-    return m_output && *m_output == output && Matches(output.account);
+-  }
+-  Ticket Begin(int account);
+-  bool Cancel(const Ticket& ticket) { return m_choice.Cancel(ticket); }
+-  bool Confirm(int account, const Ticket& ticket, const AE::PEQ::Import::Candidate& candidate);
+-  bool Disable(int account);
+-  bool Undo(int account);
+-  bool CanUndo(int account);
+-  Selection::View Selected(int account);
+-
+-  // Engine only. Publish after configuring the sink and withdraw before
+-  // releasing it. Accept a prepared revision between two batches of samples.
+-  void Publish(const AEAudioFormat& input,
+-               const AEAudioFormat& device,
+-               AEQuality quality,
+-               unsigned int durationMs);
+-  void Withdraw();
+-  // Invalidate the outgoing user even when opening the login screen leaves
+-  // the same audio engine, device and master profile in place.
+-  void LeaveProfile();
+-  bool Pending() const { return m_pending.load(std::memory_order_acquire); }
+-  void Transfer(std::unique_ptr<CPcmMix>& active);
+-
+-private:
+-  struct Route
+-  {
+-    AEAudioFormat input;
+-    AEAudioFormat device;
+-    AEQuality quality;
+-    unsigned int durationMs;
+-  };
+-  void RevokeLocked();
+-  bool Matches(int account) const;
+-  bool Queue(const Selection& next);
+-  const CActiveAESink& m_sink;
+-
+-  // Owner thread.
+-  Selection m_choice;
+-  std::optional<AE::PEQ::Output> m_output;
+-  std::shared_ptr<const Route> m_bound;
+-  uint64_t m_boundSession{};
+-  // Shared. No allocation or waiting on the mixing path.
+-  mutable std::mutex m_lock;
+-  std::shared_ptr<const Route> m_route;
+-  uint64_t m_session{1};
+-  std::shared_ptr<std::atomic<bool>> m_allowed;
+-  // The version it replaced, for the packets that still wait for the device.
+-  std::shared_ptr<std::atomic<bool>> m_outgoing;
+-  std::unique_ptr<CPcmMix> m_exchange;
+-  std::atomic<bool> m_pending{false};
+-  // Engine only. Keep a previous pool alive until the last write returns.
+-  std::unique_ptr<CPcmMix> m_previous;
+-};
+-} // namespace ActiveAE
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index e5bc7b6ca798858f2690a73e19af2ca4226b16ca..db11b04bdf349be83d04b9c512e9ebd239168e1f 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -10,7 +10,6 @@
+ 
+ #include "ActiveAE.h"
+ #include "ActiveAEFollowDisplay.h"
+-#include "ActiveAEPcmMix.h"
+ #include "ServiceBroker.h"
+ #include "cores/AudioEngine/AEResampleFactory.h"
+ #include "cores/AudioEngine/Sinks/AESinkNULL.h"
+@@ -1723,39 +1722,6 @@ void CActiveAESink::OpenSink(bool drain)
+             m_sinkFormat.m_frames);
+   else
+     m_written.Reset(0, 0);
+-
+-  // A carrier opened as PCM for IEC bursts still belongs to a raw stream.
+-  if (!passthrough && !m_extReserved)
+-    PublishPcmOpening(device);
+-}
+-
+-void CActiveAESink::PublishPcmOpening(const std::string& opened)
+-{
+-  if (m_device.empty() || opened.empty() || !m_sinkFormat.m_sampleRate ||
+-      !m_sinkFormat.m_channelLayout.Count() || m_sinkFormat.m_dataFormat == AE_FMT_RAW ||
+-      m_sinkFormat.m_dataFormat == AE_FMT_INVALID)
+-    return;
+-
+-  // A generation names one handle, even if the engine itself has been replaced.
+-  static std::atomic<uint64_t> last{0};
+-  uint64_t id = last.load(std::memory_order_relaxed);
+-  do
+-  {
+-    if (id == UINT64_MAX)
+-      return;
+-  } while (!last.compare_exchange_weak(id, id + 1, std::memory_order_relaxed));
+-
+-  try
+-  {
+-    auto opening = std::make_shared<const SinkPcmOpening>(id + 1, m_device, opened, m_sinkFormat,
+-                                                          m_written.Capacity());
+-    m_pcmOpening.store(std::move(opening), std::memory_order_release);
+-    m_pcmGeneration.store(id + 1, std::memory_order_release);
+-  }
+-  catch (const std::bad_alloc&)
+-  {
+-    // Keep ordinary playback available without identifying this opening.
+-  }
+ }
+ 
+ void CActiveAESink::CloseSink(const bool drain)
+@@ -1763,11 +1729,6 @@ void CActiveAESink::CloseSink(const bool drain)
+   if (!m_sink)
+     return;
+ 
+-  // Revoke before draining or releasing the handle, including on an idle timeout or a write error.
+-  m_pcmGeneration.store(0, std::memory_order_release);
+-  m_pcmOpening.store(nullptr, std::memory_order_release);
+-  m_pcmHistory.reset();
+-
+   // Hades: played out only where it may hold a sound; the silence that the sink writes itself is
+   // let go of at once (CSinkSound)
+   if (drain && m_sound.Holds(std::chrono::steady_clock::now()))
+@@ -1991,8 +1952,6 @@ void CActiveAESink::WakeForOrder()
+ void CActiveAESink::LetHeldPcmGo()
+ {
+   m_unwrittenHead.clear();
+-  if (m_pcmHistory)
+-    m_pcmHistory->interrupted.clear();
+   m_heldPcmMs.reset();
+ }
+ 
+@@ -2012,8 +1971,6 @@ void CActiveAESink::HoldPcm(Message* msg)
+       m_sinkFormat.m_sampleRate == 0 || !m_sampleOfSilence.pkt)
+   {
+     m_unwrittenHead.clear();
+-    if (m_pcmHistory)
+-      m_pcmHistory->interrupted.clear();
+     msg->Reply(CSinkControlProtocol::ERR);
+     return;
+   }
+@@ -2037,28 +1994,6 @@ void CActiveAESink::HoldPcm(Message* msg)
+   }
+   held.at = std::chrono::steady_clock::now();
+   held.device = status;
+-  if (m_pcmHistory)
+-  {
+-    // The original tail already removed the sink's own silence. Match its
+-    // remaining frames, including a dry prefix from before the selection.
+-    const auto count = static_cast<unsigned int>(frames.size() / held.frameSize);
+-    auto tail = m_pcmHistory->tail.TakeBack(count);
+-    auto* request = dynamic_cast<SinkPcmRequest*>(msg->payloadObj.get());
+-    auto* replay = request ? request->GetPlayload()->get() : nullptr;
+-    auto& pending = m_pcmHistory->interrupted;
+-    if (replay && replay->history == m_pcmHistory && tail.size() <= frames.size() &&
+-        MatchesPcmOpening(m_pcmHistory->opening) &&
+-        m_pcmHistory->active->load(std::memory_order_acquire))
+-    {
+-      auto& bytes = replay->bytes;
+-      bytes.reserve(frames.size() + m_unwrittenHead.size());
+-      bytes.assign(frames.begin(), frames.end() - tail.size());
+-      bytes.insert(bytes.end(), tail.begin(), tail.end());
+-      const auto& head = pending.size() == m_unwrittenHead.size() ? pending : m_unwrittenHead;
+-      bytes.insert(bytes.end(), head.begin(), head.end());
+-    }
+-    pending.clear();
+-  }
+   frames.insert(frames.end(), m_unwrittenHead.begin(), m_unwrittenHead.end());
+   m_unwrittenHead.clear();
+   held.frames = static_cast<unsigned int>(frames.size() / held.frameSize);
+@@ -2275,34 +2210,14 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
+     if (keeps && !WaitForRoom(maxFrames, own))
+     {
+       if (!own)
+-      {
+-        const size_t begin = static_cast<size_t>(totalFrames - frames) * m_sinkFormat.m_frameSize;
+-        const size_t end = static_cast<size_t>(totalFrames) * m_sinkFormat.m_frameSize;
+-        m_unwrittenHead.insert(m_unwrittenHead.end(), buffer[0] + begin, buffer[0] + end);
+-        if (samples->HasPcmPair())
+-        {
+-          auto& next = samples->ForPcmWrite(m_pcmGeneration.load(std::memory_order_acquire),
+-                                            &m_pcmHistory);
+-          if (&next != samples->pkt.get() && m_pcmHistory)
+-          {
+-            auto& pending = m_pcmHistory->interrupted;
+-            pending.insert(pending.end(), next.data[0] + begin, next.data[0] + end);
+-          }
+-        }
+-      }
++        m_unwrittenHead.insert(
++            m_unwrittenHead.end(),
++            buffer[0] + static_cast<size_t>(totalFrames - frames) * m_sinkFormat.m_frameSize,
++            buffer[0] + static_cast<size_t>(totalFrames) * m_sinkFormat.m_frameSize);
+       stopped = true;
+       break;
+     }
+-    // A reopen may select a different output without notifying the mixer.
+-    // Recheck after waiting for room, including retries and short writes.
+-    uint8_t** const original = buffer;
+-    if (samples->HasPcmPair() && m_requestedFormat.m_dataFormat != AE_FMT_RAW)
+-      buffer = samples->ForPcmWrite(m_pcmGeneration.load(std::memory_order_acquire),
+-                                    keeps ? &m_pcmHistory : nullptr).data;
+     written = m_sink->AddPackets(buffer, maxFrames, totalFrames - frames);
+-    uint8_t** const played = buffer;
+-    // Always keep the original for a withdrawal or a different opening.
+-    buffer = original;
+     if (written == 0)
+     {
+       CThread::Sleep(
+@@ -2332,17 +2247,9 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
+       return 0;
+     }
+     if (keeps)
+-    {
+-      const size_t offset = static_cast<size_t>(totalFrames - frames) * m_sinkFormat.m_frameSize;
+-      m_written.Add(buffer[0] + offset, written, own);
+-      if (m_pcmHistory && !own)
+-      {
+-        if (m_pcmHistory->active->load(std::memory_order_acquire))
+-          m_pcmHistory->tail.Add(played[0] + offset, written, false);
+-        else
+-          m_pcmHistory.reset();
+-      }
+-    }
++      m_written.Add(buffer[0] +
++                        static_cast<size_t>(totalFrames - frames) * m_sinkFormat.m_frameSize,
++                    written, own);
+     frames -= written;
+ 
+     m_sink->GetDelay(status);
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+index 7c75d8e14763760edc5437fcdf8480620f2a1c22..e8d2eab1ddc140563c684017696bd5cae0bb0841 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+@@ -24,11 +24,8 @@
+ 
+ #include <atomic>
+ #include <chrono>
+-#include <cstdint>
+ #include <memory>
+ #include <optional>
+-#include <string>
+-#include <string_view>
+ #include <utility>
+ #include <vector>
+ 
+@@ -79,49 +76,6 @@ struct SinkHeldPcm
+   bool canTakeBack{false}; //!< whether it can give back (IAESink::TakeBack()); else it plays out
+ };
+ 
+-// A synchronous HOLDPCM request may time out. Keep the destination alive
+-// until both ends have released it. No raw pointer to a pool crosses threads.
+-struct SinkPcmReplay
+-{
+-  const std::shared_ptr<PcmHistory> history;
+-  std::vector<uint8_t> bytes;
+-};
+-using SinkPcmRequest = CPayloadWrap<std::shared_ptr<SinkPcmReplay>>;
+-
+-//! One successful PCM opening. Neither device name proves the physical identity of a display
+-//! or a sound card. Check that separately before binding a saved choice to this generation.
+-class SinkPcmOpening
+-{
+-public:
+-  SinkPcmOpening(uint64_t id,
+-                 const std::string& listed,
+-                 const std::string& opened,
+-                 const AEAudioFormat& format,
+-                 unsigned int rewind = 0)
+-    : generation(id),
+-      rewindFrames(rewind),
+-      sampleRate(format.m_sampleRate),
+-      channels(format.m_channelLayout),
+-      m_listed(listed),
+-      m_opened(opened)
+-  {
+-  }
+-
+-  bool MatchesRoute(std::string_view listed, std::string_view opened) const
+-  {
+-    return listed == m_listed && opened == m_opened;
+-  }
+-
+-  const uint64_t generation;
+-  const unsigned int rewindFrames;
+-  const unsigned int sampleRate;
+-  const CAEChannelInfo channels;
+-
+-private:
+-  const std::string m_listed;
+-  const std::string m_opened;
+-};
+-
+ class CSinkControlProtocol : public Protocol
+ {
+ public:
+@@ -263,19 +217,6 @@ public:
+   bool SupportsFormat(const std::string &device, AEAudioFormat &format);
+   bool DeviceExist(std::string driver, const std::string& device);
+   bool NeedIecPack() const { return m_needIecPack; }
+-  //! For setup only. An autonomous reopen does not send another SinkReply.
+-  std::shared_ptr<const SinkPcmOpening> PcmOpening() const
+-  {
+-    auto current = m_pcmOpening.load(std::memory_order_acquire);
+-    if (!current || !MatchesPcmOpening(current->generation))
+-      return {};
+-    return current;
+-  }
+-  //! Check again on the sink thread before using queued audio prepared for this opening.
+-  bool MatchesPcmOpening(uint64_t generation) const
+-  {
+-    return generation != 0 && generation == m_pcmGeneration.load(std::memory_order_acquire);
+-  }
+   //! Hades: the engine is about to pause a PCM stream with its sound kept (HOLDPCM): the sink stops
+   //! waiting for room in the device, and writes nothing more of the engine's until then (any
+   //! thread; PcmPause.h)
+@@ -372,7 +313,6 @@ protected:
+   AE::PCMPAUSE::CWrittenTail m_written;
+   bool m_canTakeBack{false};
+   std::vector<uint8_t> m_unwrittenHead;
+-  std::shared_ptr<PcmHistory> m_pcmHistory;
+   std::optional<double> m_heldPcmMs;
+   //! Hades: set by the engine (WantHold(), WakeForOrder())
+   std::atomic<bool> m_holdWanted{false};
+@@ -409,9 +349,6 @@ protected:
+       std::make_shared<const SinkInfoList>()};
+   std::shared_ptr<const SinkInfoList> SinkInfo() const;
+   std::unique_ptr<IAESink> m_sink;
+-  std::atomic<std::shared_ptr<const SinkPcmOpening>> m_pcmOpening;
+-  std::atomic<uint64_t> m_pcmGeneration{0};
+-  void PublishPcmOpening(const std::string& opened);
+   //! Hades: the clocks of an NVIDIA card held while HD audio plays through it (GpuClockHold.h);
+   //! made when the setting is first on, on the thread of the sink, or by Start() before that thread
+   //! is made, where a crash left a lock to let go
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp b/xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..8840e0109ab69c67eddb3d5524b31cfbeff6de91
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqControl.cpp
+@@ -0,0 +1,89 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "AEPeqControl.h"
++
++namespace AE::PEQ
++{
++Control::State Control::Get() const
++{
++  std::lock_guard lock(m_lock);
++  return m_state;
++}
++
++std::unique_ptr<Processor> Control::Make()
++{
++  m_state.unusable = 0;
++  const auto& [filters, on] = m_state.choice;
++  if (!on || !filters || !m_state.output)
++    return {};
++  auto made = Prepare(filters->profile, filters->loweredDb, m_state.output->speakers,
++                      m_state.output->sampleRate);
++  if (const auto* failure = std::get_if<Failure>(&made))
++  {
++    m_state.unusable = failure->line;
++    return {};
++  }
++  return std::make_unique<Processor>(std::get<std::vector<Path>>(std::move(made)));
++}
++
++void Control::Offer()
++{
++  m_next = Make();
++  m_pending.store(true, std::memory_order_release);
++}
++
++bool Control::Set(uint64_t session, Choice choice)
++{
++  std::lock_guard lock(m_lock);
++  if (session != m_state.session)
++    return false;
++  m_state.previous = std::exchange(m_state.choice, std::move(choice));
++  Offer();
++  return true;
++}
++
++bool Control::Undo(uint64_t session)
++{
++  std::lock_guard lock(m_lock);
++  if (session != m_state.session || !m_state.previous)
++    return false;
++  m_state.choice = *std::exchange(m_state.previous, std::nullopt);
++  Offer();
++  return true;
++}
++
++void Control::Leave()
++{
++  std::lock_guard lock(m_lock);
++  ++m_state.session;
++  m_state.choice = {};
++  m_state.previous.reset();
++  Offer();
++}
++
++void Control::Open(std::optional<Output> output, std::unique_ptr<Processor>& active)
++{
++  std::lock_guard lock(m_lock);
++  if (output == m_state.output)
++    return;
++  m_state.output = std::move(output);
++  m_next.reset();
++  m_pending.store(false, std::memory_order_release);
++  active = Make();
++}
++
++void Control::Exchange(std::unique_ptr<Processor>& active)
++{
++  std::unique_lock lock(m_lock, std::try_to_lock);
++  if (!lock.owns_lock() || !Pending())
++    return;
++  active.swap(m_next);
++  m_pending.store(false, std::memory_order_release);
++}
++} // namespace AE::PEQ
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqControl.h b/xbmc/cores/AudioEngine/Utils/AEPeqControl.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..af430e272cada615c9f66aed2cad9320850c0bf1
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqControl.h
+@@ -0,0 +1,73 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "AEPeqImport.h"
++#include "AEPeqProcessor.h"
++
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <optional>
++
++namespace AE::PEQ
++{
++struct Choice
++{
++  std::shared_ptr<const Filters> filters;
++  bool on{false};
++  bool operator==(const Choice&) const = default;
++};
++
++struct Output
++{
++  unsigned int sampleRate;
++  std::vector<AEChannel> speakers;
++  bool operator==(const Output&) const = default;
++};
++
++// The filters that one user chose, for every PCM output that opens meanwhile.
++// The mixer takes each version ready to play. It never waits for this lock.
++class Control
++{
++public:
++  struct State
++  {
++    uint64_t session{1}; // Another one after each Leave().
++    Choice choice;
++    std::optional<Choice> previous; // What Undo() goes back to.
++    std::optional<Output> output; // None without PCM, also during passthrough.
++    size_t unusable{0}; // The line of the filter that keeps the choice from this output.
++  };
++  State Get() const;
++
++  // False, and nothing changes, if that session has ended.
++  bool Set(uint64_t session, Choice choice);
++  bool Undo(uint64_t session);
++  // The user has gone. Nothing that was started for this one can be set later.
++  void Leave();
++
++  // Engine thread, while the output is set up and nothing plays.
++  void Open(std::optional<Output> output, std::unique_ptr<Processor>& active);
++  // Engine thread, between two blocks.
++  bool Pending() const { return m_pending.load(std::memory_order_acquire); }
++  void Exchange(std::unique_ptr<Processor>& active);
++
++private:
++  // None where the sound stays as it is.
++  std::unique_ptr<Processor> Make();
++  void Offer();
++  mutable std::mutex m_lock;
++  State m_state;
++  // The version to play next. After the exchange, the one that it replaced
++  // waits here for another thread to destroy it.
++  std::unique_ptr<Processor> m_next;
++  std::atomic<bool> m_pending{false};
++};
++} // namespace AE::PEQ
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp b/xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp
+index 17a4350f5c2721595703ee5d4debaaa05c3e43f5..9a367ac7b99c39e43d1a1e5aa2bdbfdaaf878507 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqImport.cpp
+@@ -13,50 +13,17 @@
+ 
+ #include <climits>
+ #include <fstream>
++#include <optional>
++#include <utility>
+ 
+ #include <fcntl.h>
+ #include <sys/stat.h>
+ #endif
+ 
+-#include <istream>
+-#include <string>
+-
+ namespace AE::PEQ
+ {
+ namespace
+ {
+-using Text = std::variant<InputError, std::string>;
+-
+-Text ReadText(std::istream& input, uint64_t length)
+-{
+-  if (length > MAX_BYTES)
+-    return InputError::TOO_LARGE;
+-  if (!input.good())
+-    return InputError::UNREADABLE;
+-
+-  // A prefix can be a perfectly valid profile. Require the complete file
+-  // and probe one more byte, even when the reported size equals the limit.
+-  std::string text(static_cast<size_t>(length) + 1, '\0');
+-  try
+-  {
+-    input.read(text.data(), static_cast<std::streamsize>(text.size()));
+-  }
+-  catch (const std::ios_base::failure&)
+-  {
+-    if (!input.eof() || input.bad())
+-      return InputError::UNREADABLE;
+-  }
+-  if (input.bad())
+-    return InputError::UNREADABLE;
+-  if (!input.eof())
+-    return InputError::EXTRA_DATA;
+-  if (input.gcount() != static_cast<std::streamsize>(length))
+-    return InputError::SHORT_READ;
+-
+-  text.pop_back();
+-  return text;
+-}
+-
+ #if defined(TARGET_LINUX)
+ using KODI::UTILS::POSIX::CFileHandle;
+ 
+@@ -98,9 +65,9 @@ bool LocalMount(int fd, std::string& current)
+ 
+ // O_PATH does not open a device or wait for a FIFO writer. Inspect each
+ // component separately so a parent link cannot redirect the selection.
+-CFileHandle PinFile(const std::string& path, std::stop_token stop, struct stat& info)
++CFileHandle PinFile(const std::string& path, const std::atomic<bool>& stop, struct stat& info)
+ {
+-  if (stop.stop_requested() || !path.starts_with('/') || path.size() >= PATH_MAX ||
++  if (stop || !path.starts_with('/') || path.size() >= PATH_MAX ||
+       path.find('\0') != std::string::npos)
+     return {};
+   constexpr int flags = O_PATH | O_CLOEXEC | O_NOFOLLOW;
+@@ -109,7 +76,7 @@ CFileHandle PinFile(const std::string& path, std::stop_token stop, struct stat&
+   if (!handle || !LocalMount(handle, mount))
+     return {};
+   size_t start = 1;
+-  while (!stop.stop_requested())
++  while (!stop)
+   {
+     const auto slash = path.find('/', start);
+     const auto part = path.substr(start, slash - start);
+@@ -131,6 +98,19 @@ CFileHandle PinFile(const std::string& path, std::stop_token stop, struct stat&
+   return {};
+ }
+ 
++// A prefix can be a perfectly valid profile. Require the complete file and
++// probe one more byte.
++std::optional<std::string> ReadText(const std::string& path, size_t length)
++{
++  std::ifstream input(path, std::ios::binary);
++  std::string text(length + 1, '\0');
++  input.read(text.data(), static_cast<std::streamsize>(text.size()));
++  if (input.bad() || !input.eof() || input.gcount() != static_cast<std::streamsize>(length))
++    return {};
++  text.pop_back();
++  return text;
++}
++
+ bool Unchanged(const struct stat& before, const struct stat& after)
+ {
+   return before.st_dev == after.st_dev && before.st_ino == after.st_ino &&
+@@ -142,189 +122,44 @@ bool Unchanged(const struct stat& before, const struct stat& after)
+ #endif
+ } // namespace
+ 
+-Import::Import(Output output) : m_output(std::move(output))
+-{
+-}
+-
+-Import::Candidate::Candidate(std::stop_token token, Preview view)
+-  : m_token(std::move(token)), m_view(std::make_shared<const Preview>(std::move(view)))
++ImportResult Import(std::string text)
+ {
+-}
+-
+-std::optional<Import::Result> Import::Claim() const
+-{
+-  if (m_cancel.stop_requested())
+-    return InputError::CANCELLED;
+-  if (m_started.test_and_set(std::memory_order_relaxed))
+-    return InputError::ALREADY_READ;
+-  return std::nullopt;
+-}
+-
+-Import::Result Import::Load(std::istream& input, uint64_t length) const
+-{
+-  if (auto error = Claim())
+-    return *error;
+-  const auto text = ReadText(input, length);
+-  if (const auto* error = std::get_if<InputError>(&text))
+-    return *error;
+-  return MakePreview(std::get<std::string>(text));
++  auto read = Read(text);
++  if (const auto* failure = std::get_if<Failure>(&read))
++    return *failure;
++  auto& profile = std::get<Profile>(read);
++  const double loweredDb = MissingDb(profile);
++  return Filters{std::move(text), std::move(profile), loweredDb};
+ }
+ 
+ #if defined(TARGET_LINUX)
+-Import::Result LoadLocal(const Import& request, const std::string& path)
++ImportResult LoadLocal(const std::string& path, const std::atomic<bool>& stop)
+ {
+-  if (auto error = request.Claim())
+-    return *error;
+-  const auto stop = request.m_cancel.get_token();
+   struct stat before{};
+   const auto file = PinFile(path, stop, before);
+-  if (stop.stop_requested())
++  if (stop)
+     return InputError::CANCELLED;
+   if (!file)
+     return InputError::UNREADABLE;
+-  const auto length = static_cast<uint64_t>(before.st_size);
++  const auto length = static_cast<size_t>(before.st_size);
+   if (length > MAX_BYTES)
+     return InputError::TOO_LARGE;
+ 
+   // Only the kernel reference to this regular file can be opened for data.
+   // Never reopen the user-supplied path between checking and reading it.
+   const auto pinned = "/proc/self/fd/" + std::to_string(static_cast<int>(file));
+-  const auto read = [&]() {
+-    std::ifstream input(pinned, std::ios::binary);
+-    return ReadText(input, length);
+-  };
+-  const auto text = read();
+-  if (stop.stop_requested())
+-    return InputError::CANCELLED;
+-  if (const auto* error = std::get_if<InputError>(&text))
+-    return *error;
++  auto text = ReadText(pinned, length);
+ 
+   // FAT timestamps can miss a same-size edit. Check the bytes a second time
+   // and ensure the name still identifies the unchanged, pinned inode.
+-  const bool same = read() == text;
++  const bool same = text && ReadText(pinned, length) == text;
+   struct stat after{};
+   const auto selected = PinFile(path, stop, after);
+-  if (stop.stop_requested())
++  if (stop)
+     return InputError::CANCELLED;
+   if (!same || !selected || !Unchanged(before, after))
+     return InputError::UNREADABLE;
+-  return request.MakePreview(std::get<std::string>(text));
++  return Import(*std::move(text));
+ }
+ #endif
+-
+-Import::Result Import::MakePreview(std::string_view text) const
+-{
+-  const auto read = Read(text);
+-  if (const auto* failure = std::get_if<Failure>(&read))
+-    return *failure;
+-  const auto& file = std::get<Profile>(read);
+-  Preview view{{}, MissingDb(file), {}};
+-  auto paths = Prepare(file, view.loweredDb, m_output.layout, m_output.sampleRate);
+-  if (const auto* failure = std::get_if<Failure>(&paths))
+-    return *failure;
+-  view.paths = std::get<std::vector<Path>>(std::move(paths));
+-  for (const auto speaker : m_output.layout)
+-  {
+-    view.profile.channels.push_back(file.For(speaker));
+-    view.profile.channels.back().speaker = speaker;
+-  }
+-  if (m_cancel.stop_requested())
+-    return InputError::CANCELLED;
+-  return Candidate(m_cancel.get_token(), std::move(view));
+-}
+-
+-void Selection::Bind(std::optional<Output> output)
+-{
+-  if (output && (output->account < 0 || !output->opening || !output->sampleRate ||
+-                 output->layout.empty()))
+-    output.reset();
+-  if (m_output == output)
+-    return;
+-  Cancel();
+-  m_output = std::move(output);
+-  m_current.reset();
+-  m_previous.reset();
+-  m_canUndo = false;
+-}
+-
+-Selection::Ticket Selection::Begin()
+-{
+-  Cancel();
+-  if (!m_output)
+-    return {};
+-  m_pending.reset(new Import(*m_output));
+-  return m_pending;
+-}
+-
+-bool Selection::Pending(const Ticket& ticket) const
+-{
+-  return ticket && ticket == m_pending;
+-}
+-
+-void Selection::Cancel()
+-{
+-  if (m_pending)
+-  {
+-    m_pending->m_cancel.request_stop();
+-    m_pending.reset();
+-  }
+-}
+-
+-bool Selection::Cancel(const Ticket& ticket)
+-{
+-  if (!Pending(ticket))
+-    return false;
+-  Cancel();
+-  return true;
+-}
+-
+-bool Selection::Confirm(const Import::Candidate& candidate, const Accept& accept)
+-{
+-  if (!m_pending || !candidate.m_view || m_pending->m_cancel.get_token() != candidate.m_token)
+-    return false;
+-  if (accept)
+-  {
+-    Selection next;
+-    next.m_output = m_output;
+-    next.m_current = candidate.m_view;
+-    if (!accept(next))
+-      return false;
+-  }
+-  Cancel();
+-  m_previous = std::move(m_current);
+-  m_current = candidate.m_view;
+-  m_canUndo = true;
+-  return true;
+-}
+-
+-bool Selection::Disable()
+-{
+-  Cancel();
+-  if (!m_current)
+-    return false;
+-  m_previous = std::move(m_current);
+-  m_canUndo = true;
+-  return true;
+-}
+-
+-bool Selection::Undo(const Accept& accept)
+-{
+-  if (!m_canUndo)
+-  {
+-    Cancel();
+-    return false;
+-  }
+-  if (accept)
+-  {
+-    Selection next;
+-    next.m_output = m_output;
+-    next.m_current = m_previous;
+-    if (!accept(next))
+-      return false;
+-  }
+-  Cancel();
+-  m_current = std::move(m_previous);
+-  m_canUndo = false;
+-  return true;
+-}
+ } // namespace AE::PEQ
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqImport.h b/xbmc/cores/AudioEngine/Utils/AEPeqImport.h
+index 7fd0ee319cb75d352ec3a22e35fa34efb58f3841..c61e2e5dc258f733b15cd476f395f8c9f96fa3b2 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqImport.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqImport.h
+@@ -11,121 +11,33 @@
+ #include "AEPeqDesign.h"
+ 
+ #include <atomic>
+-#include <cstdint>
+-#include <functional>
+-#include <iosfwd>
+-#include <memory>
+-#include <optional>
+-#include <stop_token>
+ #include <string>
+-#include <string_view>
+ 
+ namespace AE::PEQ
+ {
+-// A confirmed PCM opening. The account is the persistent Kodi profile ID.
+-// Opening zero denotes an unavailable, ambiguous or unconfirmed output.
+-struct Output
++// A file as the user accepted it. The text stays with its filters, because each
++// output needs them made for its own rate and speakers.
++struct Filters
+ {
+-  int account;
+-  uint64_t opening;
+-  unsigned int sampleRate;
+-  std::vector<AEChannel> layout;
+-  bool operator==(const Output&) const = default;
++  std::string text;
++  Profile profile;
++  double loweredDb; // What the volume goes down where the preamp is not enough.
+ };
+ 
+ enum class InputError
+ {
+   TOO_LARGE,
+-  SHORT_READ,
+-  EXTRA_DATA,
+   UNREADABLE,
+-  ALREADY_READ,
+   CANCELLED
+ };
+ 
+-struct Preview
+-{
+-  Profile profile; // Only the speakers of the output, in their order.
+-  double loweredDb; // What the volume goes down because the preamp of the file is not enough.
+-  std::vector<Path> paths;
+-};
+-
+-class Selection;
+-
+-// The worker receives one request. Both entry points share that single attempt.
+-// It never holds a reference to the dialog, the selection or an audio buffer.
+-class Import
+-{
+-public:
+-  class Candidate
+-  {
+-  public:
+-    const Preview& Contents() const { return *m_view; }
+-
+-  private:
+-    friend class Import;
+-    friend class Selection;
+-    Candidate(std::stop_token token, Preview view);
+-    std::stop_token m_token;
+-    std::shared_ptr<const Preview> m_view;
+-  };
++using ImportResult = std::variant<InputError, Failure, Filters>;
+ 
+-  using Result = std::variant<InputError, Failure, Candidate>;
+-  [[nodiscard]] Result Load(std::istream& input, uint64_t length) const;
+-  const Output& Destination() const { return m_output; }
+-
+-private:
+-  friend class Selection;
+-#if defined(TARGET_LINUX)
+-  friend Result LoadLocal(const Import& request, const std::string& path);
+-#endif
+-  explicit Import(Output output);
+-  std::optional<Result> Claim() const;
+-  Result MakePreview(std::string_view text) const;
+-  Output m_output;
+-  std::stop_source m_cancel;
+-  mutable std::atomic_flag m_started{};
+-};
++[[nodiscard]] ImportResult Import(std::string text);
+ 
+ #if defined(TARGET_LINUX)
+-// Worker only. Pass the absolute path on the selected local mount, without
+-// aliases or URI translation. No path is saved with the resulting preview.
+-[[nodiscard]] Import::Result LoadLocal(const Import& request, const std::string& path);
++// Not for the audio or the GUI thread. The path is absolute, on a local disk,
++// without links. Only the text is kept.
++[[nodiscard]] ImportResult LoadLocal(const std::string& path, const std::atomic<bool>& stop);
+ #endif
+-
+-// All selection operations run on the owner thread. The worker only loads a preview.
+-// Bind again on a device or user change, and unbind during logout and reopen.
+-class Selection
+-{
+-public:
+-  using Ticket = std::shared_ptr<const Import>;
+-  using View = std::shared_ptr<const Preview>;
+-
+-  Selection() = default;
+-  Selection(const Selection&) = delete;
+-  Selection& operator=(const Selection&) = delete;
+-  ~Selection() { Cancel(); }
+-
+-  void Bind(std::optional<Output> output);
+-  [[nodiscard]] Ticket Begin();
+-  bool Pending(const Ticket& ticket) const;
+-  bool Cancel(const Ticket& ticket);
+-  // The owner may need to reserve an output stage. Leave both the current
+-  // and the previous choice intact if that fails, including during Undo.
+-  using Accept = std::function<bool(const Selection&)>;
+-  bool Confirm(const Import::Candidate& candidate, const Accept& accept = {});
+-  bool Disable();
+-  bool Undo(const Accept& accept = {});
+-  bool CanUndo() const { return m_canUndo; }
+-  View Current() const { return m_current; }
+-
+-private:
+-  friend class Processor;
+-  void Cancel();
+-  std::optional<Output> m_output;
+-  std::shared_ptr<Import> m_pending;
+-  View m_current;
+-  View m_previous;
+-  bool m_canUndo{};
+-};
+ } // namespace AE::PEQ
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.cpp b/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.cpp
+index a879940e5cbfaec07c00bdfb46403fe0deb03959..e757576d2c86a1d7e28dace4313936771bb940ea 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.cpp
+@@ -8,144 +8,60 @@
+ 
+ #include "AEPeqProcessor.h"
+ 
+-#include <limits>
++#include <algorithm>
++#include <cmath>
+ 
+ namespace AE::PEQ
+ {
+-namespace
++Processor::Processor(std::vector<Path> paths)
+ {
+-bool Overlaps(const float* a, const float* b, size_t bytes)
+-{
+-  const uintptr_t x = reinterpret_cast<uintptr_t>(a);
+-  const uintptr_t y = reinterpret_cast<uintptr_t>(b);
+-  return x < y ? y - x < bytes : x - y < bytes;
+-}
+-
+-bool Valid(std::span<const Plane> planes, size_t length)
+-{
+-  if (length > std::numeric_limits<size_t>::max() / sizeof(float))
+-    return false;
+-  const size_t bytes = length * sizeof(float);
+-  for (size_t i = 0; i < planes.size(); ++i)
++  m_speakers.reserve(paths.size());
++  for (auto& path : paths)
+   {
+-    const auto& plane = planes[i];
+-    if (plane.original.size() < length || plane.processed.size() < length)
+-      return false;
+-    for (const auto& other : planes)
+-      if (Overlaps(plane.processed.data(), other.original.data(), bytes))
+-        return false;
+-    for (const auto& other : planes.first(i))
+-      if (Overlaps(plane.processed.data(), other.processed.data(), bytes) ||
+-          Overlaps(plane.original.data(), other.original.data(), bytes))
+-        return false;
++    std::vector<State> states(path.sections.size());
++    m_speakers.push_back({std::move(path), std::move(states)});
+   }
+-  return true;
+-}
+-} // namespace
+-
+-std::unique_ptr<Processor> Processor::Create(const Selection& selection)
+-{
+-  auto view = selection.Current();
+-  if (!view || !selection.m_output ||
+-      std::all_of(view->paths.begin(), view->paths.end(), [](const Path& p) { return p.Neutral(); }))
+-    return {};
+-  return std::unique_ptr<Processor>(new Processor(*selection.m_output, std::move(view)));
+-}
+-
+-Processor::Processor(Output output, Selection::View profile)
+-  : m_output(std::move(output)), m_profile(std::move(profile)), m_states(m_profile->paths.size())
+-{
+-  for (size_t i = 0; i < m_states.size(); ++i)
+-    m_states[i].resize(m_profile->paths[i].sections.size());
+ }
+ 
+ void Processor::Discontinuity()
+ {
+-  for (auto& channel : m_states)
+-    std::fill(channel.begin(), channel.end(), State{});
++  for (auto& speaker : m_speakers)
++    std::fill(speaker.states.begin(), speaker.states.end(), State{});
+ }
+ 
+-Stamp Processor::Render(const Output& current, std::span<const Plane> planes, size_t frames)
++double Processor::Speaker::Next(float sample)
+ {
+-  return RenderProgram(current, planes, frames, frames);
+-}
+-
+-Stamp Processor::RenderProgram(const Output& current,
+-                               std::span<const Plane> planes,
+-                               size_t frames,
+-                               size_t programFrames)
+-{
+-  if (m_retired || m_output != current)
+-  {
+-    m_retired = true;
+-    return {};
+-  }
+-  if (programFrames > frames)
+-  {
+-    Discontinuity();
+-    return {};
+-  }
+-  if (!programFrames)
+-    return {};
+-
+-  const size_t count = m_states.size();
+-  const size_t stride = planes.size() == 1 ? count : 1;
+-  if ((planes.size() != 1 && planes.size() != count) ||
+-      frames > std::numeric_limits<size_t>::max() / stride || !Valid(planes, frames * stride))
++  // One damaged sample must not stay in the filters.
++  double value = std::isfinite(sample) ? path.gain * static_cast<double>(sample) : 0;
++  for (size_t i = 0; i < states.size(); ++i)
+   {
+-    Discontinuity();
+-    return {};
+-  }
+-
+-  if (programFrames < frames)
+-  {
+-    for (const auto& plane : planes)
+-    {
+-      const auto padding =
+-          plane.original.subspan(programFrames * stride, (frames - programFrames) * stride);
+-      if (std::any_of(padding.begin(), padding.end(), [](float value) { return value != 0.f; }))
+-      {
+-        Discontinuity();
+-        return {};
+-      }
+-      std::copy(padding.begin(), padding.end(), plane.processed.data() + programFrames * stride);
+-    }
++    const auto& b = path.sections[i];
++    auto& state = states[i];
++    const double filtered = b.b0 * value + state.x;
++    state.x = b.b1 * value + state.y - b.a1 * filtered;
++    state.y = b.b2 * value - b.a2 * filtered;
++    value = filtered;
+   }
++  return value;
++}
+ 
+-  for (size_t channel = 0; channel < count; ++channel)
++void Processor::Process(std::span<float* const> planes, size_t speakers, size_t frames)
++{
++  const size_t stride = planes.size() == 1 ? speakers : 1;
++  for (size_t i = 0; i < std::min(speakers, m_speakers.size()); ++i)
+   {
+-    const auto& path = m_profile->paths[channel];
+-    auto& states = m_states[channel];
+-    const auto& plane = planes[stride == 1 ? channel : 0];
+-    const size_t first = stride == 1 ? 0 : channel;
+-    for (size_t frame = 0, i = first; frame < programFrames; ++frame, i += stride)
+-    {
+-      const float original = plane.original[i];
+-      if (!std::isfinite(original))
+-      {
+-        Discontinuity();
+-        return {};
+-      }
+-      double value = static_cast<double>(original) * path.gain;
+-      for (size_t j = 0; j < states.size(); ++j)
+-      {
+-        const auto& b = path.sections[j];
+-        auto& state = states[j];
+-        const double filtered = b.b0 * value + state.x;
+-        state.x = b.b1 * value + state.y - b.a1 * filtered;
+-        state.y = b.b2 * value - b.a2 * filtered;
+-        value = filtered;
+-      }
+-      // The path never amplifies a peak, but a lossy decoder can already give
+-      // one above full scale. Leave it to the output, like in the original.
+-      plane.processed[i] = static_cast<float>(value);
+-    }
++    auto& speaker = m_speakers[i];
++    if (speaker.path.Neutral())
++      continue;
++    float* sample = planes.size() == 1 ? planes[0] + i : planes[i];
++    // A peak can pass full scale, as it can without filters. The output limits both.
++    for (size_t n = 0; n < frames; ++n, sample += stride)
++      *sample = static_cast<float>(speaker.Next(*sample));
+     // Let tails below the range of float samples settle without changing
+     // the floating-point environment of the engine.
+-    for (auto& state : states)
++    for (auto& state : speaker.states)
+       if (std::abs(state.x) < 1.e-60 && std::abs(state.y) < 1.e-60)
+         state = {};
+   }
+-  return {current.account, current.opening};
+ }
+ } // namespace AE::PEQ
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h b/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h
+index 9d5da0c175bd56bad771be298042b5d97917d693..0628a997915cb0f21aff5bd9bced6fea7064bb02 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h
+@@ -8,53 +8,22 @@
+ 
+ #pragma once
+ 
+-#include "AEPeqImport.h"
++#include "AEPeqDesign.h"
+ 
+ namespace AE::PEQ
+ {
+-// The owner holds both buffers until delivery. Always retain the original
+-// in case the sink closes or reopens between mixing and the first write.
+-struct Plane
+-{
+-  std::span<const float> original;
+-  std::span<float> processed;
+-};
+-
+-class Stamp
+-{
+-public:
+-  Stamp() = default;
+-  bool Matches(int account, uint64_t opening) const
+-  {
+-    return opening != 0 && account == m_account && opening == m_opening;
+-  }
+-
+-private:
+-  friend class Processor;
+-  Stamp(int account, uint64_t opening) : m_account(account), m_opening(opening) {}
+-  int m_account{-1};
+-  uint64_t m_opening{};
+-};
+-
++// Filters the program in place, one block after another. It is made and
++// destroyed away from playback, and allocates nothing while it plays.
+ class Processor
+ {
+ public:
+-  // Build and retire on the owner thread, never while delivering audio.
+-  static std::unique_ptr<Processor> Create(const Selection& selection);
+-  Processor(const Processor&) = delete;
+-  Processor& operator=(const Processor&) = delete;
++  // One path for each speaker.
++  explicit Processor(std::vector<Path> paths);
+ 
+-  // One plane of interleaved floats, or one plane per speaker. All planes
+-  // are disjoint. Supply only program audio before GUI sounds and volume.
+-  // A default stamp means deliver the original, ignoring all scratch data.
+-  [[nodiscard]] Stamp Render(const Output& current, std::span<const Plane> planes, size_t frames);
+-  // Only the leading program frames belong to the filter clock. A pause
+-  // inserted for sync is delivered as silence, without consuming history.
+-  [[nodiscard]] Stamp RenderProgram(const Output& current,
+-                                    std::span<const Plane> planes,
+-                                    size_t frames,
+-                                    size_t programFrames);
+-  const Output& Destination() const { return m_output; }
++  // One plane of interleaved samples, or one plane for each speaker. Give it
++  // only what the program supplies, before notifications and volume.
++  void Process(std::span<float* const> planes, size_t speakers, size_t frames);
++  // The next block does not follow the last one.
+   void Discontinuity();
+ 
+ private:
+@@ -62,10 +31,12 @@ private:
+   {
+     double x{}, y{};
+   };
+-  Processor(Output output, Selection::View profile);
+-  const Output m_output;
+-  const Selection::View m_profile;
+-  std::vector<std::vector<State>> m_states;
+-  bool m_retired{};
++  struct Speaker
++  {
++    Path path;
++    std::vector<State> states;
++    double Next(float sample);
++  };
++  std::vector<Speaker> m_speakers;
+ };
+ } // namespace AE::PEQ
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqProfile.h b/xbmc/cores/AudioEngine/Utils/AEPeqProfile.h
+deleted file mode 100644
+index 881cd694326755406197fc3045ed0ec3ea89be6b..0000000000000000000000000000000000000000
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqProfile.h
++++ /dev/null
+@@ -1,16 +0,0 @@
+-/*
+- *  Copyright (C) 2026 Hades
+- *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
+- *
+- *  SPDX-License-Identifier: GPL-2.0-or-later
+- *  See LICENSES/README.md for more information.
+- */
+-
+-#pragma once
+-
+-namespace AE::PEQ
+-{
+-// Called before retiring a local profile. A failed login does not restore
+-// permission to process samples or accept a pending import for that user.
+-void LeaveProfile();
+-} // namespace AE::PEQ
+diff --git a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+index cdaf7ecacd438398230b8b805f5c070c152a619a..6a8667e402733a87a90dec9aae2608f28d290d15 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+@@ -3,6 +3,7 @@ set(SOURCES TestAEBackCentre.cpp
+             TestAEChannelLayout.cpp
+             TestAEPackIEC61937.cpp
+             TestAEPcmChannels.cpp
++            TestAEPeqControl.cpp
+             TestAEPeqDesign.cpp
+             TestAEPeqImport.cpp
+             TestAEPeqProcessor.cpp
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqControl.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqControl.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..7be3c18b1a5bdc848fa5269e43c8527e0d6e7ef8
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqControl.cpp
+@@ -0,0 +1,148 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Utils/AEPeqControl.h"
++
++#include <cmath>
++#include <string>
++
++#include <gtest/gtest.h>
++
++namespace
++{
++using namespace AE::PEQ;
++const Output STEREO{48000, {AE_CH_FL, AE_CH_FR}};
++
++Choice On(const std::string& text)
++{
++  return {std::make_shared<const Filters>(std::get<Filters>(Import(text))), true};
++}
++
++struct TestAEPeqControl : testing::Test
++{
++  // The level that a block has after the engine takes what waits for it.
++  float Play()
++  {
++    if (control.Pending())
++      control.Exchange(active);
++    float sound[2]{0.5f, 0.5f};
++    float* const planes[]{sound};
++    if (active)
++      active->Process(planes, 2, 1);
++    return sound[0];
++  }
++  uint64_t Session() const { return control.Get().session; }
++  static float Lowered(double db) { return static_cast<float>(0.5 * std::pow(10., db / 20)); }
++
++  Control control;
++  std::unique_ptr<Processor> active;
++};
++
++TEST_F(TestAEPeqControl, OneChoiceServesEveryOutput)
++{
++  EXPECT_FALSE(control.Pending());
++  EXPECT_EQ(0.5f, Play());
++  // Chosen without any PCM output, for instance during passthrough.
++  ASSERT_TRUE(control.Set(Session(), On("Preamp: -6 dB\nFilter: ON PK Fc 1000 Hz Gain -3 dB Q 1")));
++  EXPECT_EQ(0.5f, Play());
++  EXPECT_FALSE(control.Get().output);
++
++  std::vector<float> first;
++  for (const auto& output : {STEREO, Output{96000, STEREO.speakers},
++                             Output{48000, {AE_CH_FR, AE_CH_FL, AE_CH_FC}}, STEREO})
++  {
++    control.Open(output, active);
++    EXPECT_EQ(output, control.Get().output);
++    first.push_back(Play());
++    // An output without PCM has none, and the choice stays for the next one.
++    control.Open({}, active);
++    EXPECT_FALSE(control.Get().output);
++    EXPECT_FALSE(active);
++    EXPECT_TRUE(control.Get().choice.on);
++  }
++  EXPECT_EQ(first[0], first[3]);
++  EXPECT_EQ(first[0], first[2]);
++  // The same curve needs other numbers at another rate.
++  EXPECT_NE(first[0], first[1]);
++  EXPECT_NE(0.5f, first[1]);
++}
++
++TEST_F(TestAEPeqControl, TheSameOutputKeepsWhatPlays)
++{
++  control.Open(STEREO, active);
++  ASSERT_TRUE(control.Set(Session(), On("Preamp: -6 dB")));
++  EXPECT_EQ(Lowered(-6), Play());
++  const auto* playing = active.get();
++  control.Open(STEREO, active);
++  EXPECT_EQ(playing, active.get());
++}
++
++TEST_F(TestAEPeqControl, UndoGoesBackOnce)
++{
++  control.Open(STEREO, active);
++  EXPECT_FALSE(control.Undo(Session()));
++  const auto first = On("Preamp: -6 dB");
++  ASSERT_TRUE(control.Set(Session(), first));
++  EXPECT_EQ(Lowered(-6), Play());
++  ASSERT_TRUE(control.Set(Session(), On("Preamp: -10 dB")));
++  EXPECT_EQ(Lowered(-10), Play());
++  ASSERT_TRUE(control.Undo(Session()));
++  EXPECT_EQ(first, control.Get().choice);
++  EXPECT_EQ(Lowered(-6), Play());
++  EXPECT_FALSE(control.Undo(Session()));
++  ASSERT_TRUE(control.Set(Session(), {first.filters, false}));
++  EXPECT_EQ(0.5f, Play());
++  EXPECT_EQ(first.filters, control.Get().choice.filters);
++  ASSERT_TRUE(control.Undo(Session()));
++  EXPECT_EQ(Lowered(-6), Play());
++}
++
++TEST_F(TestAEPeqControl, NothingFromOneUserReachesTheNext)
++{
++  control.Open(STEREO, active);
++  const auto old = Session();
++  ASSERT_TRUE(control.Set(old, On("Preamp: -20 dB")));
++  ASSERT_TRUE(control.Set(old, On("Preamp: -10 dB")));
++  EXPECT_EQ(Lowered(-10), Play());
++  control.Leave();
++  EXPECT_EQ(0.5f, Play());
++  // A dialog or a file that the previous user left open ends too late.
++  EXPECT_FALSE(control.Set(old, On("Preamp: -10 dB")));
++  EXPECT_FALSE(control.Undo(old));
++  EXPECT_FALSE(control.Undo(Session()));
++  EXPECT_EQ(Choice{}, control.Get().choice);
++  EXPECT_FALSE(control.Pending());
++  EXPECT_EQ(0.5f, Play());
++  EXPECT_TRUE(control.Set(Session(), On("Preamp: -3 dB")));
++  EXPECT_EQ(Lowered(-3), Play());
++}
++
++TEST_F(TestAEPeqControl, AnOutputThatCannotUseThemPlaysWithoutFilters)
++{
++  // Above half of 32 kHz there is no sound to filter.
++  ASSERT_TRUE(control.Set(Session(), On("Preamp: -6 dB\nFilter: ON PK Fc 18000 Hz Gain -3 dB Q 1")));
++  control.Open(Output{32000, STEREO.speakers}, active);
++  EXPECT_EQ(2u, control.Get().unusable);
++  EXPECT_TRUE(control.Get().choice.on);
++  EXPECT_EQ(0.5f, Play());
++  control.Open(STEREO, active);
++  EXPECT_EQ(0u, control.Get().unusable);
++  EXPECT_NE(0.5f, Play());
++}
++
++TEST_F(TestAEPeqControl, AFinishedExchangeKeepsWhatPlays)
++{
++  control.Open(STEREO, active);
++  ASSERT_TRUE(control.Set(Session(), On("Preamp: -6 dB")));
++  control.Exchange(active);
++  // It leaves the version that it replaced for another thread to destroy.
++  const auto* playing = active.get();
++  control.Exchange(active);
++  EXPECT_EQ(playing, active.get());
++}
++} // namespace
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqImport.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqImport.cpp
+index 10d0b59cace564f7c50ac3a8eea2948412ac8079..366b30f99172e2836f044327afb41dbd046f1deb 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqImport.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqImport.cpp
+@@ -22,8 +22,7 @@
+ #include <unistd.h>
+ #endif
+ 
+-#include <future>
+-#include <sstream>
++#include <atomic>
+ #include <string>
+ 
+ #include <gtest/gtest.h>
+@@ -31,144 +30,18 @@
+ namespace
+ {
+ using namespace AE::PEQ;
+-const Output OUTPUT{0, 11, 48000, {AE_CH_FL, AE_CH_FR}};
+ const std::string FIRST = "Channel: R\nPreamp: -10 dB";
+ 
+-Import::Result Load(const Selection::Ticket& ticket, const std::string& text)
++TEST(TestAEPeqImport, KeepsTheTextWithItsFilters)
+ {
+-  std::istringstream input(text);
+-  return ticket->Load(input, text.size());
+-}
+-
+-TEST(TestAEPeqImport, RequiresTheWholeFileIncludingTheLastByte)
+-{
+-  Selection selection;
+-  selection.Bind(OUTPUT);
+-  auto read = [&](uint64_t length) {
+-    std::istringstream file(FIRST);
+-    return selection.Begin()->Load(file, length);
+-  };
+-  EXPECT_EQ(InputError::EXTRA_DATA, std::get<InputError>(read(FIRST.size() - 1)));
+-  EXPECT_EQ(InputError::SHORT_READ, std::get<InputError>(read(FIRST.size() + 1)));
+-  EXPECT_EQ(InputError::TOO_LARGE, std::get<InputError>(read(UINT64_MAX)));
+-  std::istringstream bad(FIRST);
+-  bad.setstate(std::ios::badbit);
+-  EXPECT_EQ(InputError::UNREADABLE,
+-            std::get<InputError>(selection.Begin()->Load(bad, FIRST.size())));
+-  const auto limit = std::string(MAX_BYTES - FIRST.size(), '\n') + FIRST;
+-  std::istringstream extra(limit + "x");
+-  EXPECT_EQ(InputError::EXTRA_DATA,
+-            std::get<InputError>(selection.Begin()->Load(extra, MAX_BYTES)));
+-  std::istringstream exact(limit);
+-  exact.exceptions(std::ios::badbit | std::ios::failbit);
+-  const auto ticket = selection.Begin();
+-  const auto valid = ticket->Load(exact, MAX_BYTES);
+-  ASSERT_TRUE(std::holds_alternative<Import::Candidate>(valid));
+-  EXPECT_EQ(InputError::ALREADY_READ, std::get<InputError>(Load(ticket, FIRST)));
+-  const auto& preview = std::get<Import::Candidate>(valid).Contents();
+-  EXPECT_EQ(0, preview.profile.channels[0].preDb);
+-  EXPECT_EQ(-10, preview.profile.channels[1].preDb);
+-  EXPECT_FALSE(selection.Current());
+-  EXPECT_FALSE(selection.CanUndo());
+-}
+-
+-TEST(TestAEPeqImport, RejectedOrCancelledEditsKeepTheActiveProfileAndUndo)
+-{
+-  Selection selection;
+-  EXPECT_FALSE(selection.Begin());
+-  selection.Bind(OUTPUT);
+-  auto first = Load(selection.Begin(), FIRST);
+-  ASSERT_TRUE(selection.Confirm(std::get<Import::Candidate>(first)));
+-  EXPECT_FALSE(selection.Confirm(std::get<Import::Candidate>(first)));
+-  const auto initial = selection.Current();
+-  ASSERT_TRUE(initial);
+-  auto broken = Load(selection.Begin(), FIRST + "\nUnknown: 1");
+-  EXPECT_EQ(3u, std::get<Failure>(broken).line);
+-  auto loud = Load(selection.Begin(), "Filter: ON PK Fc 1000 Hz Gain 12 dB Q 1");
+-  EXPECT_DOUBLE_EQ(12, std::get<Import::Candidate>(loud).Contents().loweredDb);
+-  const auto edit = selection.Begin();
+-  auto candidate = Load(edit, "Preamp: -30 dB");
+-  EXPECT_TRUE(selection.Cancel(edit));
+-  EXPECT_FALSE(selection.Confirm(std::get<Import::Candidate>(candidate)));
+-  EXPECT_EQ(initial, selection.Current());
+-  ASSERT_TRUE(selection.Undo());
+-  EXPECT_FALSE(selection.Current());
+-  EXPECT_FALSE(selection.Undo());
+-}
+-
+-TEST(TestAEPeqImport, APreviewBelongsOnlyToItsOriginalRequest)
+-{
+-  Selection first, second;
+-  first.Bind(OUTPUT);
+-  second.Bind(OUTPUT);
+-  const auto old = first.Begin();
+-  const auto stale = Load(old, FIRST);
+-  const auto current = first.Begin();
+-  ASSERT_TRUE(second.Begin());
+-  EXPECT_FALSE(first.Cancel(old));
+-  EXPECT_FALSE(first.Confirm(std::get<Import::Candidate>(stale)));
+-  EXPECT_FALSE(second.Confirm(std::get<Import::Candidate>(stale)));
+-  first.Bind(OUTPUT);
+-  EXPECT_TRUE(first.Pending(current));
+-  const auto ready = Load(current, "Preamp: -3 dB");
+-  ASSERT_TRUE(first.Confirm(std::get<Import::Candidate>(ready)));
+-  const auto previous = first.Current();
+-  const auto other = Load(first.Begin(), FIRST);
+-  ASSERT_TRUE(first.Confirm(std::get<Import::Candidate>(other)));
+-  EXPECT_NE(previous, first.Current());
+-  EXPECT_TRUE(first.Undo());
+-  EXPECT_EQ(previous, first.Current());
+-  EXPECT_TRUE(first.Disable());
+-  EXPECT_FALSE(first.Current());
+-  EXPECT_TRUE(first.Undo());
+-  EXPECT_EQ(previous, first.Current());
+-}
+-
+-TEST(TestAEPeqImport, ChangingTheDestinationDropsThePreviewAndBothSelections)
+-{
+-  for (const Output& target : {Output{1, 11, 48000, OUTPUT.layout},
+-                               Output{0, 12, 48000, OUTPUT.layout},
+-                               Output{0, 11, 44100, OUTPUT.layout},
+-                               Output{0, 11, 48000, {AE_CH_FR, AE_CH_FL}}})
+-  {
+-    Selection selection;
+-    selection.Bind(OUTPUT);
+-    const auto ready = Load(selection.Begin(), FIRST);
+-    ASSERT_TRUE(selection.Confirm(std::get<Import::Candidate>(ready)));
+-    ASSERT_TRUE(selection.Disable());
+-    const auto pending = selection.Begin();
+-    const auto early = Load(pending, FIRST);
+-    selection.Bind(target);
+-    EXPECT_FALSE(selection.Pending(pending));
+-    EXPECT_FALSE(selection.Undo());
+-    selection.Bind(OUTPUT);
+-    EXPECT_FALSE(selection.Current());
+-    ASSERT_TRUE(selection.Begin());
+-    EXPECT_FALSE(selection.Confirm(std::get<Import::Candidate>(early)));
+-  }
+-  Selection selection;
+-  selection.Bind(Output{0, 0, 48000, OUTPUT.layout});
+-  EXPECT_FALSE(selection.Begin());
+-  selection.Bind(Output{-1, 11, 48000, OUTPUT.layout});
+-  EXPECT_FALSE(selection.Begin());
+-}
+-
+-TEST(TestAEPeqImport, AWorkerCanOutliveTheDialogWithoutPublishingItsResult)
+-{
+-  std::future<Import::Result> future;
+-  std::promise<void> start;
+-  {
+-    Selection selection;
+-    selection.Bind(OUTPUT);
+-    const auto request = selection.Begin();
+-    future = std::async(std::launch::async, [request, gate = start.get_future()] {
+-      gate.wait();
+-      return Load(request, FIRST);
+-    });
+-  }
+-  start.set_value();
+-  const auto result = future.get();
+-  EXPECT_EQ(InputError::CANCELLED, std::get<InputError>(result));
++  const std::string text = "Filter: ON PK Fc 1000 Hz Gain 12 dB Q 1\r\n# mine";
++  const auto result = Import(text);
++  ASSERT_TRUE(std::holds_alternative<Filters>(result));
++  const auto& filters = std::get<Filters>(result);
++  EXPECT_EQ(text, filters.text);
++  EXPECT_DOUBLE_EQ(12, filters.loweredDb);
++  EXPECT_EQ(1u, filters.profile.For(AE_CH_FL).effects.size());
++  EXPECT_EQ(3u, std::get<Failure>(Import(FIRST + "\nUnknown: 1")).line);
+ }
+ 
+ #if defined(TARGET_LINUX)
+@@ -182,7 +55,6 @@ protected:
+     folder = pattern;
+     path = folder + "/Rear $5, left.txt";
+     ASSERT_TRUE(Write(FIRST));
+-    selection.Bind(OUTPUT);
+   }
+ 
+   void TearDown() override
+@@ -205,79 +77,39 @@ protected:
+     return file.good();
+   }
+ 
+-  static bool Rejected(InputError expected, const Import::Result& result)
++  static bool Rejected(InputError expected, const ImportResult& result)
+   {
+     const auto* error = std::get_if<InputError>(&result);
+     return error && *error == expected;
+   }
+ 
+-  Selection selection;
++  std::atomic<bool> stop{false};
+   std::string folder;
+   std::string path;
+ };
+ 
+-TEST_F(TestAEPeqLocal, AWorkerReturnsOnlyAPreviewAndConsumesOneAttempt)
+-{
+-  const auto ticket = selection.Begin();
+-  auto worker = std::async(std::launch::async, [ticket, name = path] {
+-    return LoadLocal(*ticket, name);
+-  });
+-  const auto result = worker.get();
+-  ASSERT_TRUE(std::holds_alternative<Import::Candidate>(result));
+-  EXPECT_TRUE(selection.Pending(ticket));
+-  EXPECT_FALSE(selection.Current());
+-  EXPECT_FALSE(selection.CanUndo());
+-  EXPECT_TRUE(Rejected(InputError::ALREADY_READ, Load(ticket, FIRST)));
+-  EXPECT_TRUE(Rejected(InputError::ALREADY_READ, LoadLocal(*ticket, path)));
+-  const auto& candidate = std::get<Import::Candidate>(result);
+-  EXPECT_EQ(-10, candidate.Contents().profile.channels[1].preDb);
+-  ASSERT_TRUE(selection.Confirm(candidate));
+-  EXPECT_FALSE(selection.Confirm(candidate));
+-  const auto active = selection.Current();
+-  const auto next = selection.Begin();
+-  ASSERT_TRUE(std::holds_alternative<Import::Candidate>(Load(next, FIRST)));
+-  EXPECT_TRUE(Rejected(InputError::ALREADY_READ, LoadLocal(*next, path)));
+-  const auto stale = LoadLocal(*selection.Begin(), path);
+-  ASSERT_TRUE(std::holds_alternative<Import::Candidate>(stale));
+-  ASSERT_TRUE(selection.Begin());
+-  EXPECT_FALSE(selection.Confirm(std::get<Import::Candidate>(stale)));
+-  EXPECT_EQ(active, selection.Current());
+-  EXPECT_TRUE(selection.Undo());
+-  EXPECT_FALSE(selection.Current());
+-}
+-
+-TEST_F(TestAEPeqLocal, OnlyAFreshSelectionReadsAnEditedFile)
++TEST_F(TestAEPeqLocal, ReadsEveryByteOfTheFileAsItIsNow)
+ {
+   const std::string limit = std::string(MAX_BYTES - FIRST.size(), '\n') + FIRST;
+   ASSERT_TRUE(Write(limit + "x"));
+   KODI::UTILS::POSIX::CFileHandle watch(inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
+   ASSERT_TRUE(watch);
+   ASSERT_GE(inotify_add_watch(watch, path.c_str(), IN_OPEN), 0);
+-  const auto oversized = selection.Begin();
+-  EXPECT_TRUE(Rejected(InputError::TOO_LARGE, LoadLocal(*oversized, path)));
++  EXPECT_TRUE(Rejected(InputError::TOO_LARGE, LoadLocal(path, stop)));
+   char events[4096];
+   EXPECT_TRUE(read(watch, events, sizeof(events)) == -1 && errno == EAGAIN);
++
+   ASSERT_TRUE(Write(limit));
+-  EXPECT_TRUE(Rejected(InputError::ALREADY_READ, LoadLocal(*oversized, path)));
+-  auto load = [&] { return LoadLocal(*selection.Begin(), path); };
+-  const auto exact = load();
+-  ASSERT_TRUE(std::holds_alternative<Import::Candidate>(exact));
+-  ASSERT_TRUE(selection.Confirm(std::get<Import::Candidate>(exact)));
+-  const auto active = selection.Current();
++  const auto exact = LoadLocal(path, stop);
++  ASSERT_TRUE(std::holds_alternative<Filters>(exact));
++  EXPECT_EQ(limit, std::get<Filters>(exact).text);
++  EXPECT_EQ(-10, std::get<Filters>(exact).profile.For(AE_CH_FR).preDb);
++  EXPECT_EQ(0, std::get<Filters>(exact).profile.For(AE_CH_FL).preDb);
++
+   ASSERT_TRUE(Write(FIRST + "\nUnknown: 1"));
+-  const auto malformed = load();
++  const auto malformed = LoadLocal(path, stop);
+   ASSERT_TRUE(std::holds_alternative<Failure>(malformed));
+   EXPECT_EQ(3u, std::get<Failure>(malformed).line);
+-  ASSERT_TRUE(Write("Filter: ON PK Fc 1000 Hz Gain 12 dB Q 1"));
+-  const auto loud = load();
+-  ASSERT_TRUE(std::holds_alternative<Import::Candidate>(loud));
+-  EXPECT_DOUBLE_EQ(12, std::get<Import::Candidate>(loud).Contents().loweredDb);
+-  ASSERT_TRUE(Write("Preamp: -20 dB"));
+-  const auto changed = load();
+-  ASSERT_TRUE(std::holds_alternative<Import::Candidate>(changed));
+-  EXPECT_EQ(-20, std::get<Import::Candidate>(changed).Contents().profile.channels[0].preDb);
+-  EXPECT_EQ(active, selection.Current());
+-  EXPECT_TRUE(selection.CanUndo());
+ }
+ 
+ TEST_F(TestAEPeqLocal, DoesNotOpenRedirectedOrCancelledSelections)
+@@ -299,10 +131,9 @@ TEST_F(TestAEPeqLocal, DoesNotOpenRedirectedOrCancelledSelections)
+   ASSERT_GE(inotify_add_watch(watch, path.c_str(), IN_OPEN), 0);
+   ASSERT_GE(inotify_add_watch(watch, fifo.c_str(), IN_OPEN), 0);
+ 
+-  const auto cancelled = selection.Begin();
+-  ASSERT_TRUE(selection.Cancel(cancelled));
+-  const auto stopped = LoadLocal(*cancelled, path);
+-  EXPECT_EQ(InputError::CANCELLED, std::get<InputError>(stopped));
++  stop = true;
++  EXPECT_TRUE(Rejected(InputError::CANCELLED, LoadLocal(path, stop)));
++  stop = false;
+   const auto leaf = path.substr(folder.size());
+   const auto parent = folder.substr(folder.rfind('/'));
+   const std::vector<std::string> rejected{
+@@ -313,16 +144,11 @@ TEST_F(TestAEPeqLocal, DoesNotOpenRedirectedOrCancelledSelections)
+   for (const auto& name : rejected)
+   {
+     SCOPED_TRACE(name.size());
+-    const auto ticket = selection.Begin();
+-    const auto result = LoadLocal(*ticket, name);
+-    ASSERT_TRUE(std::holds_alternative<InputError>(result));
+-    EXPECT_EQ(InputError::UNREADABLE, std::get<InputError>(result));
+-    EXPECT_EQ(InputError::ALREADY_READ, std::get<InputError>(LoadLocal(*ticket, path)));
++    EXPECT_TRUE(Rejected(InputError::UNREADABLE, LoadLocal(name, stop)));
+   }
+   char events[4096];
+   EXPECT_TRUE(read(watch, events, sizeof(events)) == -1 && errno == EAGAIN);
+-  const auto accepted = LoadLocal(*selection.Begin(), path);
+-  EXPECT_TRUE(std::holds_alternative<Import::Candidate>(accepted));
++  EXPECT_TRUE(std::holds_alternative<Filters>(LoadLocal(path, stop)));
+   EXPECT_GT(read(watch, events, sizeof(events)), 0);
+ }
+ #endif
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqProcessor.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqProcessor.cpp
+index 8c20c3722401524bd09444caafd64a150aee4fee..e5b87544238f49fba7763635ac721080cd9ccdeb 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqProcessor.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqProcessor.cpp
+@@ -11,78 +11,67 @@
+ #include <algorithm>
+ #include <array>
+ #include <bit>
++#include <cmath>
+ #include <limits>
+-#include <sstream>
++#include <string>
++#include <vector>
+ 
+ #include <gtest/gtest.h>
+ 
+ namespace
+ {
+ using namespace AE::PEQ;
+-const Output OUTPUT{0, 17, 48000, {AE_CH_FR, AE_CH_FL}};
+ const std::string FILTER = "Channel: R\nPreamp: -12 dB\nFilter: ON PK Fc 1500 Hz Gain 3 dB Q 1";
+ 
+-std::unique_ptr<Processor> Start(const std::string& text = FILTER)
++Processor Start(const std::string& text = FILTER)
+ {
+-  Selection selection;
+-  selection.Bind(OUTPUT);
+-  std::istringstream input(text);
+-  const auto loaded = selection.Begin()->Load(input, text.size());
+-  if (!selection.Confirm(std::get<Import::Candidate>(loaded)))
+-    return {};
+-  return Processor::Create(selection);
++  const std::array speakers{AE_CH_FR, AE_CH_FL};
++  auto paths = Prepare(std::get<Profile>(Read(text)), 0, speakers, 48000);
++  return Processor(std::get<std::vector<Path>>(std::move(paths)));
+ }
+ 
+-TEST(TestAEPeqProcessor, KeepsTheOriginalForAReopenedDeviceAndUnchangedSpeakers)
++template<class Sound>
++void Packed(Processor& filters, Sound& sound)
+ {
+-  Selection disabled;
+-  EXPECT_FALSE(Processor::Create(disabled));
+-  EXPECT_FALSE(Start("Preamp: 0 dB"));
+-  auto effect = Start("Channel: R\nPreamp: -6 dB");
+-  ASSERT_TRUE(effect);
+-  std::array<float, 6> original{0.8f, -0.0f, -1.0f, 0.4f, 0.0f, -0.75f};
+-  const auto before = original;
+-  std::array<float, 7> scratch{};
+-  scratch.back() = 19.0f;
+-  const Plane planes[]{{original, scratch}};
+-  const auto stamp = effect->Render(OUTPUT, planes, 3);
+-  ASSERT_TRUE(stamp.Matches(0, 17));
+-  EXPECT_FALSE(stamp.Matches(0, 18));
+-  EXPECT_FALSE(stamp.Matches(3, 17));
+-  EXPECT_FALSE(stamp.Matches(0, 0));
+-  EXPECT_FALSE(Stamp().Matches(0, 17));
++  float* const planes[]{sound.data()};
++  filters.Process(planes, 2, sound.size() / 2);
++}
++
++TEST(TestAEPeqProcessor, UnchangedSpeakersKeepEveryBit)
++{
++  auto filters = Start("Channel: R\nPreamp: -6 dB");
++  const std::array<float, 8> before{0.8f,  -0.0f,  -1.0f, 1.e-40f,
++                                    0.25f, -0.75f, 0.1f,  std::numeric_limits<float>::infinity()};
++  auto sound = before;
++  Packed(filters, sound);
+   for (size_t i = 0; i < before.size(); ++i)
+   {
+-    EXPECT_EQ(std::bit_cast<uint32_t>(before[i]), std::bit_cast<uint32_t>(original[i]));
+     if (i % 2 == 0)
+-      EXPECT_NEAR(static_cast<double>(original[i]) * std::pow(10., -0.3), scratch[i], 1.e-7);
++      EXPECT_NEAR(static_cast<double>(before[i]) * std::pow(10., -0.3), sound[i], 1.e-7);
+     else
+-      EXPECT_EQ(std::bit_cast<uint32_t>(original[i]), std::bit_cast<uint32_t>(scratch[i]));
++      EXPECT_EQ(std::bit_cast<uint32_t>(before[i]), std::bit_cast<uint32_t>(sound[i]));
+   }
+-  EXPECT_EQ(19, scratch.back());
+ }
+ 
+-TEST(TestAEPeqProcessor, PlanarAndPackedBlocksMatchIndependentHistories)
++TEST(TestAEPeqProcessor, PlanarAndPackedBlocksMatchAnIndependentFilter)
+ {
+   auto packed = Start();
+   auto planar = Start();
+-  ASSERT_TRUE(packed && planar);
+   constexpr size_t count = 513;
+-  std::array<float, 2 * count> joined{}, actual{};
+-  std::array<float, count> right{}, left{}, pr{}, pl{};
++  std::array<float, 2 * count> joined{};
++  std::array<float, count> right{}, left{};
+   for (size_t i = 0; i < count; ++i)
+   {
+     joined[2 * i] = right[i] = static_cast<float>(std::sin(0.12 * i));
+     joined[2 * i + 1] = left[i] = static_cast<float>(std::cos(0.3 * i));
+   }
+-  const Plane both[]{{joined, actual}};
+-  ASSERT_TRUE(packed->Render(OUTPUT, both, count).Matches(0, 17));
++  const auto original = joined;
++  Packed(packed, joined);
+   size_t from = 0;
+   for (size_t n : {1, 47, 128, 13, 324})
+   {
+-    const Plane pair[]{{std::span(right).subspan(from, n), std::span(pr).subspan(from, n)},
+-                       {std::span(left).subspan(from, n), std::span(pl).subspan(from, n)}};
+-    ASSERT_TRUE(planar->Render(OUTPUT, pair, n).Matches(0, 17));
++    float* const planes[]{right.data() + from, left.data() + from};
++    planar.Process(planes, 2, n);
+     from += n;
+   }
+   ASSERT_EQ(count, from);
+@@ -93,7 +82,7 @@ TEST(TestAEPeqProcessor, PlanarAndPackedBlocksMatchIndependentHistories)
+   long double x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+   for (size_t i = 0; i < count; ++i)
+   {
+-    const long double x = right[i] * std::pow(10.L, -0.6L);
++    const long double x = original[2 * i] * std::pow(10.L, -0.6L);
+     const long double y = ((1 + alpha * a) * x - 2 * std::cos(w) * (x1 - y1) +
+                            (1 - alpha * a) * x2 - (1 - alpha / a) * y2) /
+                           (1 + alpha / a);
+@@ -101,47 +90,11 @@ TEST(TestAEPeqProcessor, PlanarAndPackedBlocksMatchIndependentHistories)
+     x1 = x;
+     y2 = y1;
+     y1 = y;
+-    EXPECT_NEAR(y, pr[i], 3.e-8);
+-    EXPECT_EQ(pr[i], actual[2 * i]);
+-    EXPECT_EQ(left[i], actual[2 * i + 1]);
+-    EXPECT_EQ(left[i], pl[i]);
+-  }
+-}
+-
+-TEST(TestAEPeqProcessor, NeverTagsPartialOutputOrCarriesItIntoTheNextBlock)
+-{
+-  auto effect = Start();
+-  ASSERT_TRUE(effect);
+-  std::array<float, 4> src{1.f, 0.f, 0.f, 0.f}, dst{};
+-  const Plane pair[]{{src, dst}};
+-  const Plane overlap[]{{src, std::span(src).subspan(1)}};
+-  const Plane shared[]{{std::span(src).first(2), dst}, {std::span(src).last(2), dst}};
+-  const Plane crossed[]{{std::span(src).first(2), std::span(src).last(2)},
+-                        {std::span(src).last(2), dst}};
+-  EXPECT_FALSE(effect->Render(OUTPUT, {}, 1).Matches(0, 17));
+-  EXPECT_FALSE(effect->Render(OUTPUT, overlap, 1).Matches(0, 17));
+-  EXPECT_FALSE(effect->Render(OUTPUT, shared, 2).Matches(0, 17));
+-  EXPECT_FALSE(effect->Render(OUTPUT, crossed, 2).Matches(0, 17));
+-  EXPECT_FALSE(effect->Render(OUTPUT, pair, SIZE_MAX).Matches(0, 17));
+-  EXPECT_FALSE(effect->Render(OUTPUT, pair, 3).Matches(0, 17));
+-  EXPECT_EQ(1.f, src.front());
+-  for (float value : {std::numeric_limits<float>::infinity(),
+-                      -std::numeric_limits<float>::infinity(),
+-                      std::numeric_limits<float>::quiet_NaN()})
+-  {
+-    src[0] = 1.f;
+-    src[3] = value;
+-    EXPECT_FALSE(effect->Render(OUTPUT, pair, 2).Matches(0, 17));
+-    src.fill(0);
+-    ASSERT_TRUE(effect->Render(OUTPUT, pair, 2).Matches(0, 17));
+-    EXPECT_EQ(src, dst);
++    EXPECT_NEAR(y, right[i], 3.e-8);
++    EXPECT_EQ(right[i], joined[2 * i]);
++    EXPECT_EQ(original[2 * i + 1], joined[2 * i + 1]);
++    EXPECT_EQ(original[2 * i + 1], left[i]);
+   }
+-  src[0] = 1.f;
+-  ASSERT_TRUE(effect->Render(OUTPUT, pair, 2).Matches(0, 17));
+-  effect->Discontinuity();
+-  src.fill(0);
+-  ASSERT_TRUE(effect->Render(OUTPUT, pair, 2).Matches(0, 17));
+-  EXPECT_EQ(src, dst);
+ }
+ 
+ // A lossy decoder can go above full scale for a few samples. The filter must
+@@ -151,100 +104,51 @@ TEST(TestAEPeqProcessor, PeaksAboveFullScaleStayFiltered)
+   constexpr size_t count = 256;
+   auto loud = Start();
+   auto quiet = Start();
+-  ASSERT_TRUE(loud && quiet);
+   size_t above = 0;
+   for (size_t block = 0; block < 4; ++block)
+   {
+-    std::array<float, 2 * count> src{}, half{}, dst{}, expected{};
++    std::array<float, 2 * count> sound{}, half{};
+     for (size_t i = 0; i < count; ++i)
+     {
+-      src[2 * i] = static_cast<float>(1.4 * std::sin(0.05 * (block * count + i)));
+-      src[2 * i + 1] = i % 100 == 7 ? -1.25f : 0.5f;
+-      above += std::abs(src[2 * i]) > 1.f;
++      sound[2 * i] = static_cast<float>(1.4 * std::sin(0.05 * (block * count + i)));
++      above += std::abs(sound[2 * i]) > 1.f;
+     }
+-    std::transform(src.begin(), src.end(), half.begin(), [](float value) { return value / 2; });
+-    const Plane planes[]{{src, dst}};
+-    const Plane reference[]{{half, expected}};
+-    ASSERT_TRUE(quiet->Render(OUTPUT, reference, count).Matches(0, 17));
+-    ASSERT_TRUE(loud->Render(OUTPUT, planes, count).Matches(0, 17)) << "block " << block;
++    std::transform(sound.begin(), sound.end(), half.begin(), [](float x) { return x / 2; });
++    Packed(quiet, half);
++    Packed(loud, sound);
+     for (size_t i = 0; i < count; ++i)
+-    {
+-      ASSERT_NEAR(2 * expected[2 * i], dst[2 * i], 1.e-6);
+-      ASSERT_EQ(src[2 * i + 1], dst[2 * i + 1]);
+-    }
++      ASSERT_NEAR(2 * half[2 * i], sound[2 * i], 1.e-6) << "block " << block;
+   }
+   EXPECT_GT(above, count);
+ }
+ 
+-TEST(TestAEPeqProcessor, AStaleRendererCannotRestartItself)
+-{
+-  const std::array<float, 2> src{1.f, 0.f};
+-  for (const auto& next : {Output{1, 17, 48000, OUTPUT.layout}, Output{0, 18, 48000, OUTPUT.layout},
+-                           Output{0, 17, 44100, OUTPUT.layout},
+-                           Output{0, 17, 48000, {AE_CH_FL, AE_CH_FR}}})
+-  {
+-    std::array<float, 2> dst{};
+-    const Plane planes[]{{src, dst}};
+-    auto effect = Start();
+-    ASSERT_TRUE(effect);
+-    ASSERT_TRUE(effect->Render(OUTPUT, planes, 1).Matches(0, 17));
+-    EXPECT_FALSE(effect->Render(next, planes, 1).Matches(next.account, next.opening));
+-    EXPECT_FALSE(effect->Render(OUTPUT, planes, 1).Matches(0, 17));
+-  }
+-}
+-
+-TEST(TestAEPeqProcessor, InsertedSilenceDoesNotPlayOrConsumeTheFilterTail)
++TEST(TestAEPeqProcessor, OneDamagedSampleDoesNotStayInTheFilters)
+ {
+-  for (const bool planar : {false, true})
++  for (float damaged : {std::numeric_limits<float>::infinity(),
++                        -std::numeric_limits<float>::infinity(),
++                        std::numeric_limits<float>::quiet_NaN()})
+   {
+-    auto effect = Start();
++    auto filters = Start();
+     auto reference = Start();
+-    ASSERT_TRUE(effect && reference);
+-    // One frame of program followed by two frames inserted for synchronization.
+-    std::array<float, 6> src{1.f}, dst{};
+-    dst.fill(5.f);
+-    const Plane packed[]{{src, dst}};
+-    const Plane split[]{{std::span(src).first(3), std::span(dst).first(3)},
+-                        {std::span(src).last(3), std::span(dst).last(3)}};
+-    const auto planes = planar ? std::span<const Plane>(split) : std::span<const Plane>(packed);
+-    const std::array<float, 4> original{1.f, 0.f, 0.f, 0.f};
+-    std::array<float, 4> expected{};
+-    const Plane both[]{{original, expected}};
+-    ASSERT_TRUE(reference->Render(OUTPUT, both, 2).Matches(0, 17));
+-    ASSERT_NE(0.f, expected[2]);
+-    ASSERT_TRUE(effect->RenderProgram(OUTPUT, planes, 3, 1).Matches(0, 17));
+-    EXPECT_EQ(expected[0], dst[0]);
+-    for (size_t i = 1; i < dst.size(); ++i)
+-      EXPECT_EQ(0.f, dst[i]);
+-
+-    src.fill(0.f);
+-    EXPECT_FALSE(effect->RenderProgram(OUTPUT, planes, 3, 0).Matches(0, 17));
+-    // A zero in the recording itself is real program. It carries the filter's response.
+-    ASSERT_TRUE(effect->RenderProgram(OUTPUT, planes, 3, 3).Matches(0, 17));
+-    EXPECT_EQ(expected[2], dst[0]);
++    std::array<float, 8> sound{0.5f, 0, damaged, 0, 0.25f, 0, 0, 0}, clean = sound;
++    clean[2] = 0;
++    Packed(filters, sound);
++    Packed(reference, clean);
++    EXPECT_EQ(clean, sound);
+   }
+ }
+ 
+-TEST(TestAEPeqProcessor, RequiresACompleteDisjointBlockIncludingSyncPadding)
++TEST(TestAEPeqProcessor, ADiscontinuityForgetsTheFilterTail)
+ {
+-  auto effect = Start();
+-  ASSERT_TRUE(effect);
+-  std::array<float, 6> src{1.f}, dst{};
+-  const Plane both[]{{src, dst}};
+-  const Plane shortOut[]{{src, std::span(dst).first(2)}};
+-  const Plane alias[]{{std::span(src).first(4), std::span(src).last(4)}};
+-  EXPECT_FALSE(effect->RenderProgram(OUTPUT, both, 2, 3).Matches(0, 17));
+-  EXPECT_FALSE(effect->RenderProgram(OUTPUT, shortOut, 2, 1).Matches(0, 17));
+-  EXPECT_FALSE(effect->RenderProgram(OUTPUT, alias, 2, 1).Matches(0, 17));
+-  EXPECT_EQ(0.f, src[2]);
+-  src[3] = 0.5f;
+-  EXPECT_FALSE(effect->RenderProgram(OUTPUT, both, 2, 1).Matches(0, 17));
+-  src.fill(0.f);
+-  ASSERT_TRUE(effect->RenderProgram(OUTPUT, both, 2, 2).Matches(0, 17));
+-  EXPECT_EQ(0.f, dst[0]);
+-  auto other = OUTPUT;
+-  ++other.opening;
+-  EXPECT_FALSE(effect->RenderProgram(other, both, 2, 0).Matches(other.account, other.opening));
+-  EXPECT_FALSE(effect->RenderProgram(OUTPUT, both, 2, 2).Matches(0, 17));
++  auto filters = Start();
++  std::array<float, 4> sound{1.f};
++  Packed(filters, sound);
++  std::array<float, 4> tail{};
++  Packed(filters, tail);
++  EXPECT_NE(0.f, tail[0]);
++  filters.Discontinuity();
++  tail = {};
++  Packed(filters, tail);
++  EXPECT_EQ((std::array<float, 4>{}), tail);
+ }
+ } // namespace
+diff --git a/xbmc/profiles/ProfileManager.cpp b/xbmc/profiles/ProfileManager.cpp
+index 53e84765e8b78747d7f82d6b2b97c679eee693a4..a338a27db1d1f81af6aac3e3afbbc646bf1cd91d 100644
+--- a/xbmc/profiles/ProfileManager.cpp
++++ b/xbmc/profiles/ProfileManager.cpp
+@@ -24,7 +24,6 @@
+ #include "application/Application.h" //! @todo Remove me
+ #include "application/ApplicationPowerHandling.h"
+ #include "application/ApplicationSkinHandling.h"
+-#include "cores/AudioEngine/Utils/AEPeqProfile.h"
+ #include "dialogs/GUIDialogKaiToast.h"
+ #include "events/EventLog.h"
+ #include "events/EventLogManager.h"
+@@ -43,6 +42,7 @@
+ #include "pvr/PVRManager.h" //! @todo Remove me
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
++#include "settings/HadesEqualizer.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "settings/lib/SettingsManager.h"
+diff --git a/xbmc/settings/HadesEqualizer.cpp b/xbmc/settings/HadesEqualizer.cpp
+index 8820d9bdc10ee7eaee55c085e3b20915c395a0eb..60ee076a30ff77390bc0855b8aa833f57d50bd9c 100644
+--- a/xbmc/settings/HadesEqualizer.cpp
++++ b/xbmc/settings/HadesEqualizer.cpp
+@@ -11,7 +11,6 @@
+ #include "HadesPcmEditor.h"
+ #include "ServiceBroker.h"
+ #include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
+-#include "cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.h"
+ #include "dialogs/GUIDialogBusy.h"
+ #include "dialogs/GUIDialogFileBrowser.h"
+ #include "dialogs/GUIDialogSelect.h"
+@@ -31,10 +30,11 @@
+ #include "utils/StringUtils.h"
+ #include "utils/Variant.h"
+ 
++#include <algorithm>
+ #include <atomic>
+-#include <exception>
+ #include <memory>
+ #include <string>
++#include <vector>
+ 
+ namespace AE::PEQ
+ {
+@@ -81,31 +81,15 @@ int Select(const std::string& title, const std::vector<std::string>& items, int
+ 
+ struct Dialog
+ {
+-  ActiveAE::CActiveAE* engine;
+   std::shared_ptr<const std::string> session;
+-  std::shared_ptr<CProfileManager> profiles;
+ 
+-  bool SameOwner() const { return engine == CServiceBroker::GetActiveAE(); }
+-
+-  ActiveAE::CPcmControl* Current(const Output& output) const
++  Control* Engine() const
+   {
+-    auto settings = CServiceBroker::GetSettingsComponent();
+-    if (session != Session() || !settings || profiles != settings->GetProfileManager() ||
+-        profiles->GetReadyProfileId() != output.account || !SameOwner())
+-      return nullptr;
+-    auto& control = engine->PcmControl();
+-    return control.IsCurrent(output) ? &control : nullptr;
++    auto* engine = dynamic_cast<ActiveAE::CActiveAE*>(CServiceBroker::GetActiveAE());
++    return engine && session == Session() ? &engine->Equalizer() : nullptr;
+   }
+ 
+-  void Changed() const
+-  {
+-    if (session == Session())
+-      Message(Label(65849));
+-  }
+-
+-  std::optional<Action> Choose(const std::vector<Action>& actions,
+-                               const Output& output,
+-                               bool enabled) const
++  std::optional<Action> Choose(const std::vector<Action>& actions, const Control::State& state) const
+   {
+     std::vector<std::string> items;
+     for (const auto action : actions)
+@@ -115,9 +99,12 @@ struct Dialog
+         case Action::IMPORT:
+           items.emplace_back(Label(65840));
+           break;
+-        case Action::INSPECT:
++        case Action::VIEW:
+           items.emplace_back(Label(65841));
+           break;
++        case Action::ENABLE:
++          items.emplace_back(Label(65845));
++          break;
+         case Action::DISABLE:
+           items.emplace_back(Label(65842));
+           break;
+@@ -126,9 +113,8 @@ struct Dialog
+           break;
+       }
+     }
+-    const int index = Select(StringUtils::Format("{}   {} Hz   {}", Label(65838), output.sampleRate,
+-                                                Label(enabled ? 16041 : 351)),
+-                             items);
++    const int index = Select(
++        StringUtils::Format("{}   {}", Label(65838), Label(state.choice.on ? 16041 : 351)), items);
+     return index < 0 ? std::nullopt : std::optional{actions[index]};
+   }
+ 
+@@ -143,79 +129,77 @@ struct Dialog
+     return CSpecialProtocol::TranslatePath(path);
+   }
+ 
+-  std::optional<Import::Result> Load(Selection::Ticket ticket, const std::string& path) const
++  std::optional<ImportResult> Load(const std::string& path) const
+   {
+-    auto result = std::make_shared<Import::Result>(InputError::UNREADABLE);
++    auto result = std::make_shared<ImportResult>(InputError::UNREADABLE);
+ #if defined(TARGET_LINUX)
+-    if (!CGUIDialogBusy::WaitDetached(
+-            [ticket, path, result](const std::atomic<bool>& stop)
+-            {
+-              if (!stop.load())
+-              {
+-                try
+-                {
+-                  *result = LoadLocal(*ticket, path);
+-                }
+-                catch (const std::exception&)
+-                {
+-                  *result = InputError::UNREADABLE;
+-                }
+-              }
+-            },
+-            100, true))
++    if (!CGUIDialogBusy::WaitDetached([path, result](const std::atomic<bool>& stop)
++                                      { *result = LoadLocal(path, stop); },
++                                      100, true))
+       return {};
+ #endif
+     return std::move(*result);
+   }
+ 
+-  void Report(const Import::Result& result) const
++  void Report(const ImportResult& result) const
+   {
+-    if (const auto* error = std::get_if<InputError>(&result); error && *error == InputError::CANCELLED)
+-      return;
+-    if (const auto* failure = std::get_if<Failure>(&result); failure && failure->line)
+-      return Message(StringUtils::Format(Label(65847), failure->line));
+-    Message(Label(65846));
++    if (const auto* failure = std::get_if<Failure>(&result))
++      Message(StringUtils::Format(Label(65847), failure->line));
++    else if (std::get<InputError>(result) != InputError::CANCELLED)
++      Message(Label(65846));
+   }
+ 
+   void Neutral() const { Message(Label(65817)); }
++  void Unusable() const { Message(Label(65849)); }
+ 
+-  bool Review(const Output& output, const Preview& preview, bool apply) const
++  bool Review(const Filters& filters, const Control::State& state, bool apply) const
+   {
++    std::vector<AEChannel> speakers;
++    if (state.output)
++      speakers = state.output->speakers;
++    else
++    {
++      const CAEChannelInfo layout(AE_CH_LAYOUT_7_1);
++      for (unsigned int i = 0; i < layout.Count(); ++i)
++        speakers.push_back(layout[i]);
++    }
++    const size_t present = speakers.size();
++    // The file can also name speakers that this output does not have.
++    for (const auto& channel : filters.profile.channels)
++      if (channel.named && std::find(speakers.begin(), speakers.end(), channel.speaker) == speakers.end())
++        speakers.push_back(channel.speaker);
++
+     std::vector<std::string> rows;
+-    for (const auto& channel : preview.profile.channels)
++    for (size_t i = 0; i < speakers.size(); ++i)
+     {
+-      const auto count = std::count_if(channel.effects.begin(), channel.effects.end(),
+-                                       [](const Band& band) { return band.on; });
+-      rows.push_back(StringUtils::Format("{}   {:+g} dB   {} / {}",
+-                                         CAEChannelInfo::GetChName(channel.speaker), channel.preDb,
+-                                         count, channel.effects.size()));
++      const auto& channel = filters.profile.For(speakers[i]);
++      rows.push_back(StringUtils::Format(
++          "{}   {:+g} dB   {} / {}", CAEChannelInfo::GetChName(speakers[i]), channel.preDb,
++          std::count_if(channel.effects.begin(), channel.effects.end(),
++                        [](const Band& band) { return band.on; }),
++          channel.effects.size()));
++      if (i >= present)
++        rows.back() += "   " + Label(10005);
+     }
+     if (apply)
+       rows.push_back(Label(65844));
+     int selected = 0;
+-    while (Current(output))
++    while (Engine())
+     {
+-      selected = Select(StringUtils::Format("{}   {} Hz", Label(1000), output.sampleRate), rows,
+-                        selected);
+-      if (selected < 0)
+-        return false;
+-      if (!Current(output))
+-      {
+-        Changed();
++      selected = Select(Label(1000), rows, selected);
++      if (selected < 0 || !Engine())
+         return false;
+-      }
+-      if (static_cast<size_t>(selected) == preview.profile.channels.size())
++      if (static_cast<size_t>(selected) == speakers.size())
+       {
+-        const auto text = preview.loweredDb > 0
++        const auto text = filters.loweredDb > 0
+                               ? StringUtils::Format(Label(65848),
+-                                                    StringUtils::Format("{:.1f}", preview.loweredDb))
++                                                    StringUtils::Format("{:.1f}", filters.loweredDb))
+                               : Label(65839);
+-        return apply && HELPERS::ShowYesNoDialogText(CVariant{Label(65844)}, CVariant{text}) ==
+-                            HELPERS::DialogResponse::CHOICE_YES;
++        return HELPERS::ShowYesNoDialogText(CVariant{Label(65844)}, CVariant{text}) ==
++               HELPERS::DialogResponse::CHOICE_YES;
+       }
+-      const auto& channel = preview.profile.channels[selected];
+       std::vector<std::string> bands;
+-      for (const auto& band : channel.effects)
++      for (const auto& band : filters.profile.For(speakers[selected]).effects)
+         bands.emplace_back(StringUtils::Format(
+             "{}   {}{:g} Hz   {:+g} dB   Q {:g}", Label(band.on ? 16041 : 351),
+             band.shape == Shape::PEAK ? "" : band.shape == Shape::LOW_SHELF ? "LSC " : "HSC ",
+@@ -224,7 +208,6 @@ struct Dialog
+         bands.push_back(Label(231));
+       Select(rows[selected], bands);
+     }
+-    Changed();
+     return false;
+   }
+ };
+@@ -259,20 +242,14 @@ void ShowEqualizer()
+ 
+   const auto settings = CServiceBroker::GetSettingsComponent();
+   const auto profiles = settings ? settings->GetProfileManager() : nullptr;
+-  const auto session = Session();
+-  const int account = profiles ? profiles->GetReadyProfileId() : -1;
+-  if (!session || account < 0)
+-    return;
++  Dialog dialog{Session()};
++  if (dialog.session && profiles && profiles->GetReadyProfileId() >= 0)
++    EDITOR::Edit(dialog);
++}
+ 
+-  auto* engine = dynamic_cast<ActiveAE::CActiveAE*>(CServiceBroker::GetActiveAE());
+-  if (engine)
+-  {
+-    if (const auto output = engine->PcmControl().Bind(account))
+-    {
+-      Dialog dialog{engine, session, profiles};
+-      return EDITOR::Edit(dialog, *output);
+-    }
+-  }
+-  Message(Label(65845));
++void LeaveProfile()
++{
++  if (auto* engine = dynamic_cast<ActiveAE::CActiveAE*>(CServiceBroker::GetActiveAE()))
++    engine->Equalizer().Leave();
+ }
+ } // namespace AE::PEQ
+diff --git a/xbmc/settings/HadesEqualizer.h b/xbmc/settings/HadesEqualizer.h
+index 9e1b397224d6605ecd8b9bfb3503c070c83825d4..4753c046db621a4ecaa7e376aa61b88dac8e44ee 100644
+--- a/xbmc/settings/HadesEqualizer.h
++++ b/xbmc/settings/HadesEqualizer.h
+@@ -15,6 +15,10 @@ namespace AE::PEQ
+ inline constexpr auto SETTING = "audiooutput.hadesequalizer";
+ void ShowEqualizer();
+ 
++// Before a user signs out or another profile loads. The filters of this one
++// stop, and what a dialog or a file still being read brings later is refused.
++void LeaveProfile();
++
+ class CEqualizerSettings final : public ISettingCallback
+ {
+ public:
+diff --git a/xbmc/settings/HadesPcmEditor.h b/xbmc/settings/HadesPcmEditor.h
+index 91e4d9bc27bd3ca8fbe0c79a64491d9a0730aeea..68e2052528ff129bb4f8bc1ef42d1d30c3c79eae 100644
+--- a/xbmc/settings/HadesPcmEditor.h
++++ b/xbmc/settings/HadesPcmEditor.h
+@@ -8,10 +8,12 @@
+ 
+ #pragma once
+ 
+-#include "cores/AudioEngine/Utils/AEPeqImport.h"
++#include "cores/AudioEngine/Utils/AEPeqControl.h"
+ 
+ #include <algorithm>
++#include <memory>
+ #include <optional>
++#include <string>
+ #include <utility>
+ #include <vector>
+ 
+@@ -20,86 +22,66 @@ namespace AE::PEQ::EDITOR
+ enum class Action
+ {
+   IMPORT,
+-  INSPECT,
++  VIEW,
++  ENABLE,
+   DISABLE,
+   UNDO
+ };
+ 
+-// Only the ticket goes to the worker. Recheck the account and output after
+-// every dialog, including a confirmation left open during a device change.
+-// The owner and dialog are never captured by detached work.
++// One visit to the equalizer, from the menu to the change. Every dialog can stay
++// open while the user signs out or Kodi closes. Ask for the engine again after
++// each one, and let it refuse a change that belongs to an earlier session.
+ template<class Dialog>
+-void Edit(Dialog& dialog, const Output& output)
++void Edit(Dialog& dialog)
+ {
+-  auto* owner = dialog.Current(output);
+-  if (!owner)
++  auto* control = dialog.Engine();
++  if (!control)
+     return;
+-  auto current = owner->Selected(output.account);
++  const auto state = control->Get();
++  if (state.unusable)
++    dialog.Unusable();
++
+   std::vector<Action> actions{Action::IMPORT};
+-  if (current)
++  if (state.choice.filters)
+   {
+-    actions.push_back(Action::INSPECT);
+-    actions.push_back(Action::DISABLE);
++    actions.push_back(Action::VIEW);
++    actions.push_back(state.choice.on ? Action::DISABLE : Action::ENABLE);
+   }
+-  if (owner->CanUndo(output.account))
++  if (state.previous)
+     actions.push_back(Action::UNDO);
+-
+-  const auto choice = dialog.Choose(actions, output, !!current);
+-  if (!choice || std::find(actions.begin(), actions.end(), *choice) == actions.end())
++  const auto action = dialog.Choose(actions, state);
++  if (!action || std::find(actions.begin(), actions.end(), *action) == actions.end())
+     return;
+-  if (dialog.Current(output) != owner)
+-    return dialog.Changed();
+ 
+-  switch (*choice)
++  Choice next{state.choice.filters, *action == Action::ENABLE};
++  if (*action == Action::VIEW)
++  {
++    dialog.Review(*next.filters, state, false);
++    return;
++  }
++  if (*action == Action::IMPORT)
+   {
+-    case Action::INSPECT:
+-      dialog.Review(output, *current, false);
++    const auto path = dialog.Pick();
++    if (path.empty())
+       return;
+-    case Action::DISABLE:
+-      if (!owner->Disable(output.account))
+-        dialog.Changed();
++    auto result = dialog.Load(path);
++    if (!result)
+       return;
+-    case Action::UNDO:
+-      if (!owner->Undo(output.account))
+-        dialog.Changed();
++    auto* filters = std::get_if<Filters>(&*result);
++    if (!filters)
++      return dialog.Report(*result);
++    if (!ChangesSound(filters->profile))
++      return dialog.Neutral();
++    if (!dialog.Review(*filters, state, true))
+       return;
+-    case Action::IMPORT:
+-      break;
++    next = {std::make_shared<const Filters>(std::move(*filters)), true};
+   }
+ 
+-  const auto path = dialog.Pick();
+-  if (path.empty())
++  control = dialog.Engine();
++  if (!control || !(*action == Action::UNDO ? control->Undo(state.session)
++                                            : control->Set(state.session, std::move(next))))
+     return;
+-  if (dialog.Current(output) != owner)
+-    return dialog.Changed();
+-  auto ticket = owner->Begin(output.account);
+-  if (!ticket)
+-    return dialog.Changed();
+-
+-  const auto result = dialog.Load(ticket, path);
+-  bool changed = dialog.Current(output) != owner;
+-  if (!changed && result)
+-  {
+-    if (const auto* candidate = std::get_if<Import::Candidate>(&*result))
+-    {
+-      if (!ChangesSound(candidate->Contents().profile))
+-        dialog.Neutral();
+-      else if (dialog.Review(output, candidate->Contents(), true))
+-      {
+-        changed = dialog.Current(output) != owner;
+-        if (!changed && owner->Confirm(output.account, ticket, *candidate))
+-          return;
+-        changed = true;
+-      }
+-    }
+-    else
+-      dialog.Report(*result);
+-  }
+-  // A modal dialog can outlive the engine. Release the ticket only through
+-  // the live owner. Cancel cannot revoke a later import.
+-  if (dialog.SameOwner())
+-    owner->Cancel(ticket);
+-  if (changed)
+-    dialog.Changed();
++  if (control->Get().unusable)
++    dialog.Unusable();
+ }
+ } // namespace AE::PEQ::EDITOR
