@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:12:52 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Keep the settings of a file skipped
+ unopened
+
+A file asked for while another one is still opening replaces it before
+its input is opened. The one left out was then closed as if it had
+played: the settings of the video before it were saved as its own, and
+a stop at that moment used the input that does not exist and ended Kodi.
+
+Nothing of such a file is saved now, and its closing asks for its input
+first.
+---
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp | 10 ++++++++--
+ xbmc/cores/VideoPlayer/VideoPlayer.h   |  2 +-
+ 2 files changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 7f6b282fd0c9e7015c124af301845fffb0d01d1c..42b67dbb9618c24630771f21aabfe03bfaddf225 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -4730,6 +4730,10 @@ void CVideoPlayer::SendPlayerMessage(std::shared_ptr<CDVDMsg> pMsg, unsigned int
+ 
+ bool CVideoPlayer::UpdateClosingItem(CFileItem& item, bool& closed)
+ {
++  // Hades: another file was asked for before this one opened (Prepare())
++  if (!m_pInputStream)
++    return false;
++
+   const bool openedOnPlaylist{IsBlurayPlaylist(item.GetDynPath())};
+   UpdateFileItemStreamDetails(item, UpdateStreamDetails::UPDATE_IF_FLAGGED);
+ 
+@@ -4928,10 +4932,12 @@ void CVideoPlayer::HandleMessages()
+ 
+       IPlayerCallback *cb = &m_callback;
+       CFileItem fileItem(m_item);
+-      bool played{true};
++      // Hades: a file that another one replaced before it opened (Prepare()) keeps the settings it
++      // has: the ones here are still of the video before it
++      bool played{m_pInputStream != nullptr};
+       // Leaving a playlist here isn't its end, eg. a seek into another part of a disc stack, so it
+       // is saved as opened and not judged stopped or finished
+-      if (!m_pInputStream || IsBlurayPlaylist(fileItem.GetDynPath()))
++      if (played && IsBlurayPlaylist(fileItem.GetDynPath()))
+         UpdateFileItemStreamDetails(fileItem, UpdateStreamDetails::UPDATE_IF_FLAGGED);
+       else
+       {
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index c8fcc21164a4dba744f366b469f792fe5b5e413a..0ad2dab0a0b7ed2233a5bbe2e0e2e6ffc152be94 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -740,7 +740,7 @@ protected:
+    * \brief Turns the closing \p item into what is saved for it, for a disc played through its menu
+    * the main title played.
+    * \return false for a Blu-ray closed in its menu before a title played, as no settings belong to
+-   * what it would have played
++   * what it would have played (Hades: and for a file that never opened)
+    */
+   bool UpdateClosingItem(CFileItem& item, bool& closed);
+   int GetPreviousChapter();
