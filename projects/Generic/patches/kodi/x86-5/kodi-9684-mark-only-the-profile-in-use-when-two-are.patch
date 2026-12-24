@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:17:11 +0000
+Subject: [PATCH] [Hades][dialogs] Mark only the profile in use when two are
+ compared
+
+The lists of the comparison draw a mark on the row where they open. That
+is right for the profile that the video has now. But the second list
+also marked a profile that was only proposed, and the question of what
+stays marked its first answer as if it had been chosen already.
+
+Those two open at the same row, with no mark.
+---
+ xbmc/dialogs/GUIDialogHadesCompare.cpp | 17 +++++++++++------
+ 1 file changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/dialogs/GUIDialogHadesCompare.cpp b/xbmc/dialogs/GUIDialogHadesCompare.cpp
+index 4a3e4d37b97c2850ee3d6c0914b0395f6044da88..910ff1779c768b45c1d896c9cb79720258fc3425 100644
+--- a/xbmc/dialogs/GUIDialogHadesCompare.cpp
++++ b/xbmc/dialogs/GUIDialogHadesCompare.cpp
+@@ -71,10 +71,12 @@ std::vector<std::string> NamesOf(const std::vector<PROFILES::Chosen>& choices)
+   return names;
+ }
+ 
+-//! A list over the video. \return the row chosen, or nothing where it was closed
++//! A list over the video, open at a row, which has a mark if it is what the video has now
++//! \return the row chosen, or nothing where it was closed
+ std::optional<int> Choose(const std::string& heading,
+                           const std::vector<std::string>& rows,
+-                          int first)
++                          int first,
++                          bool inUse)
+ {
+   auto* dialog = Windows().GetWindow<CGUIDialogSelect>(WINDOW_DIALOG_SELECT);
+   if (!dialog)
+@@ -83,7 +85,10 @@ std::optional<int> Choose(const std::string& heading,
+   dialog->SetHeading(CVariant{heading});
+   for (const std::string& row : rows)
+     dialog->Add(row);
+-  dialog->SetSelected(first);
++  if (inUse)
++    dialog->SetSelected(first);
++  else
++    dialog->SetFocusedRow(first);
+   dialog->Open();
+   // (closed by something else, it answers with the row selected at the start)
+   if (!dialog->IsConfirmed() || dialog->GetSelectedItem() < 0)
+@@ -128,7 +133,7 @@ bool CGUIDialogHadesCompare::Ask()
+   size_t b = now ? 0 : 1;
+   if (choices.size() > 2)
+   {
+-    const auto first = Choose(Text(65931), names, static_cast<int>(a));
++    const auto first = Choose(Text(65931), names, static_cast<int>(a), true);
+     if (!first)
+       return false;
+     a = static_cast<size_t>(*first);
+@@ -144,7 +149,7 @@ bool CGUIDialogHadesCompare::Ask()
+         others.push_back(i);
+         rows.push_back(names[i]);
+       }
+-    const auto second = Choose(Text(65932), rows, selected);
++    const auto second = Choose(Text(65932), rows, selected, a != now);
+     if (!second)
+       return false;
+     b = others[static_cast<size_t>(*second)];
+@@ -217,7 +222,7 @@ void CGUIDialogHadesCompare::Finish()
+     rows.push_back(answer.second);
+ 
+   m_asking = true;
+-  const auto row = Choose(Text(65930), rows, 0);
++  const auto row = Choose(Text(65930), rows, 0, false);
+   m_asking = false;
+   // (it ended while the question was there: the video was paused, or another one plays)
+   if (!COMPARE::Active())
