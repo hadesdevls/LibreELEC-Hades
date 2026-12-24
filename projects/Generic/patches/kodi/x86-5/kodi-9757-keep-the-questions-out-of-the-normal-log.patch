@@ -1,0 +1,738 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:23:34 +0000
+Subject: [PATCH] [Hades][Projector] Keep the questions out of the normal log
+
+While a page or the TV shows the projector, it is asked how it is every
+few seconds, and each question left three lines: 202 in half a minute.
+In an evening they hid what is needed to find a fault.
+
+The normal level now has the connection, what is sent to change
+something with its answer, and what the projector says that is not what
+it said before: one line with all that it has the first time, and then
+only what is another. The same thing changed again and again (a slider,
+a step of the lens) is one line, and what goes wrong at each try is
+said once. The debug level has every byte, as before, and the test of
+the connection still writes all of it.
+---
+ xbmc/network/ProjectorControl.cpp |  62 +++++++---
+ xbmc/network/ProjectorControl.h   |  20 +++-
+ xbmc/network/ProjectorLink.cpp    |  19 +++-
+ xbmc/network/ProjectorLink.h      |  14 ++-
+ xbmc/network/ProjectorPanel.cpp   | 182 +++++++++++++++++++++++++++++-
+ xbmc/network/ProjectorPanel.h     |  33 +++++-
+ 6 files changed, 296 insertions(+), 34 deletions(-)
+
+diff --git a/xbmc/network/ProjectorControl.cpp b/xbmc/network/ProjectorControl.cpp
+index 70114986ff5efad2641c3103d15712de182a6052..097a81050343db7eca1df07c1d45a882053e8c9f 100644
+--- a/xbmc/network/ProjectorControl.cpp
++++ b/xbmc/network/ProjectorControl.cpp
+@@ -333,13 +333,29 @@ void CProjectorControl::Process()
+       continue;
+     }
+     Tick();
++    WriteDiary();
+   }
+   EndTalk();
++  WriteDiary(true);
++}
++
++void CProjectorControl::WriteDiary(bool all)
++{
++  for (const std::string& line : m_panel->Diary(Now(), all))
++    CLog::Log(LOGINFO, "Projector: {} {}: {}", BrandName(m_config.brand), m_config.address, line);
++}
++
++int CProjectorControl::LevelOf(const std::string& trouble, int level)
++{
++  const bool again = trouble == m_saidTrouble;
++  m_saidTrouble = trouble;
++  return again ? LOGDEBUG : level;
+ }
+ 
+ std::unique_ptr<CSession> CProjectorControl::MakeSession(const Config& config,
+                                                          const std::atomic<bool>* stop,
+-                                                         const Timeouts& timeouts)
++                                                         const Timeouts& timeouts,
++                                                         Written written)
+ {
+   const std::string prefix =
+       StringUtils::Format("Projector: {} {}: ", BrandName(config.brand), config.address);
+@@ -347,7 +363,13 @@ std::unique_ptr<CSession> CProjectorControl::MakeSession(const Config& config,
+       config.brand, config.address, DefaultPort(config.brand), config.password,
+       [](const std::string& data)
+       { return KODI::UTILITY::CDigest::Calculate(KODI::UTILITY::CDigest::Type::SHA256, data); },
+-      [prefix](const std::string& line) { CLog::Log(LOGINFO, "{}{}", prefix, line); },
++      [prefix, written](Line kind, const std::string& line)
++      {
++        const Written least = kind == Line::CHANGE ? Written::CHANGES
++                              : kind == Line::LINK ? Written::LINK
++                                                   : Written::ALL;
++        CLog::Log(written >= least ? LOGINFO : LOGDEBUG, "{}{}", prefix, line);
++      },
+       stop ? stop : &m_stopTalk, timeouts);
+   session->PreferHashedPassword(m_hashed);
+   return session;
+@@ -371,6 +393,7 @@ void CProjectorControl::Tick()
+     m_blocked = false;
+     m_addressSaid = false;
+     m_noticeGiven = false;
++    m_saidTrouble.clear();
+     m_hashed = false;
+     m_model.clear();
+     m_problem = Failure::NONE;
+@@ -598,7 +621,7 @@ std::string CProjectorControl::RunTest(const Config& config)
+   // (Hades: a talk too: the next one not before TalkGapSeconds() after it)
+   const TalkEnd end(*this);
+   // (stopped where the user cancels it, or the settings no longer wait for it)
+-  auto session = MakeSession(config, &m_testStop);
++  auto session = MakeSession(config, &m_testStop, {}, Written::ALL);
+   Result result = session->Open();
+   Power power = Power::UNKNOWN;
+   std::string model;
+@@ -659,7 +682,7 @@ void CProjectorControl::Send(
+   // Hades: begun while the output settles (CSignalFollow::Settling()): what fails is asked again soon
+   // and quietly (QuietRetry(), CommandRefused())
+   const bool settling = m_signal.Settling(Now());
+-  auto session = MakeSession(config);
++  auto session = MakeSession(config, nullptr, {}, m_saidTrouble.empty() ? Written::LINK : Written::CHANGES);
+   Result result = session->Open();
+   if (!result.Ok())
+   {
+@@ -682,7 +705,7 @@ void CProjectorControl::Send(
+     m_off = true;
+     m_failures++;
+     m_retryAt = Now() + RetryAfter(m_failures);
+-    CLog::Log(LOGINFO, "Projector: it is {}: nothing sent; asked again in {:.0f} s",
++    CLog::Log(LevelOf(PowerName(power), LOGINFO), "Projector: it is {}: nothing sent; asked again in {:.0f} s",
+               PowerName(power), RetryAfter(m_failures));
+     if (playing && !m_noticeGiven)
+     {
+@@ -779,6 +802,7 @@ void CProjectorControl::Send(
+   session->Close();
+   m_failures = 0;
+   m_retryAt = 0.0;
++  m_saidTrouble.clear();
+   if (clean)
+   {
+     m_problem = Failure::NONE;
+@@ -799,7 +823,7 @@ void CProjectorControl::Failed(
+   {
+     m_retryAt = Now() + SETTLE_RETRY_SECONDS;
+     CLog::Log(
+-        LOGINFO,
++        LevelOf(std::string(doing) + FailureName(result.failure), LOGINFO),
+         "Projector: {}: {}{}{}; the output changed {:.0f} s ago and the projector may still be "
+         "locking onto it: asked again in {:.0f} s",
+         doing, FailureName(result.failure), result.detail.empty() ? "" : ": ", result.detail,
+@@ -837,9 +861,9 @@ void CProjectorControl::Failed(
+   }
+   m_failures++;
+   m_retryAt = Now() + RetryAfter(m_failures);
+-  CLog::Log(LOGWARNING, "Projector: {}: {}{}{}; asked again in {:.0f} s", doing,
+-            FailureName(result.failure), result.detail.empty() ? "" : ": ", result.detail,
+-            RetryAfter(m_failures));
++  CLog::Log(LevelOf(std::string(doing) + FailureName(result.failure), LOGWARNING),
++            "Projector: {}: {}{}{}; asked again in {:.0f} s", doing, FailureName(result.failure),
++            result.detail.empty() ? "" : ": ", result.detail, RetryAfter(m_failures));
+   if (playing && !m_noticeGiven)
+   {
+     m_noticeGiven = true;
+@@ -935,7 +959,7 @@ void CProjectorControl::Talk(const Config& config)
+   }
+   if (m_blocked)
+   {
+-    m_panel->Unreachable(m_problem, now);
++    m_panel->Unreachable({m_problem, ""}, now);
+     return;
+   }
+   const bool first = !m_talk;
+@@ -943,7 +967,7 @@ void CProjectorControl::Talk(const Config& config)
+   {
+     if (now < m_talkAfter || now < m_panelRetryAt)
+       return;
+-    m_talk = MakeSession(config, nullptr, BY_HAND);
++    m_talk = MakeSession(config, nullptr, BY_HAND, Written::NOTHING);
+     const Result result = m_talk->Open();
+     if (!result.Ok())
+     {
+@@ -957,9 +981,7 @@ void CProjectorControl::Talk(const Config& config)
+         m_blocked = true;
+         m_problem = result.failure;
+       }
+-      CLog::Log(LOGINFO, "Projector: connecting, for who looks at it: {}{}{}", FailureName(result.failure),
+-                result.detail.empty() ? "" : ": ", result.detail);
+-      m_panel->Unreachable(result.failure, Now());
++      m_panel->Unreachable(result, Now());
+       return;
+     }
+     m_hashed = m_talk->UsedHashedPassword();
+@@ -988,7 +1010,7 @@ void CProjectorControl::Talk(const Config& config)
+   if (first && turned.result.failure != Failure::STOPPED)
+   {
+     m_panelRetryAt = Now() + PANEL_RETRY_SECONDS;
+-    m_panel->Unreachable(turned.result.failure, Now());
++    m_panel->Unreachable(turned.result, Now());
+   }
+ }
+ 
+@@ -1077,7 +1099,7 @@ void CProjectorControl::TurnOn(const Config& config)
+ {
+   EndTalk();
+   const TalkEnd end(*this);
+-  auto session = MakeSession(config, nullptr, GOING);
++  auto session = MakeSession(config, nullptr, GOING, Written::CHANGES);
+   Result result = session->Open();
+   Power power = Power::UNKNOWN;
+   if (result.Ok())
+@@ -1098,7 +1120,8 @@ void CProjectorControl::TurnOn(const Config& config)
+   session->Close();
+   if (result.failure == Failure::STOPPED)
+     return;
+-  CLog::Log(LOGINFO, "Projector: with the PC: it is {}: {}{}{}", PowerName(power),
++  CLog::Log(LevelOf(std::string("with the PC") + PowerName(power) + FailureName(result.failure), LOGINFO),
++            "Projector: with the PC: it is {}: {}{}{}", PowerName(power),
+             result.Ok() ? (power == Power::STANDBY ? "turned on" : "left as it is") : FailureName(result.failure),
+             result.detail.empty() ? "" : ": ", result.detail);
+   // (the network may not be up yet; one that cools down can be turned on once it has)
+@@ -1107,7 +1130,10 @@ void CProjectorControl::TurnOn(const Config& config)
+                         result.failure == Failure::BUSY)
+     m_turnOnAt = Now() + (power == Power::COOLING ? 10.0 : 3.0);
+   else
++  {
+     m_turnOnUntil = 0.0;
++    m_saidTrouble.clear();
++  }
+ }
+ 
+ bool CProjectorControl::HoldPower(int message)
+@@ -1242,7 +1268,7 @@ void CProjectorControl::CountHours(const Config& config)
+     return;
+   m_hoursAt = Now() + HOURS_EVERY_SECONDS;
+   const TalkEnd end(*this);
+-  auto session = MakeSession(config, nullptr, GOING);
++  auto session = MakeSession(config, nullptr, GOING, Written::NOTHING);
+   Result result = session->Open();
+   Power power = Power::UNKNOWN;
+   if (result.Ok())
+diff --git a/xbmc/network/ProjectorControl.h b/xbmc/network/ProjectorControl.h
+index 177e819d43c3b96f1e37506d8e6ef153f66eccb9..23d354e16579929293a1a069c51daa64298b3458 100644
+--- a/xbmc/network/ProjectorControl.h
++++ b/xbmc/network/ProjectorControl.h
+@@ -47,7 +47,9 @@
+  * SETTLE_SECONDS after the output changed a projector that is busy or slow (locking onto the new
+  * signal) is asked again every 2 s without a notice (ProjectorPolicy.h, QuietRetry()). A command
+  * that the projector refuses is not repeated: it is said once, and in kodi.log with its answer.
+- * kodi.log has every byte sent and received (the password aside), and the player information a row
++ * kodi.log has the connection, what is sent to change something with its answer, and what the
++ * projector says that is not what it said before; in the debug level of the log, every byte sent and
++ * received (the password aside), as in the test of the connection. The player information has a row
+  * while it is on.
+  *
+  * Hades: and what else the projector has (ProjectorCommands.h): its light, its aperture, its gamma... by hand
+@@ -170,10 +172,23 @@ private:
+   //! (memory 0: none; anamorphic NO_ANAMORPHIC: none; signal NONE: no picture mode)
+   void Send(
+       const Config& config, bool playing, int memory, int anamorphic, Signal signal, int mode);
++  //! Hades: what of a talk goes to the log at its normal level; the rest to its debug level. Each one has those before
++  enum class Written : uint8_t
++  {
++    NOTHING, //!< it has words of its own: who looks at the projector (CPanel::Diary()), the hours
++    CHANGES, //!< what is changed: one that is tried again and again
++    LINK, //!< and the connection
++    ALL, //!< the test of the connection
++  };
+   //! a talk with the projector, stopped by stop (the thread's stop where none is given)
+   std::unique_ptr<CSession> MakeSession(const Config& config,
+                                         const std::atomic<bool>* stop = nullptr,
+-                                        const Timeouts& timeouts = {});
++                                        const Timeouts& timeouts = {},
++                                        Written written = Written::LINK);
++  //! Hades: what somebody who looks at the projector did and saw of it, to the log
++  void WriteDiary(bool all = false);
++  //! Hades: the level in the log of what went wrong: what went wrong at the try before too is not said again
++  int LevelOf(const std::string& trouble, int level);
+   //! Hades: whether something may be sent to that address
+   static bool Allowed(const Config& config);
+   //! Hades: what somebody who looks at the projector asks of it (ProjectorPanel.h), a few moments at a time
+@@ -239,6 +254,7 @@ private:
+   bool m_blocked = false; //!< the password: nothing more until the settings change
+   bool m_addressSaid = false;
+   bool m_noticeGiven = false;
++  std::string m_saidTrouble; //!< (Hades) LevelOf()
+   bool m_hashed = false;
+   std::string m_model;
+   // (Hades: what else goes with the kind of signal of now, that is still to be sent)
+diff --git a/xbmc/network/ProjectorLink.cpp b/xbmc/network/ProjectorLink.cpp
+index b79eea425c20ea7b6e6cbe2380567263ddeeca68..8cb46bd5aa9505dd74db88460e6a6897591188d7 100644
+--- a/xbmc/network/ProjectorLink.cpp
++++ b/xbmc/network/ProjectorLink.cpp
+@@ -409,9 +409,14 @@ CSession::~CSession()
+ }
+ 
+ void CSession::Say(const std::string& line) const
++{
++  Say(m_saying, line);
++}
++
++void CSession::Say(Line kind, const std::string& line) const
+ {
+   if (m_log)
+-    m_log(line);
++    m_log(kind, line);
+ }
+ 
+ Result CSession::Connect()
+@@ -463,7 +468,8 @@ Result CSession::Connect()
+     }
+   }
+   m_buffer.clear();
+-  Say("connected to " + m_address + " port " + port);
++  Say(Line::LINK, "connected to " + m_address + " port " + port);
++  m_saying = Line::QUESTION;
+   return {};
+ }
+ 
+@@ -634,7 +640,7 @@ Result CSession::Open()
+ void CSession::Close()
+ {
+   if (m_fd >= 0)
+-    Say("closed");
++    Say(Line::LINK, "closed");
+   Disconnect();
+   m_open = false;
+ }
+@@ -712,6 +718,7 @@ Result CSession::JvcOperation(const std::string& code, const std::string& value,
+   if (!m_open || m_fd < 0)
+     return {Failure::UNREACHABLE, "not connected"};
+   Gap();
++  m_saying = Line::CHANGE;
+   const std::string message = "!" + JVC_UNIT + code + value + "\n";
+   Result result = Send(message, Printable(message));
+   if (!result.Ok())
+@@ -734,6 +741,7 @@ Result CSession::JvcReference(const std::string& code, std::string& value, int t
+   if (!m_open || m_fd < 0)
+     return {Failure::UNREACHABLE, "not connected"};
+   Gap();
++  m_saying = Line::QUESTION;
+   const std::string message = "?" + JVC_UNIT + code + "\n";
+   Result result = Send(message, Printable(message));
+   if (!result.Ok())
+@@ -819,11 +827,12 @@ Result CSession::AdcpCommand(const std::string& command, int timeoutMs, std::str
+       return {Failure::PROTOCOL, Printable(line)};
+     }
+   }
++  m_saying = command.ends_with('?') ? Line::QUESTION : Line::CHANGE;
+   result = Send(command + "\r\n", Printable(command + "\r\n"));
+   if (result.Ok())
+     result = ReadUntil("\n", 1024, timeoutMs, line);
+   Disconnect();
+-  Say("closed");
++  Say(Line::LINK, "closed");
+   m_nextSendMs = NowMs() + m_timeouts.gapMs / 2;
+   if (!result.Ok())
+     return result;
+@@ -872,6 +881,7 @@ Result CSession::SdcpRequest(
+   }
+   else
+     request += static_cast<char>(0);
++  m_saying = set ? Line::CHANGE : Line::QUESTION;
+   result = Send(request, SdcpPrintable(request));
+   std::string head;
+   if (result.Ok())
+@@ -980,6 +990,7 @@ Result CSession::EpsonCommand(const std::string& command, int timeoutMs, std::st
+   if (!m_open || m_fd < 0)
+     return {Failure::UNREACHABLE, "not connected"};
+   Gap();
++  m_saying = command.ends_with('?') ? Line::QUESTION : Line::CHANGE;
+   Result result = Send(command + "\r", Printable(command + "\r"));
+   std::string line;
+   if (result.Ok())
+diff --git a/xbmc/network/ProjectorLink.h b/xbmc/network/ProjectorLink.h
+index a9d973745cac538eb126e6656bdc4ca5c82385f6..cba4aa9002ec0443cd1dac47824055f7374336f9 100644
+--- a/xbmc/network/ProjectorLink.h
++++ b/xbmc/network/ProjectorLink.h
+@@ -59,7 +59,8 @@
+  *    facts only.
+  *
+  * Every byte sent and received is said through the log callback, in printable form (bytes outside
+- * ASCII as \xNN), except a password and what is made of it, which are said as "(password)".
++ * ASCII as \xNN), except a password and what is made of it, which are said as "(password)"; and with
++ * what it is of (Line), so that a log at its normal level need not have every question.
+  */
+ 
+ #include <atomic>
+@@ -149,7 +150,14 @@ Address ReadAddress(const std::string& text);
+ struct Row; //!< Hades: a command of ProjectorCommands.h
+ enum class LensMove : uint8_t;
+ 
+-using Log = std::function<void(const std::string& line)>;
++//! Hades: what a line of the log is of
++enum class Line : uint8_t
++{
++  LINK, //!< the connection: opened, closed
++  CHANGE, //!< what is sent to change something, and its answer
++  QUESTION, //!< what is only asked, and its answer; and what is said to be let in
++};
++using Log = std::function<void(Line kind, const std::string& line)>;
+ using Sha256Hex = std::function<std::string(const std::string& data)>;
+ 
+ struct Timeouts
+@@ -240,6 +248,7 @@ private:
+   Result Wait(short events, int timeoutMs);
+   void Gap();
+   void Say(const std::string& line) const;
++  void Say(Line kind, const std::string& line) const;
+ 
+   // the protocols
+   Result OpenJvc();
+@@ -265,6 +274,7 @@ private:
+   bool m_open = false;
+   bool m_hashed = false;
+   bool m_preferHashed = false;
++  Line m_saying = Line::QUESTION; //!< Hades: what is said now is of this
+   int64_t m_nextSendMs = 0;
+   int64_t m_endByMs = 0; //!< Hades: EndBy()
+ };
+diff --git a/xbmc/network/ProjectorPanel.cpp b/xbmc/network/ProjectorPanel.cpp
+index 1c7c709ab94498c2ecaf9db0a5d79c4af1d110e9..dfed1b11102c9a404e00dc853cb54e97fa039b52 100644
+--- a/xbmc/network/ProjectorPanel.cpp
++++ b/xbmc/network/ProjectorPanel.cpp
+@@ -11,6 +11,8 @@
+ #include <algorithm>
+ #include <charconv>
+ #include <cstdio>
++#include <cstdlib>
++#include <utility>
+ 
+ namespace PROJECTOR
+ {
+@@ -48,6 +50,44 @@ bool Plausible(Brand brand, const Row& row, const std::string& said)
+   }
+   return false;
+ }
++
++const char* NameOf(Outcome outcome)
++{
++  switch (outcome)
++  {
++    case Outcome::DONE:
++      return "done";
++    case Outcome::WAITS:
++      return "waits";
++    case Outcome::NOT_THAT:
++      return "it has no such thing";
++    case Outcome::LOCKED:
++      return "the lens is locked";
++    case Outcome::OFF:
++      return "it is off";
++    case Outcome::CHANGING:
++      return "it warms up or cools down";
++    case Outcome::BUSY:
++      return "too much at once";
++    case Outcome::REFUSED:
++      return "not taken";
++    case Outcome::SILENT:
++      return "no answer";
++  }
++  return "";
++}
++
++//! the diary says one line of what is done again and again: a slider that goes on, a lens that goes the same way
++bool SameThing(const Ask& a, const Ask& b)
++{
++  return a.what == b.what && (a.what == Ask::What::SET ? a.item == b.item : a.number == b.number);
++}
++
++//! what moves by itself, or with the hours: written with the rest, and no reason to write
++bool Moves(Item item)
++{
++  return item == Item::IRIS || item == Item::LASER || item == Item::HOURS;
++}
+ } // namespace
+ 
+ // ---------------------------------------------------------------------------------------------- any thread
+@@ -175,6 +215,11 @@ void CPanel::Reset(Brand brand)
+   m_silentUntil.fill(0.0);
+   m_silences.fill(0);
+   m_suspect = -1;
++  WriteRun();
++  m_written.fill("");
++  m_writtenSilent.fill(false);
++  m_writtenHow.clear();
++  m_why.clear();
+ }
+ 
+ void CPanel::Learn(Power power, const std::string& model)
+@@ -194,6 +239,8 @@ void CPanel::Learn(Power power, const std::string& model)
+     m_told.is = ModelOf(m_told.brand, model);
+     ++m_told.revision;
+   }
++  // (that talk has its own words in the log)
++  WriteHow();
+ }
+ 
+ void CPanel::Changed()
+@@ -233,12 +280,14 @@ int CPanel::WaitMs(double now) const
+   return Watched(now) ? 100 : -1;
+ }
+ 
+-void CPanel::Unreachable(Failure failure, double now)
++void CPanel::Unreachable(const Result& result, double now)
+ {
++  const Failure failure = result.failure;
+   std::lock_guard lock(m_lock);
++  m_why = result.detail;
+   while (!m_asked.empty())
+   {
+-    Say(m_asked.front(), Outcome::SILENT);
++    Say(m_asked.front(), Outcome::SILENT, now);
+     m_asked.pop_front();
+   }
+   // (what it was asked last is not what it is silent about: it is gone)
+@@ -252,12 +301,133 @@ void CPanel::Unreachable(Failure failure, double now)
+   m_powerAt = now;
+ }
+ 
+-void CPanel::Say(const Ask& ask, Outcome outcome)
++void CPanel::Say(const Ask& ask, Outcome outcome, double now)
+ {
+   m_told.last = ask;
+   m_told.outcome = outcome;
+   ++m_told.number;
+   ++m_told.revision;
++  if (m_run && m_run->outcome == outcome && SameThing(m_run->ask, ask))
++    m_run = Run{ask, outcome, m_run->times + 1, now};
++  else
++  {
++    WriteRun();
++    m_run = Run{ask, outcome, 1, now};
++  }
++}
++
++// ---- the diary (locked)
++
++void CPanel::WriteRun()
++{
++  if (!m_run)
++    return;
++  const auto& [ask, outcome, times, at] = *m_run;
++  std::string what;
++  switch (ask.what)
++  {
++    case Ask::What::SET:
++      what = std::string(IdOf(ask.item)) + "=" + ask.value;
++      // (what it says then is no news, where it is this)
++      if (outcome == Outcome::DONE)
++        m_written[At(ask.item)] = ask.value;
++      break;
++    case Ask::What::MEMORY:
++      what = "lens memory " + std::to_string(ask.number);
++      break;
++    case Ask::What::LENS:
++      what = std::string("lens ") + LENS_IDS[static_cast<size_t>(ask.number)];
++      break;
++    case Ask::What::POWER:
++      what = ask.number ? "turned on" : "turned off";
++      break;
++  }
++  if (times > 1)
++    what += ask.what == Ask::What::SET ? ", the last of " + std::to_string(times) : ", " + std::to_string(times) + " times";
++  m_lines.push_back("by hand: " + what + ": " + NameOf(outcome));
++  m_run.reset();
++}
++
++std::string CPanel::WriteHow()
++{
++  std::string how;
++  if (m_told.problem != Failure::NONE)
++    how = std::string("it does not answer: ") + FailureName(m_told.problem) + (m_why.empty() ? "" : ": " + m_why);
++  // (a JVC says which one it is right after how it is: one line of both)
++  else if (m_told.power != Power::UNKNOWN && (m_told.power != Power::ON || m_told.brand != Brand::JVC || !m_told.model.empty()))
++    how = std::string("it is ") + PowerName(m_told.power) + (m_told.model.empty() ? "" : ", " + m_told.model);
++  if (how == m_writtenHow)
++    return "";
++  if (!how.empty())
++    m_writtenHow = how;
++  return how;
++}
++
++std::string CPanel::WriteItems()
++{
++  const auto differs = [this](size_t i)
++  {
++    const Reading& reading = m_told.items[i];
++    const std::string& before = m_written[i];
++    if ((reading.known ? reading.value : "") == before)
++      return false;
++    // (a rate is measured: 59.94 Hz are 59.93 a moment later)
++    const auto was = NumberOf(m_told.brand, before);
++    const auto is = NumberOf(m_told.brand, reading.value);
++    return static_cast<Item>(i) != Item::RATE || !was || !is || std::abs(*was - *is) > 1;
++  };
++  bool news = false;
++  for (size_t i = 0; i < ITEMS; ++i)
++    news = news || (differs(i) && (!Moves(static_cast<Item>(i)) || m_written[i].empty()));
++  if (!news)
++    return "";
++  std::string text;
++  for (size_t i = 0; i < ITEMS; ++i)
++    if (differs(i))
++    {
++      const Reading& reading = m_told.items[i];
++      const bool letters = i >= At(Item::VERSION);
++      m_written[i] = reading.known ? reading.value : "";
++      text += std::string(" ") + ITEM_IDS[i] + "=" +
++              (!reading.known ? "-" : letters ? "\"" + reading.value + "\"" : reading.value);
++    }
++  return "it says" + text;
++}
++
++std::vector<std::string> CPanel::Diary(double now, bool all)
++{
++  std::lock_guard lock(m_lock);
++  if (!m_run && m_lines.empty() && m_writtenRevision == m_told.revision)
++    return {};
++  all = all || !Watched(now);
++  if (m_run && (all || now - m_run->at >= RUN_SECONDS))
++    WriteRun();
++  // (what was changed goes before what came of it)
++  if (!m_run)
++  {
++    if (const std::string how = WriteHow(); !how.empty())
++      m_lines.push_back(how);
++    Item item{};
++    const bool on = m_told.power == Power::ON;
++    const bool asked = all || (m_asked.empty() && !NextToRead(now, item));
++    if (!on || asked)
++      m_writtenRevision = m_told.revision;
++    if (on && asked)
++    {
++      if (const std::string items = WriteItems(); !items.empty())
++        m_lines.push_back(items);
++      std::string silent;
++      for (size_t i = 0; i < ITEMS; ++i)
++        if (m_silentUntil[i] > now + AGAIN_SECONDS && !m_writtenSilent[i])
++        {
++          m_writtenSilent[i] = true;
++          silent += std::string(" ") + ITEM_IDS[i];
++        }
++      if (!silent.empty())
++        m_lines.push_back("it says nothing of" + silent);
++    }
++  }
++  return std::exchange(m_lines, {});
+ }
+ 
+ void CPanel::Stale(Item first, Item last)
+@@ -338,6 +508,7 @@ Result CPanel::Read(CSession& session, Item item, double now)
+     // (it answered: it is there, and has no such thing)
+     reading = {};
+     m_silentUntil[At(item)] = now + SILENCE_SECONDS;
++    ++m_told.revision;
+     result = {};
+   }
+   else if (result.failure == Failure::NO_ANSWER)
+@@ -485,8 +656,7 @@ CPanel::Turned CPanel::Turn(CSession& session,
+         m_silentUntil[which] = m_powerAt + (again ? AGAIN_SECONDS : SILENCE_SECONDS);
+         if (!again)
+         {
+-          if (m_told.items[which].known)
+-            ++m_told.revision;
++          ++m_told.revision;
+           m_told.items[which] = {};
+           m_silences[which] = 0;
+         }
+@@ -555,7 +725,7 @@ CPanel::Turned CPanel::Turn(CSession& session,
+     {
+       const Outcome outcome = Do(session, ask, now, turned);
+       std::lock_guard lock(m_lock);
+-      Say(ask, outcome);
++      Say(ask, outcome, clock());
+     }
+     else if (read)
+     {
+diff --git a/xbmc/network/ProjectorPanel.h b/xbmc/network/ProjectorPanel.h
+index 2c50853c0aca54196752707cfec4b1c5906e280a..8fdc5f08a5a592eab8115e9dc7de45550b8f62d3 100644
+--- a/xbmc/network/ProjectorPanel.h
++++ b/xbmc/network/ProjectorPanel.h
+@@ -20,6 +20,8 @@
+  *    not asked again until somebody comes back later.
+  *  - While it warms up or cools down it is only asked how it is.
+  *  - The lens by hand is locked until it is unlocked, for LENS_SECONDS after the last step.
++ *  - The log has what was done and what is not as it was, in a few lines (Diary()): a page that is open for an evening
++ *    asks some thousands of questions, whose answers are the same.
+  */
+ 
+ #include "ProjectorCommands.h"
+@@ -31,6 +33,7 @@
+ #include <deque>
+ #include <functional>
+ #include <mutex>
++#include <optional>
+ #include <set>
+ #include <string>
+ #include <utility>
+@@ -79,6 +82,7 @@ public:
+   static constexpr double AGAIN_SECONDS = 4.0; //!< what it kept silent about is asked once more after this
+   static constexpr double SILENCE_SECONDS = 600.0; //!< ... and then left alone for this long
+   static constexpr int ANSWER_MS = 2000;
++  static constexpr double RUN_SECONDS = 2.0; //!< the same thing changed again within this is one line of the diary
+   static constexpr size_t MOST_ASKED = 12;
+ 
+   struct Reading
+@@ -127,7 +131,13 @@ public:
+   //! How often the thread looks here while somebody watches, in ms; -1: nobody does
+   int WaitMs(double now) const;
+   //! It could not be reached: what was asked is lost
+-  void Unreachable(Failure failure, double now);
++  void Unreachable(const Result& result, double now);
++  /*!
++   * \brief What there is to write in the log since the last time: what was changed by hand, how the projector is, and
++   *        what it says that is not what it said before (once all of it was asked, in one line)
++   * \param all it is the last time: what still waits for something is written too
++   */
++  std::vector<std::string> Diary(double now, bool all = false);
+ 
+   struct Turned
+   {
+@@ -151,12 +161,15 @@ public:
+ 
+ private:
+   bool Watched(double now) const { return now < m_watchedUntil; }
+-  void Say(const Ask& ask, Outcome outcome);
++  void Say(const Ask& ask, Outcome outcome, double now);
+   void Stale(Item first, Item last);
+   void ForgetRefused();
+   bool NextToRead(double now, Item& item) const;
+   Outcome Do(CSession& session, const Ask& ask, double now, Turned& turned);
+   Result Read(CSession& session, Item item, double now);
++  void WriteRun();
++  std::string WriteHow();
++  std::string WriteItems();
+ 
+   mutable std::mutex m_lock;
+   Told m_told;
+@@ -170,6 +183,22 @@ private:
+   std::array<double, ITEMS> m_silentUntil{}; //!< it kept silent about it
+   std::array<uint8_t, ITEMS> m_silences{};
+   int m_suspect{-1}; //!< the item after which nothing came: silent about it, or gone
++
++  // (what the diary has already)
++  struct Run
++  {
++    Ask ask;
++    Outcome outcome{Outcome::DONE};
++    int times{1};
++    double at{0.0};
++  };
++  std::optional<Run> m_run; //!< the last thing that was changed by hand: more of the same may come
++  std::vector<std::string> m_lines;
++  std::array<std::string, ITEMS> m_written;
++  std::array<bool, ITEMS> m_writtenSilent{};
++  std::string m_writtenHow;
++  unsigned int m_writtenRevision{0}; //!< ... and all of it is written up to this one
++  std::string m_why; //!< why it does not answer, as the connection says it
+ };
+ 
+ // ---- what goes with each kind of film
