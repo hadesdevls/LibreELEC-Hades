@@ -60,7 +60,9 @@
 #      file is the same; the first one, read on this side, has not changed by a byte. "remove" then takes LibreELEC Hades off
 #      the second one, and its space for films stays, with the file.
 # One VM at a time; refuses with less than 8 GB available. Writes only under $REGRESS_WORK/installer-qemu.
-# Settings: REGRESS_OVMF_CODE and REGRESS_OVMF_VARS (default /usr/share/OVMF/OVMF_CODE_4M.fd and OVMF_VARS_4M.fd).
+# Settings: REGRESS_OVMF_CODE and REGRESS_OVMF_VARS (default /usr/share/OVMF/OVMF_CODE_4M.fd and OVMF_VARS_4M.fd);
+# REGRESS_VM_LIMIT, the seconds that the commands of a start may take (3600: those of T take three quarters of
+# an hour in a PC that does other things too; the VM powers off when they end).
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -72,6 +74,7 @@ INST=$HERE/../../hades-installer-linux/LibreELEC-Hades-Installer.py
 CODE=${REGRESS_OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
 VARS=${REGRESS_OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}
 R=$RG_W/run
+LONG=${REGRESS_VM_LIMIT:-3600}
 need=("$B.img.gz" "$CODE" "$VARS")
 [ "$ONLY" = d1 ] || need+=("$B.kernel" "$B.tar" "$INST")
 for f in "${need[@]}"; do [ -f "$f" ] || rg_fail "no $f"; done
@@ -263,7 +266,7 @@ vm() {
     args+=(-vga std -no-reboot -drive "if=pflash,format=raw,unit=0,readonly=on,file=$CODE"
            -drive "if=pflash,format=raw,unit=1,file=$R/vars.fd")
   fi
-  setsid nohup timeout 1500 systemd-run --user --scope -q -p MemoryMax=4G -p MemorySwapMax=0 \
+  setsid nohup timeout $((LONG + 300)) systemd-run --user --scope -q -p MemoryMax=4G -p MemorySwapMax=0 \
     qemu-system-x86_64 "${args[@]}" > "$R/$name-qemu.log" 2>&1 < /dev/null &
   # (a start that QEMU refuses is said at once, with QEMU's words, instead of after the wait for its shell)
   sleep 3
@@ -373,16 +376,16 @@ case_tools() {
   # the second drive: a partition with files of its own, and after it room for the two of LibreELEC Hades (t-second fills them:
   # with those of the image as they are, the system of the image would not start next to them, D1)
   mkdir own && seq 1 200000 > own/film.txt && mke2fs -q -t ext4 -L FILMS -d own own.img 300M && rg_rm "$R/own"
-  truncate -s 3G shared.img
+  truncate -s 1536M shared.img
   { echo 'label: gpt'; echo "start=$at, size=614400, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4"
     sfdisk -d img.raw | sed -n 's/.*size= *\([0-9]*\), type=\([0-9A-F-]*\).*/\1 \2/p' | awk '{ print "size=" $1 ", type=" $2 }'; } | sfdisk -q shared.img
   dd if=own.img of=shared.img bs=1M oflag=seek_bytes seek=$((at * 512)) conv=notrunc status=none
   rm -f own.img
   # the third one: only room for the two of LibreELEC Hades
-  truncate -s 3G alone.img
-  { echo 'label: gpt'; echo first-lba=2048; sfdisk -d img.raw | sed -n 's/.*size= *\([0-9]*\), type=\([0-9A-F-]*\).*/size=\1, type=\2/p'; } | sfdisk -q alone.img
+  truncate -s 1536M alone.img
+  { echo 'label: gpt'; echo 'first-lba: 2048'; sfdisk -d img.raw | sed -n 's/.*size= *\([0-9]*\), type=\([0-9A-F-]*\).*/size=\1, type=\2/p'; } | sfdisk -q alone.img
   DRIVES="usb.img:serial=HADESUSB0001 shared.img:serial=HADESUSB0002 alone.img:serial=HADESUSB0003" vm t kernel "hadestest=t systemd.mask=udevil-mount@.service"
-  wait_vm t 1200
+  wait_vm t "$LONG"
   # ok <name of the command> <its exit status> <text that it has to say>... <- what is expected>
   ok() {
     local n=$1 rc=$2 x good=0
@@ -411,7 +414,7 @@ case_tools() {
   ok t-half-repair 0 "'gone': ['Partition 1:" 'LibreELEC Hades is updated' "the half of the window: repair"
   ok t-half-whole 0 "'broken': False" 'storage the same' "the half of the window: check finds it whole, and the storage is the same"
   ok t-mark 0 'sdb 6 marks' 'sdc 6 marks' "a mark is on the two drives whose LibreELEC Hades is overwritten"
-  ok t-alone 0 'LibreELEC Hades is removed' 'Everything it held was overwritten (3.2 GB)' 'steps of its progress' "'can_stop': True" "the half of the window: remove, overwriting a drive that has LibreELEC Hades alone, which is a normal one again"
+  ok t-alone 0 'LibreELEC Hades is removed' 'Everything it held was overwritten (1.6 GB)' 'steps of its progress' "'can_stop': True" "the half of the window: remove, overwriting a drive that has LibreELEC Hades alone, which is a normal one again"
   ok t-marks 0 'sdb 0 marks' 'sdc 0 marks' 'It can be written' "remove --overwrite: the mark is nowhere on either"
   ok t-shared 0 'LibreELEC Hades is removed' 'Everything it held was overwritten' 'What else is on that disk stays as it is' 'its other partition the same' "remove --overwrite: the two partitions go, and the other one of the disk has not changed"
   [ "$(out_of $L ': t-shared;' | grep -c ' sdb[0-9]')" = 1 ]; expect $? "T: remove: the system sees one partition on that disk ($(out_of $L ': t-shared;' | grep -o ' sdb[0-9]*' | tr -d '\n'))"
@@ -445,7 +448,7 @@ case_move() {
     expect $good "M: $1"
   }
   DRIVES="first.img:serial=HADESUSB0001 second.img:serial=HADESUSB0002" vm m kernel "hadestest=m systemd.mask=udevil-mount@.service"
-  wait_vm m 1200
+  wait_vm m "$LONG"
   grep -q '^== done' $L; expect $? "M: every command of the first start ran ($(tail -n 1 $L))"
   ok m-write 0 'written and read back, identical' "the image is written to the first drive, with a space for films"
   ok m-film 0 "a film is put in its space for films"
@@ -455,7 +458,7 @@ case_move() {
   before=$(sha256sum < first.img)
   L=n.log
   DRIVES="first.img:serial=HADESUSB0001 second.img:serial=HADESUSB0002" vm n kernel "hadestest=n systemd.mask=udevil-mount@.service"
-  wait_vm n 1500
+  wait_vm n "$LONG"
   grep -q '^== done' $L; expect $? "M: every command of the second start ran ($(tail -n 1 $L))"
   [ "$(cat m.log n.log | grep -c 'Traceback')" = 0 ]; expect $? "M: no command broke"
   ok n-system 1 'cannot be written' "a move to the disk of the system is refused"
@@ -485,7 +488,7 @@ fi
 # ---- A
 echo "== A $(date -u +%T)"
 vm a kernel "hadestest=a systemd.mask=udevil-mount@.service"
-wait_vm a 1200
+wait_vm a "$LONG"
 L=a.log
 grep -q '^== done' $L; expect $? "A: every command ran ($(tail -n 1 $L))"
 out_of $L ' list' | grep -A3 '^/dev/sda' | grep -q 'can be written'; expect $? "A: the list offers the USB drive"
@@ -520,7 +523,7 @@ resized usb.img "$p2before" b-check.log; expect $? "B: the storage partition and
 # ---- C
 echo "== C $(date -u +%T)"
 vm c kernel hadestest=c
-wait_vm c 1200
+wait_vm c "$LONG"
 L=c.log
 grep -q '^== done' $L; expect $? "C: every command ran ($(tail -n 1 $L))"
 out_of $L 'grep' | grep -q '/var/media/'; expect $? "C: LibreELEC mounted the drive as any drive plugged in ($(out_of $L grep | grep -o '/var/media/[A-Z]*' | tr '\n' ' '))"
@@ -576,7 +579,7 @@ swap() {
 DRIVES="usb.img:serial=HADESUSB0001 e-4kn.img:logical_block_size=4096,physical_block_size=4096" vm e kernel "hadestest=e systemd.mask=udevil-mount@.service"
 swap 'to copy the update to the drive:' stick0 e-copy1.img copy1; q1=$?
 swap 'to erase it and write the image:' copy1 e-copy2.img copy2; q2=$?
-wait_vm e 1200
+wait_vm e "$LONG"
 L=e.log
 grep -q '^== done' $L; expect $? "E: every command ran ($(tail -n 1 $L))"
 k=$(out_of $L '4kn-list' | sed -n 's/^4kn //p')
