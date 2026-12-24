@@ -100,6 +100,11 @@ struct CURL
 
 namespace StringUtils
 {
+template<typename Value>
+std::string Format(const std::string& text, const Value& value)
+{
+  return text + ", " + std::to_string(value);
+}
 void ToLower(std::string& s)
 {
   for (char& c : s)
@@ -2667,7 +2672,29 @@ void Menu()
     dialog.plan = {{"66008"}};
     TogglePlace(Item(alpha + std::to_string(i), "N"), alpha, Place::HOME);
   }
-  place("full", ReadPins(7)->Count() == Pins::MAX_PINS && trace.notices.back() == "N: 66020");
+  const std::string room = "66631, 24";
+  place("full", ReadPins(7)->Count() == Pins::MAX_PINS && trace.notices.back() == "N: " + room);
+  auto setting = Saved();
+  auto asked = dialog.history.size();
+  dialog.plan = {};
+  TogglePlace(Item(alpha + "40", "N"), alpha, Place::HOME);
+  TogglePlace(Item(entry, "New search", false), menu, Place::SEARCH);
+  place("said before a question", dialog.history.size() == asked && Saved() == setting &&
+        trace.notices.back() == "New search: " + room);
+  TogglePlace(Item(lookup, "Films"), alpha, Place::SEARCH);
+  place("or once the add-on told which", Saved() == setting && trace.notices.back() == "Films: " + room);
+  h.Act("edit", {{"15019"}, {room}});
+  place("and by the editor", Saved() == setting && h.Prop("Count") == "24" &&
+        dialog.history[dialog.history.size() - 2].back() == "15019");
+  // A folder that has a place changes it there.
+  const auto last = alpha + "22";
+  pages[last].asks = Page::TEXT;
+  TogglePlace(Item(last, "N"), alpha, Place::SEARCH);
+  place("a place already taken", IsPlaced(Item(last, "N"), Place::SEARCH) &&
+        ReadPins(7)->Count() == Pins::MAX_PINS && trace.notices.back() == "Alpha / N: 66022");
+  dialog.plan = {{"66008"}};
+  TogglePlace(Item(last, "N"), alpha, Place::HOME);
+  place("and back", Saved() == setting && trace.notices.back() == "Alpha / N: 66021");
 }
 } // namespace
 
