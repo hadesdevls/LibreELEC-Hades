@@ -80,7 +80,7 @@ static void Compare(const std::vector<uint32_t>& gpu, const std::vector<uint32_t
   const auto same = [&](uint32_t from, uint32_t to) { return Moved(gpu, ref, from, to) == 0; };
   std::snprintf(line, sizeof(line), "%s: the samples, the greatest and least codes", what);
   expect(gpu[W_TOTAL] == total && gpu[W_MAX_CODE] == ref[W_MAX_CODE] && gpu[W_MIN_CODE_INV] == ref[W_MIN_CODE_INV] &&
-             gpu[W_CLIP_TOTAL] == ref[W_CLIP_TOTAL] &&
+             gpu[W_GRID_TOTAL] == ref[W_GRID_TOTAL] &&
              gpu[W_HIGH_TOTAL] == ref[W_HIGH_TOTAL] && gpu[W_LOW_TOTAL] == ref[W_LOW_TOTAL],
          line);
   std::snprintf(line, sizeof(line), "%s: the histogram of the brightest channel", what);
@@ -211,7 +211,7 @@ static Signal Pq()
   return s;
 }
 
-// The analyzer measures clipping between the bars only, including at reduced density (#71).
+// The analyzer measures between the bars only, but for the waveform, including at reduced density (#71).
 static void ClipGeometry()
 {
   namespace BARS = KODI::SUBTITLES::BARS;
@@ -292,12 +292,17 @@ static void Letterbox(CEngine& e)
     expect(first == top && last == end && old.lowPercent > 34.0 &&
                st.lowPercent == 12.5 && st.highPercent == 6.25,
            "the picture's two percentages and overlay bounds");
-    expect(acc[W_CLIP_TOTAL] == static_cast<uint32_t>(p.width * (p.clipEnd - p.clipFirst)) &&
-               acc[W_TOTAL] == static_cast<uint32_t>(p.width * p.height),
-           "only the clipping denominator changed");
-    expect(std::equal(acc.begin() + OFF_HIST_Y, acc.begin() + OFF_CLIP_HIGH,
-                      full.outputCounts.begin() + OFF_HIST_Y),
-           "identical histograms, waveforms and chart");
+    expect(acc[W_TOTAL] == static_cast<uint32_t>(p.width * (p.clipEnd - p.clipFirst)) &&
+               acc[W_GRID_TOTAL] == static_cast<uint32_t>(p.width * p.height),
+           "the samples of the picture, and those of the waveform");
+    expect(std::equal(acc.begin() + OFF_WAVE, acc.begin() + OFF_CIE, full.outputCounts.begin() + OFF_WAVE),
+           "the waveform shows the bars");
+    // (by hand: an eighth black, a sixteenth white, the rest a grey)
+    const double grey = NitsOfCode(Pq(), 512), mean = (10000.0 + 13.0 * grey) / 16.0;
+    expect(std::abs(st.averageNits - mean) < 1e-6 * mean && std::abs(old.averageNits - mean * 1608 / 2160) < 0.01 * mean &&
+               st.p95 == 10000.0 && old.p95 == grey,
+           "the average and the percentiles are of the picture");
+    expect(acc[OFF_HIST_MAX] == acc[W_TOTAL] / 8 && acc[OFF_HIST_Y] == acc[W_TOTAL] / 8, "no bar in the histograms");
     Image marks;
     expect(DrawClipMarks(marks, acc.data(), pass.output), "marks in the picture");
     for (int row = 0; row < CLIP_ROWS; ++row)
@@ -434,7 +439,9 @@ static void Input(CEngine& e)
   in.x1 = w;
   in.y1 = h;
   const int density = MaxDensityFor(w);
-  const Params p = ParamsOf(Pq(), density, RowsFor(density, w, h), 0.0);
+  Params p = ParamsOf(Pq(), density, RowsFor(density, w, h), 0.0);
+  // (between its black bars, as the output of the frame before said)
+  expect(ClipShown(p, 0.125, 0.875) && p.clipFirst == p.height / 8 && p.clipEnd == p.height * 7 / 8, "the rows of the input");
   const auto sampleOf = [&](const InputSource& s, int x, int y, const std::function<std::array<uint32_t, 3>(int, int, int, int)>& raw)
   {
     const float fx = static_cast<float>(s.x0) + (static_cast<float>(x) + 0.5f) * (static_cast<float>(s.x1) - static_cast<float>(s.x0)) / static_cast<float>(p.width);

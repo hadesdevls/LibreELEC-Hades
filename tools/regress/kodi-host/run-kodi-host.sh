@@ -1727,7 +1727,7 @@ run() {
     ui3d_src) $RG_PY $D/t $K $H/../../../packages/mediacenter ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
-    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|relink_src|limited_range_src|hdr_type_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|playpage_src|declares_src|dv1080_src|hdr10plusdp_src|dvtrydisplay_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src|credentials_src|discimage_src|eac3set_src|onecon_src|knownredirect_src) $RG_PY $D/t $K ;;
+    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|relink_src|limited_range_src|hdr_type_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|playpage_src|declares_src|dv1080_src|hdr10plusdp_src|dvtrydisplay_src|dvprofile20_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src|credentials_src|discimage_src|eac3set_src|onecon_src|knownredirect_src) $RG_PY $D/t $K ;;
     udf-lifetime|udf-lifetime-tsan)
       TSAN_OPTIONS=halt_on_error=1 timeout 60 "$D/t" \
         "$K/xbmc/video/test/testdata/moviestack_blurayiso/Movie_(2001)/Movie_(2001)_part1.iso" ;;
@@ -2201,11 +2201,11 @@ check_built() {
   elif [[ $t = hdr_frame || $t = hdr_tunnel || $t = dv_signal || $t = first_draw ]]; then
     v=$(hdr_frame_result "$L" 0 reference "$t")
   elif [ "$t" = scopeactions ]; then
-    v=$(rg_exact_checks "$L" 57 0 "SCOPEACTIONS PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 71 0 "SCOPEACTIONS PASSED (0 failed)")
   elif [ "$t" = scopepercentiles ]; then
     v=$(rg_exact_checks "$L" 39 0 "SCOPEPERCENTILES PASSED (0 failed)")
   elif [ "$t" = scopedrawer ]; then
-    v=$(rg_exact_checks "$L" 64 0 "SCOPEDRAWER PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 70 0 "SCOPEDRAWER PASSED (0 failed)")
   elif [ "$t" = scopesdr ]; then
     v=$(rg_exact_checks "$L" 39 0 "SCOPESDR PASSED (0 failed)")
   elif [ "$t" = chosen ]; then
@@ -2388,13 +2388,13 @@ mutant_item() { # <mutant> <test> <expected>
           *) v=$(rg_fails "$D/run.log" "$want" "$(fail_re "$t")") ;;
         esac
       elif [ "$t" = scopeactions ]; then
-        v=$(rg_exact_checks "$D/run.log" 57 "$want" "SCOPEACTIONS FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 71 "$want" "SCOPEACTIONS FAILED ($want failed)" \
               "$H/scopes/scopeactions.tsv" "$name")
       elif [ "$t" = scopepercentiles ]; then
         v=$(rg_exact_checks "$D/run.log" 39 "$want" "SCOPEPERCENTILES FAILED ($want failed)" \
               "$H/scopes/scopepercentiles.tsv" "$name")
       elif [ "$t" = scopedrawer ]; then
-        v=$(rg_exact_checks "$D/run.log" 64 "$want" "SCOPEDRAWER FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 70 "$want" "SCOPEDRAWER FAILED ($want failed)" \
               "$H/scopes/scopedrawer.tsv" "$name")
       elif [ "$t" = scopesdr ]; then
         v=$(rg_exact_checks "$D/run.log" 39 "$want" "SCOPESDR FAILED ($want failed)" \

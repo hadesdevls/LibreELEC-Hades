@@ -198,9 +198,9 @@ void Counters()
       AccumulateSample(acc.data(), bars, x, y, level, level, level);
     }
   st = StatsOf(acc.data(), s);
-  Check(st.valid && Near(st.p95, 51100.0 / 1023) && Near(st.p99, 100) &&
-            Near(st.highPercent, 8) && Near(st.lowPercent, 5),
-        "percentiles follow the histogram, clipping counts only the active picture");
+  Check(st.valid && st.samples == 200 && Near(st.p95, 100) && Near(st.p99, 100) &&
+            Near(st.averageIre, 87 * 51100.0 / 1023 / 100 + 8) && Near(st.highPercent, 8) && Near(st.lowPercent, 5),
+        "percentiles, average and clipping count only the active picture");
 }
 
 void Labels()

@@ -10,12 +10,14 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <utility>
 
 #define HAVE_DVBRIDGE 1
 
 enum
 {
   WINDOW_FULLSCREEN_VIDEO = 1, WINDOW_DIALOG_HADES_SCOPES,
+  WINDOW_DIALOG_PLAYER_PROCESS_INFO, WINDOW_DIALOG_HADES_PLAYER_INFO,
   ACTION_NAV_BACK, ACTION_PREVIOUS_MENU, ACTION_SHOW_GUI, ACTION_SHOW_OSD, ACTION_TRIGGER_OSD,
   ACTION_MOUSE_MOVE, ACTION_MOUSE_LEFT_CLICK, ACTION_STOP, ACTION_SEEK, ACTION_PAUSE, ACTION_SELECT_ITEM
 };
@@ -35,6 +37,8 @@ struct Environment
 } env;
 
 class CGUIDialogHadesScopes;
+struct CGUIDialog;
+struct CHadesPanelActions { static void Analyser(); };
 struct CApplicationPlayer
 {
   bool IsPlayingVideo() const { return env.video; }
@@ -54,6 +58,7 @@ struct Services
     static T dialog;
     return env.window && id == WINDOW_DIALOG_HADES_SCOPES ? &dialog : nullptr;
   }
+  CGUIDialog* GetDialog(int id);
   bool HasModalDialog(bool ignoreClosing) const
   {
     return env.modal && (!ignoreClosing || !env.modalClosing);
@@ -120,10 +125,19 @@ struct CGUIDialog
 {
   bool m_active = false, m_closing = false, m_windowLoaded = false;
   bool IsDialogRunning() const { return m_active; }
+  void Close() { m_closing = true; }
   void OnInitWindow() {}
   void OnDeinitWindow(int) { m_active = m_closing = false; ++env.deinit; }
   void FrameMove() { ++env.frames; }
 };
+// the player information: Estuary's (0), and that of a skin without one (1)
+CGUIDialog playerInformation[2];
+CGUIDialog* Services::GetDialog(int id)
+{
+  return id == WINDOW_DIALOG_PLAYER_PROCESS_INFO ? &playerInformation[0]
+         : id == WINDOW_DIALOG_HADES_PLAYER_INFO ? &playerInformation[1]
+                                                 : nullptr;
+}
 class CGUIDialogHadesScopes : public CGUIDialog
 {
 public:
@@ -403,6 +417,58 @@ int main()
   Check(running() && Mode() == WaveMode::PARADE && env.starts == 1, "a phone does not change the view of the dialog");
   CloseAfar();
   Check(running() && !env.stops, "a phone that leaves does not close the dialog");
+  reset();
+  // (3.0) The button of the player information: for this time, whatever the setting says.
+  for (auto& info : playerInformation)
+  {
+    const std::string whose = &info == playerInformation ? " (Estuary)" : " (another skin)";
+    const auto check = [&](bool cond, const char* label) { Check(cond, (label + whose).c_str()); };
+    info = {};
+    info.m_active = true;
+    env.enabled = false;
+    command("panel");
+    check(running() && mode() == "luma" && env.starts == 1 && info.m_closing,
+          "the button opens it with the setting off, and the player information closes");
+    d.FrameMove();
+    check(running() && d.CanBeActivated(), "asked by its button, it stays");
+    cycle();
+    cycle();
+    check(running() && Mode() == WaveMode::PARADE, "asked by its button, it has its views");
+    cycle();
+    d.Finish();
+    cycle();
+    command("rgb");
+    check(off() && !d.CanBeActivated() && env.opens == 1 && env.stops == 1, "closed, the setting counts again");
+    info = {};
+    reset();
+  }
+  env.enabled = false;
+  command("panel");
+  env.full = false;
+  d.FrameMove();
+  d.Finish();
+  env.full = true;
+  cycle();
+  Check(off() && env.opens == 1 && env.stops == 1, "a video that ends lets go of what the button asked");
+  using Missing = std::pair<bool Environment::*, const char*>;
+  for (const auto& [what, label] : {Missing{&Environment::video, "the button without a video leaves nothing behind"},
+                                    {&Environment::full, "the button away from the video leaves nothing behind"},
+                                    {&Environment::setting, "the button without the setting leaves nothing behind"},
+                                    {&Environment::loaded, "the button without the layout leaves nothing behind"}})
+  {
+    reset();
+    env.enabled = false;
+    env.*what = false;
+    command("panel");
+    env.*what = true;
+    cycle();
+    Check(off() && !env.starts, label);
+  }
+  reset();
+  command("rgb");
+  command("panel");
+  Check(running() && Mode() == WaveMode::RGB && env.opens == 1 && env.starts == 1 && !env.redraws,
+        "the button keeps what is open");
   reset();
   std::printf("SCOPEACTIONS %s (%d failed)\n", failures ? "FAILED" : "PASSED", failures);
   return failures ? 1 : 0;

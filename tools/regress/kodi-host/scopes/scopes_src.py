@@ -539,5 +539,15 @@ need(re.search(r'if \(state == State::STOPPED\)\s*return;\s*const std::lock_guar
 METERS = code(body(read('xbmc/network/hadesweb/WebPicture.cpp'), 'CVariant Meters('))
 need(0 < METERS.find('TakeLastPictures(') < METERS.find('if (!TakeAfar('), 'the last pictures: told also while nothing is measured')
 
+# ---- (3.0) the black bars of a film in no number: the input and the comparison are counted in the rows of the picture
+# that the output has, those of the frame before, and a pass whose bars changed on the way is dropped
+SVC = ' '.join(code(read('xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp')).split())
+need(SVC.count('ClipShown(p, s.picture.first, s.picture.second); return s.engine->MeasureInput(in, p, compare);') == 1,
+     'the input and the comparison are counted without the black bars too')
+need(SVC.count('const auto picture = PictureShown(renderer, gfx); const bool moved = picture != std::exchange(s.picture, '
+               'picture); if (moved && (s.inputMeasured || s.compare == Compare::MEASURED)) { s.engine->Abandon(); '
+               'EndFrame(s); return; }') == 1,
+     'a pass whose black bars changed between its input and its output is dropped')
+
 print('SCOPES-SRC ' + ('PASSED' if not fails else 'FAILED (%d)' % len(fails)))
 sys.exit(1 if fails else 0)

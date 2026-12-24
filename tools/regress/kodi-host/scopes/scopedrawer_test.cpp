@@ -70,6 +70,8 @@ void CheckEdges(CDrawer& drawer, Shown& shown)
   BARS::CBarsHysteresis upper, lower;
   BARS::EdgeCheck edges;
   std::vector<uint32_t> reference;
+  Afar afar; // (the history as somebody afar has it: a point of before)
+  drawer.m_for = DIALOG | AFAR;
   for (int sample = -1; sample <= 4; ++sample)
   {
     if (sample >= 0)
@@ -98,11 +100,13 @@ void CheckEdges(CDrawer& drawer, Shown& shown)
     drawer.Post(std::move(job));
     Await(idle);
     Check(drawer.Take(shown, shown.generation) && shown.outStats.valid &&
-              shown.samples == 256 * 144 && !shown.histogram.pixels.empty(),
+              shown.samples == 256 * (sample < 4 ? 144 : 108) && !shown.histogram.pixels.empty(),
           "histogram and statistics on every read");
     if (sample < 0)
       reference = shown.histogram.pixels;
-    Check(shown.histogram.pixels == reference, "the clipping area does not change the histogram");
+    Check((shown.histogram.pixels == reference) == (sample < 4), "the histogram loses the bars once they are sure");
+    Check(drawer.TakeAfar(afar, afar.generation) && afar.history.size() == (sample < 4 ? 1u : 2u),
+          "no average with the bars in it in the history");
     if (sample < 4)
     {
       Check(shown.clippingPending && !shown.anyMarks && shown.marks.pixels.empty() &&
@@ -120,6 +124,7 @@ void CheckEdges(CDrawer& drawer, Shown& shown)
                 shown.marks.Get(64, 0) == 0 && shown.marks.Get(127, 36) == 0x90FF2020,
             "real shadows and highlights in the confirmed picture");
   }
+  drawer.m_for = DIALOG;
   const BARS::Rect zoomed{0, bars, 3840, height - bars};
   const BARS::Rect enlarged{0, -500, 3840, 2660};
   Check(!edges.Pending({}, {}, zoomed, full, full) &&
@@ -168,6 +173,8 @@ void CheckAfar(Service& service, Shown& shown)
     drawer.Post(std::move(job));
     Await(idle);
   };
+  told(); // (what the pictures of before made)
+  run(500, false);
   Check(!told(), "nothing made for somebody afar while only the dialog looks");
   drawer.m_for = AFAR;
   changed();
