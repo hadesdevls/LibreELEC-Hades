@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Mon, 12 Oct 2026 22:33:39 +0100
+Subject: [PATCH] [VideoInfoScanner] Add an extras folder only to the one movie
+ beside it.
+
+An extras folder listed with a movie found in the same scan was given
+to the first movie in the listing with a library entry. With two
+movies beside it, it could go to the wrong one, and a bluray holding
+only another version of the movie, as an HD disc beside its 4K one
+does, matched no movie at all, so its extras were not added. Defer it
+as an extras folder beside disc folders already is, and add it only
+where the folder holds a single movie, its versions included.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 0b7446bc06adfa65b713dfef87d81af3a4f45477)
+---
+ xbmc/video/VideoInfoScanner.cpp       | 12 ++----------
+ xbmc/video/VideoInfoScannerExtras.cpp | 28 ---------------------------
+ xbmc/video/VideoInfoScannerExtras.h   |  9 ---------
+ 3 files changed, 2 insertions(+), 47 deletions(-)
+
+diff --git a/xbmc/video/VideoInfoScanner.cpp b/xbmc/video/VideoInfoScanner.cpp
+index 6af2ef070b88b3c2fbaf4c4b658dbf3c0f92d7ec..7de82802db6c668e29a18f5800964aa5d56a147f 100644
+--- a/xbmc/video/VideoInfoScanner.cpp
++++ b/xbmc/video/VideoInfoScanner.cpp
+@@ -757,16 +757,8 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       if (addAsExtras)
+       {
+         removeExtrasFolder(pItem->GetPath());
+-        if (foundSomething)
+-        {
+-          if (m_extras.AddVideoExtras(items, pItem->GetPath()))
+-          {
+-            CLog::Log(LOGDEBUG, "VideoInfoScanner: Finished adding video extras from dir {}",
+-                      CURL::GetRedacted(pItem->GetPath()));
+-          }
+-        }
+-        // The movie may be in the folders beside it (eg. Disc 1, Disc 2), not yet scanned
+-        else if (!bSkip)
++        // Added once the folders beside it (eg. Disc 1, Disc 2) are scanned, to the one movie there
++        if (!bSkip)
+           extrasFolders.emplace_back(pItem->GetPath());
+ 
+         // no further processing required
+diff --git a/xbmc/video/VideoInfoScannerExtras.cpp b/xbmc/video/VideoInfoScannerExtras.cpp
+index 9178946bf0781b67f795389e2e53e3c004bb5d88..1b21ad5b43cd264a06123d697ab1128f150f257e 100644
+--- a/xbmc/video/VideoInfoScannerExtras.cpp
++++ b/xbmc/video/VideoInfoScannerExtras.cpp
+@@ -134,34 +134,6 @@ CVideoInfoScannerExtras::CVideoInfoScannerExtras(CVideoDatabase& database,
+ {
+ }
+ 
+-bool CVideoInfoScannerExtras::AddVideoExtras(const CFileItemList& items, const std::string& path)
+-{
+-  int dbId = -1;
+-
+-  // get the movie which was added previously
+-  for (const auto& item : items)
+-  {
+-    if (!item->IsFolder())
+-    {
+-      dbId = m_database.GetMovieId(item->GetPath());
+-      if (dbId != -1)
+-      {
+-        break;
+-      }
+-    }
+-  }
+-
+-  if (dbId == -1)
+-  {
+-    CLog::Log(LOGERROR, "VideoInfoScanner: Failed to find the library item for video extras {}",
+-              CURL::GetRedacted(path));
+-    return false;
+-  }
+-
+-  AddVideoExtras(dbId, path);
+-  return true;
+-}
+-
+ void CVideoInfoScannerExtras::AddVideoExtras(int dbId, const std::string& path)
+ {
+   // No need to check for .nomedia in the current directory, the caller already checked and this
+diff --git a/xbmc/video/VideoInfoScannerExtras.h b/xbmc/video/VideoInfoScannerExtras.h
+index 19adb9f4ce38d50d9b6cfcb079f6cbdee070a3d1..fb090ecf3b66acf4abbdce3a6eebf0dabd95f3a2 100644
+--- a/xbmc/video/VideoInfoScannerExtras.h
++++ b/xbmc/video/VideoInfoScannerExtras.h
+@@ -40,15 +40,6 @@ class CVideoInfoScannerExtras
+ public:
+   CVideoInfoScannerExtras(CVideoDatabase& database, const CVideoInfoScannerArt& art);
+ 
+-  /*!
+-   \brief Add the videos in an extras folder, and in the folders below it, as extras of the movie
+-   listed beside it.
+-   \param items the listing holding the extras folder
+-   \param path the extras folder
+-   \return false if no movie was found for the extras, true otherwise
+-   */
+-  bool AddVideoExtras(const CFileItemList& items, const std::string& path);
+-
+   /*!
+    \brief Add the videos in an extras folder, and in the folders below it, as extras of a movie.
+    \param dbId the movie
