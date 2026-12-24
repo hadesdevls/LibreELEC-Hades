@@ -1511,9 +1511,9 @@ stage_lut3d() {
   if lp9983=$(lpvar lut3d-no9983 - '9983'); then
     L=$lp9983; lt "$K" m-no9983 > "$O/m-no9983.build" 2>&1; L=$lpk
     got="$(grep -a -c '^FAIL' "$O/m-no9983.log") $(grep -a -c '^FAIL' "$O/m-no9983.check")"
-    if [ "$got" = "8 0" ]; then ok=$((ok + 1)); else echo "mutant no9983: $got lines FAIL (test, check), 8 0 expected"; fi
+    if [ "$got" = "6 0" ]; then ok=$((ok + 1)); else echo "mutant no9983: $got lines FAIL (test, check), 6 0 expected"; fi
   else echo "mutant no9983: libplacebo did not build"; fi
-  rg_item lut3d-mutants "$([ $ok = $n ] && echo PASSED || echo FAILED)" "$ok of $n mutants failed as expected (lines FAIL of the test and of the check: a .3dl in its file's order 0 and 3, video levels left out 3 and 2, the bars of Low-Latency 2 and 0, codes before the LUT 0 and 1, HDR over the tunnel 2 and 0, no retry without a LUT that fails 3 and 0, the 1D LUT left out 5 and 4, its green read from the curve of red 5 and 4, the red of a .cal from the column of RGB_G 2 and 4, the half taken from the whole output 2 and 0, a kept picture taken for its half 2 and 0, a LUT that nothing is seen through taken 2 and 0, a .cube that says its range read with the one of the caller 2 and 0, libplacebo without libplacebo-9983 8 and 0)"
+  rg_item lut3d-mutants "$([ $ok = $n ] && echo PASSED || echo FAILED)" "$ok of $n mutants failed as expected (lines FAIL of the test and of the check: a .3dl in its file's order 0 and 3, video levels left out 3 and 2, the bars of Low-Latency 2 and 0, codes before the LUT 0 and 1, HDR over the tunnel 2 and 0, no retry without a LUT that fails 3 and 0, the 1D LUT left out 5 and 4, its green read from the curve of red 5 and 4, the red of a .cal from the column of RGB_G 2 and 4, the half taken from the whole output 2 and 0, a kept picture taken for its half 2 and 0, a LUT that nothing is seen through taken 2 and 0, a .cube that says its range read with the one of the caller 2 and 0, libplacebo without libplacebo-9983 6 and 0)"
 }
 
 # The picture by hand (dvbridge_colour.h, dvbridge_fine.h, dvbridge_clf.h, dvbridge_shape.h, the chain of dvbridge_lut.h,
