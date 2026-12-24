@@ -362,6 +362,32 @@ Since 3.0, four more things, none of which touches native Dolby Vision:
 
 **Where.** Nothing to set for the color, the edges and the bands. To compare: *Settings > Player > Videos*, *Smooth the bands of 8-bit SDR videos* (Advanced) and *Cleaner colour edges* (Expert). *Sharpness* and *Non-linear stretch* are in the video settings of the player, for the video that plays, and *Display 4:3 videos as* is in *Settings > Player > Videos*. A picture profile can set all of them. The Video page of the player information (O) says what the picture has, or why not. If the graphics cannot keep up, Hades takes them back by itself for that video, one at a time, and `kodi.log` says so.
 
+### Calibrate the display with a color meter
+
+**What it does.** A color meter is a small USB device that reads the light of a screen. Plug one into the PC and Hades offers to calibrate the display with it (since 3.0): it shows colors, reads what the display really gives, works out the correction and puts it in place. There is no other computer, no other program and no file to copy, and you do not need to know anything about calibrating.
+
+**You would want it** if you have one of these meters, or somebody can lend you one for an evening. Most displays come out of the box with whites a little blue or red and with colors that are not those of the film.
+
+**How it goes.** Each step is a window with one question, in plain words:
+
+1. Put the meter on the square that Hades shows. The window has what it reads, live, and says when its readings agree.
+2. Hades checks that the meter sees the display well and that the room is dark enough. Nothing changes yet.
+3. Say what kind of display it is, in the words of its box: OLED, QLED, Mini-LED and so on. Each kind makes its light in its own way, and the meter reads better when it knows. *I do not know* is an answer too: it goes on, and the colors may come out a little less exact.
+4. Choose SDR or HDR. Each has a correction of its own.
+5. Choose how much, with the time that each takes on your display: only measure, correct the greys, or all of it.
+6. Leave it. There are only colors on the screen while it reads. Any button makes a pause.
+7. See the result: how far off the colors were and how far off they are now, measured with colors that the correction was not made from, and a picture with one half as it was and the other corrected. Then keep it, or leave everything as it was.
+
+**On the TV, on a phone, or on both.** The same steps are on [the page in your browser](#hades-in-your-browser), under *Picture*. When the guide opens on the TV it opens there as well, and you go on with whichever is at hand, so you can sit by the screen with the phone while the meter reads. The page also takes a correction file for your meter and keeps the report on the phone. A guest cannot do any of this, nor can a phone that may only use the remote control.
+
+**If it does not come out better, nothing is kept,** and Hades says so. What there was before is written down first, so one button puts it back, today or next month. If the meter is unplugged, the PC is turned off or anything fails in the middle, the picture is the one that you had.
+
+**The meters.** i1Display Pro, ColorMunki Display and the Calibrite ColorChecker Display family; Spyder4, Spyder5, SpyderX, SpyderX2 and Spyder 2024; ColorHug and ColorHug2. The i1Displays ask for a code before they read. The codes come with ArgyllCMS, a free program, and Hades has none of them: the first time, it asks whether to bring them from Debian, which publishes it, or takes them from the same file if you give it from [the page in your browser](#hades-in-your-browser). The Spyder4 and Spyder5 take longer than the others, and their brightness is a little less exact.
+
+**Where it does not act.** Native Dolby Vision goes out bit for bit and the TV makes that picture, so nothing of this touches it. HDR is corrected where Hades adapts it to your display (*HDR10 and HDR10+ adapted to the display*, Dolby Vision adapted to it, Dolby Vision Low-Latency); if that is off, the guide offers to turn it on with what it measured. The correction is made for the picture mode that the TV has: if you change that mode, measure again.
+
+**Where.** It opens by itself when you plug a meter in, unless something plays, and it is always in *Settings > System > Picture calibration > Calibrate with a colour meter*. *Save a report* writes what was read, for you or for somebody who helps you: it has the make and model of the display and of the meter, no serial number and nothing about you, and it is sent to nobody. No program for the meter runs unless you are using one. How it is done, and how far it is from the truth: [Calibrating with a color meter](how-it-works.md#calibrating-with-a-color-meter).
+
 ### A 3D LUT for each display
 
 **What it does.** A calibration program (Calman, ColourSpace, DisplayCAL, madVR) measures a display in one picture mode and writes a 3D LUT that corrects its colors, or a 1D LUT, the curves that a calibration loads into the video card (the `.cal` of DisplayCAL and ArgyllCMS, or a `.cube` of `LUT_1D_SIZE`, alone or before a 3D LUT). Hades applies it as the last step of the color of the video, after the tone mapping and before the picture is turned into the codes that go out: a LUT for SDR on SDR videos, whether Kodi draws them or Hades does with an upscaler, and on HDR and Dolby Vision mapped to SDR (a projector, a display without HDR, *Play HDR videos as SDR*); a LUT for HDR on HDR10 and HDR10+ adapted to the display, Dolby Vision adapted to it, and Dolby Vision Low-Latency. Never on native Dolby Vision that the TV maps, nor on HDR that the display maps itself, whose own mapping comes after the LUT and changes with each film. Each display keeps its own LUTs, by the make and model in its EDID, so the LUT of a projector is never applied to the TV. A file made for another kind of picture (a LUT for PQ in the SDR place, for example) is refused with a notice. If the graphics cannot apply it, the picture goes out without it and Hades says so; it is never left out in silence.
@@ -711,7 +737,7 @@ It lasts until Kodi closes: the *Monitor* setting is never changed. A disc with 
 - **Now.** What is playing, how much is left, and in one sentence what the TV is getting ("Your TV is getting Dolby Vision, as it is in the film"). The sound track, the subtitles (those of the film, a search online, or a file from the phone), lips and voices, and *Turn off by itself* after the film, the chapter or some minutes.
 - **Remote.** Arrows, OK, Back and Home, the volume, and the keyboard of the phone when the TV asks for text. *In the dark* is a black screen that you use without looking: swipe for the arrows, tap for OK, two fingers for the volume.
 - **Library.** Your library and what your add-ons have on Home, to play now or next. A guest can propose a film; the TV says who proposed it, and a phone that may use the remote says yes or no.
-- **Picture.** The settings that act on the film that plays, with a button to see the original while you hold it. Also the curve that Hades applies, a histogram and a waveform, a small live picture where the film passes through the graphics, picture profiles and their rules, test pictures, and calibration files (`.cube`, `.3dl`, `.3dlut`, `.cal`) sent from the phone or the computer.
+- **Picture.** The settings that act on the film that plays, with a button to see the original while you hold it. Also the curve that Hades applies, a histogram and a waveform, a small live picture where the film passes through the graphics, picture profiles and their rules, test pictures, calibration files (`.cube`, `.3dl`, `.3dlut`, `.cal`) sent from the phone or the computer, and the guide of a [color meter](#calibrate-the-display-with-a-color-meter), step by step with the TV.
 - **Sound.** The equalizer band by band or from a file, each speaker on its own with a test sound, and the level of the voices.
 - **Picture tuning,** on the wide screen of a computer: the picture, the meters and the settings side by side, and two tries, A and B, to compare.
 - **The PC.** The signal from the film to the display, the network, the log, a report of a fault, updates, what protects this computer, the phones that may come in, and *Moments*: several settings with one touch, or at an hour.
