@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Fri, 11 Dec 2026 11:34:39 +0000
+Subject: [PATCH] [VideoPlayer] CC: Show 708 text written into any visible
+ window
+
+After each service block the screen was redrawn only while a window
+anchored at the bottom was visible. Text written into a window anchored
+anywhere else showed only when a later command, such as DisplayWindows
+or ToggleWindows, redrew the screen, and so did a DefineWindow that
+showed or hid a window. Redraw after every block.
+
+As it did for windows anchored at the bottom, each redraw reports the
+screen, changed or not, unless it stays empty. CDVDOverlayCodecCCText
+shows a caption for 20 s after each report of the same text, so these
+reports keep up a caption that stays on the screen longer than that.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+(cherry picked from commit 4e1980553e9af1d17721efc8f316c75f150163f9)
+---
+ .../Overlay/contrib/cc_decoder708.cpp          | 18 ++----------------
+ .../Overlay/test/TestCCDecoder708.cpp          | 18 ++++++++++++++++++
+ 2 files changed, 20 insertions(+), 16 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp
+index b44dd8e842ffe0e426af1fb2e15297d6f9ce13d8..7f273eac7a4561f8e3b8999006f4b954dea8b4c6 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp
+@@ -1013,22 +1013,8 @@ void process_service_block (cc708_service_decoder *decoder, unsigned char *data,
+     i+=used;
+   }
+ 
+-  // update rollup windows
+-  int update = 0;
+-  for (e708Window& window : decoder->windows)
+-  {
+-    if (window.is_defined && window.visible &&
+-      (window.anchor_point == anchorpoint_bottom_left ||
+-      window.anchor_point == anchorpoint_bottom_center))
+-    {
+-      update++;
+-      break;
+-    }
+-  }
+-  if (update)
+-  {
+-    updateScreen(decoder);
+-  }
++  // Report even an unchanged screen: the overlay shows a caption for 20 s after each report of it
++  updateScreen(decoder);
+ }
+ 
+ bool check_current_packet_complete (cc708_service_decoder *decoders)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/TestCCDecoder708.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/TestCCDecoder708.cpp
+index 04739128c514be83944b531e7a055b1c4614f27d..ee794f1e75be1de967746537943968ddb52145a6 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/TestCCDecoder708.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/TestCCDecoder708.cpp
+@@ -179,3 +179,21 @@ TEST(TestCCDecoder708, AWindowAnchoredPastTheRightIsShown)
+       Concat({DefineWindow(DF0, true, anchorpoint_bottom_center, BOTTOM, 1, 240), Text("HELLO")}));
+   EXPECT_EQ(service.m_screens, std::vector<std::string>{"HELLO\r\n"});
+ }
++
++TEST(TestCCDecoder708, TextShowsAsItIsWrittenIntoAVisibleWindow)
++{
++  CService1 service;
++  service.Send(DefineWindow(DF0, true, anchorpoint_top_left, 0, 15));
++  service.Send(Text("HEL"));
++  service.Send(Text("LO"));
++  EXPECT_EQ(service.m_screens, (std::vector<std::string>{"HEL\r\n", "HELLO\r\n"}));
++}
++
++TEST(TestCCDecoder708, AnUnchangedScreenIsReportedAgain)
++{
++  CService1 service;
++  service.Send(Concat({DefineWindow(DF0, true, anchorpoint_top_left, 0, 1), Text("HELLO")}));
++  service.m_reports.clear();
++  service.Send(Command(SPL, {0x00, 0x00}));
++  EXPECT_EQ(service.m_reports, std::vector<std::string>{"HELLO\r\n"});
++}
