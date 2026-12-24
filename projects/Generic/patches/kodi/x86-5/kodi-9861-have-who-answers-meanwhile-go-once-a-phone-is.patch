@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:29:32 +0000
+Subject: [PATCH] [Hades][Web] Have who answers meanwhile go once a phone is
+ out
+
+While Kodi stands still for a few seconds the porter of the page goes to
+hades-rescue, which has the phones as they were when it started. A phone
+that was put out at the TV right after, or whose permission was lowered,
+went on there with what it had, for up to two minutes.
+
+CService::Come() was heard only while the door was closed. It is heard
+with the door open too, and after the list is saved, so that whoever comes
+next reads the new one.
+
+Fixes: b2e4842d4792 ("[Hades][Web] Leave the door to who can start Kodi again")
+---
+ xbmc/network/hadesweb/HadesWeb.cpp |  9 +++++----
+ xbmc/network/hadesweb/Service.cpp  | 17 +++++++++++++----
+ xbmc/network/hadesweb/Service.h    |  8 +++++++-
+ 3 files changed, 25 insertions(+), 9 deletions(-)
+
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index 8111f811c93f5075d88df6ae2d3f519893be73c1..b6014be4c00c09ac3b4b84479b04cb494717d3d4 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -512,21 +512,22 @@ void CHadesWeb::AddKey(const HADESWEB::ActionKey& key)
+ 
+ void CHadesWeb::RemoveKey(const std::string& id)
+ {
+-  m_service.Come();
+   m_service.Run([id](CChannel& channel, int64_t) { channel.RemoveKey(id); });
++  m_service.Come();
+ }
+ 
+ void CHadesWeb::Remove(const PhoneId& id)
+ {
+-  // (one that is put out is out everywhere: who answers while Kodi does not has them as they were)
+-  m_service.Come();
++  // (one that is put out is out everywhere: who answers while Kodi does not has them as they were, and goes after they are
++  // saved)
+   m_service.Run([id](CChannel& channel, int64_t) { channel.Remove(id); });
++  m_service.Come();
+ }
+ 
+ void CHadesWeb::SetLevel(const PhoneId& id, Level level)
+ {
+-  m_service.Come();
+   m_service.Run([id, level](CChannel& channel, int64_t) { channel.SetLevel(id, level); });
++  m_service.Come();
+ }
+ 
+ void CHadesWeb::Rename(const PhoneId& id, const std::string& name)
+diff --git a/xbmc/network/hadesweb/Service.cpp b/xbmc/network/hadesweb/Service.cpp
+index 39a658d4d8b8e4ef9a77cba590ff67abaffb561d..3c4eeb09c9fa0d56b7b8f3df4ad0b17b35efef9d 100644
+--- a/xbmc/network/hadesweb/Service.cpp
++++ b/xbmc/network/hadesweb/Service.cpp
+@@ -130,7 +130,12 @@ void CService::LoseLine()
+ 
+ void CService::Come()
+ {
+-  Run([this](CChannel&, int64_t now) { m_doorAt = std::min(m_doorAt, now); });
++  Run(
++      [this](CChannel&, int64_t now)
++      {
++        m_doorAt = std::min(m_doorAt, now);
++        m_came = true;
++      });
+ }
+ 
+ void CService::Close()
+@@ -263,8 +268,7 @@ void CService::Process()
+ {
+   pthread_setname_np(pthread_self(), "HadesWeb");
+   bool listened = false;
+-  if (m_listen >= 0)
+-    m_app.AtTheDoor();
++  m_came = true;
+   while (!m_stop)
+   {
+     int64_t now = Now();
+@@ -272,7 +276,7 @@ void CService::Process()
+     {
+       std::string why;
+       if (OpenDoor(why))
+-        m_app.AtTheDoor();
++        m_came = true;
+       else
+       {
+         // (said once: it is tried again until there is one)
+@@ -301,6 +305,11 @@ void CService::Process()
+       m_save = false;
+       m_app.Save(m_phones.Text());
+     }
++    if (m_came && m_listen >= 0)
++    {
++      m_came = false;
++      m_app.AtTheDoor();
++    }
+     WritePackets();
+ 
+     std::optional<int64_t> wait = m_channel.NextTick(now);
+diff --git a/xbmc/network/hadesweb/Service.h b/xbmc/network/hadesweb/Service.h
+index 170be417ed926f9fa95887efd13f63bc9540c2e8..bff366f0b9cd8038461e6c4cf0bf6fc4ae7d228b 100644
+--- a/xbmc/network/hadesweb/Service.h
++++ b/xbmc/network/hadesweb/Service.h
+@@ -80,7 +80,12 @@ public:
+   bool Start(const Porter& porter, const std::string& phones);
+   void Stop();
+   bool Running() const { return m_thread.joinable(); }
+-  //! Without waiting for Porter::after: somebody at the TV wants a phone in
++  /*!
++   * \brief Somebody at the TV wants a phone in, or out: without waiting for Porter::after
++   *
++   * IApplication::AtTheDoor() is called with the door open too, once what comes with it is saved: a Kodi that stood still
++   * for a few seconds had the porter go to somebody else, who has the phones as they were.
++   */
+   void Come();
+ 
+   //! Something for the channel to do, on its thread and in the order that it comes; from any thread
+@@ -128,6 +133,7 @@ private:
+   int64_t m_lookedAt{0}; //!< when Look() was called last
+   bool m_stuck{false};
+   int64_t m_doorAt{0}; //!< when the socket is made, while there is none
++  bool m_came{false}; //!< AtTheDoor() is to be called
+   std::string m_noDoor; //!< why it could not be
+   int64_t m_busyUntil{0};
+ 
