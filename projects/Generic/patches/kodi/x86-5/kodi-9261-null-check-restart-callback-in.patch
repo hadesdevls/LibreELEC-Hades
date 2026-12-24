@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: letrec <letrec@gmail.com>
+Date: Sat, 21 Nov 2026 23:14:36 -0600
+Subject: [PATCH] [addons] Null-check restart callback in CAddonStatusHandler
+
+GetCallbackForType() returns nullptr for every add-on type except
+PVRDLL, the only type that registers a callback. Any other binary
+add-on reporting NEED_RESTART or NEED_SETTINGS dereferenced null.
+
+Both sibling callers already check the result; match them.
+
+(cherry picked from commit 8dced9af43ade6f79d873c4cfcdb920a641a972a)
+---
+ xbmc/addons/AddonStatusHandler.cpp | 14 ++++++++------
+ 1 file changed, 8 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/addons/AddonStatusHandler.cpp b/xbmc/addons/AddonStatusHandler.cpp
+index 845c3ca4b77921385ff277203358bdce6c534358..37be74f74950bfc9dec05db6bfaab597e229e2bc 100644
+--- a/xbmc/addons/AddonStatusHandler.cpp
++++ b/xbmc/addons/AddonStatusHandler.cpp
+@@ -94,9 +94,10 @@ void CAddonStatusHandler::Process()
+   if (m_status == ADDON_STATUS_NEED_RESTART)
+   {
+     HELPERS::ShowOKDialogLines(CVariant{heading}, CVariant{24074});
+-    CServiceBroker::GetAddonMgr()
+-        .GetCallbackForType(m_addon->Type())
+-        ->RequestRestart(m_addon->ID(), m_instanceId, true);
++    IAddonMgrCallback* addonTypeManager{
++        CServiceBroker::GetAddonMgr().GetCallbackForType(m_addon->Type())};
++    if (addonTypeManager)
++      addonTypeManager->RequestRestart(m_addon->ID(), m_instanceId, true);
+   }
+   /* Some required settings are missing/invalid */
+   else if (m_status == ADDON_STATUS_NEED_SETTINGS)
+@@ -118,9 +119,10 @@ void CAddonStatusHandler::Process()
+     {
+       //! @todo Doesn't dialogaddonsettings save these automatically? It should do this.
+       m_addon->SaveSettings(m_instanceId);
+-      CServiceBroker::GetAddonMgr()
+-          .GetCallbackForType(m_addon->Type())
+-          ->RequestRestart(m_addon->ID(), m_instanceId, true);
++      IAddonMgrCallback* addonTypeManager{
++          CServiceBroker::GetAddonMgr().GetCallbackForType(m_addon->Type())};
++      if (addonTypeManager)
++        addonTypeManager->RequestRestart(m_addon->ID(), m_instanceId, true);
+     }
+   }
+ }
