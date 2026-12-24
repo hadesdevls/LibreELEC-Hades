@@ -111,6 +111,9 @@
 #   twolooks     (3.0) the two looks, Estuary and Hades, that the settings add-on shows side by side once (hades_skin.py
 #                of LibreELEC-settings-9926, with stand-ins for Kodi: two_looks_test.py), without 9926 and with copies
 #                that ask it wrong
+#   firstsetup   (3.0) what was answered in the installer (language, time zone, name, Wi-Fi, file sharing), put in place
+#                before the wizard of the first start, which asks the rest (hades_setup.py of LibreELEC-settings-9945, with
+#                stand-ins for Kodi and ConnMan: first_setup_test.py), without 9945 and with 12 copies that do it wrong
 #   wifips       (2.0) Wi-Fi power saving, off unless the user turns it on (issue 51): wifi-power-save of
 #                packages/network/iwd/scripts with the busybox of the image, what iwd makes of the configuration that it
 #                writes (iwd_quirk_check.c, built with the ell of the iwd of the build folder: as iwd reads its
@@ -348,7 +351,7 @@
 # usage: run-boot.sh all | verdict [<log>] | <stage>...       stages: menus today olderlook oldertext notice themeupdate installer picture
 #                                                              scripts netwait notreturned codecs afternvidia nvidiasleep
 #                                                              sleepreport wake wakesettings logfilter netaccess
-#                                                              servicessettings flash clockzone twolooks wifips wakeonlan internalwrite
+#                                                              servicessettings flash clockzone twolooks firstsetup wifips wakeonlan internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
 #                                                              fsresize sbrenew sbkeysettings flashclear sbroll sbclosed
@@ -1145,6 +1148,63 @@ hades-whatever-is-pressed|resources/lib/hades_skin.py|if chosen == HADES:|if cho
 after-the-others|service.py|    propose_skin()|    pass
 EOF
   rg_rm $S/mut $S/without
+}
+
+# (3.0) a test of a part of the settings add-on, $2, on the add-on of the recipe, the same without the patch $3, and with
+# each of the copies of standard input (name~file~what it has~what it has instead), which must fail; $1 is the stage, what
+# follows goes to the test after the add-on
+addon_part() {
+  local name=$1 test=$2 patch=$3 L v n f old new S=$RG_W/$1; shift 3
+  rg_fresh $S/src
+  addon_of_recipe $S/src $name || return 1
+  L=$RG_W/logs/$name.log
+  rg_log "$L" python3 -I "$HERE/$test" $S/src "$@"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item $name "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  if addon_without $S/src $patch $S/without; then
+    L=$RG_W/logs/$name.without-$patch.log
+    rg_log "$L" python3 -I "$HERE/$test" $S/without "$@"
+    [ "$(rg_exit $L)" != 0 ] && rg_item $name.without-$patch PASSED "it fails without $patch: $(rg_last $L | cut -c1-120)" ||
+      rg_item $name.without-$patch FAILED "it passes without $patch"
+  else rg_item $name.without-$patch FAILED "it does not reverse"; fi
+  while IFS='~' read -r n f old new; do
+    rg_fresh $S/mut; cp -a $S/src/. $S/mut/
+    if ! $RG_PY - "$S/mut/$f" "$old" "$new" <<'EOF'
+import sys
+p, a, b = sys.argv[1:4]
+s = open(p, encoding='utf-8').read()
+if s.count(a) != 1:
+    sys.exit(1)
+s = s.replace(a, b)
+compile(s, p, 'exec')
+open(p, 'w', encoding='utf-8').write(s)
+EOF
+    then rg_item $name.mut.$n FAILED "what it changes is not there, or is no program any more"; continue; fi
+    L=$RG_W/logs/$name.mut.$n.log
+    rg_log "$L" python3 -I "$HERE/$test" $S/mut "$@"
+    # (a check that fails, or the add-on itself, changed so, that ends with an error)
+    if [ "$(rg_exit $L)" = 0 ]; then rg_item $name.mut.$n FAILED "nothing fails: $(rg_last $L | cut -c1-120)"
+    else rg_item $name.mut.$n PASSED "it fails as it must: $(grep -a -m1 '^FAIL' "$L" | cut -c1-140; grep -a -q '^FAIL' "$L" || rg_last $L | cut -c1-120)"; fi
+  done
+  rg_rm $S/mut $S/without
+}
+
+# (3.0) what was answered in the installer, put in place before the wizard of the first start (first_setup_test.py)
+stage_firstsetup() {
+  addon_part firstsetup first_setup_test.py 9945 "$RG_W/firstsetup/work" <<'EOF'
+no-limits~resources/lib/hades_setup.py~or not FIELDS[field](value)~
+twice~resources/lib/hades_setup.py~            twice.add(field)~            pass
+through-a-link~resources/lib/hades_setup.py~os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW~os.O_RDONLY | os.O_DIRECTORY
+passwords-stay~resources/lib/hades_setup.py~            keep_only(left, self.path)~            pass
+an-open-network-of-that-name~resources/lib/hades_setup.py~(not as_answered or is_open == (key is None))~True
+for-ever~resources/lib/hades_setup.py~while time.monotonic() < until:~while time.monotonic() < until + 600:
+password-again~resources/lib/modules/connman.py~key, self.answer[1] = self.answer[1], None~key = self.answer[1]
+safe-mode~service.py~if oe.BOOT_STATUS == 'SAFE':~if False:
+clean-start~service.py~        elif not is_clean():~        else:
+file-stays~resources/lib/oeWindows.py~                    self.setup.end()~                    pass
+page-asked-again~resources/lib/oeWindows.py~if self.setup is not None and strModule in self.setup.skip:~if False:
+back-on-the-first-page~resources/lib/oeWindows.py~strModule == "system" or self.wizards == []~strModule == "system"
+EOF
 }
 
 # (2.0) Wi-Fi power saving, off unless the user turns it on: wifi-power-save, its drop-in, the recipe and the lines of
@@ -2067,4 +2127,4 @@ stage_owncut() {
 }
 
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile" "$@"

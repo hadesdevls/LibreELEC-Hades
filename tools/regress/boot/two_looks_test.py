@@ -219,7 +219,7 @@ with hs._ASKING:
 # 8. the service: after the wizard, and before the other questions of each minute; what goes wrong in it stays there
 svc = open(os.path.join(ADDON, 'service.py'), encoding='utf-8').read()
 check('threading.Thread(target=first_start).start()' in svc and
-      re.search(r'def first_start\(\):\n(?:    #.*\n)*    oe\.openWizard\(\)\n    try:\n        import hades_skin\n'
+      re.search(r'def first_start\(\):\n(?:    #.*\n)*    oe\.openWizard\(.*\)\n    try:\n        import hades_skin\n'
                 r'        hades_skin\.after_wizard\(\)\n    except Exception', svc) is not None, '8: after the wizard')
 # (none of them in a clean start)
 check(re.search(r'def proposals\(\):\n(?:    #.*\n)*    if is_clean\(\):\n        return\n    propose_skin\(\)\n', svc) is not None and

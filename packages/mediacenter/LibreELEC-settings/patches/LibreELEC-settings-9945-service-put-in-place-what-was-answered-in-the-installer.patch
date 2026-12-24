@@ -1,0 +1,585 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:36:20 +0000
+Subject: [PATCH] service: put in place what was answered in the installer
+
+The installers of LibreELEC Hades can ask for the language, the time zone,
+the name, the Wi-Fi and the file sharing before the first start. They
+write the answers into a file that the storage of the image has
+(/storage/.hades-setup/answers), and hades-first-setup carries it into the
+storage that the first start makes.
+
+Before the wizard opens, the answers are applied by the same functions as
+its pages, and the pages that have whole answers are not shown. The file
+comes from outside: only the fields of a closed list are looked at, each
+within its limits, and the wizard asks what is not valid. The password of
+the Wi-Fi is given to ConnMan once, when it asks for it. Each password is
+written over once it is used, and the file is removed when the wizard
+ends. Nothing is read in a clean start, nor in the safe mode of Kodi.
+
+The button Back also works on the first page after the welcome: it failed
+there, as there is no page before it.
+---
+ .../resource.language.en_gb/strings.po        |  16 +
+ resources/lib/hades_setup.py                  | 343 ++++++++++++++++++
+ resources/lib/modules/connman.py              |  16 +-
+ resources/lib/modules/services.py             |   6 +
+ resources/lib/oe.py                           |   3 +-
+ resources/lib/oeWindows.py                    |  21 +-
+ service.py                                    |  28 +-
+ 7 files changed, 429 insertions(+), 4 deletions(-)
+ create mode 100644 resources/lib/hades_setup.py
+
+diff --git a/resources/language/resource.language.en_gb/strings.po b/resources/language/resource.language.en_gb/strings.po
+index 6c0b02d..f870d5d 100644
+--- a/resources/language/resource.language.en_gb/strings.po
++++ b/resources/language/resource.language.en_gb/strings.po
+@@ -4331,3 +4331,19 @@ msgstr ""
+ msgctxt "#34942"
+ msgid "The choice is kept and is used from the next start, but the network adapter did not take it now: the log of Kodi says why."
+ msgstr ""
++
++msgctxt "#34800"
++msgid "Putting in place what you chose in the installer…"
++msgstr ""
++
++msgctxt "#34801"
++msgid "Connecting to %s…"
++msgstr ""
++
++msgctxt "#34802"
++msgid "“%s”, the Wi-Fi network that you wrote in the installer, was not found from here. Choose your network in the list."
++msgstr ""
++
++msgctxt "#34803"
++msgid "“%s” did not connect. If it has a password, the one that you wrote in the installer may be another one. Choose the network in the list to try again."
++msgstr ""
+diff --git a/resources/lib/hades_setup.py b/resources/lib/hades_setup.py
+new file mode 100644
+index 0000000..88edea0
+--- /dev/null
++++ b/resources/lib/hades_setup.py
+@@ -0,0 +1,343 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++# Copyright (C) 2026-present LibreELEC Hades
++
++'''(3.0) What a person left answered in the installer (the language, the time zone, the name, the Wi-Fi and the file
++sharing), put in place at the first start, before its wizard, which then asks only what was not answered.
++
++The installer writes the answers into a file of a fixed size that the image has in its storage (scripts/mkimage), and the
++first start carries them into the storage that it makes (usr/lib/libreelec/hades-first-setup). They come from outside, and
++the drive may have been in other hands: they are data, never an order nor a path. Only the fields of FIELDS are looked at,
++each one within its limits; what is not valid is as if it had not been answered, and the wizard asks it as always. Each one
++is applied as the wizard itself applies it, so what comes out is what a person would have set by hand.
++
++They are used once. Only a storage whose wizard was never finished reads them; each answer is overwritten once it is in
++place, and the file is removed when the wizard ends. The password of the Wi-Fi goes from here to ConnMan, which keeps it
++where it keeps the one that is typed on the screen.'''
++
++import os
++import re
++import stat
++import threading
++import time
++
++FOLDER = '/storage/.hades-setup'
++FILE = FOLDER + '/answers'
++FIRST = 'hades-setup-slot 1'
++BYTES = 4096
++WIFI = ('wifi-name', 'wifi-key')
++# strings of the add-on
++WORKING, CONNECTING, NOT_FOUND, NOT_TAKEN = 34800, 34801, 34802, 34803
++# how long the network of the answers is looked for, and how long it may take to connect, in seconds
++LOOK, JOIN = 25, 40
++
++
++def _name_ok(text):
++    '''The name of a Wi-Fi network: 1 to 32 bytes, with no control character.'''
++    return 0 < len(text.encode('utf-8')) <= 32 and not any(ord(c) < 0x20 or 0x7f <= ord(c) < 0xa0 for c in text)
++
++
++# each field, and what it may say
++FIELDS = {
++    'language': re.compile(r'[a-z]{2,3}(_[a-z]{2})?(@latin)?').fullmatch,
++    'timezone': re.compile(r'[A-Za-z0-9_+-]{1,32}(/[A-Za-z0-9_+-]{1,32}){0,2}').fullmatch,
++    'name': re.compile(r'[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])').fullmatch,
++    'wifi-name': _name_ok,
++    'wifi-key': re.compile(r'[ -~]{8,63}|[0-9A-Fa-f]{64}').fullmatch,
++    'sharing': re.compile(r'on').fullmatch,
++    'sharing-key': re.compile(r'[A-Za-z0-9._-]{8,32}').fullmatch,
++}
++
++
++def parse(data):
++    '''The answers of those bytes, as {field: value}: {} for anything that is not a file of answers. A line that is not a
++    field of FIELDS within its limits is left out, and so is a field that is there twice (none of the two is taken).'''
++    if len(data) != BYTES or not data.startswith(FIRST.encode() + b'\n'):
++        return {}
++    answers, twice = {}, set()
++    for line in data[len(FIRST) + 1:].split(b'\n'):
++        field, sep, value = line.partition(b'=')
++        try:
++            field, value = field.decode('ascii'), value.decode('utf-8')
++        except UnicodeDecodeError:
++            continue
++        if not sep or field not in FIELDS or not FIELDS[field](value):
++            continue
++        if field in answers:
++            twice.add(field)
++        answers[field] = value
++    for field in twice:
++        del answers[field]
++    # (a password of nothing)
++    if 'wifi-name' not in answers:
++        answers.pop('wifi-key', None)
++    if 'sharing' not in answers:
++        answers.pop('sharing-key', None)
++    return answers
++
++
++def compose(answers):
++    '''The bytes of a file with those answers.'''
++    text = ''.join(f'{field}={answers[field]}\n' for field in FIELDS if field in answers)
++    data = f'{FIRST}\n{text}'.encode('utf-8')
++    if len(data) > BYTES:
++        raise ValueError('more answers than fit')
++    return data + b'\n' * (BYTES - len(data))
++
++
++def _open(path, flags):
++    '''The file of the answers, never through a link in its place nor in that of its folder; None: it is not there.'''
++    try:
++        folder = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
++    except OSError:
++        return None
++    try:
++        fd = os.open(os.path.basename(path), flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=folder)
++    except OSError:
++        return None
++    finally:
++        os.close(folder)
++    if not stat.S_ISREG(os.fstat(fd).st_mode):
++        os.close(fd)
++        return None
++    return fd
++
++
++def read(path=FILE):
++    fd = _open(path, os.O_RDONLY)
++    if fd is None:
++        return {}
++    try:
++        with os.fdopen(fd, 'rb') as f:
++            return parse(f.read(BYTES + 1))
++    except OSError:
++        return {}
++
++
++def keep_only(answers, path=FILE):
++    '''Those answers and nothing else in the file, in the blocks that it already has, so that what goes is overwritten.'''
++    fd = _open(path, os.O_WRONLY)
++    if fd is None:
++        return
++    with os.fdopen(fd, 'wb') as f:
++        f.write(compose(answers))
++        f.truncate()
++        f.flush()
++        os.fsync(f.fileno())
++
++
++def forget(path=FILE):
++    '''The answers overwritten, and their file and its folder removed.'''
++    try:
++        keep_only({}, path)
++        folder = os.path.dirname(path)
++        if os.path.islink(folder):
++            return
++        if os.path.lexists(path):
++            os.remove(path)
++        os.rmdir(folder)
++    except OSError:
++        pass
++
++
++class Setup:
++    '''The answers put in place before the wizard, and what it is not to ask: skip, its pages that are answered whole;
++    language, whether the first page is; said, what the page of the network says first.'''
++
++    def __init__(self, path=FILE):
++        self.path = path
++        self.answers = read(path)
++        self.skip = set()
++        self.language = False
++        self.said = ''
++
++    def apply(self):
++        '''Every answer, one after the other. What goes wrong with one is in the log, and the wizard asks it.'''
++        import log
++        import oe
++        import xbmcgui
++        if not self.answers:
++            forget(self.path)
++            return
++        given = dict(self.answers)
++        log.log(f'first start: answered in the installer: {", ".join(sorted(self.answers))}', log.INFO)
++        # (first, so that all that follows is said in it)
++        self._try('language', self._language)
++        self.dialog = xbmcgui.DialogProgress()
++        self.dialog.create('LibreELEC Hades', oe._(WORKING))
++        try:
++            self._try('timezone', self._timezone)
++            self.dialog.update(20)
++            self._try('name', self._name)
++            self.dialog.update(35)
++            self._try('sharing', self._sharing)
++            self.dialog.update(50)
++            if self._done('timezone') and self._done('name'):
++                self.skip.add('system')
++            # (what is in place is not needed again. Kept until the wizard ends, for a start that is cut before that: the
++            # language, which Kodi changes to at the end, and the network, until it is connected)
++            left = {field: value for field, value in given.items() if field == 'language' or field in WIFI}
++            keep_only(left, self.path)
++            if 'wifi-name' in left:
++                self._try('wifi-name', self._wifi)
++                if self._done('wifi-name'):
++                    self.skip.add('connman')
++                    keep_only({field: value for field, value in left.items() if field not in WIFI}, self.path)
++        except OSError as e:
++            log.log(f'first start: {e!r}', log.ERROR)
++        finally:
++            self.dialog.close()
++
++    def _done(self, field):
++        return self.answers.get(field) is True
++
++    def _try(self, field, put):
++        import log
++        if field not in self.answers:
++            return
++        try:
++            done = put(self.answers[field])
++        except Exception as e:
++            done = False
++            log.log(f'first start: {field}: {type(e).__name__}', log.ERROR)
++        if done:
++            self.answers[field] = True
++        else:
++            log.log(f'first start: {field}: not put in place: the wizard asks for it', log.WARNING)
++
++    def _language(self, value):
++        import oe
++        import oeWindows
++        addon = f'resource.language.{value}'
++        if not os.path.isfile(os.path.join(oe.__cwd__, 'resources', 'language', addon, 'strings.po')):
++            return False
++        # (as the first page of the wizard keeps it: English is no language of its own there)
++        oe.write_setting('system', 'language', '' if value == 'en_gb' else addon)
++        oeWindows.lang_new = addon
++        self.language = True
++        return True
++
++    def _timezone(self, value):
++        import timezone
++        if value not in timezone.list_timezones():
++            return False
++        timezone.set_timezone(value)
++        return timezone.get_timezone() == value
++
++    def _name(self, value):
++        import hostname
++        hostname.set_hostname(value)
++        return hostname.get_hostname() == value
++
++    def _sharing(self, value):
++        import oe
++        services = oe.dictModules['services']
++        services.load_values()
++        samba = services.struct['samba']['settings']
++        if services.struct['samba'].get('hidden') or samba['samba_autostart']['value'] == '1':
++            return True
++        samba['samba_autostart']['value'] = '1'
++        samba['samba_secure']['value'] = '1'
++        key = self.answers.get('sharing-key')
++        if key:
++            samba['samba_password']['value'] = key
++        services.initialize_samba()
++        services.load_values()
++        # (without a password of the person, samba-config made one: how to get in is shown where the services are asked)
++        self.tell_sharing = not key
++        return oe.get_service_state('samba') == '1'
++
++    tell_sharing = False
++
++    def _wifi(self, name):
++        import oe
++        self.dialog.update(60, oe._(CONNECTING) % name)
++        state = join(oe.dictModules['connman'], name, self.answers.get('wifi-key'), oe.xbmcm, self.dialog)
++        if state == 'taken':
++            return True
++        if state != 'left':
++            self.said = oe._(NOT_FOUND if state == 'not found' else NOT_TAKEN) % name
++        return False
++
++    def end(self):
++        '''The wizard ended.'''
++        forget(self.path)
++
++
++def join(connman, name, key, monitor, dialog):
++    '''Connects to the Wi-Fi of that name as the page of the network does, with key as what is typed when ConnMan asks for
++    the password (None: the network asks for none). Returns taken, not found, refused (it did not connect: the password,
++    most often) or left (the person did not want to wait).'''
++    import dbus_connman
++    import log
++
++    def services():
++        try:
++            return dbus_connman.manager_get_services() or []
++        except Exception as e:
++            log.log(f'first start: the networks could not be read: {type(e).__name__}', log.WARNING)
++            return []
++
++    def of_that_name(as_answered=True):
++        '''Those of that name that ask for a password, or do not, as was answered (or whatever they ask for): as it was
++        written, or, where there is none, the one name that is the same but for its capitals and the spaces around it. The
++        strongest one first.'''
++        found = []
++        for path, p in services():
++            is_open = set(p.get('Security') or []) <= {'none', 'wps'}
++            if p.get('Type') == 'wifi' and p.get('Name') and (not as_answered or is_open == (key is None)):
++                found.append((-int(p.get('Strength') or 0), path, p['Name']))
++        same = [f for f in found if f[2] == name]
++        if not same:
++            same = [f for f in found if f[2].strip().casefold() == name.strip().casefold()]
++            if len({f[2] for f in same}) > 1:
++                same = []
++        return [path for _, path, _ in sorted(same)]
++
++    def wait(seconds, look):
++        until = time.monotonic() + seconds
++        while time.monotonic() < until:
++            got = look()
++            if got:
++                return got
++            if monitor.waitForAbort(1) or dialog.iscanceled():
++                return 'left'
++        return None
++
++    def look():
++        found = of_that_name()
++        if not found:
++            try:
++                dbus_connman.technology_wifi_scan()
++            except Exception:
++                pass
++        return found
++
++    found = wait(LOOK, look)
++    if found == 'left':
++        return 'left'
++    if not found:
++        # (one that asks for a password where none was written, or the other way round, is not entered by itself)
++        return 'refused' if of_that_name(as_answered=False) else 'not found'
++    path, went = found[0], []
++
++    def connect():
++        # (ConnMan answers once it is connected, or not: meanwhile the person can leave)
++        connman.agent.answer = [path, key]
++        try:
++            dbus_connman.service_connect(path)
++        except Exception as e:
++            # (one that takes longer than an answer of D-Bus may, or that is on its way already: its state says how it went)
++            if not any(word in repr(e) for word in ('InProgress', 'AlreadyConnected', 'NoReply', 'Timeout')):
++                log.log(f'first start: the Wi-Fi did not connect: {type(e).__name__}', log.WARNING)
++                went.append(e)
++        finally:
++            connman.agent.answer = None
++
++    def look_state():
++        state = next((p.get('State') for q, p in services() if q == path), None)
++        return 'taken' if state in ('ready', 'online') else 'refused' if went or state == 'failure' else None
++
++    if look_state() == 'taken':
++        return 'taken'
++    threading.Thread(target=connect, daemon=True).start()
++    return wait(JOIN, look_state) or 'refused'
+diff --git a/resources/lib/modules/connman.py b/resources/lib/modules/connman.py
+index 3b3420c..618a738 100644
+--- a/resources/lib/modules/connman.py
++++ b/resources/lib/modules/connman.py
+@@ -1409,7 +1409,10 @@ class connman(modules.Module):
+     @log.log_function()
+     def do_wizard(self):
+         oe.winOeMain.set_wizard_title(oe._(32305))
+-        oe.winOeMain.set_wizard_text(oe._(32306))
++        # Hades (3.0): why the network that was written in the installer is not connected, in the place of what a network
++        # is for
++        said = getattr(getattr(oe.winOeMain, 'setup', None), 'said', '')
++        oe.winOeMain.set_wizard_text(said or oe._(32306))
+         oe.winOeMain.set_wizard_button_title('')
+         oe.winOeMain.set_wizard_list_title(oe._(32309))
+         oe.winOeMain.getControl(1391).setLabel('show')
+@@ -1427,11 +1430,22 @@ class connman(modules.Module):
+ 
+ class Agent(dbus_connman.Agent):
+ 
++    # Hades (3.0): the network of the answers of the installer while it connects (hades_setup.join), as [its path, its
++    # password]: ConnMan gets it once, and nothing is asked or said on the screen about it meanwhile
++    answer = None
++
+     def report_error(self, path, error):
+         oe.input_request = False
++        if self.answer and self.answer[0] == path:
++            return
+         ui_tools.notification(error)
+ 
+     def request_input(self, path, fields):
++        if self.answer and self.answer[0] == path:
++            key, self.answer[1] = self.answer[1], None
++            if key and 'Passphrase' in fields:
++                return {'Passphrase': key}
++            self.agent_abort()
+         oe.input_request = True
+         response = {}
+         input_fields = {
+diff --git a/resources/lib/modules/services.py b/resources/lib/modules/services.py
+index 665c7e9..e6f35c5 100644
+--- a/resources/lib/modules/services.py
++++ b/resources/lib/modules/services.py
+@@ -1028,6 +1028,12 @@ class services(modules.Module):
+             oe.winOeMain.set_wizard_text(oe._(32917))
+         oe.winOeMain.set_wizard_button_title(oe._(32316))
+         self.set_wizard_buttons()
++        # Hades (3.0): the file sharing that was turned on in the installer without a password of the person has one that was
++        # made here: how to get in is shown once, as when it is turned on in this page
++        setup = getattr(oe.winOeMain, 'setup', None)
++        if getattr(setup, 'tell_sharing', False):
++            setup.tell_sharing = False
++            self.show_samba_login()
+ 
+     @log.log_function()
+     def set_wizard_buttons(self):
+diff --git a/resources/lib/oe.py b/resources/lib/oe.py
+index 68e312e..c8a6cca 100644
+--- a/resources/lib/oe.py
++++ b/resources/lib/oe.py
+@@ -519,9 +519,10 @@ def stop_service():
+ 
+ 
+ @log.log_function()
+-def openWizard():
++def openWizard(setup=None):
+     global winOeMain, __cwd__, __oe__
+     winOeMain = oeWindows.wizard('service-LibreELEC-Settings-wizard.xml', __cwd__, 'Default', oeMain=__oe__)
++    winOeMain.setup = setup
+     winOeMain.doModal()
+     winOeMain = oeWindows.mainWindow('service-LibreELEC-Settings-mainWindow.xml', __cwd__, 'Default', oeMain=__oe__)  # None
+ 
+diff --git a/resources/lib/oeWindows.py b/resources/lib/oeWindows.py
+index 1a43716..286efb1 100644
+--- a/resources/lib/oeWindows.py
++++ b/resources/lib/oeWindows.py
+@@ -556,6 +556,9 @@ class wizard(xbmcgui.WindowXMLDialog):
+         self.actions = {}
+         self.wizards = []
+         self.last_wizard = None
++        # Hades (3.0): what was answered in the installer (hades_setup.Setup), or None; its pages are not shown
++        self.setup = None
++        self.begun = False
+ 
+     @log.log_function()
+     def onInit(self):
+@@ -582,6 +585,11 @@ class wizard(xbmcgui.WindowXMLDialog):
+             oe.winOeMain.set_wizard_button_1(cur_lang, self, 'wizard_set_language')
+         self.showButton(1, 32303)
+         self.setFocusId(self.buttons[1]['id'])
++        # Hades (3.0): the first page asks for the language: where the installer asked it, on to the next one, once (the
++        # button Back comes here all the same)
++        begun, self.begun = self.begun, True
++        if not begun and self.setup is not None and self.setup.language:
++            self.onClick(1500)
+ 
+     @log.log_function()
+     def wizard_set_language(self):
+@@ -717,7 +725,8 @@ class wizard(xbmcgui.WindowXMLDialog):
+         if controlID == 1501:
+             self.wizards.remove(strModule)
+             oe.remove_node(strModule)
+-            if strModule == "system":
++            # Hades: and from whichever page is the first one, which has none before it to go back to
++            if strModule == "system" or self.wizards == []:
+                 self.onInit()
+             else:
+                 self.wizards.remove(prevModule)
+@@ -767,6 +776,14 @@ class wizard(xbmcgui.WindowXMLDialog):
+                             if hasattr(oe.dictModules[strModule], 'is_wizard'):
+                                 del oe.dictModules[strModule].is_wizard
+                     setting = oe.read_setting(strModule, 'wizard_completed')
++                    # Hades (3.0): a page that the installer had whole answers for is as if it had been gone through
++                    if self.setup is not None and strModule in self.setup.skip:
++                        if setting == None:
++                            oe.write_setting(strModule, 'wizard_completed', 'True')
++                            # (as below, once the page of the network is left: the language is installed from there)
++                            if strModule == 'connman':
++                                xbmc.executebuiltin('UpdateAddonRepos')
++                        continue
+                     if self.wizards != []:
+                         prevModule = self.wizards[-1]
+                     if oe.read_setting(strModule, 'wizard_completed') == None and strModule not in self.wizards:
+@@ -786,6 +803,8 @@ class wizard(xbmcgui.WindowXMLDialog):
+                 oe.xbmcm.waitForAbort(0.5)
+                 xbmc.executebuiltin('SendClick(10100,11)')
+                 oe.write_setting('libreelec', 'wizard_completed', 'True')
++                if self.setup is not None:
++                    self.setup.end()
+                 self.visible = False
+                 self.close()
+                 if lang_new:
+diff --git a/service.py b/service.py
+index 3aefaa5..6b66093 100644
+--- a/service.py
++++ b/service.py
+@@ -39,6 +39,8 @@ class Service_Thread(threading.Thread):
+         # (Hades, 3.0: a start with nothing of the person's has no settings of theirs, and is no first start)
+         if oe.read_setting('libreelec', 'wizard_completed') == None and not is_clean():
+             threading.Thread(target=first_start).start()
++        elif not is_clean():
++            forget_installer_answers()
+         while self.stopped == False:
+             log.log(f'Waiting', log.INFO)
+             conn, addr = self.sock.accept()
+@@ -101,9 +103,33 @@ def tell_clean():
+         log.log(f'a clean start: {e!r}', log.ERROR)
+ 
+ 
++def installer_answers():
++    # (Hades, 3.0: hades_setup, what the person answered in the installer, put in place before the wizard; whatever goes
++    # wrong there, the wizard asks it all as always. Not in the safe mode of Kodi, which changes nothing)
++    if oe.BOOT_STATUS == 'SAFE':
++        return None
++    setup = None
++    try:
++        import hades_setup
++        setup = hades_setup.Setup()
++        setup.apply()
++    except Exception as e:
++        log.log(f'the answers of the installer: {e!r}', log.ERROR)
++    return setup
++
++
++def forget_installer_answers():
++    # (Hades, 3.0: they are for the first start only: with the wizard done, they are removed without being read)
++    try:
++        import hades_setup
++        hades_setup.forget()
++    except Exception as e:
++        log.log(f'the answers of the installer: {e!r}', log.ERROR)
++
++
+ def first_start():
+     # (Hades, 3.0) the wizard, and after it the two looks, side by side
+-    oe.openWizard()
++    oe.openWizard(installer_answers())
+     try:
+         import hades_skin
+         hades_skin.after_wizard()
