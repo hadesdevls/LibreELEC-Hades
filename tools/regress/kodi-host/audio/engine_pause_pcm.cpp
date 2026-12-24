@@ -144,16 +144,16 @@ public:
     m_feed = false;
     return m_s->GetDelay() * 1000;
   }
-  // a seek: the frames go on from pts; returns when the order was given (outputHoldsMs: the thread of the player is
-  // switched out between the flush and the pause that follows it, until the output has that much silence)
-  double Seek(double pts, double outputHoldsMs = 0)
+  // a seek: the frames go on from pts; returns when the order was given (between: until when the thread of the player
+  // is switched out between the flush and the pause that follows it)
+  double Seek(double pts, const std::function<void()>& between = {})
   {
     std::lock_guard<std::mutex> l(m_mutex);
     const double t = NowMs();
     m_clock.Run(false);
     m_s->Flush();
-    if (outputHoldsMs > 0)
-      EXPECT_TRUE(WaitDeviceHolds(outputHoldsMs));
+    if (between)
+      between();
     m_s->Pause();
     m_running = false;
     m_done = 0;
@@ -490,8 +490,17 @@ struct PausePcm : EngineTest
       m_stream->SetResampleMode(1);
     return m_stream.get();
   }
+  // What a seek while paused finds in the sink as its pause, which follows the flush, gets there: that is up to the
+  // host, whose threads run in any order
+  enum class SinkAtThePause
+  {
+    ANY,
+    FULL, // the output has filled up with its silence
+    BEFORE_ITS_WRITE, // the sink has written nothing yet
+    IN_ITS_WRITE, // it is in its first write, and the engine waits for it: the player goes on meanwhile
+  };
   // a seek while paused, the sink's first write after the flush that late (ms)
-  void Seeks(const Case& c, double sinkLateMs = 0, double outputHoldsMs = 0);
+  void Seeks(const Case& c, double sinkLateMs = 0, SinkAtThePause sink = SinkAtThePause::ANY);
   void RapidPauses(const Case& c);
   void Stepped(const Case& c, int frames, double within = START_MS);
   void RapidSeeks(const Case& c);
@@ -735,16 +744,24 @@ TEST_F(PausePcm, SeekWhilePaused)
 // sound to start at once, the start was handed to the player's clock as in time, and the new place
 // played 216 ms behind the picture (with ThreadSanitizer on a loaded host, 212 ms in a run of the
 // test above).
-// Whether the first average of the new place is taken before that write lands depends on the order
-// in which the threads run: where the sink began the write before the engine asked it to hold the
-// pause of the seek, the engine waited for it, the stream started after it landed, and the sound
-// was where the picture is with or without the stop (1 run in 6 on a loaded host). What makes it
-// right whatever the order is checked as well: the output counted as stopped from the flush until
-// the device took the sink's first write after it, and started when it did (CEngineStats::
-// SinkFlushed(), SinkStarts()).
+// What the engine measures then is what the output is late by, 215 ms, and it has to be: it is what the picture is
+// moved by. The device plays nothing yet, nor for 100 ms more (two periods of silence come first), and from its
+// first frame on the sound is where the picture is.
+// What makes it right is checked as well: the output counted as stopped from the flush until the device took the
+// sink's first write after it, and started when it did (CEngineStats::SinkFlushed(), SinkStarts()).
 TEST_F(PausePcm, SeekWhilePausedWithTheSinkLate)
 {
-  Seeks({"PCM 48 kHz, seek while paused, the sink 250 ms late", 48000, 1}, 250);
+  Seeks({"PCM 48 kHz, seek while paused, the sink 250 ms late", 48000, 1}, 250, SinkAtThePause::BEFORE_ITS_WRITE);
+}
+
+// and when the sink is in that late write as the pause of the seek reaches it: the engine waits for the sink, and
+// the player, which had the buffers of the stream already, fills them and starts its clock meanwhile. The engine
+// hears of that once the write has landed, and its first average ends as the sound starts, or a period after: the
+// picture follows it then, and the sound goes on as it was
+TEST_F(PausePcm, SeekWhilePausedWithTheSinkInALateWrite)
+{
+  Seeks({"PCM 48 kHz, seek while paused, the sink in a write 250 ms late", 48000, 1}, 250,
+        SinkAtThePause::IN_ITS_WRITE);
 }
 
 // and when the output has filled up with its own silence by the time the pause that follows the flush reaches it (the
@@ -753,7 +770,7 @@ TEST_F(PausePcm, SeekWhilePausedWithTheSinkLate)
 // of the new place: it heard the sound 113 ms ahead, put silence before it, and left it 100 ms late in some runs
 TEST_F(PausePcm, SeekWhilePausedWithTheOutputFull)
 {
-  Seeks({"PCM 48 kHz, seek while paused, the output full", 48000, 1}, 0, 150);
+  Seeks({"PCM 48 kHz, seek while paused, the output full", 48000, 1}, 0, SinkAtThePause::FULL);
 }
 
 // what the engine measured at its starts, ms, in order
@@ -768,7 +785,7 @@ static std::vector<double> AverageErrors()
   return v;
 }
 
-void PausePcm::Seeks(const Case& c, double sinkLateMs, double outputHoldsMs)
+void PausePcm::Seeks(const Case& c, double sinkLateMs, SinkAtThePause sink)
 {
   Fresh(c);
   Device::Get().lateAfterFlushMs = sinkLateMs;
@@ -782,8 +799,21 @@ void PausePcm::Seeks(const Case& c, double sinkLateMs, double outputHoldsMs)
   const double tPause = player.Pause();
   std::this_thread::sleep_for(500ms);
   const size_t measured = AverageErrors().size();
-  const double tSeek = player.Seek(60000, outputHoldsMs);
-  ASSERT_GT(player.Start(), 0);
+  std::function<void()> between;
+  if (sink == SinkAtThePause::FULL)
+    between = [] { EXPECT_TRUE(WaitDeviceHolds(150)); };
+  else if (sink == SinkAtThePause::BEFORE_ITS_WRITE)
+    SinkTakesThePauseAfterItsFlush();
+  else if (sink == SinkAtThePause::IN_ITS_WRITE)
+    between = [&]
+    {
+      const double room = 0.9 * stream->GetCacheTotal() * c.rate;
+      EXPECT_TRUE(WaitFor([&] { return !Device::Get().lateNext && stream->GetSpace() >= room; }, 200))
+          << "the sink did not begin its write, or the stream has no room";
+    };
+  const double tSeek = player.Seek(60000, between);
+  const double tStart = player.Start();
+  ASSERT_GT(tStart, 0);
   std::this_thread::sleep_for(1500ms);
   unsigned int outRate = 0;
   const auto f = Played(Device::Get().Pieces(), outRate);
@@ -809,12 +839,38 @@ void PausePcm::Seeks(const Case& c, double sinkLateMs, double outputHoldsMs)
     EXPECT_GE(firstNew->at - tSeek, sinkLateMs) << "the sink was not late";
   EXPECT_LE(heard, HEARD_MAX_MS);
   EXPECT_EQ(oldAfter, 0.0);
-  EXPECT_LE(std::fabs(err), 1.0);
   const auto errors = AverageErrors();
-  for (size_t i = measured; i < errors.size(); ++i)
-    EXPECT_LE(std::fabs(errors[i]), 5.0) << "the new place was measured off the picture";
-  if (sinkLateMs > 0)
+  if (sinkLateMs <= 0)
   {
+    EXPECT_LE(std::fabs(err), 1.0);
+    for (size_t i = measured; i < errors.size(); ++i)
+      EXPECT_LE(std::fabs(errors[i]), 5.0) << "the new place was measured off the picture";
+  }
+  else
+  {
+    // The new place would have started this far from the picture, had the player left its clock as it set it: that is
+    // what the engine has to measure, and the player to move its clock by
+    const double due = player.PtsOf(firstNew->n) - (clock.At(tStart) + firstNew->at - tStart);
+    double told = 0, followed = tStart;
+    for (const auto& [at, by] : player.Moves())
+      if (at >= tSeek && told == 0)
+        followed = at, told = by;
+    double worst = 0;
+    for (const Frame& x : f)
+      if (x.n >= seekFrom && x.at >= followed)
+        worst = std::max(worst, std::fabs(player.PtsOf(x.n) - clock.At(x.at)));
+    printf("PCMPAUSE %s: the player started its clock %.2f ms after the seek, and the new place %+.3f ms from the "
+           "picture by it; told %+.3f ms, it moved the picture %.2f ms after the seek, %.2f ms before the sound; "
+           "%.3f ms from it at most from there on\n",
+           c.name, tStart - tSeek, due, told, followed - tSeek, firstNew->at - followed, worst);
+    ASSERT_EQ(errors.size(), measured + 1) << "measures of the new place";
+    EXPECT_LE(std::fabs(errors[measured] - due), 1.0) << "the engine did not measure how late the output was";
+    EXPECT_LE(worst, 1.0) << "the picture did not follow the sound";
+    // (in the write, the engine begins its average as the write lands, takes 100 ms of it, and ends it with the next
+    // packet that goes out, one for each period of the output; the sound starts two periods, 100 ms, after the write)
+    EXPECT_LE(followed - firstNew->at,
+              sink == SinkAtThePause::IN_ITS_WRITE ? Device::Get().periodMs + REACTION_MAX_MS : 0.0)
+        << "heard off the picture";
     // the device took the sink's first write after the flush (the late one) ...
     double flushedAt = 0, landed = -1;
     {

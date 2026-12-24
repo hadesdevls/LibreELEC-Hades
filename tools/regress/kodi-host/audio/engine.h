@@ -25,6 +25,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -93,6 +94,10 @@ struct Device
   // how long the next change of its volume keeps the sink (ms), once: what the engine sends it meanwhile waits, as on
   // a host that is late to run its thread (EngineTest::KeepSinkBusy())
   std::atomic<double> busyMs{0};
+  // what the sink's thread does as it flushes the device, once, before the sink answers the flush; and until when the
+  // next change of its volume keeps the sink then, a second at most (EngineTest::SinkTakesThePauseAfterItsFlush())
+  std::function<void()> onFlush; // (under the lock)
+  std::function<bool()> busyUntil; // (of the sink's thread)
   // the most room that a write found missing in it (ms), and so waited for in it: a sink that waits
   // for room itself (PCM on an output that gives back, CActiveAESink::WaitForRoom()) leaves none
   // missing
@@ -216,6 +221,9 @@ public:
   {
     if (const double ms = Device::Get().busyMs.exchange(0); ms > 0)
       std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(ms));
+    if (const auto until = std::exchange(Device::Get().busyUntil, {}))
+      for (const double end = NowMs() + 1000; !until() && NowMs() < end;)
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
   }
   unsigned int AddPackets(uint8_t** data, unsigned int frames, unsigned int offset) override
   {
@@ -313,7 +321,7 @@ public:
   void Flush() override
   {
     Device& d = Device::Get();
-    std::lock_guard<std::mutex> l(d.lock);
+    std::unique_lock<std::mutex> l(d.lock);
     d.flushes++;
     d.lateNext = d.lateAfterFlushMs > 0;
     const double now = NowMs();
@@ -333,6 +341,10 @@ public:
       }
     }
     d.endsAt = 0;
+    const auto onFlush = std::exchange(d.onFlush, {});
+    l.unlock();
+    if (onFlush)
+      onFlush();
   }
 
 private:
@@ -454,6 +466,8 @@ protected:
       d.asked.clear();
       d.rawOpens.clear();
       d.acceptPcm16 = false;
+      d.onFlush = {};
+      d.busyUntil = {};
     }
     d.renames = false;
     d.failOpens = 0;
@@ -558,13 +572,36 @@ protected:
         return true;
     return false;
   }
+  struct Engine : ActiveAE::CActiveAE
+  {
+    static ActiveAE::CActiveAESink& Sink(ActiveAE::CActiveAE& ae) { return ae.*(&Engine::m_sink); }
+  };
+  // After its next flush the sink writes nothing until it has taken the flush that comes next, the one of the pause
+  // that follows a seek. Which of the two is first, its own silence or that order, is otherwise up to the host (the
+  // order, in 3 runs of 4)
+  void SinkTakesThePauseAfterItsFlush()
+  {
+    struct Port : Actor::Protocol
+    {
+      static bool FlushIsLast(Actor::Protocol& p)
+      {
+        std::unique_lock l(p.*(&Port::criticalSection));
+        const auto& orders = p.*(&Port::outMessages);
+        return !orders.empty() && orders.back()->signal == ActiveAE::CSinkControlProtocol::FLUSH;
+      }
+    };
+    Actor::Protocol& orders = Engine::Sink(*m_ae).m_controlPort;
+    std::lock_guard<std::mutex> l(Device::Get().lock);
+    Device::Get().onFlush = [&orders]
+    {
+      float volume = 1;
+      Device::Get().busyUntil = [&orders] { return Port::FlushIsLast(orders); };
+      orders.SendOutMessage(ActiveAE::CSinkControlProtocol::VOLUME, &volume, sizeof(volume));
+    };
+  }
   // the sink takes nothing of what it is sent from here on, for ms
   void KeepSinkBusy(double ms)
   {
-    struct Engine : ActiveAE::CActiveAE
-    {
-      static ActiveAE::CActiveAESink& Sink(ActiveAE::CActiveAE& ae) { return ae.*(&Engine::m_sink); }
-    };
     float volume = 1;
     Device::Get().busyMs = ms;
     Engine::Sink(*m_ae).m_controlPort.SendOutMessage(ActiveAE::CSinkControlProtocol::VOLUME, &volume, sizeof(volume));

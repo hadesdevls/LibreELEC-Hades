@@ -4864,7 +4864,8 @@ MUTANTS = [
     # when the device takes the write, not when the sink starts it, CEngineStats::SinkFlushed(); each mutant puts
     # back one part: the flush no stop, the start at the write, the engine's reset dropping the silence that the sink
     # began to write after its flush, the sink not telling the flush. PausePcm.SeekWhilePausedWithTheSinkLate (the
-    # sound 216 ms behind the picture) and EngineStats.AFlushStopsTheOutputUntilTheDeviceTakesAWrite)
+    # sound 216 ms behind the picture, the pause of the seek ahead of that write on every host) and
+    # EngineStats.AFlushStopsTheOutputUntilTheDeviceTakesAWrite)
     m('audio-flush-not-a-stop', AAE,
       [('  m_sinkStopped = true;\n  m_sinkPrimes = 0.0;\n}\n\nvoid CEngineStats::SinkStarts()',
         '  m_sinkPrimes = 0.0;\n}\n\nvoid CEngineStats::SinkStarts()')],
@@ -4876,6 +4877,12 @@ MUTANTS = [
     m('audio-flush-reset-drops-the-sink-write', AAE, [('  if (!sinkAnswered)\n  {', '  {')],
       {'audio-pause_pcm': '-'}),
     m('audio-flush-not-told-by-the-sink', AAS, [('            if (m_stats)\n              m_stats->SinkFlushed();\n', '')],
+      {'audio-pause_pcm': '-'}),
+    # (3.0: what a start measured late, with no resampler, is told to the player at once, which moves its clock by it;
+    # SeekWhilePausedWithTheSinkLate and SeekWhilePausedWithTheSinkInALateWrite)
+    m('audio-late-start-not-told', AAE,
+      [('        stream->m_syncError.Correction(error);\n        stream->m_startHandedOver = true;\n',
+        '        stream->m_startHandedOver = true;\n')],
       {'audio-pause_pcm': '-'}),
     # (2.1: sound at another speed than 1, engine_speed.cpp and Kodi's own tests of it: each mutant takes one rule out:
     # the delay of the output is time of the clock, which runs on at its speed; what is queued before the sync starts
