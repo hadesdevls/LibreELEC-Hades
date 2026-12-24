@@ -283,7 +283,9 @@ MUTANTS = {
                      'if (!meet_kodi(rescue) && !meet_kodi(kodi))', '^FAIL: (rescue: with both there|still: |end: when the player ends)'),
     'deaf': ('porter', C, '  signal(SIGTERM, ends);\n', '', '^FAIL: end: at once'),
     'waits-for-ever': ('porter', C, 'if (g_player && patience <= 0)', 'if (false)', '^FAIL: still: '),
-    'any-player': ('porter', C, 'g_player = there && answers();', 'g_player = there;', '^FAIL: still: '),
+    # (nor is a player asked anything first, which the last check of who went away waits for)
+    'any-player': ('porter', C, 'g_player = there && answers();', 'g_player = there;',
+                   '^FAIL: (still: |phone: what is said to who went away long ago: None)'),
     'more-than-its-list': ('rescue', H + 'rescue/Rescue.cpp', '    default:\n      return Done(ticket, Result::NOTHING);',
                            '    default:\n      return Done(ticket, Result::DONE);', '^FAIL: list: '),
     'guest-restarts': ('rescue', H + 'Orders.h', 'Rule{Op::RESTART_KODI, Level::REMOTE', 'Rule{Op::RESTART_KODI, Level::GUEST',
