@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:48:58 +0000
+Subject: [PATCH] [Hades][Scopes] Give a light that is alone the whole graph
+
+The analyser draws the light of the film above and that of the screen
+below, hanging. Where only one of them is there (SDR, which goes out as
+it is, or a film that the display maps) it still had its part of the
+graph: that of the screen hung in the lower half, below nothing. It now
+stands on the foot and has the whole height, as on the page for the
+browser.
+
+The headings of the two figures go away while there is no figure, as in
+the view of the film before its first second is measured.
+---
+ system/hades/scopes/DialogHadesScopes.xml         |  2 ++
+ .../VideoPlayer/VideoRenderers/HadesScopesDraw.h  | 15 +++++++++++++++
+ .../VideoRenderers/HadesScopesService.cpp         | 13 +++++++------
+ xbmc/dialogs/GUIDialogHadesScopes.cpp             | 14 ++++++++++++--
+ xbmc/dialogs/GUIDialogHadesScopes.h               |  1 +
+ 5 files changed, 37 insertions(+), 8 deletions(-)
+
+diff --git a/system/hades/scopes/DialogHadesScopes.xml b/system/hades/scopes/DialogHadesScopes.xml
+index 3ca343509d6f3cd3b1033b98fcc390ff0c235965..9cf906009306ab054298ed18d27e449bc6badbaa 100644
+--- a/system/hades/scopes/DialogHadesScopes.xml
++++ b/system/hades/scopes/DialogHadesScopes.xml
+@@ -142,6 +142,7 @@
+ 					<orientation>horizontal</orientation>
+ 					<itemgap>14</itemgap>
+ 					<control type="label">
++						<visible>!String.IsEmpty(Window.Property(hades.scopes.figures))</visible>
+ 						<height>26</height>
+ 						<width min="1" max="300">auto</width>
+ 						<font>HadesScopeLabel</font>
+@@ -223,6 +224,7 @@
+ 					<orientation>horizontal</orientation>
+ 					<itemgap>14</itemgap>
+ 					<control type="label">
++						<visible>!String.IsEmpty(Window.Property(hades.scopes.figures))</visible>
+ 						<height>26</height>
+ 						<width min="1" max="300">auto</width>
+ 						<font>HadesScopeLabel</font>
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h
+index 12bc96a1ce60c58af7e5ec268a8c930f73529612..8992671a207f2184b6a5312627004c5bb8e5024e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h
+@@ -280,6 +280,21 @@ inline void DrawShape(Mask& mask, const Shape& shape, bool up, double foot = 1.0
+ //! How much of the graph's height each of the two lights has: the rest is for the lines between them
+ constexpr double LIGHT_SIDE = 0.375;
+ 
++//! The rows of a graph of height rows that each light has, and those between the two. A light that is alone (that of the
++//! film, where the display maps it; that of the screen, where the film is it) stands on the foot and has them all
++struct LightRows
++{
++  int side = 0;
++  int between = 0;
++};
++inline LightRows RowsOfLight(int height, bool both)
++{
++  if (!both)
++    return {std::max(1, height), 0};
++  const int side = std::clamp(static_cast<int>(std::lround(height * LIGHT_SIDE)), 1, std::max(1, (height - 1) / 2));
++  return {side, std::max(1, height - 2 * side)};
++}
++
+ struct Line
+ {
+   double from = 0.0; //!< of the scale, in the film
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+index 996db48e058006fdb1411698cd3fa55815bded24..9bd988ab4ffba7988de186a99fcd71ddf94ffece 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+@@ -429,26 +429,27 @@ private:
+     {
+       if (const auto [w, h] = want.Of(Graph::LIGHT); w > 0 && h > 0)
+       {
+-        const int up = std::max(1, static_cast<int>(std::lround(h * LIGHT_SIDE))), gap = std::max(1, h - 2 * up);
++        const LightRows rows = RowsOfLight(h, in != nullptr);
+         if (in)
+         {
+-          made->film.Reset(w, up);
++          made->film.Reset(w, rows.side);
+           DrawShape(made->film, ShapeOf(in, c.input, s.scale, w), true, 0.8);
+-          made->moved.Reset(w, gap);
++          made->moved.Reset(w, rows.between);
+           made->stay.Reset(w, 1);
+           DrawLines(made->moved, made->stay, s.lines, want.wide);
+         }
+         else if (s.displayMaps && !s.lowLatency)
+         {
+           // what goes to a display that maps it is the film
+-          made->film.Reset(w, up);
++          made->film.Reset(w, rows.side);
+           DrawShape(made->film, ShapeOf(out, c.output, s.scale, w), true, 0.8);
+         }
+         if (in || !s.displayMaps || s.lowLatency)
+         {
+-          made->display.Reset(w, up);
++          made->display.Reset(w, rows.side);
+           const double reach = ReachOf(c.output, c.limitNits, s.scale);
+-          DrawShape(made->display, ShapeOf(out, c.output, s.scale, w), false, 1.0, reach > 0.0 ? s.scale.Of(c.output, reach) : 1.0);
++          DrawShape(made->display, ShapeOf(out, c.output, s.scale, w), !in, 1.0,
++                    reach > 0.0 ? s.scale.Of(c.output, reach) : 1.0);
+         }
+       }
+       made->mode = want.mode;
+diff --git a/xbmc/dialogs/GUIDialogHadesScopes.cpp b/xbmc/dialogs/GUIDialogHadesScopes.cpp
+index c6e7853a22b91c80a086aae057797bac751126c0..3a61002caa7235d67e1ea805fda4d83d764e8a71 100644
+--- a/xbmc/dialogs/GUIDialogHadesScopes.cpp
++++ b/xbmc/dialogs/GUIDialogHadesScopes.cpp
+@@ -794,6 +794,9 @@ void CGUIDialogHadesScopes::Numbers()
+   say("hades.scopes.average.screen", hasScreen, s.output, screenAverage);
+   const bool both = hasFilm && hasScreen;
+   Set("hades.scopes.both", both ? "yes" : "");
++  // (their headings, only over a figure)
++  Set("hades.scopes.figures",
++      (hasFilm && filmPeak >= 0.0) || (hasScreen && screenPeak >= 0.0) ? "yes" : "");
+   // (each has its unit where they are not the same)
+   Set("hades.scopes.unit.film", hasFilm && (!hasScreen || film.Hdr() != s.output.Hdr()) ? UnitOf(film) : "");
+   Set("hades.scopes.unit.screen", hasScreen ? UnitOf(s.output) : "");
+@@ -1281,9 +1284,15 @@ void CGUIDialogHadesScopes::DoProcess(unsigned int currentTime, CDirtyRegionList
+ 
+ // ---- drawn
+ 
+-//! The film above, the screen below, and where each light goes between them
++//! The film above, the screen below, and where each light goes between them; or the only one there is
+ void CGUIDialogHadesScopes::DrawLight(const CRect& where, uint32_t alpha)
+ {
++  if (!BothLights())
++  {
++    m_film.Draw(where, Faded(FILM, alpha));
++    m_display.Draw(where, Faded(SCREEN, alpha));
++    return;
++  }
+   const float up = where.Height() * static_cast<float>(LIGHT_SIDE), pixel = where.Height() / 200.0f;
+   const CRect film(where.x1, where.y1, where.x2, where.y1 + up), screen(where.x1, where.y2 - up, where.x2, where.y2);
+   const CRect between(where.x1, film.y2 + pixel, where.x2, screen.y1 - pixel);
+@@ -1318,7 +1327,8 @@ void CGUIDialogHadesScopes::DrawTicks(const CRect& where, bool across, uint32_t
+   {
+     const float x = std::round(where.x1 + placeOf(reaches) * where.Width());
+     const float dash = 4.0f * line;
+-    for (float y = where.y2 - where.Height() * static_cast<float>(LIGHT_SIDE); y < where.y2; y += 2.2f * dash)
++    const float tall = where.Height() * (BothLights() ? static_cast<float>(LIGHT_SIDE) : 1.0f);
++    for (float y = where.y2 - tall; y < where.y2; y += 2.2f * dash)
+       CGUITexture::DrawQuad(CRect(x, y, x + 1.5f * line, std::min(y + dash, where.y2)), Faded(WARM, alpha));
+   }
+   else
+diff --git a/xbmc/dialogs/GUIDialogHadesScopes.h b/xbmc/dialogs/GUIDialogHadesScopes.h
+index 6a41db23b5d514522dbd3b674eb13ebf9ec4f376..5f6745e311d1543c6ec892548bc98343c3310884 100644
+--- a/xbmc/dialogs/GUIDialogHadesScopes.h
++++ b/xbmc/dialogs/GUIDialogHadesScopes.h
+@@ -151,6 +151,7 @@ private:
+   void Numbers();
+   std::string Sentence() const;
+ 
++  bool BothLights() const { return m_film.texture && m_display.texture; }
+   void DrawLight(const CRect& where, uint32_t alpha);
+   void DrawTicks(const CRect& where, bool across, uint32_t alpha);
+   void DrawBar(const CRect& where, uint32_t colour, bool roundFirst = true, bool roundLast = true);
