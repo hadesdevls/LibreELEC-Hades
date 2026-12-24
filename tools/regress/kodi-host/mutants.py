@@ -4219,6 +4219,15 @@ MUTANTS = [
       {'audio-pause_pcm': '-'}),
     m('audio-flush-not-told-by-the-sink', AAS, [('            if (m_stats)\n              m_stats->SinkFlushed();\n', '')],
       {'audio-pause_pcm': '-'}),
+    # Packet skipping must still agree with the timeout path, including the sync state.
+    m('vpaudio-play-packets-while-paused', 'xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp',
+      [('if (skipAudio)\n        continue;', 'if (false && skipAudio)\n        continue;')],
+      {'vpaudio-src': 1}),
+    m('vpaudio-skip-before-sync', 'xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp',
+      [('!m_processInfo.IsTempoAllowed(static_cast<float>(m_speed) / DVD_PLAYSPEED_NORMAL) &&\n'
+        '          m_syncState == IDVDStreamPlayer::SYNC_INSYNC;',
+        '!m_processInfo.IsTempoAllowed(static_cast<float>(m_speed) / DVD_PLAYSPEED_NORMAL);')],
+      {'vpaudio-src': 1}),
     # (CoreELEC M4: while the stream is paused for the speed, a timeout of the audio thread outputs nothing;
     # put back, the thread waits in AddPackets() up to its delay and 2 s more, deaf to the resume)
     m('vpaudio-output-while-paused-before', 'xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp',

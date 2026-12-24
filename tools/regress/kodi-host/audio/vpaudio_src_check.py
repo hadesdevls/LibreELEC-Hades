@@ -39,9 +39,13 @@ before = m.group(1) if m else ''
 g = re.search(r'if \(' + SILENT + r'\)\s*continue;', before)
 check('a timeout outputs nothing while the stream is paused for the speed', g is not None,
       'ProcessDecoderOutput() is reached on a timeout while the stream is paused (the thread waits in AddPackets())')
-# the packets: left out in the same state, as before (the same condition, so that both agree)
-p = re.search(r'IsType\(CDVDMsg::DEMUXER_PACKET\)\).*?if \(' + SILENT + r'\)\s*\{\s*continue;', src, re.S)
-check('the packets are left out in the same state', p is not None,
+# The packet path shares its decision with the E-AC-3 discontinuity check.
+# Match both the condition and the skip before the packet reaches the decoder.
+p = re.search(r'else if \(pMsg->IsType\(CDVDMsg::DEMUXER_PACKET\)\)\s*\{(.*?)'
+              r'm_pAudioCodec->AddData\(\*pPacket\)', src, re.S)
+skip = p and re.search(r'const bool skipAudio\s*=\s*' + SILENT + r';.*?if \(skipAudio\)\s*continue;',
+                       p.group(1), re.S)
+check('the packets are left out in the same state', bool(skip),
       'DEMUXER_PACKET no longer leaves its packets out while the stream is paused for the speed')
 # SETSPEED pauses the stream exactly where the tempo is not allowed
 s = re.search(r'IsType\(CDVDMsg::PLAYER_SETSPEED\)\).*?if \(m_processInfo\.IsTempoAllowed\(static_cast<float>\(speed\)'
