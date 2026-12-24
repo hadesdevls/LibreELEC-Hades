@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <semaphore>
 #include <thread>
 #include <utility>
@@ -344,8 +345,10 @@ int main()
   drawer.Late(false);
   Check(changed() && !shown.late, "late indication clears");
   service.contexts[7] = Context{};
+  service.kept = 1;
   service.Unavailable(State::OWN_PLANE, "");
   Check(service.contexts.empty(), "no context left for an older GPU result");
+  Check(!service.kept, "no picture of before waits to be measured");
   Check(changed() && shown.state == State::OWN_PLANE, "separate plane replaces measured state");
   Check(!shown.drawn && !shown.outStats.valid, "unavailable drops old image and numbers");
   Check(!show(Views(WaveMode::PARADE)) && shown.state == State::OWN_PLANE, "redraw cannot revive a lost plane");

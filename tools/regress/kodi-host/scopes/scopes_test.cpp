@@ -15,6 +15,7 @@
 // second. Each both ways: with what it looks for, and without it. Prints a line per failed check, PASSED or
 // FAILED (n) last.
 #include "cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h"
+#include "cores/VideoPlayer/VideoRenderers/HadesScopesRoom.h"
 
 #include <cstdio>
 #include <vector>
@@ -1050,6 +1051,104 @@ static void TheCadence()
   }
 }
 
+// What the film leaves for somebody who looks from a phone (times in ms)
+void TheRoom()
+{
+  const double film = 1000.0 / 24, sixty = 1000.0 / 60;
+  struct Took
+  {
+    std::vector<double> direct{}, picture{}, covered{}, pass{};
+    bool ahead = false;
+  };
+  const auto of = [](const Took& t)
+  {
+    FilmRoom r;
+    for (const double ms : t.pass)
+      r.Pass(ms);
+    for (const double ms : t.covered)
+      r.Frame(ms, FilmFrame::COVERED, t.ahead);
+    for (const double ms : t.picture)
+      r.Frame(ms, FilmFrame::PICTURE, t.ahead);
+    for (const double ms : t.direct)
+      r.Frame(ms, FilmFrame::DIRECT, t.ahead);
+    return r;
+  };
+  expect(!FilmRoom().Fits(film, true, true, true) && !FilmRoom().Fits(film, true, false, true),
+         "room: nothing before a frame of the film was timed");
+  expect(FilmRoom().Fits(film, true, true, false) && FilmRoom().Fits(film, false, false, false) &&
+             of({.pass = {8}}).Fits(sixty, false, false, false) && !of({.pass = {9}}).Fits(sixty, false, false, false),
+         "room: frames that are never timed: as before, but no pass of more than half of the time");
+  // an RTX 4080 SUPER at 24 Hz: about 5 ms packed as it is drawn, 23 to 36 as a picture, 6.4 a pass
+  const FilmRoom strong = of({.direct = {4.8, 5.2, 4.8, 7.1}, .picture = {23, 28, 36, 27, 36}, .pass = {6.4, 6.2}});
+  expect(strong.Fits(film, true, true, true), "room: the picture in one frame and the pass in the next fit");
+  expect(!strong.Fits(film, true, false, true), "... and not the two in one");
+  expect(!strong.Fits(sixty, true, true, true), "... nor the picture alone at 60 Hz");
+  expect(of({.direct = {4.8}}).Fits(film, true, true, true) && !of({.direct = {11}}).Fits(film, true, true, true),
+         "room: no picture was seen yet: tried only where the film leaves most of the time");
+  expect(!of({.direct = {4.8}}).Fits(sixty, true, true, true) &&
+             of({.direct = {4.8}, .covered = {9, 10}}).Fits(sixty, true, true, true) &&
+             !of({.direct = {4.8}, .covered = {16, 17}}).Fits(sixty, true, true, true),
+         "... or where one with the menus over it was seen to fit");
+  const std::vector<double> full{30, 31, 30, 32};
+  expect(!of({.direct = full, .pass = {4}}).Fits(film, true, true, true), "room: a GPU that the film fills: nothing is tried");
+  expect(!of({.direct = full, .picture = {39, 40}, .pass = {4}}).Fits(film, true, true, true),
+         "... nor once a picture was seen to take too long");
+  expect(of({.direct = full, .picture = {39, 40}, .pass = {4}, .ahead = true}).Fits(film, true, true, true),
+         "... but presented a frame ahead, one that is slow fits");
+  expect(!of({.direct = full, .picture = {60, 61}, .pass = {4}, .ahead = true}).Fits(film, true, true, true),
+         "... though not any one");
+  expect(!of({.direct = {35, 35}, .picture = {20, 20}, .pass = {4}}).Fits(film, true, true, true),
+         "room: the pass beside the film of the next frame has to fit too");
+  expect(of({.picture = {20, 20}, .pass = {8}}).Fits(film, true, true, true) &&
+             !of({.picture = {30, 30}, .pass = {8}}).Fits(film, true, true, true),
+         "... also where every frame is made as a picture");
+  expect(of({.direct = {5}, .covered = {24, 25}, .pass = {8}}).Fits(film, true, false, true) &&
+             !of({.direct = {5}, .picture = {20}, .covered = {30, 31}, .pass = {8}}).Fits(film, true, false, true),
+         "room: a frame with the menus over it, and the pass, together");
+  // a picture that Hades maps is read as it goes out
+  expect(of({.direct = {20, 21}, .pass = {8}}).Fits(film, false, false, false) &&
+             !of({.direct = {32, 33}, .pass = {8}}).Fits(film, false, false, false),
+         "room: a film that Hades maps, and the pass, together");
+  expect(of({.direct = {30, 30}}).Fits(film, false, false, false) && !of({.direct = {32, 32}}).Fits(film, false, false, false),
+         "room: before a pass came back, one is taken to cost as much as some");
+  FilmRoom one = of({.direct = {5, 5, 5, 5}, .picture = {28, 28, 28, 60}, .pass = {6}});
+  expect(one.Fits(film, true, true, true), "room: a single long frame says little");
+  one.Frame(58, FilmFrame::PICTURE, false);
+  expect(!one.Fits(film, true, true, true), "... two of the last eight do not");
+  for (int i = 0; i < 7; ++i)
+    one.Frame(28, FilmFrame::PICTURE, false);
+  expect(one.Fits(film, true, true, true), "... and they are forgotten");
+  one = of({.direct = {5}, .covered = {39, 39}, .pass = {6}});
+  one.Frame(20, FilmFrame::PICTURE, false);
+  expect(!one.Fits(film, true, false, true), "room: the menus over the film take too much");
+  for (int i = 0; i < 48; ++i)
+    one.Frame(5, FilmFrame::DIRECT, false);
+  expect(one.Fits(film, true, false, true), "... and once they are gone for a while, it no longer counts");
+  one = of({.direct = full, .picture = {39, 40}, .pass = {4}});
+  one.Another();
+  one.Frame(5, FilmFrame::DIRECT, false);
+  expect(one.Fits(film, true, true, true), "room: another film: nothing of the one before it");
+
+  // the cadence with it
+  const double period = film * 1000;
+  Cadence c;
+  int64_t t = 0;
+  bool any = false, said = false;
+  for (int f = 0; f < 240; ++f)
+  {
+    any |= c.Frame(t += static_cast<int64_t>(period), period, false, false, true, 480000, false) == Cadence::Skip::NONE;
+    said |= c.Late(t);
+  }
+  expect(!any && said && !c.Stopped() && c.Lates() == 0 && c.Skipped(Cadence::Skip::NO_ROOM) == 240,
+         "no room: no pass, it is said, and nothing is stopped");
+  expect(c.Frame(t += static_cast<int64_t>(period), period, true, false, true, 480000, false) == Cadence::Skip::NONE,
+         "... in pause there is");
+  expect(!c.Late(t), "... and it is no longer said");
+  for (int f = 0; f < 60 && !any; ++f)
+    any = c.Frame(t += static_cast<int64_t>(period), period, false, false, true, 480000, true) == Cadence::Skip::NONE;
+  expect(any, "... and once there is while it plays, it measures again");
+}
+
 int main()
 {
   Curves();
@@ -1068,6 +1167,7 @@ int main()
   WhatLosesDetail();
   TheWholeFilm();
   TheCadence();
+  TheRoom();
   if (failed)
     std::printf("FAILED (%d)\n", failed);
   else

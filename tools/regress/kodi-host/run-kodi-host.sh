@@ -2238,7 +2238,7 @@ check_built() {
   elif [ "$t" = scopepercentiles ]; then
     v=$(rg_exact_checks "$L" 44 0 "SCOPEPERCENTILES PASSED (0 failed)")
   elif [ "$t" = scopedrawer ]; then
-    v=$(rg_exact_checks "$L" 80 0 "SCOPEDRAWER PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 81 0 "SCOPEDRAWER PASSED (0 failed)")
   elif [ "$t" = scopesdr ]; then
     v=$(rg_exact_checks "$L" 41 0 "SCOPESDR PASSED (0 failed)")
   elif [ "$t" = chosen ]; then
@@ -2427,7 +2427,7 @@ mutant_item() { # <mutant> <test> <expected>
         v=$(rg_exact_checks "$D/run.log" 44 "$want" "SCOPEPERCENTILES FAILED ($want failed)" \
               "$H/scopes/scopepercentiles.tsv" "$name")
       elif [ "$t" = scopedrawer ]; then
-        v=$(rg_exact_checks "$D/run.log" 80 "$want" "SCOPEDRAWER FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 81 "$want" "SCOPEDRAWER FAILED ($want failed)" \
               "$H/scopes/scopedrawer.tsv" "$name")
       elif [ "$t" = scopesdr ]; then
         v=$(rg_exact_checks "$D/run.log" 41 "$want" "SCOPESDR FAILED ($want failed)" \

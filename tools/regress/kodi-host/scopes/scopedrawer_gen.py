@@ -21,5 +21,9 @@ for point, probe in (
     code = code.replace(point, probe + '\n' + point)
 start = service.index('  void Unavailable(State ')
 method = service[start:service.index('\n  ~Service()', start)]
-code += 'struct Service {\n  CDrawer drawer;\n  std::map<uint64_t, Context> contexts;\n  std::mutex lastLock;\n  CLastPictures last;\n' + method + '};\n'
+# (its members that the method uses, as they are there, but for the picture that waits: only whether there is one)
+members = []
+for one in ('  Cadence cadence;', '  bool decided = ', '  std::optional<unsigned int> stoppedIn;', '  std::map<uint64_t, Context> contexts;'):
+    members.append(next(line for line in service.splitlines() if line.startswith(one)))
+code += '\n'.join(['struct Service {', '  CDrawer drawer;', *members, '  std::mutex lastLock;', '  CLastPictures last;', '  std::optional<int> kept;', method + '};', ''])
 (Path(sys.argv[2]) / 'scopedrawer.inc').write_text(code)

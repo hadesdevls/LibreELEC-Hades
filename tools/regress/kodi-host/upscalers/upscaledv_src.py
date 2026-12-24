@@ -150,7 +150,7 @@ need(re.search(r'if \(upscaling && m_dvStepForced < 0 && m_dvStepAuto\)\n\s*m_dv
      'if (guiFrame && !upscaling && m_dvStepForced < 0 && m_dvStepAuto && foreseen != 0)' in rd and
      'm_dvBridge->SetGuiLevel(guiFrame && !upscaling && m_dvStepForced < 0' in rd,
      'native: while it draws, the frames at level 0 (a level that the settings force kept), none of the GUI')
-need('const bool measured = overlayFree && !still && !upscaling;' in rd and
+need('const bool measured = overlayFree && !still && !upscaling && !analyserReads;' in rd and
      'const bool guiMeasured = guiFrame && !still && !reused && !upscaling && guiTop > 0;' in rd and
      'guiFrame && !still && !reused && !upscaling && !guiMeasured && CDVGuiStep::Applies(' in rd,
      'native: while it draws, neither the step-down nor the levels of the frames with GUI elements measure its frames')

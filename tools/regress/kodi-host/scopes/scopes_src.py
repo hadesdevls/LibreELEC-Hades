@@ -134,7 +134,8 @@ for fn, after in (('int CWinSystemGbmGLESContext::RenderPlainMapping(', '  if (!
 ALLOWED = {
     'RenderManager.cpp': {'IsActive', 'TapOutput'},
     'WinSystemGbmGLESContext.cpp': {'IsActive', 'TapInput', 'NeedsPicture', 'TapAside', 'AsideAsk', 'AsidePicture', 'Compare',
-                                    'Signal', 'Transfer', 'Primaries', 'CurveLight'},
+                                    'Signal', 'Transfer', 'Primaries', 'CurveLight', 'FrameTimed', 'FramesForgotten',
+                                    'ReadsPicture', 'FilmFrame'},
     'LinuxRendererGLES.cpp': {'IsActive', 'TapKodiInput', 'InputSource'},
 }
 LR = read(VR + 'LinuxRendererGLES.cpp')
@@ -169,7 +170,7 @@ need(SERVICE.count('std::make_unique<CEngine>()') == 1 and 'std::make_unique<CEn
      'the engine (its GL objects) made only by a frame while the analyser is open')
 need(re.search(r'  if \(!s\.open\)\n  \{\n(?:    //[^\n]*\n)*    LetGo\(s\);\n    return;\n  \}', tap) is not None and
      re.search(r'void LetGo\(Service& s\)\n\{\n  if \(s\.engine\)\n    s\.engine->Release\(\);\n  s\.engine\.reset\(\);\n'
-               r'  s\.contexts\.clear\(\);\n  if \(s\.asideRelease\)\n  \{\n    s\.asideRelease\(\);\n'
+               r'  s\.contexts\.clear\(\);\n  s\.kept\.reset\(\);\n  if \(s\.asideRelease\)\n  \{\n    s\.asideRelease\(\);\n'
                r'    s\.asideRelease = nullptr;\n  \}\n  g_active = false;\n\}', SERVICE) is not None,
      'closed: the next frame lets go of all of it (the pictures drawn aside too), and the atomic goes back to false')
 close = body(SERVICE, 'static void CloseFor(Holder who)')
@@ -370,7 +371,7 @@ need(0 <= tap.find('const bool ownPlane = renderer.VideoBypassesFramebuffer();')
      'if (it == s.contexts.end())\n      continue;' in tap,
      'return the costs of old GPU passes without publishing a picture from a lost plane')
 need('s.Unavailable(State::NO_COMPUTE, s.why);' in tap and
-     's.Unavailable(State::NO_COMPUTE, s.why);' in body(SERVICE, 'bool Decide(Service& s)') and
+     's.Unavailable(State::NO_COMPUTE, s.why);' in body(SERVICE, 'bool Decide(Service& s, bool apart = false)') and
      'if (skip == Cadence::Skip::STOPPED)\n  {\n    s.Unavailable(State::STOPPED, "");' in SERVICE,
      'both compute failures and a cost stop invalidate older passes')
 
@@ -415,7 +416,7 @@ need('CGUIUtils::GetHadesString(63101, 57751)' in ren and 'find_first_of("[]")' 
      'the editor: a name renamed or given to a new profile goes through ValidName(), and [ or ] is said')
 
 # ---- (2.0) frames late for more than a second: the dialog says that what it shows is from before them
-dec = body(SERVICE, 'bool Decide(Service& s)')
+dec = body(SERVICE, 'bool Decide(Service& s, bool apart = false)')
 need(re.search(r'if \(s\.cadence\.Late\(now\) != s\.saidLate\)\n\s*\{\n\s*s\.saidLate = !s\.saidLate;\n'
                r'\s*s\.drawer\.Late\(s\.saidLate\);\n\s*\}', dec) is not None and
      's.cadence.Frame(now, PeriodUs()' in dec and 's.saidLate = false;' in OPEN,
@@ -473,7 +474,7 @@ NEEDS = code(WS)
 need(NEEDS.count('HADES_SCOPES::NeedsPicture(') == 2 and
      '  const bool photographed = FrameCaptured();\n  const bool alone = PictureAlone(photographed);\n'
      '  const bool analyserAsked = alone && HADES_SCOPES::IsActive() && layer.stereo == 0;\n'
-     '  const bool analysed = analyserAsked && HADES_SCOPES::NeedsPicture(false);\n'
+     '  const bool analysed = analyserAsked && HADES_SCOPES::NeedsPicture(false, m_dvBridge && m_dvBridge->LowLatency());\n'
      '  const bool captured = photographed || analysed;\n  const bool overlayFree = alone && !analysed;\n' in code(dvb),
      'native Dolby Vision: a frame that the analyser reads is composed as a screenshot, only where nothing is over it')
 tunnel = code(body(WS, 'int CWinSystemGbmGLESContext::RenderHdr10Tunnel('))
@@ -481,18 +482,47 @@ need(0 <= tunnel.find('HADES_SCOPES::TapInput(') < tunnel.find('HADES_SCOPES::Ne
      'm_hdr10TunnelAtOnce.Takes(serial, alone && !analysed, m_hdr10TunnelGuard.KeepsUp())' in tunnel and
      '!reused && !analysed,' in tunnel,
      'HDR10 over the tunnel: such a frame is not packed as it is drawn, and its time is not one of the guard\'s')
-needs = body(SERVICE, 'bool NeedsPicture(bool afterInput)')
+needs = body(SERVICE, 'bool NeedsPicture(bool afterInput, bool input)')
 need(re.search(r'\{\n  if \(!IsActive\(\)\)\n    return false;\n  Service& s = Get\(\);\n'
                r'  if \(!s\.open \|\| !s\.engine \|\| s\.failed\)\n    return false;\n', needs) is not None and
-     '  return Decide(s);' in needs, 'NeedsPicture(): nothing while it is closed; else what the cadence says')
-decides = body(SERVICE, 'bool Decide(Service& s)')
+     '  const bool apart = !afterInput && !input && s.drawer.m_for == AFAR;\n  const bool due = Decide(s, apart);\n'
+     '  s.madeForIt = due && apart;\n  return due;' in needs, 'NeedsPicture(): nothing while it is closed; else what the cadence says')
+decides = body(SERVICE, 'bool Decide(Service& s, bool apart = false)')
 need(re.search(r's\.cadence\.Frame\(now, PeriodUs\(\), Paused\(\), s\.engine->Busy\(\), s\.engine->Ready\(\),\s+'
-               r'afar \? AFAR_EVERY_US : 0\);', decides) is not None and
+               r'afar \? AFAR_EVERY_US : 0, room\);', decides) is not None and
      '  const bool afar = s.drawer.m_for == AFAR;\n  if (afar && s.stoppedIn == VideoNow())\n    s.cadence.Wary();\n'
      in decides and '    if (afar && s.cadence.StoppedNow())\n      s.stoppedIn = VideoNow();\n' in decides and
      'AFAR_EVERY_US)\n    return false;' not in decides,
      'every frame told to the cadence, whoever looks: one that is not is taken for a late one; the video where it was '
      'stopped for somebody afar remembered')
+# the film goes first: what its frames take is told, and somebody afar gets a picture only where it fits beside them
+need('  const bool makesPicture = CServiceBroker::GetWinSystem()->HasCaptureFramebuffer();\n  const bool room =\n'
+     '      !afar || g_room.Fits(PeriodUs() / 1000.0, makesPicture, apart, makesPicture && s.engine->Timed());\n'
+     in decides and 'g_room.Pass(pass.gpuUs / 1000.0);' in SERVICE, 'nothing is started for somebody afar that does not fit beside the film')
+collects = body(WS, 'void CWinSystemGbmGLESContext::DVGpuTimerCollect()')
+need('    if (timer.film)\n      HADES_SCOPES::FrameTimed(ms, *timer.film, m_dvAheadShown);\n' in collects and
+     'HADES_SCOPES::FrameTimed(ms, HADES_SCOPES::FilmFrame::DIRECT, false);' in
+     body(WS, 'void CWinSystemGbmGLESContext::ConvTimerCollect()') and
+     'DVFilmFrame(!still && !reused && !analyserReads, alone);\n    DVGpuTimerTag(' in dvb and
+     'DVFilmFrame(!reused, alone);\n  DVGpuTimerTag(' in tunnel and
+     re.search(r'm_dvBridge->Direct\(\) \? FilmFrame::DIRECT\s+: alone\s+\? FilmFrame::PICTURE\s+: FilmFrame::COVERED;', WS) is not None and
+     '      if (video != videoNumber)\n        g_room.Another();\n' in SERVICE and
+     WS.count('HADES_SCOPES::FramesForgotten();') == 2, 'the time of the frames of the film told, and forgotten with its output')
+# ... and native Dolby Vision makes the picture in one frame and reads it in the next, which leaves it as it was
+tap = body(SERVICE, 'void TapOutput(')
+kept = body(SERVICE, 'bool ReadKept(Service& s, [[maybe_unused]] CWinSystemBase& ws)')
+need('const bool later = displayMaps && s.madeForIt && !s.inputMeasured && !Paused();' in tap and
+     re.search(r'  if \(!current\)\n  \{\n    s\.engine->Abandon\(\);\n    EndFrame\(s\);\n    return;\n  \}\n(?:  //[^\n]*\n)*'
+               r'  if \(s\.kept && !ReadKept\(s, \*ws\) && g_room\.Fits\(PeriodUs\(\) / 1000\.0, true, false, true\)\)\n'
+               r'    s\.decided = s\.due = true;\n', tap) is not None and
+     'std::exchange(s.kept, std::nullopt)' in kept and 'gbm->KeptCaptureFramebuffer() != kept->source.framebuffer' in kept and
+     re.search(r'KeptCaptureFramebuffer\(\) const\n\{\n  return HasCaptureFramebuffer\(\) && m_dvFrame && m_dvBridge && '
+               r'm_dvBridge->Direct\(\) \?', WS) is not None and SERVICE.count('kept.reset();') == 2,
+     'a picture made for somebody afar is read in the next frame, if that one has none of its own')
+need('  const bool measured = overlayFree && !still && !upscaling && !analyserReads;\n' in dvb and
+     '!still && !reused && !analysed && !analyserReads, comparing,' in dvb and
+     'const bool analyserReads = HADES_SCOPES::ReadsPicture();' in dvb,
+     'neither of the two frames is one of those whose time chooses anything for the film')
 need(re.search(r'if \(video != videoNumber \|\| boundary != discardedThrough\)\n    \{\n'
                r'      if \(cadence\.Cut\(video != videoNumber, decided\)\)\n        stoppedIn\.reset\(\);\n', SERVICE) is not None,
      'a seek and another video told to the cadence')
@@ -667,7 +697,7 @@ need(SVC.count('ClipShown(p, s.picture.first, s.picture.second); return s.engine
 need(SVC.count('const auto picture = PictureShown(renderer, gfx); const bool moved = picture != std::exchange(s.picture, '
                'picture); if (moved && (s.inputMeasured || s.compare == Compare::MEASURED)) { s.engine->Abandon(); '
                'EndFrame(s); return; }') == 1 and
-     0 < SVC.find('if (moved && (s.inputMeasured') < SVC.find('s.engine->MeasureOutput('),
+     0 < SVC.find('if (moved && (s.inputMeasured') < SVC.find('!s.engine->MeasureOutput(find, params)'),
      'a pass whose black bars changed between its input and its output is dropped')
 
 print('SCOPES-SRC ' + ('PASSED' if not fails else 'FAILED (%d)' % len(fails)))
