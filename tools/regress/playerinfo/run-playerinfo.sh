@@ -19,7 +19,8 @@
 #   focus       the way of the focus in the pages of Estuary, of system/hades and of the Hades skin of this tree, as
 #               Kodi moves it (focus_check.py): what closes the panel, "?" and the rows that it leads to, the buttons,
 #               and the words of each term; and tools/hades-playerinfo/explain-rows.py --check (each row with the term
-#               and the directions that the script gives it); with broken copies
+#               and the directions that the script gives it); and the variables of the Hades skin, which say what the
+#               ones of Estuary do (skin_variables.py); with broken copies
 #   settings    the layout of the settings (settings_layout_check.py): every setting id of 1.1 still there (a value set
 #               in 1.1 is kept, and 1.1 reads it back), the groups and their order, levels, parents, the override files
 #               of the build, the strings of the layout in four languages; with its broken copies
@@ -338,6 +339,18 @@ stage_focus() {
     v=$(rg_pass "$L" '^FOCUS-CHECK ALL PASSED$')
     rg_item focus-$name "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -m1 '^focus:' "$L")"
   done
+  # the variables of the Hades skin say what the ones of Estuary do, and a copy without one of the reasons is found
+  L=$RG_W/logs/hades-variables.log
+  rg_log "$L" $RG_PY "$HERE/skin_variables.py" "$X/Variables.xml" "$S/Variables.xml" "$X/DialogPlayerProcessInfo.xml" "$X/Includes_HadesPlayerInfo.xml"
+  v=$(rg_pass "$L" '^SKIN-VARIABLES ALL PASSED')
+  rg_item hades-variables "$(rg_say "$v")" "$(rg_rest "$v"); $(rg_last "$L" | cut -c1-160)"
+  M=$RG_W/variables-mut; mkdir -p "$M"; grep -v 'hades.dv.reason),profile20)' "$S/Variables.xml" > "$M/Variables.xml"
+  L=$RG_W/logs/hades-variables-missing.log
+  rg_log "$L" $RG_PY "$HERE/skin_variables.py" "$X/Variables.xml" "$M/Variables.xml" "$X/DialogPlayerProcessInfo.xml" "$X/Includes_HadesPlayerInfo.xml"
+  v=$(rg_exit "$L"); n=$(grep -a -c '^FAIL HadesDVReasonVar: only in Estuary' "$L")
+  rg_item hades-variables-missing "$([ "$v" = 1 ] && [ "$n" = 1 ] && [ "$(grep -a -c '^FAIL' "$L")" = 1 ] && echo PASSED || echo FAILED)" \
+    "a copy of the Hades skin without one of the reasons: exit $v, $(grep -a -c '^FAIL' "$L") failed"
+  rg_rm "$M"
   L=$RG_W/logs/explain-rows.log
   rg_log "$L" $RG_PY "$E" --check "$K/addons/skin.estuary/xml"
   v=$(rg_exit "$L")
