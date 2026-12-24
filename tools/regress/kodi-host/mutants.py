@@ -9344,6 +9344,8 @@ MUTANTS += [
     m('disc-playlist-of-the-device-before', MMGR, [('GetDiskUniqueId(mountPoints.front())}; id.empty())', 'GetDiskUniqueId(TranslateDevicePath(devicePath))}; id.empty())')], {'discreads': 2}),
     m('disc-playlist-kept-from-before-the-choice', MMGR, [('  if (generation != m_playlistStatusGeneration)\n    return;\n', '')], {'discreads': 1}),
     m('disc-waited-for-after-it-left', MMGR, [('            if (change != m_discChanges)\n              return;\n', '')], {'discreads': 1}),
+    m('disc-waited-for-to-close-before', MMGR, [('              !jobManager || !jobManager->IsRunning())\n            return;', '              !jobManager)\n            return;')], {'discreads': 1}),
+    m('disc-of-audio-waited-for-before', MMGR, [('  if (IsAudio())\n    return; //', '  //')], {'discreads': 1}),
     m('disc-tray-over-a-read', MMGR, [('waited < DISC_READ_TIMEOUT;', 'false;')], {'discreads': 3}),
     m('disc-drive-of-two-names-before', MMGR, [('return device.string();', 'return translatedDevicePath;')], {'discreads': 1}),
     m('disc-events-wait-for-the-unmount-before', MMGR, [('lock(m_CritSecStorageProvider, std::try_to_lock);\n', 'lock(m_CritSecStorageProvider);\n')], {'discreads': 1}),

@@ -150,8 +150,10 @@ struct JobManager
     return Until([this] { return running == 0; }, 15s);
   }
   std::mutex section;
+  bool IsRunning() const { return !closing; }
   std::vector<std::jthread> threads;
   std::atomic<int> submitted{0}, running{0};
+  std::atomic<bool> closing{false};
 };
 struct AppMessenger
 {
@@ -338,7 +340,7 @@ public:
   // As Kodi's: the drive by the name its tray has, the rest as it comes
   std::string TranslateDevicePath(const std::string& path, bool = false) const { return path.empty() ? tray : path; }
   std::shared_ptr<CCdInfo> GetCdInfo(const std::string& = "") { return std::make_shared<CCdInfo>(); }
-  bool IsAudio(const std::string& = "") { return false; }
+  bool IsAudio(const std::string& = "") { return audio; }
 
   UTILS::DISCS::DiscInfo GetDiscInfo(const std::string& path)
   {
@@ -353,6 +355,7 @@ public:
   }
 
   std::string tray;
+  bool audio{false};
   Gate reading;
   std::atomic<int> reads{0}, readsOnMain{0};
 
@@ -556,6 +559,19 @@ void Arrival()
   std::this_thread::sleep_for(300ms);
   media->m_platformStorage->Mount(FILM);
   Check(jobs->Idle() && media->reads == 0, "nobody waits for a disc that was taken out");
+
+  Fresh();
+  media->DiscArrived();
+  std::this_thread::sleep_for(50ms);
+  Check(jobs->running == 1, "a disc that is not mounted yet is waited for");
+  jobs->closing = true;
+  Check(Until([] { return jobs->running == 0; }, 1s) && media->reads == 0, "but not to close Kodi");
+
+  Fresh();
+  media->audio = true;
+  const int before{jobs->submitted};
+  media->DiscArrived();
+  Check(jobs->submitted == before, "a disc of audio is not mounted, so nobody waits for it");
 }
 
 void Tray()
