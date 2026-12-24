@@ -1,0 +1,442 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 06:53:48 +0000
+Subject: [PATCH] [AE] Preserve original PCM through per-speaker filtering
+
+Process only a confirmed selection into separate storage. Keep the
+original intact so a downstream retry can discard the processed copy
+when its opening no longer matches. Never issue a valid stamp for a
+partially processed block.
+
+Prepare the state outside the render call. Reset history across
+discontinuities and retire the processor if the output changes.
+---
+ xbmc/cores/AudioEngine/CMakeLists.txt         |   2 +
+ xbmc/cores/AudioEngine/Utils/AEPeqImport.h    |   1 +
+ .../AudioEngine/Utils/AEPeqProcessor.cpp      | 126 +++++++++++++
+ xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h |  64 +++++++
+ .../AudioEngine/Utils/test/CMakeLists.txt     |   1 +
+ .../Utils/test/TestAEPeqProcessor.cpp         | 166 ++++++++++++++++++
+ 6 files changed, 360 insertions(+)
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AEPeqProcessor.cpp
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h
+ create mode 100644 xbmc/cores/AudioEngine/Utils/test/TestAEPeqProcessor.cpp
+
+diff --git a/xbmc/cores/AudioEngine/CMakeLists.txt b/xbmc/cores/AudioEngine/CMakeLists.txt
+index 458f9c2b57a0157c0694fac3a0d289bddbc3397d..c078c8c53d8e670c06e09ed027419f032390fc27 100644
+--- a/xbmc/cores/AudioEngine/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/CMakeLists.txt
+@@ -16,6 +16,7 @@ set(SOURCES AEResampleFactory.cpp
+             Utils/AEPackIEC61937.cpp
+             Utils/AEPeqDesign.cpp
+             Utils/AEPeqImport.cpp
++            Utils/AEPeqProcessor.cpp
+             Utils/AEStreamInfo.cpp
+             Utils/AEUtil.cpp
+             Utils/PackerMAT.cpp)
+@@ -58,6 +59,7 @@ set(HEADERS AEResampleFactory.h
+             Utils/AEPcmChannels.h
+             Utils/AEPeqDesign.h
+             Utils/AEPeqImport.h
++            Utils/AEPeqProcessor.h
+             Utils/AEPeqText.h
+             Utils/AERingBuffer.h
+             Utils/AEStreamData.h
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqImport.h b/xbmc/cores/AudioEngine/Utils/AEPeqImport.h
+index 1c4d15be33435ad321d26ce72d7452ef704f2102..3700cd997ca1197ae197731e2ce2fb1657879fb1 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPeqImport.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqImport.h
+@@ -95,6 +95,7 @@ public:
+   View Current() const { return m_current; }
+ 
+ private:
++  friend class Processor;
+   void Cancel();
+   std::optional<Output> m_output;
+   std::shared_ptr<Import> m_pending;
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.cpp b/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4fe2bd3846f6e45f551ea672a1f26c94b28863e9
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.cpp
+@@ -0,0 +1,126 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "AEPeqProcessor.h"
++
++#include <limits>
++
++namespace AE::PEQ
++{
++namespace
++{
++bool Overlaps(const float* a, const float* b, size_t bytes)
++{
++  const uintptr_t x = reinterpret_cast<uintptr_t>(a);
++  const uintptr_t y = reinterpret_cast<uintptr_t>(b);
++  return x < y ? y - x < bytes : x - y < bytes;
++}
++
++bool Valid(std::span<const Plane> planes, size_t length)
++{
++  if (length > std::numeric_limits<size_t>::max() / sizeof(float))
++    return false;
++  const size_t bytes = length * sizeof(float);
++  for (size_t i = 0; i < planes.size(); ++i)
++  {
++    const auto& plane = planes[i];
++    if (plane.original.size() < length || plane.processed.size() < length)
++      return false;
++    for (const auto& other : planes)
++      if (Overlaps(plane.processed.data(), other.original.data(), bytes))
++        return false;
++    for (const auto& other : planes.first(i))
++      if (Overlaps(plane.processed.data(), other.processed.data(), bytes) ||
++          Overlaps(plane.original.data(), other.original.data(), bytes))
++        return false;
++  }
++  return true;
++}
++} // namespace
++
++std::unique_ptr<Processor> Processor::Create(const Selection& selection)
++{
++  auto view = selection.Current();
++  if (!view || !selection.m_output ||
++      std::all_of(view->paths.begin(), view->paths.end(), [](const Path& p) { return p.Neutral(); }))
++    return {};
++  return std::unique_ptr<Processor>(new Processor(*selection.m_output, std::move(view)));
++}
++
++Processor::Processor(Output output, Selection::View profile)
++  : m_output(std::move(output)), m_profile(std::move(profile)), m_states(m_profile->paths.size())
++{
++  for (size_t i = 0; i < m_states.size(); ++i)
++    m_states[i].resize(m_profile->paths[i].sections.size());
++}
++
++void Processor::Discontinuity()
++{
++  for (auto& channel : m_states)
++    std::fill(channel.begin(), channel.end(), State{});
++}
++
++Stamp Processor::Render(const Output& current, std::span<const Plane> planes, size_t frames)
++{
++  if (m_retired || m_output != current)
++  {
++    m_retired = true;
++    return {};
++  }
++  if (!frames)
++    return {};
++
++  const size_t count = m_states.size();
++  const size_t stride = planes.size() == 1 ? count : 1;
++  if ((planes.size() != 1 && planes.size() != count) ||
++      frames > std::numeric_limits<size_t>::max() / stride || !Valid(planes, frames * stride))
++  {
++    Discontinuity();
++    return {};
++  }
++
++  for (size_t channel = 0; channel < count; ++channel)
++  {
++    const auto& path = m_profile->paths[channel];
++    auto& states = m_states[channel];
++    const auto& plane = planes[stride == 1 ? channel : 0];
++    const size_t first = stride == 1 ? 0 : channel;
++    for (size_t frame = 0, i = first; frame < frames; ++frame, i += stride)
++    {
++      const float original = plane.original[i];
++      if (!(std::abs(original) <= 1.0f))
++      {
++        Discontinuity();
++        return {};
++      }
++      double value = static_cast<double>(original) * path.gain;
++      for (size_t j = 0; j < states.size(); ++j)
++      {
++        const auto& b = path.sections[j];
++        auto& state = states[j];
++        const double filtered = b.b0 * value + state.x;
++        state.x = b.b1 * value + state.y - b.a1 * filtered;
++        state.y = b.b2 * value - b.a2 * filtered;
++        value = filtered;
++      }
++      if (!(std::abs(value) <= 1.0))
++      {
++        Discontinuity();
++        return {};
++      }
++      plane.processed[i] = static_cast<float>(value);
++    }
++    // Let tails below the range of float samples settle without changing
++    // the floating-point environment of the engine.
++    for (auto& state : states)
++      if (std::abs(state.x) < 1.e-60 && std::abs(state.y) < 1.e-60)
++        state = {};
++  }
++  return {current.account, current.opening};
++}
++} // namespace AE::PEQ
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h b/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a6d999ea5ee0018ac546304e1a05238b0b13c45
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AEPeqProcessor.h
+@@ -0,0 +1,64 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "AEPeqImport.h"
++
++namespace AE::PEQ
++{
++// The owner holds both buffers until delivery. Always retain the original
++// in case the sink closes or reopens between mixing and the first write.
++struct Plane
++{
++  std::span<const float> original;
++  std::span<float> processed;
++};
++
++class Stamp
++{
++public:
++  Stamp() = default;
++  bool Matches(int account, uint64_t opening) const
++  {
++    return opening != 0 && account == m_account && opening == m_opening;
++  }
++
++private:
++  friend class Processor;
++  Stamp(int account, uint64_t opening) : m_account(account), m_opening(opening) {}
++  int m_account{-1};
++  uint64_t m_opening{};
++};
++
++class Processor
++{
++public:
++  // Build and retire on the owner thread, never while delivering audio.
++  static std::unique_ptr<Processor> Create(const Selection& selection);
++  Processor(const Processor&) = delete;
++  Processor& operator=(const Processor&) = delete;
++
++  // One plane of interleaved floats, or one plane per speaker. All planes
++  // are disjoint. Supply only program audio before GUI sounds and volume.
++  // A default stamp means deliver the original, ignoring all scratch data.
++  [[nodiscard]] Stamp Render(const Output& current, std::span<const Plane> planes, size_t frames);
++  void Discontinuity();
++
++private:
++  struct State
++  {
++    double x{}, y{};
++  };
++  Processor(Output output, Selection::View profile);
++  const Output m_output;
++  const Selection::View m_profile;
++  std::vector<std::vector<State>> m_states;
++  bool m_retired{};
++};
++} // namespace AE::PEQ
+diff --git a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+index 67498f1e3539fe5e06989eb8c369a8d68bdde0fd..cdaf7ecacd438398230b8b805f5c070c152a619a 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+@@ -5,6 +5,7 @@ set(SOURCES TestAEBackCentre.cpp
+             TestAEPcmChannels.cpp
+             TestAEPeqDesign.cpp
+             TestAEPeqImport.cpp
++            TestAEPeqProcessor.cpp
+             TestAEPeqText.cpp
+             TestAESoftClamp.cpp
+             TestAEStreamParser.cpp
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPeqProcessor.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqProcessor.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..363d2a5f041dc7deac5ab5189512f87f3df31cac
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPeqProcessor.cpp
+@@ -0,0 +1,166 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Utils/AEPeqProcessor.h"
++
++#include <array>
++#include <bit>
++#include <limits>
++#include <sstream>
++
++#include <gtest/gtest.h>
++
++namespace
++{
++using namespace AE::PEQ;
++constexpr Limits LIMITS{6, 20, 0.1, 20, 18, -60, 0};
++const Output OUTPUT{0, 17, 48000, {AE_CH_FR, AE_CH_FL}};
++const std::string FILTER = "Channel: R\nPreamp: -12 dB\nFilter: ON PK Fc 1500 Hz Gain 3 dB Q 1";
++
++std::unique_ptr<Processor> Start(const std::string& text = FILTER)
++{
++  Selection selection;
++  selection.Bind(OUTPUT);
++  std::istringstream input(text);
++  const auto loaded = selection.Begin(LIMITS)->Load(input, text.size());
++  if (!selection.Confirm(std::get<Import::Candidate>(loaded)))
++    return {};
++  return Processor::Create(selection);
++}
++
++TEST(TestAEPeqProcessor, KeepsTheOriginalForAReopenedDeviceAndUnchangedSpeakers)
++{
++  Selection disabled;
++  EXPECT_FALSE(Processor::Create(disabled));
++  EXPECT_FALSE(Start("Preamp: 0 dB"));
++  auto effect = Start("Channel: R\nPreamp: -6 dB");
++  ASSERT_TRUE(effect);
++  std::array<float, 6> original{0.8f, -0.0f, -1.0f, 0.4f, 0.0f, -0.75f};
++  const auto before = original;
++  std::array<float, 7> scratch{};
++  scratch.back() = 19.0f;
++  const Plane planes[]{{original, scratch}};
++  const auto stamp = effect->Render(OUTPUT, planes, 3);
++  ASSERT_TRUE(stamp.Matches(0, 17));
++  EXPECT_FALSE(stamp.Matches(0, 18));
++  EXPECT_FALSE(stamp.Matches(3, 17));
++  EXPECT_FALSE(stamp.Matches(0, 0));
++  EXPECT_FALSE(Stamp().Matches(0, 17));
++  for (size_t i = 0; i < before.size(); ++i)
++  {
++    EXPECT_EQ(std::bit_cast<uint32_t>(before[i]), std::bit_cast<uint32_t>(original[i]));
++    if (i % 2 == 0)
++      EXPECT_NEAR(static_cast<double>(original[i]) * std::pow(10., -0.3), scratch[i], 1.e-7);
++    else
++      EXPECT_EQ(std::bit_cast<uint32_t>(original[i]), std::bit_cast<uint32_t>(scratch[i]));
++  }
++  EXPECT_EQ(19, scratch.back());
++}
++
++TEST(TestAEPeqProcessor, PlanarAndPackedBlocksMatchIndependentHistories)
++{
++  auto packed = Start();
++  auto planar = Start();
++  ASSERT_TRUE(packed && planar);
++  constexpr size_t count = 513;
++  std::array<float, 2 * count> joined{}, actual{};
++  std::array<float, count> right{}, left{}, pr{}, pl{};
++  for (size_t i = 0; i < count; ++i)
++  {
++    joined[2 * i] = right[i] = static_cast<float>(std::sin(0.12 * i));
++    joined[2 * i + 1] = left[i] = static_cast<float>(std::cos(0.3 * i));
++  }
++  const Plane both[]{{joined, actual}};
++  ASSERT_TRUE(packed->Render(OUTPUT, both, count).Matches(0, 17));
++  size_t from = 0;
++  for (size_t n : {1, 47, 128, 13, 324})
++  {
++    const Plane pair[]{{std::span(right).subspan(from, n), std::span(pr).subspan(from, n)},
++                       {std::span(left).subspan(from, n), std::span(pl).subspan(from, n)}};
++    ASSERT_TRUE(planar->Render(OUTPUT, pair, n).Matches(0, 17));
++    from += n;
++  }
++  ASSERT_EQ(count, from);
++  // Independent direct form I reference for the right speaker.
++  const long double a = std::pow(10.L, 3.L / 40);
++  const long double w = 2 * std::acos(-1.L) * 1500 / 48000;
++  const long double alpha = std::sin(w) / 2;
++  long double x1 = 0, x2 = 0, y1 = 0, y2 = 0;
++  for (size_t i = 0; i < count; ++i)
++  {
++    const long double x = right[i] * std::pow(10.L, -0.6L);
++    const long double y = ((1 + alpha * a) * x - 2 * std::cos(w) * (x1 - y1) +
++                           (1 - alpha * a) * x2 - (1 - alpha / a) * y2) /
++                          (1 + alpha / a);
++    x2 = x1;
++    x1 = x;
++    y2 = y1;
++    y1 = y;
++    EXPECT_NEAR(y, pr[i], 3.e-8);
++    EXPECT_EQ(pr[i], actual[2 * i]);
++    EXPECT_EQ(left[i], actual[2 * i + 1]);
++    EXPECT_EQ(left[i], pl[i]);
++  }
++}
++
++TEST(TestAEPeqProcessor, NeverTagsPartialOutputOrCarriesItIntoTheNextBlock)
++{
++  auto effect = Start();
++  ASSERT_TRUE(effect);
++  std::array<float, 4> src{1.f, 0.f, 0.f, 0.f}, dst{};
++  const Plane pair[]{{src, dst}};
++  const Plane overlap[]{{src, std::span(src).subspan(1)}};
++  const Plane shared[]{{std::span(src).first(2), dst}, {std::span(src).last(2), dst}};
++  const Plane crossed[]{{std::span(src).first(2), std::span(src).last(2)},
++                        {std::span(src).last(2), dst}};
++  EXPECT_FALSE(effect->Render(OUTPUT, {}, 1).Matches(0, 17));
++  EXPECT_FALSE(effect->Render(OUTPUT, overlap, 1).Matches(0, 17));
++  EXPECT_FALSE(effect->Render(OUTPUT, shared, 2).Matches(0, 17));
++  EXPECT_FALSE(effect->Render(OUTPUT, crossed, 2).Matches(0, 17));
++  EXPECT_FALSE(effect->Render(OUTPUT, pair, SIZE_MAX).Matches(0, 17));
++  EXPECT_FALSE(effect->Render(OUTPUT, pair, 3).Matches(0, 17));
++  EXPECT_EQ(1.f, src.front());
++  // This invalid input would fit after attenuation. It is still outside
++  // the domain used for the peak estimate and must reject the whole block.
++  src[0] = 1.1f;
++  EXPECT_FALSE(effect->Render(OUTPUT, pair, 2).Matches(0, 17));
++  for (float value : {1.1f, std::numeric_limits<float>::infinity(),
++                      std::numeric_limits<float>::quiet_NaN()})
++  {
++    src[0] = 1.f;
++    src[3] = value;
++    EXPECT_FALSE(effect->Render(OUTPUT, pair, 2).Matches(0, 17));
++    src.fill(0);
++    ASSERT_TRUE(effect->Render(OUTPUT, pair, 2).Matches(0, 17));
++    EXPECT_EQ(src, dst);
++  }
++  src[0] = 1.f;
++  ASSERT_TRUE(effect->Render(OUTPUT, pair, 2).Matches(0, 17));
++  effect->Discontinuity();
++  src.fill(0);
++  ASSERT_TRUE(effect->Render(OUTPUT, pair, 2).Matches(0, 17));
++  EXPECT_EQ(src, dst);
++}
++
++TEST(TestAEPeqProcessor, AStaleRendererCannotRestartItself)
++{
++  const std::array<float, 2> src{1.f, 0.f};
++  for (const auto& next : {Output{1, 17, 48000, OUTPUT.layout}, Output{0, 18, 48000, OUTPUT.layout},
++                           Output{0, 17, 44100, OUTPUT.layout},
++                           Output{0, 17, 48000, {AE_CH_FL, AE_CH_FR}}})
++  {
++    std::array<float, 2> dst{};
++    const Plane planes[]{{src, dst}};
++    auto effect = Start();
++    ASSERT_TRUE(effect);
++    ASSERT_TRUE(effect->Render(OUTPUT, planes, 1).Matches(0, 17));
++    EXPECT_FALSE(effect->Render(next, planes, 1).Matches(next.account, next.opening));
++    EXPECT_FALSE(effect->Render(OUTPUT, planes, 1).Matches(0, 17));
++  }
++}
++} // namespace
