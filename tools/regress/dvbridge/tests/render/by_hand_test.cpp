@@ -162,12 +162,12 @@ static void States()
 {
   std::set<std::string> ids;
   std::set<int> words;
-  for (int i = 0; i <= static_cast<int>(State::TOO_SLOW); ++i)
+  for (int i = 0; i <= static_cast<int>(State::TRUE_BLACK); ++i)
   {
     ids.insert(StateId(static_cast<State>(i)));
     words.insert(StateWord(static_cast<State>(i)));
   }
-  Check(ids.size() == static_cast<size_t>(State::TOO_SLOW) + 1 && words.size() == ids.size(), "each state has its own name and its own words");
+  Check(ids.size() == static_cast<size_t>(State::TRUE_BLACK) + 1 && words.size() == ids.size(), "each state has its own name and its own words");
   const auto is = [](Part part, Facts facts, State state) { return StateOf(part, facts) == state; };
   bool centre = true, tv = true, prime = true, none = true;
   for (int i = 0; i < PARTS; ++i)
@@ -179,6 +179,9 @@ static void States()
       facts.steps = true;
       centre = centre && is(part, facts, State::CENTRE);
       facts.parts[i] = {true, false, false};
+      // (the shape of the screen is of where the picture goes, whoever makes its light: States of the shape, below)
+      if (part == Part::SCREEN)
+        continue;
       if (facts.way == Way::TV)
         tv = tv && is(part, facts, State::TV_MAPS);
       if (facts.way == Way::PRIME)
@@ -192,6 +195,7 @@ static void States()
   for (auto& part : all.parts)
     part.set = true;
   all.steps = all.hdr10 = all.measured = true;
+  all.black = FilmBlack::TAKEN_OUT;
   all.way = Way::MAPPED;
   bool applied = true;
   for (int i = 0; i < PARTS; ++i)
@@ -201,7 +205,8 @@ static void States()
   sdr.way = Way::AS_IT_IS;
   Check(is(Part::FINE, sdr, State::APPLIED) && is(Part::FILE, sdr, State::APPLIED) && is(Part::GREYS, sdr, State::APPLIED) &&
             is(Part::COLOUR, sdr, State::APPLIED) && is(Part::CURVE, sdr, State::NOTHING_TO_MAP) && is(Part::COLOURS, sdr, State::NOTHING_TO_MAP) &&
-            is(Part::SPEED, sdr, State::NOTHING_TO_MAP) && is(Part::PEAK, sdr, State::NOTHING_TO_MAP),
+            is(Part::SPEED, sdr, State::NOTHING_TO_MAP) && is(Part::PEAK, sdr, State::NOTHING_TO_MAP) &&
+            is(Part::BLACK, sdr, State::NOTHING_TO_MAP),
         "on SDR as it is: the display's steps and the colour, not the curve");
   sdr.way = Way::SDR_IN_HDR;
   Check(is(Part::FINE, sdr, State::DISPLAY_IN_HDR) && is(Part::FILE, sdr, State::DISPLAY_IN_HDR) && is(Part::GREYS, sdr, State::DISPLAY_IN_HDR) &&
@@ -233,6 +238,25 @@ static void States()
   Facts notyet = all;
   notyet.steps = false;
   Check(is(Part::GREYS, reading, State::LOADING) && is(Part::FINE, notyet, State::LOADING), "what is being read, or was not drawn yet, does not act yet");
+  bool screen = true;
+  for (int way = 0; way <= static_cast<int>(Way::MAPPED); ++way)
+    for (const bool native : {false, true})
+    {
+      Facts shape = all;
+      shape.way = static_cast<Way>(way);
+      shape.native = native;
+      screen = screen && is(Part::SCREEN, shape, shape.way == Way::NONE ? State::NO_VIDEO : native ? State::STAYS : State::APPLIED);
+    }
+  Check(screen, "the shape of the screen: every video goes into it, whoever makes its light, but native Dolby Vision, that stays, which is said");
+  Facts black = all;
+  bool said = true;
+  for (const auto& [of, state] : {std::pair{FilmBlack::NOT_MEASURED, State::NOT_MEASURED}, std::pair{FilmBlack::LEARNING, State::LEARNING},
+                                  std::pair{FilmBlack::TRUE_BLACK, State::TRUE_BLACK}, std::pair{FilmBlack::TAKEN_OUT, State::APPLIED}})
+  {
+    black.black = of;
+    said = said && is(Part::BLACK, black, state);
+  }
+  Check(said, "the black of the film: not known, being learned, a true one, or taken out: each is said, and only the last one acts");
 }
 
 // Why a file is not read quotes the file, whose text may be in any encoding: it goes to a screen, to a log and to a phone

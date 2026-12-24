@@ -228,6 +228,8 @@ def parse_points(text):
 
 def shape(k, x, base, most, peak):
     """x and base (a function: what the mapping's own curve gives) in PQ; most: the brightest of the scene"""
+    if "filmblack" in k:  # (the black of the film, before everything: all of it at black, and less and less above)
+        x = np.maximum(x - k["filmblack"] * ((1 - x) / (1 - k["filmblack"])) ** 16, 0)
     before = x
     if "over" in k:
         over = parse_points(k["over"])
@@ -499,12 +501,13 @@ COLOUR = {"c-more": "saturation=30", "c-less": "saturation=-35", "c-none": "satu
 SHAPE = {"s-early": "start=-0.8", "s-late": "start=0.8", "s-shoulder": "shoulder=0.9", "s-shoulderless": "shoulder=-0.9",
          "s-mid": "midtones=0.9", "s-midless": "midtones=-0.9", "s-shadows": "shadows=1", "s-shadowless": "shadows=-1",
          "s-over": "over=1:1.3,20:18,100:120,600:500", "s-fixed": "madefor=600 fixed=0.1:0.2,1:1.5,10:12,100:90,1000:400",
-         "s-all": "start=-0.3 shoulder=0.5 midtones=-0.4 shadows=0.6 over=5:7,200:150"}
-# (HAND_BRIEF: a few cases of each kind in four ways, for the altered variants; or in the ways that it names)
+         "s-all": "start=-0.3 shoulder=0.5 midtones=-0.4 shadows=0.6 over=5:7,200:150",
+         "s-raised": "filmblack=0.05", "s-raisedall": "filmblack=0.08 midtones=0.4 shadows=0.3 over=5:7,200:150"}
+# (HAND_BRIEF: a few cases of each kind in four ways, for the altered variants; or in the ways that it names, or those cases)
 BRIEF = {"sdr", "proj", "big", "gain"}
 BRIEF_CASES = {"f-gamma", "f-low", "f-all", "c-hue", "c-most", "c-all", "greys", "chain", "file-table17", "file-table9", "s-mid", "s-shadows",
                "s-early", "s-over", "s-fixed", "s-all", "x-more", "own"}
-FEW = ("s-early", "s-late", "s-mid", "s-shadows", "s-over", "s-fixed", "s-all")
+FEW = ("s-early", "s-late", "s-mid", "s-shadows", "s-over", "s-fixed", "s-all", "s-raised", "s-raisedall")
 
 
 def case_list():
@@ -531,8 +534,9 @@ def case_list():
         say += ["%s_%s %s" % (way, n, SHAPE[n]) for n in FEW if not (whole and n in ("s-early", "s-late"))]
     if os.environ.get("HAND_BRIEF"):
         brief = BRIEF if os.environ["HAND_BRIEF"] == "1" else set(os.environ["HAND_BRIEF"].split(","))
+        cases = {n for n in brief if "-" in n} or BRIEF_CASES
         way = lambda l: l.split()[1] if l.startswith("route ") else l.split("_")[0]
-        say = [l for l in say if way(l) in brief and (l.startswith("route ") or l.split()[0].split("_", 1)[1] in BRIEF_CASES)]
+        say = [l for l in say if way(l) in brief and (l.startswith("route ") or l.split()[0].split("_", 1)[1] in cases)]
     return say + ["refused " + n for n in refused()]
 
 
@@ -581,7 +585,7 @@ def values(text):
 
 
 FINE_KEYS = {"black", "white", "gamma", "red", "green", "blue", "redlow", "greenlow", "bluelow", "temperature", "tint"}
-SHAPE_KEYS = {"start", "shoulder", "midtones", "shadows", "over", "fixed", "madefor"}
+SHAPE_KEYS = {"filmblack", "start", "shoulder", "midtones", "shadows", "over", "fixed", "madefor"}
 
 
 def check(folder, out, logpath):

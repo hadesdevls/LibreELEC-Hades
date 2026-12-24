@@ -1017,5 +1017,54 @@ stage_scenes() {
   rg_rm "$O/m"
 }
 
+# --------------------------------------------------------------------------------------------------- film
+# (3.0) What is measured of a film that is not of its scenes: a subtitle burnt into it and its bars left out of the
+# measurement (burnt_test.c, over the pictures of two streams with things drawn on them), and the black of a film whose
+# black is grey, learned over the whole of it (film_black_test.c, over the measurements of two streams). Mutants: the tests
+# "burnt" and "film_black" of mut_scenes.py.
+bu_build() { # <output> <tree root>
+  local S=$2/tools/dvbridge
+  gcc -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-sign-compare -I"$S" -isystem "$FF/include" -isystem "$LP/include" -o "$1" "$T/burnt_test.c" \
+    "$S/dvbridge_measured.c" "$S/dvbridge_hdr10plus.c" "$LP/lib/libplacebo.a" -L"$FF/lib" -lavformat -lavcodec -lavutil \
+    -lm -lpthread -ldl -lstdc++ || { echo "BUILD FAILED burnt"; return 1; }
+}
+bu_run() { # <binary> <one picture in> <stream>...
+  local b=$1 n=$2 f all=()
+  shift 2
+  need "$@" || return 1
+  for f in "$@"; do all+=("$IN/$f"); done
+  LD_LIBRARY_PATH=$FF/lib nice -n 19 "$b" "$n" "${all[@]}" < /dev/null
+}
+bu_one() { bu_build "$2" "$1" && bu_run "$2" 12 hdr10_240.mkv BL_EL.mkv; }
+bu_mut() { $MUT make "$SPEC" "$1" "$K" "$2/m" && bu_build "$2/m-bin" "$2/m" && bu_run "$2/m-bin" 12 hdr10_240.mkv; }
+fb_build() { # <output> <tree root>
+  gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -I"$2/tools/dvbridge" \
+    -o "$1" "$T/film_black_test.c" "$2/tools/dvbridge/dvbridge_film_black.c" -lm || { echo "BUILD FAILED film_black"; return 1; }
+}
+fb_run() {
+  need measure/hdr10-a.txt measure/hdr10-b.txt || return 1
+  nice -n 19 "$1" "$IN/measure/hdr10-a.txt" "$IN/measure/hdr10-b.txt" < /dev/null
+}
+fb_one() { fb_build "$2" "$1" && fb_run "$2"; }
+fb_mut() { $MUT make "$SPEC" "$1" "$K" "$2/m" && fb_build "$2/m-bin" "$2/m" && fb_run "$2/m-bin"; }
+stage_film() {
+  setup
+  local O=$RG_W/film L v m t f
+  SPEC=$T/mut_scenes.py
+  rg_fresh "$O"
+  for t in burnt:bu:BURNT film_black:fb:FILM-BLACK; do
+    IFS=: read -r t f v <<< "$t"
+    L=$RG_W/logs/$t.log
+    rg_log "$L" "${f}_one" "$K" "$O/$t"
+    v=$(rg_pass "$L" "^$v: [1-9][0-9]* checks, 0 failed")
+    rg_item "$t" "$(rg_say "$v")" "$(rg_rest "$v")"
+    for m in $(mutants "$SPEC" "$t"); do
+      rg_log "$RG_W/logs/mut-$m.log" "${f}_mut" "$m" "$O"
+      mitem "mutant-$m" "$RG_W/logs/mut-$m.log" "$(wanted "$SPEC" "$m")"
+    done
+  done
+  rg_rm "$O/m"
+}
+
 # --------------------------------------------------------------------------------------------------- the whole run
-rg_main "inputs serializer hdr10plus rows pack cover passtimes render mutants dvplus kernel menus mapping synth81 scenes" "$@"
+rg_main "inputs serializer hdr10plus rows pack cover passtimes render mutants dvplus kernel menus mapping synth81 scenes film" "$@"

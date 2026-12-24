@@ -1526,13 +1526,25 @@ stage_hand() {
   [ -f "$DATA/p3/meta.bin" ] || { rg_item hand FAILED "no pictures (stage data)"; return 1; }
   O=$RG_W/hand; rg_fresh "$O" "$O/in"
   # the texts of the settings and what is said of each part (PictureByHand.h, with the bridge that it calls)
-  (cd "$O" && for f in shape fine colour lut clf; do
+  (cd "$O" && for f in shape film_black fine colour lut clf; do
      gcc -std=gnu11 -O1 -I"$L/include" -I"$K/tools/dvbridge" -c "$K/tools/dvbridge/dvbridge_$f.c" -o "by-hand-$f.o" || exit 1
    done && g++ -std=c++20 -Wall -Wextra -Werror -I"$L/include" -I"$K/tools/dvbridge" -I"$K/xbmc" -o by-hand-test "$TS/by_hand_test.cpp" \
      by-hand-*.o "$L/lib/libplacebo.a" -lm -latomic -pthread -ldl) > "$O/by-hand.build.log" 2>&1
   rg_log "$O/by-hand.log" "$O/by-hand-test"
   v=$(rg_pass "$O/by-hand.log" '^PASSED: 0 failed of ')
   rg_item hand-texts "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -m2 'error\|^FAIL' "$O/by-hand.build.log" "$O/by-hand.log" | cut -c1-200 | tr '\n' ' ')"
+  # ... and altered: a black that is still being learned said to act, and the shape of the screen, on native Dolby Vision
+  n=0; ok=0
+  for m in 's/? State::LEARNING$/? State::APPLIED/' 's/: facts.native ? State::STAYS : State::APPLIED/: State::APPLIED/'; do
+    n=$((n + 1)); rg_fresh "$O/said"; mkdir -p "$O/said/windowing/gbm"
+    sed "$m" "$K/xbmc/windowing/gbm/PictureByHand.h" > "$O/said/windowing/gbm/PictureByHand.h"
+    cmp -s "$K/xbmc/windowing/gbm/PictureByHand.h" "$O/said/windowing/gbm/PictureByHand.h" && { echo "$m: nothing altered"; continue; }
+    (cd "$O" && g++ -std=c++20 -w -I"$O/said" -I"$L/include" -I"$K/tools/dvbridge" -I"$K/xbmc" -o by-hand-altered "$TS/by_hand_test.cpp" \
+       by-hand-*.o "$L/lib/libplacebo.a" -lm -latomic -pthread -ldl && ./by-hand-altered) > "$O/by-hand.altered-$n.log" 2>&1
+    [ "$(grep -a -c '^FAIL: ' "$O/by-hand.altered-$n.log")" = 1 ] && ok=$((ok + 1)) || echo "$m: $(tail -n 1 "$O/by-hand.altered-$n.log")"
+  done
+  rg_item hand-texts-mutants "$([ $ok = $n ] && echo PASSED || echo FAILED)" "$ok of $n altered variants fail as expected"
+  rg_rm "$O/said"; rm -f "$O/by-hand-altered"; n=0; ok=0
   rg_rm "$O/by-hand-test"; rm -f "$O"/by-hand-*.o
   $RG_PY "$TS/hand_check.py" make "$O/in" > "$O/make.log" 2>&1 || { rg_item hand FAILED "the cases: $(tail -n 1 "$O/make.log")"; return 1; }
   # ht <tree> <tag> [<folder of the cases>]: the test of that tree into $O/<tag>.log, checked into $O/<tag>.check
@@ -1559,7 +1571,7 @@ stage_hand() {
   for m in "hue dvbridge_colour.c 4 6" "colour-past dvbridge_colour.c 4 6" "fine-gamma dvbridge_fine.c 0 6" "fine-share dvbridge_fine.c 2 6" \
            "bump dvbridge_shape.c 0 8" "whole dvbridge_shape.c 2 8" "raised dvbridge_shape.c 0 5 sdr,gainbig" "fixed-cut dvbridge_shape.c 0 3" \
            "own dvbridge_placebo.c 2 1" "order dvbridge_lut.h 0 2" "half dvbridge_lut.c 2 0" "tetra dvbridge_clf.c 0 1" \
-           "kodi-cal dvbridge_lut_glsl.c 2 0"; do
+           "kodi-cal dvbridge_lut_glsl.c 2 0" "film-black dvbridge_shape.c 3 6 s-raised,s-raisedall,sdr,proj,big"; do
     set -- $m
     n=$((n + 1))
     if lutsdr_copy "$RG_W/mut/hand-$1" && rg_edit "$RG_W/mut/hand-$1/tools/dvbridge/$2" "$TS/mut-hand-$1.py" > "$RG_W/mut/hand-$1.edit.log" 2>&1; then

@@ -262,7 +262,7 @@ static int Value(struct values* v, const char* key, const char* text)
              {"temperature", &v->fine.temperature}, {"tint", &v->fine.tint}, {"saturation", &v->colour.saturation},
              {"hue", &v->colour.hue}, {"start", &v->shape.start}, {"shoulder", &v->shape.shoulder},
              {"midtones", &v->shape.midtones}, {"shadows", &v->shape.shadows}, {"colour", &v->shape.colour},
-             {"madefor", &v->shape.made_for}};
+             {"madefor", &v->shape.made_for}, {"filmblack", &v->shape.film_black}};
   for (size_t i = 0; i < sizeof(all) / sizeof(*all); ++i)
     if (!strcmp(key, all[i].name))
       return *all[i].at = n, 1;
