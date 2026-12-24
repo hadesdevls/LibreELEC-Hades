@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:42:39 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Keep the last sound a commentary was
+ mixed into
+
+The samples of the film with the commentary in them were in buffers of
+CDiscPipSound. When the commentary is over, CDiscPipFilm::Mix() lets
+go of it, which destroys it, and the frame that it has just mixed
+goes to the audio engine after that: the last 32 ms were read from
+memory that was no longer theirs. What another thread had written
+there by then was heard, a click at full scale in one of thirty
+runs of the bench. The same could happen to any frame when another
+commentary takes the place of one.
+
+The buffers are of CDiscPipFilm now, which is of the player of the
+film's sound and stays as long as it does.
+---
+ xbmc/cores/VideoPlayer/DiscPipFilm.h        |  9 +++++--
+ xbmc/cores/VideoPlayer/DiscPipSound.cpp     |  8 +++---
+ xbmc/cores/VideoPlayer/DiscPipSound.h       |  5 ++--
+ xbmc/cores/VideoPlayer/test/TestDiscPip.cpp | 27 +++++++++++++++++++--
+ 4 files changed, 39 insertions(+), 10 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DiscPipFilm.h b/xbmc/cores/VideoPlayer/DiscPipFilm.h
+index cdbcdf93a710bc58d9289aa1175dde635bd9247d..0e5868a7b7c4a0fd23fb84adad61ce541336f661 100644
+--- a/xbmc/cores/VideoPlayer/DiscPipFilm.h
++++ b/xbmc/cores/VideoPlayer/DiscPipFilm.h
+@@ -11,9 +11,11 @@
+ #include "threads/CriticalSection.h"
+ 
+ #include <atomic>
++#include <cstdint>
+ #include <memory>
+ #include <mutex>
+ #include <utility>
++#include <vector>
+ 
+ /*!
+  * \brief Hades: the sound of a disc's commentary as the player of the film's sound has it
+@@ -69,7 +71,9 @@ public:
+   bool Decoded() const { return m_decoded; }
+ 
+   /*!
+-   * \brief Adds the commentary to a frame of the film, and lets go of one that is over
++   * \brief Adds the commentary to a frame of the film, and lets go of one that is over. What the
++   *        frame points at then stays until the next one: it is played after this, when the
++   *        commentary may be gone
+    * \return true: Decoded() is another one now, and the decoder of the film is to be looked at
+    */
+   template<typename Frame>
+@@ -80,7 +84,7 @@ public:
+       std::unique_lock lock(m_section);
+       sound = m_sound;
+     }
+-    const bool over{!sound || !sound->Mix(frame)};
++    const bool over{!sound || !sound->Mix(frame, m_planes)};
+     if (over)
+     {
+       std::unique_lock lock(m_section);
+@@ -99,4 +103,5 @@ private:
+   std::shared_ptr<Sound> m_sound;
+   std::atomic<bool> m_any{false};
+   bool m_decoded{false};
++  std::vector<std::vector<uint8_t>> m_planes; //!< the film's samples with the commentary in them
+ };
+diff --git a/xbmc/cores/VideoPlayer/DiscPipSound.cpp b/xbmc/cores/VideoPlayer/DiscPipSound.cpp
+index 00dcf0e5f2f196bacabb5e94c9c78b951c3176e4..1c89345c862d116d2714c5b78c8b12ff2bddbdc4 100644
+--- a/xbmc/cores/VideoPlayer/DiscPipSound.cpp
++++ b/xbmc/cores/VideoPlayer/DiscPipSound.cpp
+@@ -344,7 +344,7 @@ void CDiscPipSound::DecodeUntil(double until, int rate)
+   }
+ }
+ 
+-bool CDiscPipSound::Mix(DVDAudioFrame& frame)
++bool CDiscPipSound::Mix(DVDAudioFrame& frame, std::vector<std::vector<uint8_t>>& planes)
+ {
+   const bool leaving{m_leaving};
+   if (frame.nb_frames == 0 || frame.pts == DVD_NOPTS_VALUE)
+@@ -439,11 +439,11 @@ bool CDiscPipSound::Mix(DVDAudioFrame& frame)
+     }
+     m_mixer.Run(m_work, gains, static_cast<size_t>(frames), m_added, m_sides, rate);
+     // (the buffer of the decoder is not written to)
+-    m_planes.resize(frame.planes);
++    planes.resize(frame.planes);
+     for (unsigned int p = 0; p < frame.planes; ++p)
+     {
+-      m_planes[p].resize(static_cast<size_t>(frames) * frame.framesize / frame.planes);
+-      frame.data[p] = m_planes[p].data();
++      planes[p].resize(static_cast<size_t>(frames) * frame.framesize / frame.planes);
++      frame.data[p] = planes[p].data();
+     }
+     for (unsigned int c = 0; c < channels; ++c)
+       format->write(place(frame.data, c), stride, m_work[c], format->full);
+diff --git a/xbmc/cores/VideoPlayer/DiscPipSound.h b/xbmc/cores/VideoPlayer/DiscPipSound.h
+index cda85a1008fdbd1c795ed6067ccd4434658c5076..bdf7d16a4da3b03ba4439ec15ff3cad9f31f676d 100644
+--- a/xbmc/cores/VideoPlayer/DiscPipSound.h
++++ b/xbmc/cores/VideoPlayer/DiscPipSound.h
+@@ -95,9 +95,11 @@ public:
+   bool DecodesFilm() const { return m_decodeFilm; }
+   /*!
+    * \brief Adds the commentary to decoded sound of the film
++   * \param planes where the frame has its samples afterwards, as those of the decoder are not
++   *        written to. The caller's: the frame may be played when this is gone
+    * \return false: it is over, and the film's sound is as the film has it
+    */
+-  bool Mix(stDVDAudioFrame& frame);
++  bool Mix(stDVDAudioFrame& frame, std::vector<std::vector<uint8_t>>& planes);
+ 
+ private:
+   struct Step
+@@ -142,7 +144,6 @@ private:
+   int m_stepsSaid{0};
+   KODI::DISCPIP::CMixer m_mixer;
+   std::vector<std::vector<double>> m_work;
+-  std::vector<std::vector<uint8_t>> m_planes; //!< the film's samples with the commentary in them
+   std::vector<float> m_added;
+   bool m_mixing{false};
+   bool m_mixedSaid{false};
+diff --git a/xbmc/cores/VideoPlayer/test/TestDiscPip.cpp b/xbmc/cores/VideoPlayer/test/TestDiscPip.cpp
+index ee2691aeef13a26d1568759ec13f550869015d2c..862805f795aca5477c6a549c7329f6bdd8d0e43e 100644
+--- a/xbmc/cores/VideoPlayer/test/TestDiscPip.cpp
++++ b/xbmc/cores/VideoPlayer/test/TestDiscPip.cpp
+@@ -886,9 +886,12 @@ struct Commentary
+ 
+   bool Leaving() const { return leaving; }
+   bool DecodesFilm() const { return decodesFilm; }
+-  bool Mix(int&)
++  //! \param frame the samples of the frame, which are in the planes from here on
++  bool Mix(const uint8_t*& frame, std::vector<std::vector<uint8_t>>& planes)
+   {
+     ++mixed;
++    planes.assign(1, std::vector<uint8_t>(6144, static_cast<uint8_t>(mixed)));
++    frame = planes.front().data();
+     return !leaving || --left > 0;
+   }
+ };
+@@ -909,8 +912,9 @@ struct Player
+   }
+   void Play(int frames = 5)
+   {
+-    for (int frame = 0; frame < frames; ++frame)
++    for (int n = 0; n < frames; ++n)
+     {
++      const uint8_t* frame{nullptr};
+       if (film.Any() && film.Mix(frame) && passes == film.Decoded())
+       {
+         passes = !film.Decoded();
+@@ -950,6 +954,25 @@ TEST(TestDiscPipFilm, OnAndOff)
+   EXPECT_EQ(player.switches, 2);
+ }
+ 
++TEST(TestDiscPipFilm, TheLastFrameOfACommentary)
++{
++  // the player of the film's sound has let go of it, and nobody else has it, when the frame that it
++  // was mixed into is played
++  CDiscPipFilm<Commentary> film;
++  film.Set(std::make_shared<Commentary>(Commentary{.leaving = true, .left = 1}));
++  const uint8_t* frame{nullptr};
++  film.Mix(frame);
++  EXPECT_FALSE(film.Any());
++  EXPECT_EQ(std::vector<uint8_t>(frame, frame + 6144), std::vector<uint8_t>(6144, 1));
++
++  // ... or another one is there by then
++  film.Set(std::make_shared<Commentary>());
++  film.Mix(frame);
++  film.Set(std::make_shared<Commentary>());
++  EXPECT_TRUE(film.Any());
++  EXPECT_EQ(std::vector<uint8_t>(frame, frame + 6144), std::vector<uint8_t>(6144, 1));
++}
++
+ TEST(TestDiscPipFilm, TheNextFilm)
+ {
+   // the one before ended with the commentary on: the next one passes through at once, and none of
