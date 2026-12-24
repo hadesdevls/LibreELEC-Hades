@@ -12,7 +12,9 @@
 //     TwoViews() as a whole, and Paced(): the processor that does not keep up; Worked(): the same, found sooner by
 //     the work of the decoder (two windows in a row under nine tenths of the rate of the video, after a skip);
 //     WhoHoldsBack(): whether it is the decoder, the copies or the drawing that a playback waits for, and only the
-//     decoder is left for it; PaceAfterFlush(): found also where the sound jumps before two whole windows.
+//     decoder is left for it; PaceAfterFlush(): found also where the sound jumps before two whole windows;
+//     CPairPace: one of every so many pictures, always at the same distance, where the graphics card does not come to
+//     draw them all, and every one of them wherever else;
 //   - the private data of files that FFmpeg wrote and read back (an MP4 with 'lhvC', a Matroska file made of it):
 //     the layer of the second view, or nothing;
 //   - the parameter sets of the second view looked for in packets (LookInPacket(), HvccWithSets()), the choice of
@@ -24,6 +26,7 @@
 // Prints FAIL lines and "N checks, M failed".
 #include "MultiviewChoice.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -763,6 +766,172 @@ static void Disparity()
   std::printf("disparity: positive moves the left eye left and the scene back, in whole chroma steps\n");
 }
 
+// CPairPace: one of every so many pictures of two views, at the same distance, where the graphics card does not come
+// to draw them all. The video thread, a render manager that skips what is not drawn in time, and its card.
+struct Drawing
+{
+  CPairPace pace;
+  double fps;
+  double step = 0.0; // of the timestamps, where it is not 1 / fps
+  double now = 100.0, pts = 0.0;
+  double free = 1.0; // what the card has the time to draw
+  int skipped = 0; // of the render manager, since the start
+  int shown = 0, drawn = 0, letGo = 0, apart = 0, uneven = 0, since = 0;
+
+  explicit Drawing(double f) : fps(f) {}
+
+  //! \param card the pictures a second that the card draws; \param waiting those that wait for it
+  void Play(double seconds, double card, int waiting = 3)
+  {
+    shown = drawn = letGo = apart = uneven = 0;
+    const double period = step > 0.0 ? step : 1.0 / fps;
+    for (int i = 0, n = static_cast<int>(std::lround(seconds / period)); i < n; ++i)
+    {
+      now += period;
+      pts += period;
+      free = std::min(2.0, free + card * period);
+      ++since;
+      if (!pace.Show(now, pts, fps, skipped, waiting))
+      {
+        ++letGo;
+        continue;
+      }
+      if (shown++)
+      {
+        uneven += apart && since != apart;
+        apart = since;
+      }
+      since = 0;
+      if (free >= 1.0)
+      {
+        free -= 1.0;
+        ++drawn;
+      }
+      else
+        ++skipped;
+    }
+  }
+  void Seek(double to)
+  {
+    pts = to;
+    now += 0.4;
+    pace.Flushed(now);
+  }
+};
+
+static void OneOfEvery()
+{
+  // a playback that keeps up, or that misses a few, or for a while: every picture goes out as before
+  for (const double fps : {23.976, 24.0, 47.952, 48.0, 59.94})
+  {
+    Drawing d(fps);
+    d.Play(120.0, 2.0 * fps);
+    CHECK(d.letGo == 0 && d.pace.Every() == 1, "%.3f: %d let go of a playback that keeps up", fps, d.letGo);
+    d.Play(120.0, 0.85 * fps);
+    CHECK(d.letGo == 0 && d.pace.Every() == 1, "%.3f: %d let go with one of seven skipped", fps, d.letGo);
+    for (int i = 0; i < 4; ++i)
+    {
+      d.Play(10.0, 0.5 * fps);
+      d.Play(20.0, 2.0 * fps);
+      CHECK(d.letGo == 0 && d.pace.Every() == 1, "%.3f: %d let go for ten seconds behind", fps, d.letGo);
+    }
+  }
+  // what the card draws, and what is shown of it
+  struct Case
+  {
+    double fps, card;
+    int every;
+  };
+  for (const Case& c : {Case{48.0, 30.0, 2}, Case{47.952, 26.0, 2}, Case{47.952, 22.0, 2}, Case{47.952, 20.0, 3},
+                        Case{59.94, 33.0, 2}, Case{59.94, 22.0, 3}, Case{23.976, 13.0, 2}, Case{47.952, 6.0, 8},
+                        // (12 pictures a second for the 18 that are drawn: worse)
+                        Case{23.976, 18.0, 1}, Case{24.0, 16.5, 1}})
+  {
+    Drawing d(c.fps);
+    d.Play(14.0, c.card);
+    CHECK(d.letGo == 0, "%.3f, %.0f drawn: let go before it was seen for long", c.fps, c.card);
+    d.Play(6.0, c.card);
+    CHECK(d.pace.Every() == c.every, "%.3f, %.0f drawn: one of every %d, not %d", c.fps, c.card, d.pace.Every(), c.every);
+    if (c.every == 1)
+      continue;
+    CHECK(std::abs(d.pace.Drawn() - c.card) < 1.5, "%.3f: %.1f drawn, not %.0f", c.fps, d.pace.Drawn(), c.card);
+    const int before = d.skipped;
+    d.Play(600.0, c.card);
+    CHECK(d.pace.Every() == c.every && d.uneven == 0, "%.3f, %.0f drawn: %d at another distance", c.fps, c.card, d.uneven);
+    CHECK(d.skipped - before <= 0.1 * d.shown, "%.3f, %.0f drawn: %d of %d still skipped", c.fps, c.card,
+          d.skipped - before, d.shown);
+  }
+  // the decoder is what is slow (nothing waits to be drawn): never
+  {
+    Drawing d(48.0);
+    d.Play(120.0, 24.0, 0);
+    CHECK(d.letGo == 0, "%d let go for a slow decoder", d.letGo);
+  }
+  // the card gets slower still
+  {
+    Drawing d(48.0);
+    d.Play(30.0, 30.0);
+    d.Play(30.0, 15.0);
+    CHECK(d.pace.Every() == 3, "one of every %d where the card draws 15 of 48", d.pace.Every());
+  }
+  // the sound runs out every nine seconds, and the player lets the pictures go: it is found all the same
+  {
+    Drawing d(48.0);
+    for (int i = 0; i < 3; ++i)
+    {
+      d.Play(9.0, 30.0);
+      d.Seek(d.pts + 1.0);
+    }
+    CHECK(d.pace.Every() == 2, "never found where the sound jumps");
+    d.Play(5.0, 30.0);
+    CHECK(d.pace.Every() == 2 && d.letGo > 100, "forgotten with a jump");
+  }
+  // a seek and a pause: tried again, not more often than that
+  {
+    Drawing d(48.0);
+    d.Play(20.0, 30.0);
+    d.Seek(10.0);
+    d.Play(5.0, 30.0);
+    CHECK(d.pace.Every() == 2 && d.uneven == 0 && d.shown >= 119 && d.shown <= 121, "tried again at once: %d shown", d.shown);
+    d.Play(60.0, 30.0);
+    d.Seek(300.0);
+    CHECK(d.pace.Every() == 1, "not tried again a minute later");
+    d.Play(7.0, 30.0);
+    CHECK(d.pace.Every() == 2, "not found again within seconds");
+    d.Play(70.0, 30.0);
+    d.now += 5.0;
+    d.Play(1.0, 30.0);
+    CHECK(d.pace.Every() == 2, "the second time, tried as soon as the first");
+    d.Play(60.0, 30.0);
+    d.now += 5.0;
+    d.Play(1.0, 100.0);
+    CHECK(d.pace.Every() == 1, "a pause is not used to try again");
+    d.Play(600.0, 100.0);
+    CHECK(d.letGo == 0, "%d let go once they are all drawn", d.letGo);
+  }
+  // a rate that is not quite the one of the timestamps moves nothing, in the length of a film
+  {
+    Drawing d(47.952);
+    d.step = 1.0 / 48.0;
+    d.Play(30.0, 30.0);
+    d.Play(9000.0, 30.0);
+    CHECK(d.pace.Every() == 2 && d.uneven == 0, "%d at another distance in a film", d.uneven);
+  }
+  // the render manager counts from 0 again; no rate
+  {
+    Drawing d(48.0);
+    d.Play(9.0, 30.0);
+    d.skipped = 0;
+    d.Play(9.0, 30.0);
+    CHECK(d.letGo == 0, "%d let go by the count of another renderer", d.letGo);
+    Drawing n(0.0);
+    n.step = 1.0 / 48.0;
+    n.Play(60.0, 20.0);
+    CHECK(n.letGo == 0, "%d let go of a video whose rate is not known", n.letGo);
+  }
+  std::printf("one of every: at the same distance, only where the graphics card is what is slow\n");
+}
+
 int main(int argc, char** argv)
 {
   if (argc < 2)
@@ -776,6 +945,7 @@ int main(int argc, char** argv)
   Tracks(argv[1]);
   Pacing();
   HeldBack();
+  OneOfEvery();
   Working();
   InBandSets(argv[1]);
   NvdecChoice();

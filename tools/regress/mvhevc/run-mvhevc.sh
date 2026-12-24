@@ -221,6 +221,23 @@ stage_choice() {
   try_choice pace-judged-ignored '  if (!judged)
     return false;' '  if (!judged && false)
     return false;'
+  try_choice every-slow-decoder-too '        m_window.waiting < WAITING * m_window.pictures)' '        m_window.waiting < 0)'
+  try_choice every-at-once '  static constexpr int WINDOWS = 8;' '  static constexpr int WINDOWS = 1;'
+  try_choice every-not-in-a-row '      m_row = 0;
+      m_rowSeconds = 0.0;
+      m_rowDrawn = 0;
+      return;' '      return;'
+  try_choice every-only-two '    int every = m_every + 1;' '    const int every = 2; if (m_every == 2) return; for (int every = 1; false;)'
+  try_choice every-fewer-than-drawn '    if (every > MOST || (fps / every < FILM_FPS' '    if (every > MOST || (false && fps / every < FILM_FPS'
+  try_choice every-by-count '    const bool show = m_every == 1 || since < 0.0 || since * fps > m_every - 0.5;' '    const bool show = m_every == 1 || since < 0.0 || static_cast<long>(pts * fps + 0.5) % m_every == 0;'
+  try_choice every-jump-forgets '    if (m_every == 1 || m_row || now < m_retry)
+      return;' '    m_row = 0;
+    if (m_every == 1 || now < m_retry)
+      return;'
+  try_choice every-tried-at-once '    if (m_every == 1 || m_row || now < m_retry)' '    if (m_every == 1 || m_row || (false && now < m_retry))'
+  try_choice every-never-again '    if (m_every == 1 || m_row || now < m_retry)' '    if (m_every == 1 || m_row || now < m_retry || true)'
+  try_choice every-no-patience '    m_patience = m_tried ? 2.0 * m_patience : m_patience;' '    m_patience = m_tried ? m_patience : m_patience;'
+  try_choice every-back-in-time '    const bool show = m_every == 1 || since < 0.0 ||' '    const bool show = m_every == 1 ||'
   try_choice work-never '  return work.slowWindows >= WORK_SLOW_WINDOWS;' '  return false;'
   try_choice work-no-margin '  work.slowWindows = work.rate < WORK_MARGIN * fps ? work.slowWindows + 1 : 0;' '  work.slowWindows = work.rate < 1.1 * fps ? work.slowWindows + 1 : 0;'
   try_choice work-not-in-a-row '  work.slowWindows = work.rate < WORK_MARGIN * fps ? work.slowWindows + 1 : 0;' '  work.slowWindows = work.rate < WORK_MARGIN * fps ? work.slowWindows + 1 : work.slowWindows;'
