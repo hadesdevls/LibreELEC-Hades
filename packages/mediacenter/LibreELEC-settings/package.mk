@@ -45,6 +45,11 @@ post_makeinstall_target() {
     [ -f ${ADDON_INSTALL_DIR}/resources/skins/Default/media/${f} ] || die "LibreELEC-settings: its picture ${f} is not where it was"
     cp ${PKG_DIR}/brand/${f} ${ADDON_INSTALL_DIR}/resources/skins/Default/media/${f}
   done
+  # Hades: the two looks as the question of LibreELEC-settings-9926 shows them (what is on their
+  # screens was drawn for these pictures), and their round corners
+  for f in skin-estuary.jpg skin-hades.jpg skin-mask.png; do
+    cp ${PKG_DIR}/brand/${f} ${ADDON_INSTALL_DIR}/resources/skins/Default/media/${f}
+  done
   python_compile ${ADDON_INSTALL_DIR}/resources/lib/
 }
 

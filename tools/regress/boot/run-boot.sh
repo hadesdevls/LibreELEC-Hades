@@ -108,6 +108,9 @@
 #                is not), each of its 6 mutations must fail a check; and the question of the LibreELEC settings add-on
 #                (hades_clock.py of LibreELEC-settings-9441, with stand-ins for Kodi: clock_zone_notice_test.py) on the
 #                add-on of the recipe, and the same with 9441 reversed, which must fail
+#   twolooks     (3.0) the two looks, Estuary and Hades, that the settings add-on shows side by side once (hades_skin.py
+#                of LibreELEC-settings-9926, with stand-ins for Kodi: two_looks_test.py), without 9926 and with copies
+#                that ask it wrong
 #   wifips       (2.0) Wi-Fi power saving, off unless the user turns it on (issue 51): wifi-power-save of
 #                packages/network/iwd/scripts with the busybox of the image, what iwd makes of the configuration that it
 #                writes (iwd_quirk_check.c, built with the ell of the iwd of the build folder: as iwd reads its
@@ -302,7 +305,7 @@
 # usage: run-boot.sh all | verdict [<log>] | <stage>...       stages: menus today olderlook oldertext notice themeupdate installer picture
 #                                                              scripts netwait notreturned codecs afternvidia nvidiasleep
 #                                                              sleepreport wake wakesettings logfilter netaccess
-#                                                              servicessettings flash clockzone wifips wakeonlan internalwrite
+#                                                              servicessettings flash clockzone twolooks wifips wakeonlan internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
 #                                                              fsresize sbrenew sbkeysettings flashclear sbroll
@@ -1057,6 +1060,49 @@ stage_clockzone() {
   rg_rm $S/without
 }
 
+# (3.0) the two looks that the settings add-on shows side by side once (two_looks_test.py), the same without 9926, and
+# copies that ask it wrong: each must fail
+stage_twolooks() {
+  local L v n f old new S=$RG_W/twolooks P=packages/mediacenter/LibreELEC-settings
+  rg_fresh $S/src
+  addon_of_recipe $S/src two-looks || return 1
+  rg_le_tree $S/brand $P/brand
+  L=$RG_W/logs/two-looks.log
+  rg_log "$L" python3 -I "$HERE/two_looks_test.py" $S/src $S/brand/$P/brand
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item two-looks "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  if addon_without $S/src 9926 $S/without; then
+    L=$RG_W/logs/two-looks.without-9926.log
+    rg_log "$L" python3 -I "$HERE/two_looks_test.py" $S/without
+    [ "$(rg_exit $L)" != 0 ] && rg_item two-looks.without-9926 PASSED "it fails without 9926: $(rg_last $L | cut -c1-120)" ||
+      rg_item two-looks.without-9926 FAILED "it passes without 9926"
+  else rg_item two-looks.without-9926 FAILED "it does not reverse"; fi
+  while IFS='|' read -r n f old new; do
+    rg_fresh $S/mut; cp -a $S/src/. $S/mut/
+    if ! $RG_PY - "$S/mut/$f" "$old" "$new" <<'EOF'
+import sys
+p, a, b = sys.argv[1:4]
+s = open(p, encoding='utf-8').read()
+if s.count(a) != 1:
+    sys.exit(1)
+open(p, 'w', encoding='utf-8').write(s.replace(a, b))
+EOF
+    then rg_item two-looks.mut.$n FAILED "what it changes is not there"; continue; fi
+    L=$RG_W/logs/two-looks.mut.$n.log
+    rg_log "$L" python3 -I "$HERE/two_looks_test.py" $S/mut $S/brand/$P/brand
+    if grep -a -q '^FAILED (' "$L"; then rg_item two-looks.mut.$n PASSED "it fails as it must: $(grep -a -m1 '^FAIL' "$L" | cut -c1-140)"
+    else rg_item two-looks.mut.$n FAILED "nothing fails: $(rg_last $L | cut -c1-120)"; fi
+  done <<'EOF'
+asked-again|resources/lib/hades_skin.py|oe.write_setting('hades', 'skin', 'asked')|pass
+over-a-video|resources/lib/hades_skin.py|self.playing = True|self.playing = False
+over-another-look|resources/lib/hades_skin.py|if xbmc.getSkinDir() != ESTUARY:|if xbmc.getSkinDir() == HADES:
+hades-first|resources/skins/Default/1080i/service-LibreELEC-Settings-skin.xml|<defaultcontrol always="true">101<|<defaultcontrol always="true">102<
+hades-whatever-is-pressed|resources/lib/hades_skin.py|if chosen == HADES:|if chosen != ESTUARY:
+after-the-others|service.py|    propose_skin()|    pass
+EOF
+  rg_rm $S/mut $S/without
+}
+
 # (2.0) Wi-Fi power saving, off unless the user turns it on: wifi-power-save, its drop-in, the recipe and the lines of
 # the diagnostics (wifi_power_save_test.sh, with the busybox of the image and iwd_quirk_check built with the ell of iwd),
 # and the setting of the settings add-on (wifi_power_save_settings_test.py), and the same without 9442
@@ -1783,4 +1829,4 @@ stage_systemcut() {
 }
 
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut bootnext bootallow systemsmenu grubpatches protectionsettings systemstart systemcut" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll powercut bootnext bootallow systemsmenu grubpatches protectionsettings systemstart systemcut" "$@"
