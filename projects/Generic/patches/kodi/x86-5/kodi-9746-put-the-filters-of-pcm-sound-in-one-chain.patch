@@ -1,0 +1,667 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:39:57 +0000
+Subject: [PATCH] [Hades][AudioEngine] Put the filters of PCM sound in one
+ chain
+
+Bass of small speakers, equalizer, room correction, level and distance,
+in that order: the filters of a file are for each speaker as it sounds,
+and that is how it is measured. The highest peak goes through one limiter
+at the end, the same for every speaker, so what one of them does not have
+room for does not move the picture of the sound.
+
+With nothing on, the chain is empty and does not touch the samples.
+---
+ xbmc/cores/AudioEngine/CMakeLists.txt         |   2 +
+ xbmc/cores/AudioEngine/Utils/AEPcmChain.cpp   | 184 +++++++++++
+ xbmc/cores/AudioEngine/Utils/AEPcmChain.h     | 111 +++++++
+ .../AudioEngine/Utils/test/CMakeLists.txt     |   1 +
+ .../AudioEngine/Utils/test/TestAEPcmChain.cpp | 298 ++++++++++++++++++
+ 5 files changed, 596 insertions(+)
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AEPcmChain.cpp
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AEPcmChain.h
+ create mode 100644 xbmc/cores/AudioEngine/Utils/test/TestAEPcmChain.cpp
+
+diff --git a/xbmc/cores/AudioEngine/CMakeLists.txt b/xbmc/cores/AudioEngine/CMakeLists.txt
+index d02eb243a9b1c8e20bce8126d6f864edb62662b9..367746817b5c3e6f326ef6654dd7c5c0a19bd67e 100644
+--- a/xbmc/cores/AudioEngine/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/CMakeLists.txt
+@@ -14,6 +14,7 @@ set(SOURCES AEResampleFactory.cpp
+             Utils/AEDeviceInfo.cpp
+             Utils/AELimiter.cpp
+             Utils/AEPackIEC61937.cpp
++            Utils/AEPcmChain.cpp
+             Utils/AEPcmFile.cpp
+             Utils/AEPeqControl.cpp
+             Utils/AEPeqDesign.cpp
+@@ -66,6 +67,7 @@ set(HEADERS AEResampleFactory.h
+             Utils/AELimiter.h
+             Utils/AEPackIEC61937.h
+             Utils/AEPcmChannels.h
++            Utils/AEPcmChain.h
+             Utils/AEPcmControl.h
+             Utils/AEPcmFile.h
+             Utils/AEPcmStore.h
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPcmChain.cpp b/xbmc/cores/AudioEngine/Utils/AEPcmChain.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f208244f28efa6148e55c9aef039632c516ce85c
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AEPcmChain.cpp
+@@ -0,0 +1,184 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "AEPcmChain.h"
++
++#include <algorithm>
++#include <array>
++#include <ctime>
++#include <utility>
++
++namespace AE::SOUND
++{
++namespace
++{
++double BusySeconds()
++{
++  timespec now{};
++  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now);
++  return static_cast<double>(now.tv_sec) + 1.e-9 * static_cast<double>(now.tv_nsec);
++}
++} // namespace
++
++bool Load::Add(double busySeconds, double soundSeconds)
++{
++  // A computer that was asleep takes a moment to be fast. Something close to all the time
++  // that there is does not wait: the output holds 200 ms.
++  constexpr double PERIOD = 0.25;
++  constexpr double AT_ONCE = 0.8;
++  constexpr int IN_A_ROW = 4;
++  m_busy += busySeconds;
++  m_sound += soundSeconds;
++  if (m_sound < PERIOD)
++    return false;
++  const double load = m_busy / m_sound;
++  m_busy = m_sound = 0;
++  m_high = load > ROOM::MAX_COST ? m_high + 1 : 0;
++  return load > AT_ONCE || m_high == IN_A_ROW;
++}
++
++void Chain::Open(std::optional<Output> output, std::optional<Place> place)
++{
++  m_count = output ? output->speakers.size() : 0;
++  m_rate = output ? output->sampleRate : 0;
++  if (m_rate)
++    m_limiter.SetSamplerate(static_cast<int>(m_rate));
++  m_equalizer.Open(output, m_equalizerNow, place);
++  m_room.Open(output, m_roomNow, place);
++  m_speakers.Open(std::move(output), m_speakersNow, std::move(place));
++  Refused();
++}
++
++void Chain::Move(const Place& place)
++{
++  m_equalizer.Move(place);
++  m_room.Move(place);
++  m_speakers.Move(place);
++}
++
++void Chain::Exchange(bool playing)
++{
++  if (m_equalizer.Pending())
++    m_equalizer.Exchange(m_equalizerNow, playing);
++  if (m_speakers.Pending())
++    m_speakers.Exchange(m_speakersNow, playing);
++  if (m_room.Pending())
++  {
++    m_room.Exchange(m_roomNow, playing || Rest() > 0);
++    m_load.Clear();
++    Refused();
++  }
++}
++
++void Chain::Refused()
++{
++  if (!m_roomNow || !m_roomNow->Refused())
++    return;
++  const auto room = m_room.Get().choice.filters;
++  if (room == m_refused && m_rate == m_refusedRate)
++    return;
++  m_refused = room;
++  m_refusedRate = m_rate;
++  if (const auto tell = m_tell.load())
++    tell(Trouble::REFUSED, m_rate);
++}
++
++void Chain::Discontinuity()
++{
++  if (m_equalizerNow)
++    m_equalizerNow->Discontinuity();
++  if (m_roomNow)
++    m_roomNow->Discontinuity();
++  if (m_speakersNow)
++    m_speakersNow->Discontinuity();
++}
++
++size_t Chain::Rest() const
++{
++  return (m_roomNow ? m_roomNow->Rest() : 0) + (m_speakersNow ? m_speakersNow->Rest() : 0);
++}
++
++void Chain::Enter(std::span<float* const> planes, size_t heard)
++{
++  if (m_speakersNow)
++    m_speakersNow->MoveBass(planes, heard);
++  if (m_equalizerNow)
++    m_equalizerNow->Process(planes, m_count, heard);
++}
++
++void Chain::Take(std::span<float* const> planes, size_t heard, size_t frames)
++{
++  Enter(planes, heard);
++  if (m_roomNow)
++    m_roomNow->Take(planes, frames);
++}
++
++void Chain::Skip(size_t frames)
++{
++  if (m_roomNow)
++    m_roomNow->Skip(frames);
++}
++
++size_t Chain::Process(std::span<float* const> planes, size_t heard, size_t frames, float volume)
++{
++  Enter(planes, heard);
++  if (m_roomNow && !m_roomNow->Idle())
++  {
++    const double before = BusySeconds();
++    const size_t given = m_roomNow->Process(planes, frames);
++    if (m_load.Add(BusySeconds() - before, static_cast<double>(frames) / m_rate))
++      if (const auto tell = m_tell.load())
++        tell(Trouble::TOO_SLOW, m_rate);
++    frames = given;
++  }
++  return Finish(planes, frames, volume);
++}
++
++size_t Chain::Release(std::span<float* const> planes, size_t frames, float volume)
++{
++  return Finish(planes, m_roomNow ? m_roomNow->Release(planes, frames) : 0, volume);
++}
++
++size_t Chain::Finish(std::span<float* const> planes, size_t frames, float volume)
++{
++  if (m_speakersNow)
++    m_speakersNow->Trim(planes, frames);
++  // A filter can put more together at one moment than there was, also when no frequency is any
++  // louder. Without one, the sound is the business of who made it: the limiter only lets go.
++  const bool filters = (m_roomNow && !m_roomNow->Idle()) ||
++                       (m_speakersNow && (!m_speakersNow->Neutral() || m_speakersNow->Fading()));
++  if (filters || m_limited)
++    Limit(planes, frames, volume, filters);
++  return frames;
++}
++
++void Chain::Limit(std::span<float* const> planes, size_t frames, float volume, bool hold)
++{
++  // Only what is still over the top once the volume has been applied.
++  if (volume <= 0)
++    return;
++  m_limiter.SetAmplification(volume);
++  const bool together = planes.size() == 1;
++  std::array<float*, AE_CH_MAX> all{};
++  std::copy(planes.begin(), planes.end(), all.begin());
++  const size_t stride = together ? m_count : 1;
++  float silence = 0;
++  float* nothing[AE_CH_MAX]{&silence};
++  for (size_t n = 0; n < frames; ++n)
++  {
++    const float scale = hold ? m_limiter.Run(all.data(), static_cast<int>(m_count),
++                                             static_cast<int>(n * stride), !together)
++                             : m_limiter.Run(nothing, 1);
++    m_limited = scale < volume;
++    if (!m_limited)
++      continue;
++    for (size_t i = 0; i < m_count; ++i)
++      (together ? planes[0][n * stride + i] : planes[i][n]) *= scale / volume;
++  }
++}
++} // namespace AE::SOUND
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPcmChain.h b/xbmc/cores/AudioEngine/Utils/AEPcmChain.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..118a0e6252b77686498503533dcc830e7b177a96
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AEPcmChain.h
+@@ -0,0 +1,111 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "AELimiter.h"
++#include "AEPeqControl.h"
++#include "AERoomDesign.h"
++#include "AESpeakers.h"
++
++#include <functional>
++#include <memory>
++#include <optional>
++#include <span>
++
++namespace AE::SOUND
++{
++// Whether the computer keeps up with what it does to the sound.
++class Load
++{
++public:
++  // One more block. True: it takes so long that the sound would end up being cut.
++  bool Add(double busySeconds, double soundSeconds);
++  void Clear() { *this = {}; }
++
++private:
++  double m_busy{0};
++  double m_sound{0};
++  int m_high{0}; // How many times in a row it was too much.
++};
++
++// All that the user can put in the way of decoded sound, in its order: the bass of small
++// speakers, the equalizer, the correction of the room, and the level and distance of each
++// speaker. None of it is there by default, and then the sound is not touched.
++//
++// The controls can be used from any thread. The rest belongs to the engine.
++class Chain
++{
++public:
++  PEQ::Control& Equalizer() { return m_equalizer; }
++  ROOM::Control& Room() { return m_room; }
++  SPEAKERS::Control& Speakers() { return m_speakers; }
++
++  enum class Trouble
++  {
++    REFUSED, // At this rate the room correction takes too long. The sound plays without it.
++    TOO_SLOW // It took too long while it played, and has to be turned off.
++  };
++  using Tell = void (*)(Trouble, unsigned int sampleRate);
++  // Who hears of it, from the thread of the engine.
++  void OnTrouble(Tell tell) { m_tell = tell; }
++
++  // While the output is set up and nothing plays. No output: it has no decoded sound.
++  void Open(std::optional<Output> output, std::optional<Place> place = {});
++  void Move(const Place& place);
++  // Between two blocks, what the user changed since the last one.
++  void Exchange(bool playing);
++  // The next block does not follow the last one.
++  void Discontinuity();
++
++  // See ROOM::Processor. The rest of it adds no delay.
++  size_t Latency() const { return m_roomNow ? m_roomNow->Latency() : 0; }
++  size_t Surplus() const { return m_roomNow ? m_roomNow->Surplus() : 0; }
++  size_t Needs() const { return m_roomNow ? m_roomNow->Needs() : 0; }
++  size_t Rest() const;
++  // What comes out is not what goes in at that moment.
++  bool Delays() const { return Latency() > 0 || Needs() > 0; }
++
++  // One block of the program, in place, as one plane of interleaved samples or one plane for
++  // each speaker. The program itself is in its first `heard` frames, and silence that makes up
++  // for time in the others. Volume is what the engine applies after it. Returns the frames that
++  // come out, from the start of the block.
++  size_t Process(std::span<float* const> planes, size_t heard, size_t frames, float volume);
++  // The same with nothing new, up to Surplus().
++  size_t Release(std::span<float* const> planes, size_t frames, float volume);
++
++  // The same as Process(), and nothing comes out: for a start that waits for its place. Only
++  // while it Needs().
++  void Take(std::span<float* const> planes, size_t heard, size_t frames);
++  // Leaves out what would come out next, up to Latency().
++  void Skip(size_t frames);
++
++private:
++  void Enter(std::span<float* const> planes, size_t heard);
++  size_t Finish(std::span<float* const> planes, size_t frames, float volume);
++  void Limit(std::span<float* const> planes, size_t frames, float volume, bool hold);
++  void Refused();
++
++  PEQ::Control m_equalizer;
++  ROOM::Control m_room;
++  SPEAKERS::Control m_speakers;
++  // Those that play.
++  std::unique_ptr<PEQ::Processor> m_equalizerNow;
++  std::unique_ptr<ROOM::Processor> m_roomNow;
++  std::unique_ptr<SPEAKERS::Processor> m_speakersNow;
++  size_t m_count{0};
++  unsigned int m_rate{0};
++  CAELimiter m_limiter;
++  bool m_limited{false};
++  Load m_load;
++  std::atomic<Tell> m_tell{nullptr};
++  // What was told, to say it once.
++  std::shared_ptr<const ROOM::Room> m_refused;
++  unsigned int m_refusedRate{0};
++};
++} // namespace AE::SOUND
+diff --git a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+index 14f9963ca093c3cb39b6351ffc49a7bd6b2dd9e9..2075b2aee4f1f44a6f5e8a56ccbbcce991843331 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+@@ -2,6 +2,7 @@ set(SOURCES TestAEBackCentre.cpp
+             TestAEBitstreamPacker.cpp
+             TestAEChannelLayout.cpp
+             TestAEPackIEC61937.cpp
++            TestAEPcmChain.cpp
+             TestAEPcmChannels.cpp
+             TestAEPcmStore.cpp
+             TestAEPeqControl.cpp
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPcmChain.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPcmChain.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..5e3a57001081e0f44517165f4d49e2dadbaaeb4f
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPcmChain.cpp
+@@ -0,0 +1,298 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Utils/AEPcmChain.h"
++
++#include <algorithm>
++#include <cmath>
++#include <memory>
++#include <numbers>
++#include <string>
++#include <utility>
++#include <variant>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++using namespace AE;
++using namespace AE::SOUND;
++
++namespace
++{
++constexpr unsigned int RATE = 48000;
++constexpr size_t BLOCK = 480;
++const Output STEREO{RATE, {AE_CH_FL, AE_CH_FR}};
++const Place HERE{"tv", "TV"};
++using Sound = std::vector<float>; // Interleaved, of two speakers.
++
++Sound Tone(double level, double frequency, size_t frames)
++{
++  Sound sound(frames * 2);
++  for (size_t n = 0; n < frames; ++n)
++    sound[2 * n] = static_cast<float>(
++        level * std::sin(2 * std::numbers::pi * frequency * static_cast<double>(n) / RATE));
++  for (size_t n = 0; n < frames; ++n)
++    sound[2 * n + 1] = sound[2 * n] / 2;
++  return sound;
++}
++
++Sound Play(Chain& chain, const Sound& in, float volume = 1)
++{
++  Sound out;
++  std::vector<float> block(BLOCK * 2);
++  float* planes[]{block.data()};
++  for (size_t at = 0; at < in.size(); at += block.size())
++  {
++    chain.Exchange(true);
++    while (chain.Surplus() > 0)
++    {
++      const size_t frames = chain.Release(planes, BLOCK, volume);
++      out.insert(out.end(), block.begin(), block.begin() + frames * 2);
++    }
++    std::copy_n(in.begin() + at, block.size(), block.begin());
++    const size_t frames = chain.Process(planes, BLOCK, BLOCK, volume);
++    out.insert(out.end(), block.begin(), block.begin() + frames * 2);
++  }
++  return out;
++}
++
++double Peak(const Sound& sound, size_t speaker, size_t from, size_t to)
++{
++  double most = 0;
++  for (size_t n = from; n < to; ++n)
++    most = std::max(most, std::abs(static_cast<double>(sound[2 * n + speaker])));
++  return most;
++}
++
++PEQ::Choice Equalizer(double db)
++{
++  auto result = PEQ::Import("Preamp: " + std::to_string(db) +
++                            " dB\nFilter 1: ON PK Fc 9000 Hz Gain -1 dB Q 30\n");
++  return {std::make_shared<const PEQ::Filters>(std::get<PEQ::Filters>(std::move(result))), true};
++}
++
++ROOM::Choice Room(std::vector<float> taps)
++{
++  auto room = std::make_shared<ROOM::Room>();
++  room->name = "test";
++  room->versions = {{RATE, {std::move(taps)}, {{AE_CH_NULL, AE_CH_NULL, 0}}}};
++  return {room, true};
++}
++
++std::vector<float> Beat(size_t length, size_t at, float level = 1)
++{
++  std::vector<float> taps(length);
++  taps[at] = level;
++  return taps;
++}
++
++SPEAKERS::Choice Right(double db)
++{
++  SPEAKERS::SpeakerSet set;
++  set.Put(AE_CH_FR, {db, SPEAKERS::USUAL_METRES});
++  return {std::make_shared<const SPEAKERS::SpeakerSet>(set), true};
++}
++
++template<class Kind>
++void Set(Control<Kind>& control, typename Control<Kind>::Choice choice)
++{
++  ASSERT_TRUE(control.Set(control.Get().session, HERE.key, std::move(choice)));
++}
++} // namespace
++
++TEST(TestAEPcmChain, NothingChosenLeavesEveryBit)
++{
++  Chain chain;
++  chain.Open(STEREO, HERE);
++  // More than full scale as well: it is the business of whoever made it.
++  const auto in = Tone(1.7, 300, 100 * BLOCK);
++  EXPECT_EQ(in, Play(chain, in));
++  EXPECT_FALSE(chain.Delays());
++  EXPECT_EQ(0, chain.Rest());
++
++  // What was turned on and off again leaves nothing behind.
++  Set(chain.Room(), Room(Beat(3000, 1000)));
++  Set(chain.Speakers(), Right(-6));
++  Set(chain.Equalizer(), Equalizer(-6));
++  EXPECT_NE(in, Play(chain, in));
++  EXPECT_TRUE(chain.Delays());
++  Set(chain.Room(), {});
++  Set(chain.Speakers(), {});
++  Set(chain.Equalizer(), {});
++  // (the filter gives what it still had, while it fades out)
++  const auto after = Play(chain, in);
++  ASSERT_EQ(in.size() + 2 * 1000, after.size());
++  EXPECT_TRUE(std::equal(in.end() - 80 * BLOCK, in.end(), after.end() - 80 * BLOCK));
++  EXPECT_FALSE(chain.Delays());
++  EXPECT_EQ(in, Play(chain, in));
++}
++
++TEST(TestAEPcmChain, EachPartDoesItsOwn)
++{
++  Chain chain;
++  chain.Open(STEREO, HERE);
++  Set(chain.Equalizer(), Equalizer(-6));
++  Set(chain.Room(), Room(Beat(3000, 1000, 0.5f)));
++  Set(chain.Speakers(), Right(-6));
++  const auto out = Play(chain, Tone(0.8, 300, 100 * BLOCK));
++  const double half = std::pow(10., -6. / 20);
++  EXPECT_NEAR(0.8 * half / 2, Peak(out, 0, 20000, 40000), 1.e-3);
++  EXPECT_NEAR(0.4 * half / 2 * half, Peak(out, 1, 20000, 40000), 1.e-3);
++  EXPECT_EQ(1000, chain.Latency());
++  EXPECT_EQ(1000, chain.Rest()); // (what is silent at the end of a filter is no filter)
++}
++
++// The room and the speakers of one output are not those of another.
++TEST(TestAEPcmChain, EachOutputPlaysItsOwn)
++{
++  Chain chain;
++  chain.Open(STEREO, HERE);
++  Set(chain.Room(), Room(Beat(3000, 1000, 0.5f)));
++  Set(chain.Speakers(), Right(-6));
++  const auto in = Tone(0.5, 300, 60 * BLOCK);
++  EXPECT_NEAR(0.25, Peak(Play(chain, in), 0, 10000, 20000), 1.e-3);
++  for (const bool opened : {false, true})
++  {
++    const Place phones{"phones", "Headphones"};
++    opened ? chain.Open(STEREO, phones) : chain.Move(phones);
++    Play(chain, in); // (a short fade)
++    EXPECT_EQ(in, Play(chain, in));
++    opened ? chain.Open(STEREO, HERE) : chain.Move(HERE);
++    Play(chain, in);
++    const auto out = Play(chain, in);
++    EXPECT_NEAR(0.25, Peak(out, 0, 10000, 20000), 1.e-3);
++    EXPECT_NEAR(0.125 * std::pow(10., -6. / 20), Peak(out, 1, 10000, 20000), 1.e-3);
++    EXPECT_EQ(1000, chain.Latency());
++  }
++}
++
++// Two samples that come together are more than full scale for a moment, though no
++// frequency gets louder than what the user was told.
++TEST(TestAEPcmChain, NothingOverTheTopGetsOut)
++{
++  std::vector<float> two(200);
++  two[0] = two[80] = 0.9f; // (300 Hz: in step again after 160)
++  for (const float volume : {1.f, 0.4f})
++  {
++    Chain chain;
++    chain.Open(STEREO, HERE);
++    auto taps = two;
++    taps[80] = 0;
++    taps[160] = 0.9f;
++    Set(chain.Room(), Room(taps));
++    const auto in = Tone(1, 300, 100 * BLOCK);
++    const auto out = Play(chain, in, volume);
++    const double most = Peak(out, 0, 5000, 40000) * volume;
++    if (volume == 1)
++    {
++      EXPECT_LE(most, 1.0001);
++      EXPECT_GT(most, 0.8);
++      // Both speakers go down together: the picture of the sound does not move.
++      EXPECT_NEAR(2, Peak(out, 0, 5000, 40000) / Peak(out, 1, 5000, 40000), 1.e-4);
++    }
++    else // With the volume down there is room for it.
++      EXPECT_NEAR(1.8 * volume, most, 1.e-3);
++  }
++}
++
++// A start that waits for its place: what goes in is not heard, and it is there when it is.
++TEST(TestAEPcmChain, TakesInAheadAsItPlays)
++{
++  const auto in = Tone(0.5, 300, 40 * BLOCK);
++  Chain chain;
++  Set(chain.Room(), Room(Beat(3000, 1000)));
++  Set(chain.Equalizer(), Equalizer(-6));
++  chain.Open(STEREO, HERE);
++  const auto plain = Play(chain, in);
++  Chain ahead;
++  Set(ahead.Room(), Room(Beat(3000, 1000)));
++  Set(ahead.Equalizer(), Equalizer(-6));
++  ahead.Open(STEREO, HERE);
++  EXPECT_TRUE(ahead.Delays());
++  size_t at = 0;
++  std::vector<float> block(BLOCK * 2);
++  float* planes[]{block.data()};
++  while (ahead.Needs() > 0)
++  {
++    std::copy_n(in.begin() + at, block.size(), block.begin());
++    ahead.Take(planes, BLOCK, BLOCK);
++    at += block.size();
++  }
++  ahead.Skip(100);
++  EXPECT_EQ(at / 2 - 100, ahead.Latency());
++  const auto out = Play(ahead, {in.begin() + at, in.end()});
++  ASSERT_EQ(plain.size() - 200, out.size());
++  for (size_t n = 0; n < out.size(); ++n)
++    ASSERT_NEAR(plain[n + 200], out[n], 1.e-6) << n;
++}
++
++namespace
++{
++int refused = 0;
++unsigned int refusedRate = 0;
++void Heard(Chain::Trouble trouble, unsigned int rate)
++{
++  refused += trouble == Chain::Trouble::REFUSED;
++  refusedRate = rate;
++}
++} // namespace
++
++TEST(TestAEPcmChain, SaysOnceThatARateIsTooMuch)
++{
++  Chain chain;
++  chain.OnTrouble(&Heard);
++  // A filter for each pair of speakers, of the longest there is, at the highest rate: no
++  // computer that is under this test today can do it.
++  auto room = std::make_shared<ROOM::Room>();
++  room->name = "test";
++  const std::vector<AEChannel> eight{AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_LFE,
++                                     AE_CH_BL, AE_CH_BR, AE_CH_SL, AE_CH_SR};
++  ROOM::Version version{768000, {}, {}};
++  for (const auto from : eight)
++    for (const auto to : eight)
++    {
++      version.routes.push_back({from, to, version.filters.size()});
++      version.filters.push_back(Beat(1 << 18, 5));
++    }
++  room->versions = {version};
++  Set(chain.Room(), {room, true});
++  refused = 0;
++  chain.Open(Output{768000, eight}, HERE);
++  if (chain.Delays())
++    GTEST_SKIP() << "this computer can do it";
++  EXPECT_EQ(1, refused);
++  EXPECT_EQ(768000U, refusedRate);
++  chain.Open(std::nullopt, HERE);
++  chain.Open(Output{768000, eight}, HERE);
++  EXPECT_EQ(1, refused);
++  // The sound goes on without it.
++  std::vector<float> block(BLOCK * 8, 0.25f);
++  float* planes[]{block.data()};
++  EXPECT_EQ(BLOCK, chain.Process(planes, BLOCK, BLOCK, 1));
++  EXPECT_EQ(std::vector<float>(BLOCK * 8, 0.25f), block);
++}
++
++TEST(TestAEPcmChain, KnowsWhenItDoesNotKeepUp)
++{
++  // Ten milliseconds of sound at a time.
++  const auto after = [](double busy)
++  {
++    Load load;
++    for (int blocks = 1; blocks <= 1000; ++blocks)
++      if (load.Add(busy * 0.01, 0.01))
++        return blocks * 0.01;
++    return 0.;
++  };
++  EXPECT_EQ(0, after(ROOM::MAX_COST * 0.9));
++  EXPECT_NEAR(1, after(ROOM::MAX_COST * 1.1), 0.05);
++  EXPECT_NEAR(0.25, after(0.9), 0.02);
++  // One moment is not a reason.
++  Load load;
++  for (int blocks = 0; blocks < 1000; ++blocks)
++    EXPECT_FALSE(load.Add(blocks % 100 < 60 ? 0.0065 : 0.0001, 0.01)) << blocks;
++}
