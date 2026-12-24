@@ -1,0 +1,3043 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:51:56 +0000
+Subject: [PATCH] [Hades][GLES] Offer smooth bands, sharpness and a bent
+ stretch
+
+What a picture can be given besides being drawn as it is, in Kodi's own
+shaders and in the pictures that the bridge draws:
+
+- the bands of 8-bit SDR video smoothed in its planes before anything
+  draws them, where the values between the codes reach the screen: 10
+  bits, or 8 with dither. "Automatic" by default: it finds the bands by
+  itself and is never further than half a code from the video;
+- the sharpness that Kodi keeps for each video, put by the last copy, at
+  the resolution of the screen. 0 by default;
+- the edges of the chroma cleaned, on by default;
+- the non-linear stretch of the desktop renderer: the middle of a 4:3
+  picture keeps more of its shape and the sides stretch more. "Wide
+  zoom" and "Stretch 16:9 - non-linear" always asked for it, and this
+  renderer drew them straight.
+
+Native Dolby Vision, and HDR in its transport, take none of them: their
+output is bit exact. Where the graphics do not keep up, the bands go
+first and the sharpness next, for the rest of the video, before the
+upscaler and the filter of the chroma. With all of them off, the
+pictures go through the shaders and framebuffers of before.
+
+The window system says in the player information what the picture has,
+or why not.
+---
+ .../resources/strings.po                      | 132 ++++
+ .../resource.language.es_ar/strings.po        |  88 +++
+ .../resource.language.es_es/strings.po        |  88 +++
+ .../resource.language.es_mx/strings.po        |  88 +++
+ system/settings/settings.xml                  |  50 ++
+ .../VideoRenderers/BaseRenderer.cpp           |  16 +-
+ .../VideoPlayer/VideoRenderers/BaseRenderer.h |   2 +
+ .../VideoPlayer/VideoRenderers/CMakeLists.txt |   6 +-
+ .../VideoRenderers/DVBridgeGLES.cpp           |  36 +-
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  12 +
+ .../HwDecRender/RendererVAAPIGLES.cpp         |   2 +-
+ .../VideoRenderers/LinuxRendererGLES.cpp      | 615 ++++++++++++++++--
+ .../VideoRenderers/LinuxRendererGLES.h        |  70 +-
+ .../VideoRenderers/PictureExtras.h            | 316 +++++++++
+ .../VideoRenderers/PictureExtrasGLES.cpp      | 227 +++++++
+ .../VideoRenderers/PictureExtrasGLES.h        |  84 +++
+ xbmc/settings/DisplaySettings.cpp             |   3 +
+ xbmc/settings/Settings.h                      |   5 +
+ xbmc/video/dialogs/GUIDialogVideoSettings.cpp |  11 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 227 ++++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  50 +-
+ 21 files changed, 2026 insertions(+), 102 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/PictureExtras.h
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/PictureExtrasGLES.cpp
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/PictureExtrasGLES.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index e966ad1a5e3c32adedb98fd8745645ad3d302513..2257f49e0ce6afe607d3148be2b4dc0ac99a233a 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -32237,6 +32237,138 @@ msgctxt "#66488"
+ msgid "A video in 3D stays on its display. Turn 3D off first, then switch."
+ msgstr ""
+ 
++#. Hades: Setting (Player > Videos): the bands of 8-bit SDR videos: No or Automatic
++#: system/settings/settings.xml
++msgctxt "#66520"
++msgid "Smooth the bands of 8-bit SDR videos"
++msgstr ""
++
++#. Hades: Help of 66520
++#: system/settings/settings.xml
++msgctxt "#66521"
++msgid "Skies, fog and dark walls of SDR videos often show steps of colour: 8 bits have few values, and compression loses some more. Automatic: Hades finds the flat areas with steps and fills in the values between them, never more than half a step away from what the video carries, so detail and grain stay as they are. It works where the screen receives 10 bits, or 8 bits with dither, and it stops by itself if the graphics cannot keep up. HDR videos and native Dolby Vision are never touched."
++msgstr ""
++
++#. Hades: Setting (Player > Videos): the overshoot of the colour at an edge is taken out
++#: system/settings/settings.xml
++msgctxt "#66522"
++msgid "Cleaner colour edges"
++msgstr ""
++
++#. Hades: Help of 66522
++#: system/settings/settings.xml
++msgctxt "#66523"
++msgid "Most videos store their colour at half the size of the picture, and enlarging it can leave a faint line of another colour along the edge of saturated objects and text. On: that line is taken out, and nothing else changes; fabrics, textures and thin coloured lines stay as sharp. Dolby Vision is not touched: its specification says how its colour is enlarged. Turn it off only to compare."
++msgstr ""
++
++#. Hades: Video settings of a video (the button of the playback controls) and setting of a picture profile: how much the picture is sharpened, 0 to 1
++#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
++msgctxt "#66524"
++msgid "Sharpness"
++msgstr ""
++
++#. Hades: Help of 66524
++#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
++msgctxt "#66525"
++msgid "Strengthens the fine detail once the picture has the size of the screen. 0 is the picture as the video has it; with a video of the same size as the screen, any other value moves away from the original. It puts no halos around edges, and it does nothing in native Dolby Vision. It stops by itself if the graphics cannot keep up."
++msgstr ""
++
++#. Hades: Help of the toggle "Non-linear stretch" (#659) in the video settings of a video
++#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
++msgctxt "#66526"
++msgid "With a picture stretched to fill the screen, the middle keeps a more natural shape and the sides stretch more. Not for native Dolby Vision, nor for videos whose tones Hades maps to the display."
++msgstr ""
++
++#. Hades: Which videos a picture profile is for: those in SDR
++#: xbmc/settings/HadesProfilesKodi.cpp
++msgctxt "#66527"
++msgid "SDR"
++msgstr ""
++
++#. Hades: Player information (key O), Video page: the bands of an 8-bit SDR video
++#: addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++msgctxt "#66528"
++msgid "Bands"
++msgstr ""
++
++#. Hades: Player information (key O), Video page: the edges of the colour (66522)
++#: addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++msgctxt "#66529"
++msgid "Colour edges"
++msgstr ""
++
++#. Hades: Player information (key O), Video page: the shape of a picture stretched more at its sides
++#: addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++msgctxt "#66530"
++msgid "Stretch"
++msgstr ""
++
++#. Hades: Value of 66528: the bands are smoothed
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#66531"
++msgid "Smoothed"
++msgstr ""
++
++#. Hades: Value of 66528: 8 bits reach the screen, and there is no dither to write the values in between
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#66532"
++msgid "As they are: 8 bits, no dither"
++msgstr ""
++
++#. Hades: Value of 66528, 66529 and 66524: taken back, because the graphics did not keep up
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#66533"
++msgid "Off: slow graphics"
++msgstr ""
++
++#. Hades: Value of 66528, 66529 and 66524: this GPU does not run it
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#66534"
++msgid "Not on this GPU"
++msgstr ""
++
++#. Hades: Value of 66528: the fields of an interlaced video are left as they are
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#66535"
++msgid "As they are: interlaced"
++msgstr ""
++
++#. Hades: Value of 66529: the edges of the colour are cleaned
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#66536"
++msgid "Cleaned"
++msgstr ""
++
++#. Hades: Value of 66530: the picture is stretched more at its sides than in its middle
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#66537"
++msgid "More at the sides"
++msgstr ""
++
++#. Hades: Value of 66524: the sharpness of this video is not applied, because it goes out as native Dolby Vision
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#66538"
++msgid "Not in native Dolby Vision"
++msgstr ""
++
++#. Hades: Player information (key O): what 66528 means
++#: addons/skin.estuary/xml/Variables.xml
++msgctxt "#66539"
++msgid "Steps of colour in skies and dark walls. An 8-bit video has too few values for them; Hades fills in the ones between, never more than half a step away from the video."
++msgstr ""
++
++#. Hades: Player information (key O): what 66529 means
++#: addons/skin.estuary/xml/Variables.xml
++msgctxt "#66540"
++msgid "Most videos carry their colour at half the size. Enlarging it can leave a faint line along strong edges; here it is taken out, and the detail stays."
++msgstr ""
++
++#. Hades: Player information (key O): what 66524 means
++#: addons/skin.estuary/xml/Variables.xml
++msgctxt "#66541"
++msgid "How much the fine detail is strengthened after the picture is enlarged. 0 is the picture as the video has it."
++msgstr ""
++
+ #. Hades: label of setting "videoscreen.hadesdv1080", and the heading of its trial
+ #: system/settings/settings.xml
+ msgctxt "#66590"
+diff --git a/system/language-overlay/resource.language.es_ar/strings.po b/system/language-overlay/resource.language.es_ar/strings.po
+index 3abca0be779299db4d2a328027df6ce1248891d6..6a86b945078c53bf0325af678fd088885ae1cf6c 100644
+--- a/system/language-overlay/resource.language.es_ar/strings.po
++++ b/system/language-overlay/resource.language.es_ar/strings.po
+@@ -6135,6 +6135,94 @@ msgctxt "#66341"
+ msgid "That permission is only given with the remote control of the TV"
+ msgstr "Ese permiso solo se da con el control remoto de la tele"
+ 
++msgctxt "#66520"
++msgid "Smooth the bands of 8-bit SDR videos"
++msgstr "Suavizar las bandas de los videos SDR de 8 bits"
++
++msgctxt "#66521"
++msgid "Skies, fog and dark walls of SDR videos often show steps of colour: 8 bits have few values, and compression loses some more. Automatic: Hades finds the flat areas with steps and fills in the values between them, never more than half a step away from what the video carries, so detail and grain stay as they are. It works where the screen receives 10 bits, or 8 bits with dither, and it stops by itself if the graphics cannot keep up. HDR videos and native Dolby Vision are never touched."
++msgstr "Los cielos, la niebla y las paredes oscuras de los videos SDR suelen mostrar escalones de color: 8 bits tienen pocos valores y la compresión pierde alguno más. Automático: Hades busca las zonas lisas con escalones y rellena los valores intermedios, sin alejarse nunca más de medio escalón de lo que lleva el video, así que el detalle y el grano se quedan como están. Funciona cuando la pantalla recibe 10 bits, u 8 bits con tramado, y se retira solo si la tarjeta gráfica no da abasto. Los videos HDR y Dolby Vision nativo no se tocan nunca."
++
++msgctxt "#66522"
++msgid "Cleaner colour edges"
++msgstr "Bordes de color más limpios"
++
++msgctxt "#66523"
++msgid "Most videos store their colour at half the size of the picture, and enlarging it can leave a faint line of another colour along the edge of saturated objects and text. On: that line is taken out, and nothing else changes; fabrics, textures and thin coloured lines stay as sharp. Dolby Vision is not touched: its specification says how its colour is enlarged. Turn it off only to compare."
++msgstr "Casi todos los videos guardan el color a la mitad del tamaño de la imagen, y al ampliarlo puede quedar una línea tenue de otro color junto al borde de los objetos y textos de colores vivos. Activado: esa línea se quita, y nada más cambia; las telas, las texturas y las líneas finas de color siguen igual de nítidas. Dolby Vision no se toca: su especificación dice cómo se amplía su color. Desactivalo solo para comparar."
++
++msgctxt "#66524"
++msgid "Sharpness"
++msgstr "Nitidez"
++
++msgctxt "#66525"
++msgid "Strengthens the fine detail once the picture has the size of the screen. 0 is the picture as the video has it; with a video of the same size as the screen, any other value moves away from the original. It puts no halos around edges, and it does nothing in native Dolby Vision. It stops by itself if the graphics cannot keep up."
++msgstr "Refuerza el detalle fino cuando la imagen ya tiene el tamaño de la pantalla. 0 es la imagen tal como viene en el video; si el video tiene el mismo tamaño que la pantalla, cualquier otro valor se aleja del original. No pone halos en los bordes y no hace nada en Dolby Vision nativo. Se retira sola si la tarjeta gráfica no da abasto."
++
++msgctxt "#66526"
++msgid "With a picture stretched to fill the screen, the middle keeps a more natural shape and the sides stretch more. Not for native Dolby Vision, nor for videos whose tones Hades maps to the display."
++msgstr "Con una imagen estirada para llenar la pantalla, el centro conserva una forma más natural y los lados se estiran más. No sirve para Dolby Vision nativo ni para los videos cuyos tonos adapta Hades a la pantalla."
++
++msgctxt "#66527"
++msgid "SDR"
++msgstr "SDR"
++
++msgctxt "#66528"
++msgid "Bands"
++msgstr "Bandas"
++
++msgctxt "#66529"
++msgid "Colour edges"
++msgstr "Bordes de color"
++
++msgctxt "#66530"
++msgid "Stretch"
++msgstr "Estirado"
++
++msgctxt "#66531"
++msgid "Smoothed"
++msgstr "Suavizadas"
++
++msgctxt "#66532"
++msgid "As they are: 8 bits, no dither"
++msgstr "Sin tocar: 8 bits sin tramado"
++
++msgctxt "#66533"
++msgid "Off: slow graphics"
++msgstr "Retirado: gráfica lenta"
++
++msgctxt "#66534"
++msgid "Not on this GPU"
++msgstr "No en esta GPU"
++
++msgctxt "#66535"
++msgid "As they are: interlaced"
++msgstr "Sin tocar: entrelazado"
++
++msgctxt "#66536"
++msgid "Cleaned"
++msgstr "Limpios"
++
++msgctxt "#66537"
++msgid "More at the sides"
++msgstr "Más en los lados"
++
++msgctxt "#66538"
++msgid "Not in native Dolby Vision"
++msgstr "No en Dolby Vision nativo"
++
++msgctxt "#66539"
++msgid "Steps of colour in skies and dark walls. An 8-bit video has too few values for them; Hades fills in the ones between, never more than half a step away from the video."
++msgstr "Escalones de color en cielos y paredes oscuras. Un video de 8 bits no tiene valores bastantes; Hades rellena los intermedios, a menos de medio escalón del video."
++
++msgctxt "#66540"
++msgid "Most videos carry their colour at half the size. Enlarging it can leave a faint line along strong edges; here it is taken out, and the detail stays."
++msgstr "Casi todos los videos llevan el color a la mitad de tamaño. Al ampliarlo puede quedar una línea tenue junto a los bordes marcados; aquí se quita y el detalle se queda."
++
++msgctxt "#66541"
++msgid "How much the fine detail is strengthened after the picture is enlarged. 0 is the picture as the video has it."
++msgstr "Cuánto se refuerza el detalle fino después de ampliar la imagen. 0 es la imagen tal como viene en el video."
++
+ msgctxt "#66590"
+ msgid "Dolby Vision at 1080p"
+ msgstr "Dolby Vision a 1080p"
+diff --git a/system/language-overlay/resource.language.es_es/strings.po b/system/language-overlay/resource.language.es_es/strings.po
+index 2e26a4dcd63279e6f1c76fa3d8059e10ccaa2de1..09df04fcc19d5346e2880206759a2fb932dcb019 100644
+--- a/system/language-overlay/resource.language.es_es/strings.po
++++ b/system/language-overlay/resource.language.es_es/strings.po
+@@ -907,6 +907,94 @@ msgctxt "#66341"
+ msgid "That permission is only given with the remote control of the TV"
+ msgstr "Ese permiso solo se da con el mando de la tele"
+ 
++msgctxt "#66520"
++msgid "Smooth the bands of 8-bit SDR videos"
++msgstr "Suavizar las bandas de los vídeos SDR de 8 bits"
++
++msgctxt "#66521"
++msgid "Skies, fog and dark walls of SDR videos often show steps of colour: 8 bits have few values, and compression loses some more. Automatic: Hades finds the flat areas with steps and fills in the values between them, never more than half a step away from what the video carries, so detail and grain stay as they are. It works where the screen receives 10 bits, or 8 bits with dither, and it stops by itself if the graphics cannot keep up. HDR videos and native Dolby Vision are never touched."
++msgstr "Los cielos, la niebla y las paredes oscuras de los vídeos SDR suelen mostrar escalones de color: 8 bits tienen pocos valores y la compresión pierde alguno más. Automático: Hades busca las zonas lisas con escalones y rellena los valores intermedios, sin alejarse nunca más de medio escalón de lo que lleva el vídeo, así que el detalle y el grano se quedan como están. Funciona cuando la pantalla recibe 10 bits, u 8 bits con tramado, y se retira solo si la tarjeta gráfica no da abasto. Los vídeos HDR y Dolby Vision nativo no se tocan nunca."
++
++msgctxt "#66522"
++msgid "Cleaner colour edges"
++msgstr "Bordes de color más limpios"
++
++msgctxt "#66523"
++msgid "Most videos store their colour at half the size of the picture, and enlarging it can leave a faint line of another colour along the edge of saturated objects and text. On: that line is taken out, and nothing else changes; fabrics, textures and thin coloured lines stay as sharp. Dolby Vision is not touched: its specification says how its colour is enlarged. Turn it off only to compare."
++msgstr "Casi todos los vídeos guardan el color a la mitad del tamaño de la imagen, y al ampliarlo puede quedar una línea tenue de otro color junto al borde de los objetos y textos de colores vivos. Activado: esa línea se quita, y nada más cambia; las telas, las texturas y las líneas finas de color siguen igual de nítidas. Dolby Vision no se toca: su especificación dice cómo se amplía su color. Desactívalo solo para comparar."
++
++msgctxt "#66524"
++msgid "Sharpness"
++msgstr "Nitidez"
++
++msgctxt "#66525"
++msgid "Strengthens the fine detail once the picture has the size of the screen. 0 is the picture as the video has it; with a video of the same size as the screen, any other value moves away from the original. It puts no halos around edges, and it does nothing in native Dolby Vision. It stops by itself if the graphics cannot keep up."
++msgstr "Refuerza el detalle fino cuando la imagen ya tiene el tamaño de la pantalla. 0 es la imagen tal como viene en el vídeo; si el vídeo tiene el mismo tamaño que la pantalla, cualquier otro valor se aleja del original. No pone halos en los bordes y no hace nada en Dolby Vision nativo. Se retira sola si la tarjeta gráfica no da abasto."
++
++msgctxt "#66526"
++msgid "With a picture stretched to fill the screen, the middle keeps a more natural shape and the sides stretch more. Not for native Dolby Vision, nor for videos whose tones Hades maps to the display."
++msgstr "Con una imagen estirada para llenar la pantalla, el centro conserva una forma más natural y los lados se estiran más. No sirve para Dolby Vision nativo ni para los vídeos cuyos tonos adapta Hades a la pantalla."
++
++msgctxt "#66527"
++msgid "SDR"
++msgstr "SDR"
++
++msgctxt "#66528"
++msgid "Bands"
++msgstr "Bandas"
++
++msgctxt "#66529"
++msgid "Colour edges"
++msgstr "Bordes de color"
++
++msgctxt "#66530"
++msgid "Stretch"
++msgstr "Estirado"
++
++msgctxt "#66531"
++msgid "Smoothed"
++msgstr "Suavizadas"
++
++msgctxt "#66532"
++msgid "As they are: 8 bits, no dither"
++msgstr "Sin tocar: 8 bits sin tramado"
++
++msgctxt "#66533"
++msgid "Off: slow graphics"
++msgstr "Retirado: gráfica lenta"
++
++msgctxt "#66534"
++msgid "Not on this GPU"
++msgstr "No en esta GPU"
++
++msgctxt "#66535"
++msgid "As they are: interlaced"
++msgstr "Sin tocar: entrelazado"
++
++msgctxt "#66536"
++msgid "Cleaned"
++msgstr "Limpios"
++
++msgctxt "#66537"
++msgid "More at the sides"
++msgstr "Más en los lados"
++
++msgctxt "#66538"
++msgid "Not in native Dolby Vision"
++msgstr "No en Dolby Vision nativo"
++
++msgctxt "#66539"
++msgid "Steps of colour in skies and dark walls. An 8-bit video has too few values for them; Hades fills in the ones between, never more than half a step away from the video."
++msgstr "Escalones de color en cielos y paredes oscuras. Un vídeo de 8 bits no tiene valores bastantes; Hades rellena los intermedios, a menos de medio escalón del vídeo."
++
++msgctxt "#66540"
++msgid "Most videos carry their colour at half the size. Enlarging it can leave a faint line along strong edges; here it is taken out, and the detail stays."
++msgstr "Casi todos los vídeos llevan el color a la mitad de tamaño. Al ampliarlo puede quedar una línea tenue junto a los bordes marcados; aquí se quita y el detalle se queda."
++
++msgctxt "#66541"
++msgid "How much the fine detail is strengthened after the picture is enlarged. 0 is the picture as the video has it."
++msgstr "Cuánto se refuerza el detalle fino después de ampliar la imagen. 0 es la imagen tal como viene en el vídeo."
++
+ msgctxt "#66590"
+ msgid "Dolby Vision at 1080p"
+ msgstr "Dolby Vision a 1080p"
+diff --git a/system/language-overlay/resource.language.es_mx/strings.po b/system/language-overlay/resource.language.es_mx/strings.po
+index 54c66acfb4b24976fac7d2fea96e48e176b27890..5ecd9b7b3118b072df1cb1a843ad1020b010495f 100644
+--- a/system/language-overlay/resource.language.es_mx/strings.po
++++ b/system/language-overlay/resource.language.es_mx/strings.po
+@@ -1751,6 +1751,94 @@ msgctxt "#66341"
+ msgid "That permission is only given with the remote control of the TV"
+ msgstr "Ese permiso solo se da con el control remoto de la tele"
+ 
++msgctxt "#66520"
++msgid "Smooth the bands of 8-bit SDR videos"
++msgstr "Suavizar las bandas de los videos SDR de 8 bits"
++
++msgctxt "#66521"
++msgid "Skies, fog and dark walls of SDR videos often show steps of colour: 8 bits have few values, and compression loses some more. Automatic: Hades finds the flat areas with steps and fills in the values between them, never more than half a step away from what the video carries, so detail and grain stay as they are. It works where the screen receives 10 bits, or 8 bits with dither, and it stops by itself if the graphics cannot keep up. HDR videos and native Dolby Vision are never touched."
++msgstr "Los cielos, la niebla y las paredes oscuras de los videos SDR suelen mostrar escalones de color: 8 bits tienen pocos valores y la compresión pierde alguno más. Automático: Hades busca las zonas lisas con escalones y rellena los valores intermedios, sin alejarse nunca más de medio escalón de lo que lleva el video, así que el detalle y el grano se quedan como están. Funciona cuando la pantalla recibe 10 bits, u 8 bits con tramado, y se retira solo si la tarjeta gráfica no da abasto. Los videos HDR y Dolby Vision nativo no se tocan nunca."
++
++msgctxt "#66522"
++msgid "Cleaner colour edges"
++msgstr "Bordes de color más limpios"
++
++msgctxt "#66523"
++msgid "Most videos store their colour at half the size of the picture, and enlarging it can leave a faint line of another colour along the edge of saturated objects and text. On: that line is taken out, and nothing else changes; fabrics, textures and thin coloured lines stay as sharp. Dolby Vision is not touched: its specification says how its colour is enlarged. Turn it off only to compare."
++msgstr "Casi todos los videos guardan el color a la mitad del tamaño de la imagen, y al ampliarlo puede quedar una línea tenue de otro color junto al borde de los objetos y textos de colores vivos. Activado: esa línea se quita, y nada más cambia; las telas, las texturas y las líneas finas de color siguen igual de nítidas. Dolby Vision no se toca: su especificación dice cómo se amplía su color. Desactívalo solo para comparar."
++
++msgctxt "#66524"
++msgid "Sharpness"
++msgstr "Nitidez"
++
++msgctxt "#66525"
++msgid "Strengthens the fine detail once the picture has the size of the screen. 0 is the picture as the video has it; with a video of the same size as the screen, any other value moves away from the original. It puts no halos around edges, and it does nothing in native Dolby Vision. It stops by itself if the graphics cannot keep up."
++msgstr "Refuerza el detalle fino cuando la imagen ya tiene el tamaño de la pantalla. 0 es la imagen tal como viene en el video; si el video tiene el mismo tamaño que la pantalla, cualquier otro valor se aleja del original. No pone halos en los bordes y no hace nada en Dolby Vision nativo. Se retira sola si la tarjeta gráfica no da abasto."
++
++msgctxt "#66526"
++msgid "With a picture stretched to fill the screen, the middle keeps a more natural shape and the sides stretch more. Not for native Dolby Vision, nor for videos whose tones Hades maps to the display."
++msgstr "Con una imagen estirada para llenar la pantalla, el centro conserva una forma más natural y los lados se estiran más. No sirve para Dolby Vision nativo ni para los videos cuyos tonos adapta Hades a la pantalla."
++
++msgctxt "#66527"
++msgid "SDR"
++msgstr "SDR"
++
++msgctxt "#66528"
++msgid "Bands"
++msgstr "Bandas"
++
++msgctxt "#66529"
++msgid "Colour edges"
++msgstr "Bordes de color"
++
++msgctxt "#66530"
++msgid "Stretch"
++msgstr "Estirado"
++
++msgctxt "#66531"
++msgid "Smoothed"
++msgstr "Suavizadas"
++
++msgctxt "#66532"
++msgid "As they are: 8 bits, no dither"
++msgstr "Sin tocar: 8 bits sin tramado"
++
++msgctxt "#66533"
++msgid "Off: slow graphics"
++msgstr "Retirado: gráfica lenta"
++
++msgctxt "#66534"
++msgid "Not on this GPU"
++msgstr "No en esta GPU"
++
++msgctxt "#66535"
++msgid "As they are: interlaced"
++msgstr "Sin tocar: entrelazado"
++
++msgctxt "#66536"
++msgid "Cleaned"
++msgstr "Limpios"
++
++msgctxt "#66537"
++msgid "More at the sides"
++msgstr "Más en los lados"
++
++msgctxt "#66538"
++msgid "Not in native Dolby Vision"
++msgstr "No en Dolby Vision nativo"
++
++msgctxt "#66539"
++msgid "Steps of colour in skies and dark walls. An 8-bit video has too few values for them; Hades fills in the ones between, never more than half a step away from the video."
++msgstr "Escalones de color en cielos y paredes oscuras. Un video de 8 bits no tiene valores bastantes; Hades rellena los intermedios, a menos de medio escalón del video."
++
++msgctxt "#66540"
++msgid "Most videos carry their colour at half the size. Enlarging it can leave a faint line along strong edges; here it is taken out, and the detail stays."
++msgstr "Casi todos los videos llevan el color a la mitad de tamaño. Al ampliarlo puede quedar una línea tenue junto a los bordes marcados; aquí se quita y el detalle se queda."
++
++msgctxt "#66541"
++msgid "How much the fine detail is strengthened after the picture is enlarged. 0 is the picture as the video has it."
++msgstr "Cuánto se refuerza el detalle fino después de ampliar la imagen. 0 es la imagen tal como viene en el video."
++
+ msgctxt "#66590"
+ msgid "Dolby Vision at 1080p"
+ msgstr "Dolby Vision a 1080p"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 44932df96fc3e78d1a2911ae57593810eccd109f..70a203906dd64a8c4df9c9ff7b4782514873c5bb 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -386,6 +386,56 @@
+             <heading>60003</heading>
+           </control>
+         </setting>
++        <!-- Hades: what a picture is given besides being drawn as it is (VideoRenderers/PictureExtras.h). The sharpness
++             is the one of a picture profile, which the editor of the profiles offers: the one of a video is in its own
++             video settings, as Kodi keeps it. The chroma edges are on: with them the chroma is as sharp and as exact
++             everywhere, and its halos are not drawn -->
++        <setting id="videoscreen.hadesdeband" type="integer" label="66520" help="66521">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <level>2</level>
++          <default>1</default>
++          <constraints>
++            <options>
++              <option label="106">0</option> <!-- No -->
++              <option label="16316">1</option> <!-- Auto -->
++            </options>
++          </constraints>
++          <control type="spinner" format="string" />
++        </setting>
++        <setting id="videoscreen.hadeschromaedges" type="boolean" label="66522" help="66523">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <level>3</level>
++          <default>true</default>
++          <control type="toggle" />
++        </setting>
++        <setting id="videoscreen.hadessharpness" type="integer" label="66524" help="66525">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <level>4</level>
++          <default>0</default>
++          <constraints>
++            <minimum>0</minimum>
++            <step>10</step>
++            <maximum>100</maximum>
++          </constraints>
++          <control type="spinner" format="string">
++            <formatlabel>14047</formatlabel>
++          </control>
++        </setting>
+         <setting id="videoplayer.hadesfilmfields" type="boolean" label="61190" help="61191">
+           <level>2</level>
+           <default>true</default>
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
+index cc1a53475e0de010ebc27102859582f06293df6c..1c2c9cb46687a6b895005122a5b195526bee8277 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
+@@ -531,6 +531,11 @@ EShaderFormat CBaseRenderer::GetShaderFormat()
+   return ret;
+ }
+ 
++int CBaseRenderer::Stretch43()
++{
++  return CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_VIDEOPLAYER_STRETCH43);
++}
++
+ void CBaseRenderer::SetViewMode(int viewMode)
+ {
+   if (viewMode < ViewModeNormal || viewMode > ViewModeZoom110Width)
+@@ -548,6 +553,8 @@ void CBaseRenderer::SetViewMode(int viewMode)
+ 
+   bool is43 = (sourceFrameRatio < 8.f/(3.f*sqrt(3.f)) &&
+               m_videoSettings.m_ViewMode == ViewModeNormal);
++  // Hades: (the renderer may have it from the picture profile of the video)
++  const int stretch43 = is43 ? Stretch43() : ViewModeNormal;
+ 
+   // Splitres scaling factor
+   float xscale = (float)info.iScreenWidth  / (float)info.iWidth;
+@@ -560,7 +567,7 @@ void CBaseRenderer::SetViewMode(int viewMode)
+   CDisplaySettings::GetInstance().SetNonLinearStretched(false);
+ 
+   if (m_videoSettings.m_ViewMode == ViewModeZoom ||
+-       (is43 && CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_VIDEOPLAYER_STRETCH43) == ViewModeZoom))
++       (is43 && stretch43 == ViewModeZoom))
+   { // zoom image so no black bars
+     CDisplaySettings::GetInstance().SetPixelRatio(1.0);
+     // calculate the desired output ratio
+@@ -584,7 +591,7 @@ void CBaseRenderer::SetViewMode(int viewMode)
+     CDisplaySettings::GetInstance().SetPixelRatio((4.0f / 3.0f) / sourceFrameRatio);
+   }
+   else if (m_videoSettings.m_ViewMode == ViewModeWideZoom ||
+-           (is43 && CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_VIDEOPLAYER_STRETCH43) == ViewModeWideZoom))
++           (is43 && stretch43 == ViewModeWideZoom))
+   { // super zoom
+     float stretchAmount = (screenWidth / screenHeight) * info.fPixelRatio / sourceFrameRatio;
+     CDisplaySettings::GetInstance().SetPixelRatio(pow(stretchAmount, float(2.0/3.0)));
+@@ -594,14 +601,13 @@ void CBaseRenderer::SetViewMode(int viewMode)
+   }
+   else if (m_videoSettings.m_ViewMode == ViewModeStretch16x9 ||
+             m_videoSettings.m_ViewMode == ViewModeStretch16x9Nonlin ||
+-           (is43 && (CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_VIDEOPLAYER_STRETCH43) == ViewModeStretch16x9 ||
+-                     CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_VIDEOPLAYER_STRETCH43) == ViewModeStretch16x9Nonlin)))
++           (is43 && (stretch43 == ViewModeStretch16x9 || stretch43 == ViewModeStretch16x9Nonlin)))
+   { // stretch image to 16:9 ratio
+     CDisplaySettings::GetInstance().SetZoomAmount(1.0);
+     // stretch to the limits of the 16:9 screen.
+     // incorrect behaviour, but it's what the users want, so...
+     CDisplaySettings::GetInstance().SetPixelRatio((screenWidth / screenHeight) * info.fPixelRatio / sourceFrameRatio);
+-    bool nonlin = (is43 && CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_VIDEOPLAYER_STRETCH43) == ViewModeStretch16x9Nonlin) ||
++    bool nonlin = (is43 && stretch43 == ViewModeStretch16x9Nonlin) ||
+                   m_videoSettings.m_ViewMode == ViewModeStretch16x9Nonlin;
+     CDisplaySettings::GetInstance().SetNonLinearStretched(nonlin);
+   }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
+index 6b6b0565431af566c0fe0dfd89cfc4dbc17dd34b..be04acf3cfcc209f5e6124279a1e927225ea4658 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
+@@ -214,6 +214,8 @@ public:
+   virtual DEBUG_INFO_VIDEO GetDebugInfo(int idx) { return {}; }
+ 
+ protected:
++  //! Hades: how a 4:3 video fills the screen (videoplayer.stretch43), for SetViewMode()
++  virtual int Stretch43();
+   void CalcDestRect(float offsetX,
+                     float offsetY,
+                     float width,
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+index 82195b173ab93c8bd38d1e10342612208469016d..c68c89d3d2c7a0fa1eeca15fd180a9f7d654f42c 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+@@ -28,6 +28,7 @@ set(HEADERS ActiveAreaZoom.h
+             StartSkips.h
+             SubtitleBars.h
+             SubtitleKeptPosition.h
++            PictureExtras.h
+             VideoInGuiPass.h
+             VsyncPhase.h
+             RenderInfo.h
+@@ -82,8 +83,9 @@ if(ENABLE_DVBRIDGE)
+   file(READ "${DVBRIDGE_SOURCE_DIR}/pack_gles300.vert" DVBRIDGE_VERTEX_SOURCE)
+   file(READ "${DVBRIDGE_SOURCE_DIR}/pack_gles300.frag" DVBRIDGE_FRAGMENT_SOURCE)
+   configure_file(DVBridgeShaders.h.in DVBridgeShaders.h @ONLY)
+-  list(APPEND SOURCES DVBridgeGLES.cpp)
+-  list(APPEND HEADERS DVBridgeGLES.h DVBridgeLayers.h DVBlackStep.h DVMmrTableChoice.h UpscalerChoice.h)
++  list(APPEND SOURCES DVBridgeGLES.cpp PictureExtrasGLES.cpp)
++  list(APPEND HEADERS DVBridgeGLES.h DVBridgeLayers.h DVBlackStep.h DVMmrTableChoice.h PictureExtrasGLES.h
++                      UpscalerChoice.h)
+   # Hades: the video analyser (HadesScopesService.h), OpenGL ES 3.1 compute on the same platform
+   list(APPEND SOURCES HadesScopesGL.cpp HadesScopesService.cpp)
+   list(APPEND HEADERS HadesScopes.h HadesScopesBars.h HadesScopesGL.h HadesScopesInput.h HadesScopesService.h)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 9877d45b62fbb611816aede7dbfe3ba54c587c3c..bceea8fa161dead8d7bbed20924b7674bd00daa7 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -2943,6 +2943,8 @@ bool CDVBridgeGLES::InitializeConversion(bool allowSoftware)
+   // Hades: the 3D LUT of the display, where one is set (SetLut())
+   if (m_renderer)
+     dvbridge_render_set_lut(m_renderer, m_lut);
++  if (m_renderer)
++    dvbridge_render_set_chroma_edges(m_renderer, m_chromaEdges);
+   UseGamutAheadSetting();
+   UseComposerSetting();
+   UseGamutSetting();
+@@ -3341,6 +3343,23 @@ void CDVBridgeGLES::SetLut(const dvbridge_lut* lut)
+   m_convertSerial = 0;
+ }
+ 
++void CDVBridgeGLES::SetSharpness(float strength, const std::array<float, 3>& luma)
++{
++  m_sharpness = strength;
++  m_sharpnessLuma = luma;
++}
++
++void CDVBridgeGLES::SetChromaEdges(bool on)
++{
++  if (on == m_chromaEdges)
++    return;
++  m_chromaEdges = on;
++  if (m_renderer)
++    dvbridge_render_set_chroma_edges(m_renderer, on);
++  // a picture that is asked for again is drawn again, with it or without it
++  m_convertSerial = 0;
++}
++
+ bool CDVBridgeGLES::SetUpscaler(int method, std::string& why)
+ {
+   why.clear();
+@@ -3406,8 +3425,13 @@ bool CDVBridgeGLES::CopyConversion(unsigned int framebuffer,
+   const dvbridge_gl_rect place{m_convertView.dst_x, m_convertView.dst_y, m_convertView.dst_width,
+                                m_convertView.dst_height};
+   const dvbridge_gl_rect moved{place.x + shiftX, place.y + shiftY, place.width, place.height};
+-  if (!texture || !dvbridge_gl_copy_moved(m_copier, texture, framebuffer, width, height, &place,
+-                                          area ? area : &moved, shiftX, shiftY, true, limited))
++  // Hades: sharpened, where it is asked for (SetSharpness()); of this copy alone
++  dvbridge_gl_copier_sharpen(m_copier, m_sharpness, m_sharpnessLuma.data());
++  const bool copied =
++      texture && dvbridge_gl_copy_moved(m_copier, texture, framebuffer, width, height, &place,
++                                        area ? area : &moved, shiftX, shiftY, true, limited);
++  dvbridge_gl_copier_sharpen(m_copier, 0.0f, nullptr);
++  if (!copied)
+     return false;
+   // the picture is in the frame that goes out next
+   m_convertCopied = true;
+@@ -3455,17 +3479,19 @@ void CDVBridgeGLES::SetConversionTarget(unsigned int framebuffer, bool limited,
+   if (!m_renderer)
+     return;
+   const int levels = dvbridge_gl_copy_levels(framebuffer);
+-  const int codes = dvbridge_render_hdr10_store(m_renderer, levels, limited) ? 1 : 0;
++  // (Hades: as values where the copy sharpens them: rounded once, after it)
++  const int codes =
++      dvbridge_render_hdr10_store(m_renderer, m_sharpness > 0.0f ? 0 : levels, limited) ? 1 : 0;
+   if (codes == m_convertCodes)
+     return;
+   CLog::Log(LOGINFO,
+-            "DVBridge: pictures for output as HDR10 are kept {} (the window: {}, {} range)",
++            "DVBridge: pictures for output as HDR10 are kept {} (the window: {}, {} range{})",
+             codes ? "as the codes of 10 bits it is written with, in a texture of 10 bits"
+                   : "as floating-point values",
+             levels > 0 ? std::to_string(levels + 1) + " levels"
+             : levels == 0 ? std::string("floating point")
+                           : std::string("not one a picture is copied to"),
+-            limited ? "limited" : "full");
++            limited ? "limited" : "full", m_sharpness > 0.0f ? "; sharpened as they are copied" : "");
+   m_convertCodes = codes;
+   // a picture that is asked for again is drawn again, in this form
+   m_convertSerial = 0;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 4b6b3d45d7ea936dca26b9aab1b9fba7446fd318..ae02cc90a5a02a6a0510e9b56cba92ebd7ed8efe 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -657,6 +657,13 @@ public:
+   bool LutApplied() const { return m_renderer && dvbridge_render_lut_applied(m_renderer); }
+   //! Hades: ... a render with it failed on this GPU: the pictures are drawn without it until another one is set
+   bool LutFailed() const { return m_renderer && dvbridge_render_lut_failed(m_renderer); }
++  //! Hades: how much the copies of CopyConversion() sharpen the picture (PictureExtras.h, dvbridge_gl_copier_sharpen()),
++  //! 0 to 1, with the weights of its luma; 0: not, the copies of before. The pictures are kept as values, not as the
++  //! codes of the window, while they are sharpened (SetConversionTarget(), called after this).
++  void SetSharpness(float strength, const std::array<float, 3>& luma);
++  //! Hades: whether the overshoot of the filter beside an edge of the chroma is taken out of the pictures of
++  //! PreparePlain() (dvbridge_render_set_chroma_edges()); never of one of Dolby Vision
++  void SetChromaEdges(bool on);
+   //! Hades: the last picture of PreparePlain() (V11: or of native output) was drawn with the upscaler's shaders
+   bool Upscaled() const { return m_renderer && dvbridge_render_upscaled(m_renderer); }
+   const dvbridge_picture_info* DrawnPictureInfo() const
+@@ -876,6 +883,11 @@ private:
+   std::array<dvbridge_renderer*, 2> m_aside{};
+   //! Hades: the 3D LUT of the display (SetLut()); the caller's
+   const dvbridge_lut* m_lut = nullptr;
++  //! Hades: SetSharpness()
++  float m_sharpness = 0.0f;
++  std::array<float, 3> m_sharpnessLuma{};
++  //! Hades: SetChromaEdges()
++  bool m_chromaEdges = false;
+   dvbridge_gl_packer* m_packer = nullptr;
+   //! Hades: a pack that composites the GUI failed on this GPU (said once in the log)
+   bool m_packerGuiFailedSaid = false;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+index 837cbf732b474a1b6f2e0523568d8bc20999116d..82e2806ee4f358a3a6eca08a190925d2335b4e66 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+@@ -389,7 +389,7 @@ int CRendererVAAPIGLES::RenderUpscaled(int idx)
+   layer.video = buffer.doviVideo;
+   dvbridge_plain plain{};
+   UpscaleColourOf(idx, plain);
+-  return window->RenderUpscaled(layer, plain, m_sourceRect, m_destRect, buffer.doviSerial);
++  return window->RenderUpscaled(layer, plain, m_sourceRect, m_destRect, buffer.doviSerial, BandsForBridge(idx));
+ }
+ 
+ int CRendererVAAPIGLES::RenderHdr10Tunnel(int idx)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index fbba8979b80310e300a529c6a439ed8c62c4e17e..07e3886f3b1e399298f933dc5e6fa6803ff0ea83 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -266,6 +266,9 @@ CLinuxRendererGLES::CLinuxRendererGLES()
+     m_pixelStoreKey = GL_UNPACK_ROW_LENGTH_EXT;
+   }
+ #endif
++#ifdef HAVE_DVBRIDGE
++  m_userDithering = m_useDithering;
++#endif
+ }
+ 
+ CLinuxRendererGLES::~CLinuxRendererGLES()
+@@ -402,6 +405,13 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+   m_chromaTimed = 0;
+   m_chromaSumMs = 0;
+ #ifdef HAVE_DVBRIDGE
++  // Hades: and what its pictures have besides, whatever was taken back before
++  m_chroma.WantEdges(ChromaEdgesAsked(DVBRIDGE::VideoNumber()) && !m_chromaEdgesFailed);
++  m_extras.Start(ChromaMeasure());
++  m_bandsWhy.reset();
++  if (auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(
++          CServiceBroker::GetWinSystem()))
++    window->PictureExtrasStart();
+   // Hades: decided again below (WantsUpscale()); not for native Dolby Vision, which returns before it
+   m_upscaled = false;
+ #endif
+@@ -1940,7 +1950,8 @@ int CLinuxRendererGLES::RenderUpscaled(int idx)
+   layer.video = buffer.doviVideo;
+   dvbridge_plain plain{};
+   UpscaleColourOf(idx, plain);
+-  return window->RenderUpscaled(layer, plain, m_sourceRect, m_destRect, buffer.doviSerial);
++  // (Hades: with its bands smoothed, where they are: BandsForBridge())
++  return window->RenderUpscaled(layer, plain, m_sourceRect, m_destRect, buffer.doviSerial, BandsForBridge(idx));
+ }
+ 
+ // Hades: the 3D LUT of the display for the pictures that this renderer draws itself (windowing/gbm/DisplayLut.h,
+@@ -2081,7 +2092,8 @@ void CLinuxRendererGLES::Lut3dTake()
+   // 0.02). Where Kodi's own dither is on (videoscreen.dither), Kodi's dither does it; where it is off, Kodi's ordered
+   // dither is put in the shaders of the LUT alone, at 8 bits (a window of more bits is left as it is)
+   bool lutDither = false;
+-  if (want && !m_useDithering)
++  // (Hades: not in a picture that is sharpened, which the copy that sharpens it dithers: m_sharpTarget)
++  if (want && !m_useDithering && !m_sharpTarget)
+   {
+     GLint redBits = 0;
+     glGetIntegerv(GL_RED_BITS, &redBits);
+@@ -2140,6 +2152,327 @@ void CLinuxRendererGLES::Lut3dDrawn()
+   window->LutDrawn(true, applied, failed, m_lut3dPending);
+ }
+ 
++bool CLinuxRendererGLES::ChromaEdgesAsked(unsigned int video) const
++{
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto settings = component ? component->GetSettings() : nullptr;
++  if (!settings)
++    return false;
++  constexpr auto id = CSettings::SETTING_VIDEOSCREEN_HADESCHROMAEDGES;
++  return KODI::SETTINGS::PROFILES::Override(id, video).value_or(settings->GetBool(id) ? 1 : 0) != 0;
++}
++
++int CLinuxRendererGLES::Stretch43()
++{
++  m_stretch43 = KODI::SETTINGS::PROFILES::Override(CSettings::SETTING_VIDEOPLAYER_STRETCH43, DVBRIDGE::VideoNumber())
++                    .value_or(CBaseRenderer::Stretch43());
++  return m_stretch43;
++}
++
++void CLinuxRendererGLES::ExtrasTake(int index, bool field)
++{
++  namespace PE = KODI::PICTURE_EXTRAS;
++  namespace PROFILES = KODI::SETTINGS::PROFILES;
++  // a picture drawn elsewhere than into the window (a capture) changes nothing (Lut3dTake())
++  GLint target = 0;
++  glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &target);
++  if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))
++    return;
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto settings = component ? component->GetSettings() : nullptr;
++  if (!settings)
++    return;
++  auto* window =
++      dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
++  const CPictureBuffer& buf = m_buffers[index];
++  const unsigned int video = buf.doviVideo ? buf.doviVideo : DVBRIDGE::VideoNumber();
++  // how a 4:3 video fills the screen, where its picture profile or the setting changed (Stretch43() keeps what is used)
++  if (const int before = m_stretch43; m_videoSettings.m_ViewMode == ViewModeNormal && Stretch43() != before)
++    SetViewMode(ViewModeNormal);
++
++  // the pictures that the shaders of this renderer draw (the others are the bridge's: PictureSharpness()), but for one
++  // that its curve stretches, which the upscaler does not draw (Render())
++  const double stretch = StretchNow();
++  const bool ours = !m_dvRequested && !m_dvConvert && !m_plainMap && (!m_upscaled || stretch != 1.0);
++  const bool upscaled = m_upscaled && !ours && !m_dvRequested && !m_dvConvert && !m_plainMap;
++
++  // the bands of an 8-bit SDR video
++  PE::BandsFacts facts;
++  facts.setting = PROFILES::Override(CSettings::SETTING_VIDEOSCREEN_HADESDEBAND, video)
++                      .value_or(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDEBAND));
++  facts.hdr = m_dvRequested || m_dvConvert || m_plainMap || m_passthroughHDR ||
++              buf.m_srcColTransfer == AVCOL_TRC_SMPTE2084 || buf.m_srcColTransfer == AVCOL_TRC_ARIB_STD_B67;
++  facts.field = field;
++  HADES_SCOPES::InputSource in;
++  if (facts.setting != 0 && !facts.hdr && m_textureTarget == GL_TEXTURE_2D && ScopesPlanes(in))
++  {
++    facts.planes = true;
++    facts.depth = in.format.depth;
++  }
++  facts.failed = m_extrasGl && m_extrasGl->SmoothFailed();
++  facts.slow = m_extras.Out(PE::Extra::BANDS) ||
++               (upscaled && window && window->PictureExtraOut(PE::Extra::BANDS));
++  // (what it is drawn into, asked only where the rest holds: the framebuffers of an SDR picture in the menus of Dolby
++  // Vision or in HDR10 have 10 bits, whatever the window has; the bridge dithers what it writes in 8 by itself)
++  facts.deep = true;
++  bool eight = false;
++  if (PE::Decide(facts) == PE::BandsWhy::USE && !m_sdrAsHdr10 && !m_sdrInMenus)
++  {
++    GLint redBits = 0;
++    glGetIntegerv(GL_RED_BITS, &redBits);
++    eight = redBits <= 8;
++    facts.deep = !eight;
++    facts.dither = eight && (upscaled || LutDitherTexture());
++  }
++  const PE::BandsWhy why = PE::Decide(facts);
++  const bool bands = why == PE::BandsWhy::USE;
++
++  // the sharpness: the video's own, or that of its picture profile
++  const float strength =
++      m_dvRequested ? 0.0f
++                    : PE::Sharpness(m_videoSettings.m_Sharpness,
++                                    PROFILES::Override(CSettings::SETTING_VIDEOSCREEN_HADESSHARPNESS, video),
++                                    PROFILES::COMPARE::Active());
++  // the edges of the chroma: cleaned in the shaders of this renderer (ChromaStepDown.h) and in the bridge's
++  const bool edges = ChromaEdgesAsked(video);
++  if (window)
++    window->PictureSharpness(ours ? 0.0f : strength, edges);
++  const KODI::CHROMA::Drawn chromaWas = m_chroma.Level();
++  m_chroma.WantEdges(edges && !m_chromaEdgesFailed);
++  if (m_chroma.Level() != chromaWas)
++  {
++    m_chromaTold = false;
++    m_reloadShaders = true;
++    m_scalingMethodGui = VS_SCALINGMETHOD_MAX;
++  }
++  const bool failed = m_extrasGl && m_extrasGl->SharpenFailed();
++  m_sharpness = strength;
++  const bool sharp = ours && strength > 0.0f && !failed && !m_extras.Out(PE::Extra::SHARPNESS);
++  m_extras.Has(bands && ours, sharp);
++
++  // the shaders made again where it changes what they write: their dither goes where the picture is sharpened, whose
++  // copy puts it, and comes where the bands of one are smoothed into the 8 bits of the window
++  const bool bandsDither = bands && ours && eight && !sharp && !m_userDithering;
++  const bool dithering = m_userDithering && !sharp;
++  if (bandsDither != m_bandsDither || dithering != m_useDithering ||
++      ((dithering || m_linkDither) && bands != m_bandsOn))
++  {
++    m_reloadShaders = true;
++    m_scalingMethodGui = VS_SCALINGMETHOD_MAX;
++  }
++  m_bandsOn = bands;
++  m_bandsDither = bandsDither;
++  m_sharpTarget = sharp;
++  m_useDithering = dithering;
++
++  if (m_bandsWhy != why)
++  {
++    // (off, or not asked about: nothing is said of a video that has none, but for one that had)
++    const bool plain = why == PE::BandsWhy::OFF || why == PE::BandsWhy::HDR || why == PE::BandsWhy::DEPTH;
++    if (!plain || (m_bandsWhy && *m_bandsWhy == PE::BandsWhy::USE))
++      CLog::Log(LOGINFO, "Bands: {}{}", why == PE::BandsWhy::USE ? "" : "not smoothed: ",
++                PE::WhyText(why));
++    m_bandsWhy = why;
++  }
++  std::string told;
++  if (m_dvRequested && m_videoSettings.m_Sharpness > 0.0f)
++    told = "not sharpened: the video goes out as native Dolby Vision, bit for bit as the specification says";
++  else if (failed && strength > 0.0f && ours)
++    told = "not sharpened: this GPU does not take the copy that does it";
++  else if (strength > 0.0f && !m_extras.Out(PE::Extra::SHARPNESS))
++    told = "sharpened, as asked for, in the copy that writes it to the window";
++  if (told != m_sharpTold)
++  {
++    if (!told.empty() || !m_sharpTold.empty())
++      CLog::Log(LOGINFO, "Picture: {}", told.empty() ? "not sharpened any more" : told);
++    m_sharpTold = told;
++  }
++
++  // what the player information says of all of it
++  if (!window)
++    return;
++  const auto taken = [window](PE::Extra extra) { return window->PictureExtraOut(extra); };
++  PE::Told info;
++  info.bands = why;
++  info.stretched = ours && stretch != 1.0;
++  info.sharpness = m_dvRequested ? std::max(m_videoSettings.m_Sharpness, 0.0f) : strength;
++  if (info.sharpness > 0.0f)
++    info.sharpened = m_dvRequested ? PE::Shown::NATIVE_DV
++                     : failed && ours ? PE::Shown::FAILED
++                     : (ours ? m_extras.Out(PE::Extra::SHARPNESS) : taken(PE::Extra::SHARPNESS)) ? PE::Shown::SLOW
++                                                                                                 : PE::Shown::ON;
++  // (Dolby Vision, native or rebuilt: its chroma is scaled up as its specification says)
++  if (edges && !m_dvRequested && !m_dvConvert && Chroma420())
++  {
++    if (!ours)
++      info.edges = taken(PE::Extra::BANDS) || taken(PE::Extra::SHARPNESS) ? PE::Shown::SLOW : PE::Shown::ON;
++    else if (m_scalingMethod != VS_SCALINGMETHOD_NEAREST)
++      info.edges = m_chroma.Edges() ? PE::Shown::ON : m_chromaEdgesFailed ? PE::Shown::FAILED : PE::Shown::SLOW;
++  }
++  window->PictureExtrasTold(info);
++}
++
++bool CLinuxRendererGLES::BandsDraw(int index)
++{
++  m_bandsIndex = -1;
++  if (!m_bandsOn || !m_extrasIn || m_currentField != FIELD_FULL)
++    return false;
++  const CPictureBuffer& buf = m_buffers[index];
++  const CYuvPlane* planes = buf.fields[FIELD_FULL];
++  HADES_SCOPES::InputSource in;
++  if (!planes[0].id || !planes[1].id || !ScopesPlanes(in) || (in.planar && !planes[2].id))
++    return false;
++  if (!m_extrasGl)
++    m_extrasGl = std::make_unique<KODI::PICTURE_EXTRAS::CExtrasGLES>();
++  std::array<KODI::PICTURE_EXTRAS::CExtrasGLES::Plane, 3> from{};
++  for (int p = 0; p < (in.planar ? 3 : 2); ++p)
++    from[p] = {planes[p].id, static_cast<int>(planes[p].texwidth), static_cast<int>(planes[p].texheight)};
++  if (!m_extrasGl->Smooth(buf.repeatSerial, static_cast<int>(m_sourceWidth), static_cast<int>(m_sourceHeight), from,
++                          in.planar, in.crAlpha))
++    return false;
++  m_bandsIndex = index;
++  return true;
++}
++
++void CLinuxRendererGLES::BindSmoothed(int index) const
++{
++  if (index != m_bandsIndex || !m_extrasGl || !m_extrasGl->Has(m_buffers[index].repeatSerial))
++    return;
++  // read as the picture's own are: UpdateVideoFilter() and the renderer of the decoder set those (nearest for the
++  // luma of one pass with the scaling method Nearest, else linear, always at the centres of the samples in the first of
++  // two); SetChroma() sets the chroma of the filters of more than one sample after this
++  const GLint filter = m_renderQuality == RQ_SINGLEPASS && m_scalingMethod == VS_SCALINGMETHOD_NEAREST
++                           ? GL_NEAREST
++                           : GL_LINEAR;
++  for (int p = 0; p < 3; ++p)
++  {
++    glActiveTexture(GL_TEXTURE0 + p);
++    glBindTexture(GL_TEXTURE_2D, m_extrasGl->Smoothed(p).texture);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
++  }
++  glActiveTexture(GL_TEXTURE0);
++  VerifyGLState();
++}
++
++std::function<void(CDVBridgeGLES::Layer&)> CLinuxRendererGLES::BandsForBridge(int index)
++{
++  if (!m_bandsOn)
++    return {};
++  return [this, index](CDVBridgeGLES::Layer& layer)
++  {
++    if (!BandsDraw(index))
++      return;
++    // (each as the bridge had it: the size, and Cb and Cr of two planes in the red and the green of the second)
++    for (int p = 0; p < 3; ++p)
++      if (layer.planes[p].texture)
++        layer.planes[p] = {m_extrasGl->Smoothed(p).texture, m_extrasGl->Smoothed(p).width,
++                           m_extrasGl->Smoothed(p).height};
++  };
++}
++
++bool CLinuxRendererGLES::SharpBegin(int index)
++{
++  if (!m_sharpTarget || !m_extrasIn)
++    return false;
++  // (the shaders and the framebuffer of the first pass made before: making one binds the window)
++  CheckVideoParameters(index);
++  if (m_reloadShaders)
++  {
++    m_reloadShaders = false;
++    LoadShaders(m_currentField);
++  }
++  if (m_renderQuality == RQ_MULTIPASS && !m_fbo.fbo.IsValid())
++    return false;
++  if (!m_extrasGl)
++    m_extrasGl = std::make_unique<KODI::PICTURE_EXTRAS::CExtrasGLES>();
++  glGetIntegerv(GL_RED_BITS, &m_windowRedBits);
++  return m_extrasGl->Begin();
++}
++
++bool CLinuxRendererGLES::SharpEnd()
++{
++  namespace PE = KODI::PICTURE_EXTRAS;
++  // where the quad of the picture is in the window (RenderFromFBO(), RenderSinglePass())
++  GLint viewport[4];
++  glGetIntegerv(GL_VIEWPORT, viewport);
++  float x[4];
++  float y[4];
++  for (int i = 0; i < 4; ++i)
++  {
++    float z = 0.0f;
++    if (!CMatrixGL::Project(m_rotatedDestCoords[i].x, m_rotatedDestCoords[i].y, 0.0f, glMatrixModview.Get(),
++                            glMatrixProject.Get(), viewport, &x[i], &y[i], &z))
++      x[i] = y[i] = std::numeric_limits<float>::quiet_NaN();
++  }
++  const AVColorPrimaries drawn = DrawnPrimaries();
++  const auto luma = PE::Luma(m_passthroughHDR || drawn == AVCOL_PRI_BT2020 ? PE::Primaries::BT2020
++                             : drawn == AVCOL_PRI_SMPTE432                 ? PE::Primaries::P3_D65
++                                                                          : PE::Primaries::BT709);
++  // the levels of the dither that Kodi's shaders left to this copy (an SDR picture for the menus of Dolby Vision or for
++  // HDR10 goes into 10 bits, which nothing drops)
++  float levels = 0.0f;
++  if (!m_sdrAsHdr10 && !m_sdrInMenus)
++    levels = PE::SharpenedLevels(m_sharpLink ? KODI::WINDOWING::GBM::LINK_DITHER::Quant() : 0.0f, m_userDithering,
++                                 m_ditherDepth, CServiceBroker::GetWinSystem()->IsHDRDisplay(), m_windowRedBits);
++  return m_extrasGl->End(x, y, m_sharpness, luma, levels);
++}
++
++void CLinuxRendererGLES::ExtraTaken(KODI::PICTURE_EXTRAS::Extra extra, const std::string& measured) const
++{
++  CLog::Log(LOGINFO, "Picture: the graphics do not keep up: {} for the rest of this video ({})",
++            extra == KODI::PICTURE_EXTRAS::Extra::BANDS ? "its bands are not smoothed"
++                                                        : "it is not sharpened",
++            measured);
++}
++
++double CLinuxRendererGLES::StretchNow()
++{
++  namespace PE = KODI::PICTURE_EXTRAS;
++  const auto& display = CDisplaySettings::GetInstance();
++  const float ratio = display.GetPixelRatio();
++  if (!PE::Stretches(display.IsNonLinearStretched(), ratio))
++    return 1.0;
++  return PE::StretchOf(
++      ratio, CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoNonLinStretchRatio);
++}
++
++void CLinuxRendererGLES::DrawStretched(GLint vertexLoc,
++                                       const GLfloat (*corners)[3],
++                                       const GLint* coordLocs,
++                                       const GLfloat (*coords)[4][2],
++                                       int count) const
++{
++  using KODI::PICTURE_EXTRAS::STRETCH_STEPS;
++  using KODI::PICTURE_EXTRAS::StretchedAt;
++  constexpr int VERTICES = (STRETCH_STEPS + 1) * 2;
++  std::array<std::array<GLfloat, 3>, VERTICES> places;
++  std::array<std::array<std::array<GLfloat, 2>, VERTICES>, 3> from;
++  const auto between = [](double a, double b, double t) { return static_cast<GLfloat>(a + (b - a) * t); };
++  for (int s = 0; s <= STRETCH_STEPS; ++s)
++  {
++    // (the corners: 0 and 1 the ends of one edge, 3 and 2 those of the other, from the left of the picture to its right)
++    const double at = static_cast<double>(s) / STRETCH_STEPS;
++    const double read = StretchedAt(at, m_stretch);
++    for (int e = 0; e < 2; ++e)
++    {
++      const int a = e == 0 ? 0 : 3;
++      const int b = e == 0 ? 1 : 2;
++      for (int c = 0; c < 3; ++c)
++        places[2 * s + e][c] =
++            between(static_cast<double>(corners[a][c]), static_cast<double>(corners[b][c]), at);
++      for (int t = 0; t < count; ++t)
++        for (int c = 0; c < 2; ++c)
++          from[t][2 * s + e][c] =
++              between(static_cast<double>(coords[t][a][c]), static_cast<double>(coords[t][b][c]), read);
++    }
++  }
++  glVertexAttribPointer(vertexLoc, 3, GL_FLOAT, 0, 0, places.data());
++  for (int t = 0; t < count; ++t)
++    glVertexAttribPointer(coordLocs[t], 2, GL_FLOAT, 0, 0, from[t].data());
++  glDrawArrays(GL_TRIANGLE_STRIP, 0, VERTICES);
++}
++
+ void CLinuxRendererGLES::LinkDitherTake()
+ {
+   namespace LD = KODI::WINDOWING::GBM::LINK_DITHER;
+@@ -2155,8 +2488,18 @@ void CLinuxRendererGLES::LinkDitherTake()
+   GLint redBits = 0;
+   if (says && m_passthroughHDR)
+     glGetIntegerv(GL_RED_BITS, &redBits);
+-  const bool want = LD::Renderer(says, m_passthroughHDR, redBits, m_useDithering, m_ditherDepth) &&
+-                    LutDitherTexture();
++  bool want = LD::Renderer(says, m_passthroughHDR, redBits, m_userDithering, m_ditherDepth);
++  // Hades: ... and SDR whose picture has values between the codes of 8 bits (its bands smoothed, or sharpened), where it
++  // goes out into the window and the link drops them. Without those, SDR goes out as before.
++  if (!want && window && !m_passthroughHDR && (m_bandsOn || m_sharpTarget) && !m_sdrAsHdr10 &&
++      !m_sdrInMenus && (!m_userDithering || m_ditherDepth == 0))
++  {
++    glGetIntegerv(GL_RED_BITS, &redBits);
++    want = redBits == LD::WINDOW_BITS && window->SdrLinkDropsTo8();
++  }
++  // Hades: of a picture that is sharpened, by the copy that sharpens it (SharpEnd())
++  m_sharpLink = want && m_sharpTarget;
++  want = want && !m_sharpTarget && LutDitherTexture();
+   if (want == m_linkDither)
+     return;
+   m_linkDither = want;
+@@ -2187,7 +2530,7 @@ bool CLinuxRendererGLES::LutDitherTexture()
+                dither_matrix);
+   glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+   glActiveTexture(GL_TEXTURE0);
+-  CLog::Log(LOGINFO, "3D LUT: its pictures dithered into the 8 bits of the window (Kodi's ordered dither)");
++  CLog::Log(LOGINFO, "GLES: Kodi's ordered dither is at hand for pictures whose values fall between the codes of 8 bits");
+   return true;
+ #else
+   return false;
+@@ -2624,6 +2967,8 @@ void CLinuxRendererGLES::RenderUpdate(int index, int index2, bool clear, unsigne
+   m_iYUVRenderBuffer = index;
+ 
+ #ifdef HAVE_DVBRIDGE
++  // Hades: what the picture has besides being drawn as it is (PictureExtras.h)
++  ExtrasTake(index, (flags & (RENDER_FLAG_TOP | RENDER_FLAG_BOT)) != 0);
+   // Hades (2.0): Kodi's dither into the 8 bits that an Intel link carries of HDR (LinkDither.h)
+   LinkDitherTake();
+   // Hades: an SDR picture that goes out in Dolby Vision with the menus: into the framebuffer under their GUI
+@@ -2706,8 +3051,14 @@ void CLinuxRendererGLES::DrawFrame(unsigned int flags, int index, bool clear)
+ {
+ #ifdef HAVE_DVBRIDGE
+   m_hdrDraw = HDRDraw::CURRENT;
++  // Hades: for the output: with what the picture has besides (ExtrasTake())
++  m_extrasIn = true;
+ #endif
+-  if (!Render(flags, index))
++  const bool rendered = Render(flags, index);
++#ifdef HAVE_DVBRIDGE
++  m_extrasIn = false;
++#endif
++  if (!rendered)
+   {
+     if (clear)
+     {
+@@ -2968,16 +3319,17 @@ void CLinuxRendererGLES::UpdateVideoFilter()
+     const CLut3dGLES* lut3d = Lut3dShaders();
+     // (and dithered into an 8-bit window where Kodi's own dither is off: m_lutDither, Lut3dTake())
+     // (and into the 8 bits of an Intel link: m_linkDither, LinkDitherTake())
+-    useDither = m_useDithering || (m_lutDither && lut3d) || m_linkDither;
++    // (Hades: and of a picture whose bands are smoothed: m_bandsDither, ExtrasTake())
++    useDither = m_useDithering || (m_lutDither && lut3d) || m_linkDither || m_bandsDither;
+     m_pVideoFilterShader = new ConvolutionFilterShader(m_scalingMethod, useDither, lut3d);
+     bool filterMade = m_pVideoFilterShader->CompileAndLink();
+     if (!filterMade && lut3d)
+     {
+       delete m_pVideoFilterShader;
+       m_pVideoFilterShader =
+-          new ConvolutionFilterShader(m_scalingMethod, m_useDithering || m_linkDither);
++          new ConvolutionFilterShader(m_scalingMethod, m_useDithering || m_linkDither || m_bandsDither);
+       filterMade = m_pVideoFilterShader->CompileAndLink();
+-      useDither = m_useDithering || m_linkDither;
++      useDither = m_useDithering || m_linkDither || m_bandsDither;
+       // (where it is made without the LUT, the LUT was why)
+       if (filterMade)
+         Lut3dShaderFailed("the scaler of the second pass");
+@@ -3019,6 +3371,8 @@ void CLinuxRendererGLES::UpdateVideoFilter()
+         // window (a slow gradient through a calibration, rounded to 8 bits: up to 0.38 of a code off over a block of
+         // 16 pixels, in bands; dithered: 0.02)
+         ditherActive = ditherActive || m_pVideoFilterShader->HasLut3d();
++        // Hades: and a picture whose bands are smoothed
++        ditherActive = ditherActive || m_bandsOn;
+ #endif
+       }
+       float ditherQuant = 0.0f;
+@@ -3110,6 +3464,8 @@ void CLinuxRendererGLES::LoadShaders(int field)
+ #ifdef HAVE_DVBRIDGE
+           lutDithered = m_renderQuality != RQ_MULTIPASS && Lut3dShaders() != nullptr;
+           linkDithered = m_linkDither && m_renderQuality != RQ_MULTIPASS;
++          // Hades: ... or of a picture whose bands are smoothed, into a window of 8 bits (m_bandsDither, ExtrasTake())
++          linkDithered = linkDithered || (m_bandsDither && m_renderQuality != RQ_MULTIPASS);
+ #endif
+           const bool useDither = m_useDithering || (m_lutDither && lutDithered) || linkDithered;
+           if (!m_useDithering)
+@@ -3129,6 +3485,10 @@ void CLinuxRendererGLES::LoadShaders(int field)
+                            m_srcColorBits > effectiveDitherDepth || m_toneMap || downscaling;
+             // Hades: and the 3D LUT of the display where this pass applies it
+             ditherActive = ditherActive || lutDithered;
++#ifdef HAVE_DVBRIDGE
++            // Hades: and a picture whose bands are smoothed
++            ditherActive = ditherActive || (m_bandsOn && m_renderQuality != RQ_MULTIPASS);
++#endif
+ 
+             CLog::Log(LOGDEBUG,
+                       "GLES: auto dither {} (depth={}, source={}bit, "
+@@ -3139,7 +3499,7 @@ void CLinuxRendererGLES::LoadShaders(int field)
+           float ditherQuant = 0.0f;
+ #ifdef HAVE_DVBRIDGE
+           // Hades (2.0): into the 8 bits of an Intel link, in the scale of its pipe (LinkDither.h)
+-          if (linkDithered)
++          if (m_linkDither && linkDithered)
+           {
+             ditherActive = true;
+             effectiveDitherDepth = 8;
+@@ -3151,7 +3511,7 @@ void CLinuxRendererGLES::LoadShaders(int field)
+           m_toneMapMethod = m_videoSettings.m_ToneMapMethod;
+           // Hades: the chroma filter of this video's progressive pictures (the bob shader of
+           // interlaced fields keeps Kodi's own sampling)
+-          const KODI::CHROMA::Filter chroma = ChromaFilter();
++          const KODI::CHROMA::Drawn chroma = ChromaFilter();
+           // Hades: the 3D LUT of the display (Lut3dTake()), in the shader that writes the picture to the window: the
+           // YUV shader where the picture is drawn in one pass (a second pass, Kodi's scalers but the fast ones of
+           // GLES 3.1, has it in its own shader: UpdateVideoFilter()). A shader that the GPU makes only without it is
+@@ -3197,7 +3557,7 @@ void CLinuxRendererGLES::LoadShaders(int field)
+               if ((m_useDithering || (useDither && lut3d) || linkDithered) && m_ditherTex)
+                 m_pYUVProgShader->SetDitherUniforms(ditherActive, m_ditherTex, effectiveDitherDepth,
+                                                     dither_size, ditherQuant);
+-              TellChroma(m_pYUVProgShader->ChromaFilter());
++              TellChroma(m_pYUVProgShader->Chroma());
+               m_renderMethod = RENDER_GLSL;
+               UpdateVideoFilter();
+               break;
+@@ -3234,6 +3594,22 @@ void CLinuxRendererGLES::LoadShaders(int field)
+               lut3d = nullptr;
+             }
+           }
++#endif
++#ifdef HAVE_DVBRIDGE
++          // Hades: ... or without its edges cleaned, where that is what it does not take
++          if (!progressiveMade && m_pYUVProgShader->Chroma().edges)
++          {
++            CLog::Log(LOGWARNING, "Chroma: the shader with {} could not be made on this GPU; it is made without that",
++                      KODI::CHROMA::Name(m_pYUVProgShader->Chroma()));
++            m_chromaEdgesFailed = true;
++            m_chroma.WantEdges(false);
++            delete m_pYUVProgShader;
++            m_pYUVProgShader =
++                new YUV2RGBProgressiveShader(shaderFormat, DrawnPrimaries(), m_srcPrimaries,
++                                             m_toneMap, m_toneMapMethod, useDither, ChromaFilter(), lut3d);
++            m_pYUVProgShader->SetConvertFullColorRange(m_fullRange);
++            progressiveMade = m_pYUVProgShader->CompileAndLink();
++          }
+ #endif
+           // Hades: a chroma filter that this GPU's compiler does not take leaves the video with the
+           // samples where the video places them (or, failing that, Kodi's own way): never without a
+@@ -3261,7 +3637,7 @@ void CLinuxRendererGLES::LoadShaders(int field)
+ 
+           CLog::Log(LOGINFO, "GLES: Selecting YUV 2 RGB shader");
+           if (progressiveMade)
+-            TellChroma(m_pYUVProgShader->ChromaFilter());
++            TellChroma(m_pYUVProgShader->Chroma());
+ 
+           m_pYUVBobShader = new YUV2RGBBobShader(shaderFormat, DrawnPrimaries(), m_srcPrimaries,
+                                                  m_toneMap, m_toneMapMethod, useDither, lut3d);
+@@ -3377,6 +3753,7 @@ void CLinuxRendererGLES::UnInit()
+   m_lutDither = false;
+   m_lut3dOf = nullptr;
+   m_lut3dSig = 0;
++  m_extrasGl.reset();
+ #endif
+ 
+   // YUV textures
+@@ -3476,6 +3853,16 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+ {
+   // Hades: drawn by Kodi's own shaders, whole, or not (CaptureVideoOwnSize()): set where it is
+   m_ownDrawn = -1;
++#ifdef HAVE_DVBRIDGE
++  // Hades: the stretch of the view mode, of this drawing alone (one of CaptureVideoOwnSize() is as the video has it)
++  struct Stretched
++  {
++    explicit Stretched(double& value) : value(value) { value = StretchNow(); }
++    ~Stretched() { value = 1.0; }
++    double& value;
++  } stretched(m_stretch);
++  m_bandsIndex = -1;
++#endif
+ 
+   // obtain current field, if interlaced
+   if( flags & RENDER_FLAG_TOP)
+@@ -3562,7 +3949,13 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+       return true;
+     }
+   }
+-  if (m_upscaled)
++  if (m_upscaled && m_stretch != 1.0 && !m_stretchTold)
++  {
++    m_stretchTold = true;
++    CLog::Log(LOGINFO, "Upscaler: not used while the view mode stretches the edges of the picture more than its "
++                       "middle: Kodi's scaler draws it, along that curve");
++  }
++  if (m_upscaled && m_stretch == 1.0)
+   {
+     // Hades: drawn as it is with the upscaler, by the bridge. A picture that cannot be shows the last
+     // one that was, or where there is none Kodi's own way below; after two seconds of film of those,
+@@ -3643,39 +4036,64 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+     // Hades: the GPU time of a progressive picture drawn with a chroma filter of more than one
+     // sample, for its step-down (what came back of the pictures before it, first); not of a copy
+     ChromaTimerCollect();
+-    const bool chromaTimed = !repeated && m_currentField == FIELD_FULL && m_chroma.Timing() &&
+-                             m_pYUVProgShader && m_pYUVProgShader->ChromaFilter() == m_chroma.Current();
++    bool chromaTimed = !repeated && m_currentField == FIELD_FULL && m_chroma.Timing() &&
++                       m_pYUVProgShader && m_pYUVProgShader->Chroma() == m_chroma.Level();
++#ifdef HAVE_DVBRIDGE
++    // Hades: a picture that has more than what the video carries (PictureExtras.h) is timed for that, not for the
++    // chroma, and with all of it; not one that is shown again, whose bands are smoothed already
++    const bool extras = m_extrasIn && !repeated && m_extras.Any();
++    const bool extrasNew = extras && m_extrasPicture != m_buffers[index].repeatSerial;
++    if (extras)
++      m_extrasPicture = m_buffers[index].repeatSerial;
++    chromaTimed = extras ? extrasNew && m_extras.Timing() : chromaTimed;
++    if (chromaTimed)
++      ChromaTimerMark(true, extras ? m_extras.Generation() : 0);
++    // Hades: its bands smoothed in planes of its own, and drawn into a framebuffer of its own where it is sharpened
++    if (!repeated)
++      BandsDraw(index);
++    const bool sharpened = !repeated && SharpBegin(index);
++#else
+     if (chromaTimed)
+       ChromaTimerMark(true);
+-    switch(m_renderQuality)
+-    {
+-    case RQ_LOW:
+-    case RQ_SINGLEPASS:
+-    {
+-      RenderSinglePass(index, m_currentField);
+-      VerifyGLState();
+-      break;
+-    }
+-    case RQ_MULTIPASS:
++#endif
++    const auto draw = [&]()
+     {
+-      if (repeated)
++      switch(m_renderQuality)
+       {
+-        // (the state that the two passes leave, RenderFromFBO(); the viewport and the scissor box as the
+-        // first pass leaves them were set by RepeatKeyOf())
+-        glActiveTexture(GL_TEXTURE0);
+-        glBindTexture(GL_TEXTURE_2D, 0);
+-        glUseProgram(0);
++      case RQ_LOW:
++      case RQ_SINGLEPASS:
++      {
++        RenderSinglePass(index, m_currentField);
++        VerifyGLState();
+         break;
+       }
+-      RenderToFBO(index, m_currentField);
+-      RenderFromFBO();
+-      VerifyGLState();
+-      m_repeatFboPicture = repeatable ? repeatKey.picture : 0;
+-      break;
+-    }
+-    default:
+-      break;
+-    }
++      case RQ_MULTIPASS:
++      {
++        if (repeated)
++        {
++          // (the state that the two passes leave, RenderFromFBO(); the viewport and the scissor box as the
++          // first pass leaves them were set by RepeatKeyOf())
++          glActiveTexture(GL_TEXTURE0);
++          glBindTexture(GL_TEXTURE_2D, 0);
++          glUseProgram(0);
++          break;
++        }
++        RenderToFBO(index, m_currentField);
++        RenderFromFBO();
++        VerifyGLState();
++        m_repeatFboPicture = repeatable ? repeatKey.picture : 0;
++        break;
++      }
++      default:
++        break;
++      }
++    };
++    draw();
++#ifdef HAVE_DVBRIDGE
++    // Hades: ... and copied from there, sharpened; where the GPU does not do it, drawn as it is
++    if (sharpened && !SharpEnd())
++      draw();
++#endif
+     // Hades: a picture drawn whole by these shaders, which give it at its own size for a capture of
+     // the video (CaptureVideoOwnSize())
+     if (m_currentField == FIELD_FULL &&
+@@ -3699,11 +4117,14 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+ #ifdef HAVE_DVBRIDGE
+     // Hades: ... or, on a GPU without a timer, the refresh that the commit of this pass makes or misses with it
+     // (CFlipChain), told with its level
+-    if (!repeated && m_currentField == FIELD_FULL && m_chroma.CountingRefreshes() && m_pYUVProgShader &&
+-        m_pYUVProgShader->ChromaFilter() == m_chroma.Current())
++    // (or with what it has besides: EXTRAS_TAG and the generation that is measured)
++    if (extras ? extrasNew && m_extras.CountingRefreshes()
++               : !repeated && m_currentField == FIELD_FULL && m_chroma.CountingRefreshes() && m_pYUVProgShader &&
++                     m_pYUVProgShader->Chroma() == m_chroma.Level())
+       if (auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(
+               CServiceBroker::GetWinSystem()))
+-        window->KodiPictureDrawn(static_cast<int>(m_chroma.Current()));
++        window->KodiPictureDrawn(extras ? EXTRAS_TAG + static_cast<int>(m_extras.Generation())
++                                        : m_chroma.Tag());
+ #endif
+ #ifdef HAVE_DVBRIDGE
+     // Hades: ... and whether it was applied, for kodi.log and the player information
+@@ -3746,6 +4167,11 @@ void CLinuxRendererGLES::RenderSinglePass(int index, int field)
+ 
+   glActiveTexture(GL_TEXTURE0);
+   VerifyGLState();
++#ifdef HAVE_DVBRIDGE
++  // Hades: or those with its bands smoothed
++  if (field == FIELD_FULL)
++    BindSmoothed(index);
++#endif
+ 
+   // (Hades: the shader that Lut3dDrawn() names)
+   Shaders::GLES::BaseYUV2RGBGLSLShader* pYUVShader =
+@@ -3813,6 +4239,15 @@ void CLinuxRendererGLES::RenderSinglePass(int index, int field)
+     m_tex[i][2][1] = m_tex[i][3][1] = planes[i].rect.y2;
+   }
+ 
++#ifdef HAVE_DVBRIDGE
++  // Hades: along the curve of the stretch, where the view mode has it
++  if (m_stretch != 1.0)
++  {
++    const GLint coords[3] = {Yloc, Uloc, Vloc};
++    DrawStretched(vertLoc, m_vert, coords, m_tex, 3);
++  }
++  else
++#endif
+   glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_BYTE, idx);
+ 
+   VerifyGLState();
+@@ -3887,11 +4322,14 @@ bool CLinuxRendererGLES::RepeatKeyOf(int index, KODI::REPEAT::RepeatKey& key)
+   key.inputs.Add(m_sourceWidth).Add(m_sourceHeight).Add(m_renderOrientation);
+   key.inputs.Add(m_repeatSettingsChanges);
+   key.inputs.Add(static_cast<int>(m_scalingMethod)).Add(m_pYUVProgShader).Add(m_pVideoFilterShader);
+-  key.inputs.Add(static_cast<int>(m_pYUVProgShader->ChromaFilter())).Add(static_cast<int>(m_chroma.Current()));
++  key.inputs.Add(static_cast<int>(m_pYUVProgShader->ChromaFilter())).Add(m_pYUVProgShader->Chroma().edges);
++  key.inputs.Add(m_chroma.Tag());
+   key.inputs.Add(m_fullRange).Add(m_toneMap).Add(m_passthroughHDR).Add(m_sdrWide);
+   key.inputs.Add(static_cast<int>(m_intermediateFormat)).Add(m_fbo.fbo.Texture());
+ #ifdef HAVE_DVBRIDGE
+   key.inputs.Add(m_lut3dOf).Add(m_lut3dSig).Add(m_lut3dShaders).Add(m_lut3d.Valid());
++  // Hades: ... and what it has besides (PictureExtras.h)
++  key.inputs.Add(m_bandsOn).Add(m_sharpTarget).Add(m_sharpTarget ? m_sharpness : 0.0f).Add(m_sharpLink).Add(m_stretch);
+ #endif
+   return true;
+ }
+@@ -3950,6 +4388,11 @@ void CLinuxRendererGLES::RenderToFBO(int index, int field)
+ 
+   glActiveTexture(GL_TEXTURE0);
+   VerifyGLState();
++#ifdef HAVE_DVBRIDGE
++  // Hades: or those with its bands smoothed
++  if (field == FIELD_FULL)
++    BindSmoothed(index);
++#endif
+ 
+   Shaders::GLES::BaseYUV2RGBGLSLShader* pYUVShader = m_pYUVProgShader;
+   // make sure the yuv shader is loaded and ready to go
+@@ -4153,6 +4596,12 @@ void CLinuxRendererGLES::RenderFromFBO()
+   tex[1][0] = tex[2][0] = imgwidth;
+   tex[2][1] = tex[3][1] = imgheight;
+ 
++#ifdef HAVE_DVBRIDGE
++  // Hades: along the curve of the stretch, where the view mode has it
++  if (m_stretch != 1.0)
++    DrawStretched(vertLoc, vert, &loc, &tex, 1);
++  else
++#endif
+   glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_BYTE, idx);
+ 
+   glDisableVertexAttribArray(loc);
+@@ -4732,6 +5181,14 @@ void CLinuxRendererGLES::SetTextureFilter(GLenum method)
+ 
+ bool CLinuxRendererGLES::Supports(ERENDERFEATURE feature) const
+ {
++#ifdef HAVE_DVBRIDGE
++  // Hades: sharpened as it is copied to the window (PictureExtras.h), but for native Dolby Vision, bit for bit what the
++  // specification composes; and stretched along a curve where the shaders of this renderer draw it
++  if (feature == RENDERFEATURE_SHARPNESS)
++    return !m_dvRequested;
++  if (feature == RENDERFEATURE_NONLINSTRETCH)
++    return !m_dvRequested && !m_dvConvert && !m_plainMap;
++#endif
+   if (feature == RENDERFEATURE_GAMMA ||
+       feature == RENDERFEATURE_NOISE ||
+       feature == RENDERFEATURE_SHARPNESS ||
+@@ -4926,7 +5383,7 @@ bool CLinuxRendererGLES::Chroma420()
+   return desc && desc->log2_chroma_w == 1 && desc->log2_chroma_h == 1;
+ }
+ 
+-KODI::CHROMA::Filter CLinuxRendererGLES::ChromaFilter()
++KODI::CHROMA::Drawn CLinuxRendererGLES::ChromaFilter()
+ {
+   if (!Chroma420())
+     return KODI::CHROMA::Filter::KODI;
+@@ -4934,7 +5391,7 @@ KODI::CHROMA::Filter CLinuxRendererGLES::ChromaFilter()
+   // pixel, now where the video places it)
+   if (m_scalingMethod == VS_SCALINGMETHOD_NEAREST)
+     return KODI::CHROMA::Filter::SITED;
+-  return m_chroma.Current();
++  return m_chroma.Level();
+ }
+ 
+ void CLinuxRendererGLES::SetChroma(BaseYUV2RGBGLSLShader* shader, int width, int height) const
+@@ -4966,7 +5423,7 @@ void CLinuxRendererGLES::SetChroma(BaseYUV2RGBGLSLShader* shader, int width, int
+   glActiveTexture(GL_TEXTURE0);
+ }
+ 
+-void CLinuxRendererGLES::TellChroma(KODI::CHROMA::Filter filter)
++void CLinuxRendererGLES::TellChroma(KODI::CHROMA::Drawn drawn)
+ {
+   if (m_chromaTold)
+     return;
+@@ -4980,12 +5437,13 @@ void CLinuxRendererGLES::TellChroma(KODI::CHROMA::Filter filter)
+               fmt::formatter<EShaderFormat>::ToString(GetShaderFormat()));
+     return;
+   }
+-  const bool nearest = filter == KODI::CHROMA::Filter::SITED && m_scalingMethod == VS_SCALINGMETHOD_NEAREST;
++  const bool nearest =
++      drawn.filter == KODI::CHROMA::Filter::SITED && m_scalingMethod == VS_SCALINGMETHOD_NEAREST;
+   CLog::Log(LOGINFO,
+             "Chroma: the 4:2:0 chroma of this {}x{} video (its samples {}) is drawn with {}{}",
+             m_sourceWidth, m_sourceHeight, KODI::CHROMA::LocationName(m_chromaLocation),
+             nearest ? "the sample nearest to each pixel (scaling method Nearest)"
+-                    : KODI::CHROMA::Name(filter),
++                    : KODI::CHROMA::Name(drawn),
+             ChromaStepSaid());
+ }
+ 
+@@ -5039,10 +5497,23 @@ void CLinuxRendererGLES::ChromaFlipsCollect()
+   const double periodMs = fps > 0 ? 1000.0 / static_cast<double>(fps) : 0;
+   for (const auto& outcome : window->KodiFlipsTake())
+   {
++    // Hades: of a picture with something besides (m_extras), where that is still what is measured
++    if (outcome.tag >= EXTRAS_TAG)
++    {
++      if (outcome.tag == EXTRAS_TAG + static_cast<int>(m_extras.Generation()))
++        if (const auto extra = m_extras.Presented(outcome.late, periodMs))
++        {
++          const auto& w = m_extras.Decided();
++          ExtraTaken(*extra, StringUtils::Format("of {} pictures presented, {} missed their refresh of {:.1f} ms, in two "
++                                                 "windows in a row: this GPU's time cannot be measured",
++                                                 w.frames, w.lost, w.periodMs));
++        }
++      continue;
++    }
+     // (a picture drawn at the level before a change is not this level's)
+-    if (!m_chroma.CountingRefreshes() || outcome.tag != static_cast<int>(m_chroma.Current()))
++    if (!m_chroma.CountingRefreshes() || outcome.tag != m_chroma.Tag())
+       continue;
+-    const KODI::CHROMA::Filter was = m_chroma.Current();
++    const KODI::CHROMA::Drawn was = m_chroma.Level();
+     const unsigned int windows = m_chroma.Windows();
+     if (m_chroma.Presented(outcome.late, periodMs))
+     {
+@@ -5051,7 +5522,7 @@ void CLinuxRendererGLES::ChromaFlipsCollect()
+                 "Chroma: the chroma of this video is drawn with {} from now on, in place of {}: of {} pictures "
+                 "presented, {} missed their refresh of {:.1f} ms, in two windows in a row (this GPU's time cannot "
+                 "be measured: {})",
+-                KODI::CHROMA::Name(m_chroma.Current()), KODI::CHROMA::Name(was), w.frames, w.lost, w.periodMs,
++                KODI::CHROMA::Name(m_chroma.Level()), KODI::CHROMA::Name(was), w.frames, w.lost, w.periodMs,
+                 ChromaQueries().absent);
+       m_reloadShaders = true;
+       break;
+@@ -5062,13 +5533,13 @@ void CLinuxRendererGLES::ChromaFlipsCollect()
+       CLog::Log(LOGINFO,
+                 "Chroma: with {}, of the first {} pictures presented, {} missed their refresh of {:.1f} ms "
+                 "(counted by the flips of the display: this GPU's time cannot be measured)",
+-                KODI::CHROMA::Name(m_chroma.Current()), w.frames, w.lost, w.periodMs);
++                KODI::CHROMA::Name(m_chroma.Level()), w.frames, w.lost, w.periodMs);
+     }
+   }
+ #endif
+ }
+ 
+-void CLinuxRendererGLES::ChromaTimerMark(bool begin)
++void CLinuxRendererGLES::ChromaTimerMark(bool begin, unsigned int extras)
+ {
+   const ChromaTimerQueries& q = ChromaQueries();
+   if (!q.Usable())
+@@ -5096,6 +5567,7 @@ void CLinuxRendererGLES::ChromaTimerMark(bool begin)
+       return; // (its result is not back yet: this picture is not timed)
+     q.counter(timer.begin, GL_TIMESTAMP_EXT);
+     timer.begun = true;
++    timer.extras = extras;
+   }
+   else if (timer.begun)
+   {
+@@ -5109,7 +5581,11 @@ void CLinuxRendererGLES::ChromaTimerMark(bool begin)
+ void CLinuxRendererGLES::ChromaTimerCollect()
+ {
+   // Hades: on a GPU without a timer, the refreshes that its pictures missed (CFlipChain)
+-  if (m_chroma.HowMeasured() == KODI::CHROMA::CStepDown::Measure::MISSED_REFRESHES)
++  bool flips = m_chroma.HowMeasured() == KODI::CHROMA::CStepDown::Measure::MISSED_REFRESHES;
++#ifdef HAVE_DVBRIDGE
++  flips = flips || m_extras.CountingRefreshes();
++#endif
++  if (flips)
+   {
+     ChromaFlipsCollect();
+     return;
+@@ -5159,10 +5635,29 @@ void CLinuxRendererGLES::ChromaTimerCollect()
+     GLuint64 finish = 0;
+     q.getUi64v(timer.begin, GL_QUERY_RESULT_EXT, &start);
+     q.getUi64v(timer.end, GL_QUERY_RESULT_EXT, &finish);
+-    if (finish <= start || !m_chroma.Timing())
++    if (finish <= start)
+       continue;
+     const double ms = static_cast<double>(finish - start) / 1e6;
+-    const KODI::CHROMA::Filter was = m_chroma.Current();
++#ifdef HAVE_DVBRIDGE
++    // Hades: of a picture with something besides (m_extras), where that is still what is measured
++    if (timer.extras != 0)
++    {
++      if (timer.extras != m_extras.Generation())
++        continue;
++      if (const auto extra = m_extras.Timed(ms, periodMs))
++      {
++        const auto& w = m_extras.Decided();
++        ExtraTaken(*extra, StringUtils::Format("of {} pictures, {} took more than {:.0f} % of a refresh of {:.1f} ms of "
++                                               "GPU time: {:.1f} ms on average, {:.1f} at most",
++                                               w.frames, w.over, KODI::CHROMA::CStepDown::LOADED * 100, w.periodMs,
++                                               w.averageMs, w.maxMs));
++      }
++      continue;
++    }
++#endif
++    if (!m_chroma.Timing())
++      continue;
++    const KODI::CHROMA::Drawn was = m_chroma.Level();
+     const unsigned int windows = m_chroma.Windows();
+     ++m_chromaTimed;
+     m_chromaSumMs += ms;
+@@ -5173,7 +5668,7 @@ void CLinuxRendererGLES::ChromaTimerCollect()
+                 "Chroma: the chroma of this video is drawn with {} from now on, in place of {}: of "
+                 "{} pictures, {} took more than {:.0f} % of a refresh of {:.1f} ms of GPU time "
+                 "({:.1f} ms on average, {:.1f} at most)",
+-                KODI::CHROMA::Name(m_chroma.Current()), KODI::CHROMA::Name(was), w.frames, w.over,
++                KODI::CHROMA::Name(m_chroma.Level()), KODI::CHROMA::Name(was), w.frames, w.over,
+                 KODI::CHROMA::CStepDown::LOADED * 100, w.periodMs, w.averageMs, w.maxMs);
+       m_reloadShaders = true;
+       m_chromaTimed = 0;
+@@ -5189,7 +5684,7 @@ void CLinuxRendererGLES::ChromaTimerCollect()
+       CLog::Log(LOGINFO,
+                 "Chroma: with {}, the first {} pictures measured took {:.2f} ms of GPU time on "
+                 "average ({:.2f} at most, {} over {:.0f} % of the refresh) for a refresh of {:.1f} ms",
+-                KODI::CHROMA::Name(m_chroma.Current()), w.frames, w.averageMs, w.maxMs, w.over,
++                KODI::CHROMA::Name(m_chroma.Level()), w.frames, w.averageMs, w.maxMs, w.over,
+                 KODI::CHROMA::CStepDown::LOADED * 100, w.periodMs);
+     }
+   }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index 402c740c09b0356b5f155c52da1247c07833c7cf..ef1234e5197756531923fd1c9a89a5ad189d33e3 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -13,6 +13,8 @@
+ #include <array>
+ #include <atomic>
+ #include <cstdint>
++#include <functional>
++#include <memory>
+ #include <optional>
+ #include <vector>
+ 
+@@ -40,6 +42,9 @@ extern "C" {
+ #include "SubtitleBarsGLES.h"
+ 
+ #ifdef HAVE_DVBRIDGE
++#include "DVBridgeGLES.h"
++#include "PictureExtras.h"
++#include "PictureExtrasGLES.h"
+ #include "UpscalerChoice.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
+ #include "utils/DVBridgeDiagnosticState.h"
+@@ -425,6 +430,63 @@ protected:
+   void Lut3dShaderFailed(const char* which);
+   //! Hades: the texture of Kodi's dither for the pictures of the LUT where videoscreen.dither is off (made once)
+   bool LutDitherTexture();
++  // Hades: what a picture is given besides being drawn as it is (PictureExtras.h): the bands of an 8-bit SDR video
++  // smoothed in its planes before anything draws them, and its sharpness, put by the copy that writes it to the window.
++  // With neither, every picture is drawn as before, by the same shaders into the same framebuffer
++  //! Before a picture is drawn into the window (and before LinkDitherTake() and Lut3dTake()): what it has now, by the
++  //! settings, its picture profile and what the graphics kept up with, and the shaders made again where that changes
++  //! what they write
++  void ExtrasTake(int index, bool field);
++  //! How a 4:3 video fills the screen: its picture profile, else the setting. ExtrasTake() sets the view mode again
++  //! where that changes while it plays
++  int Stretch43() override;
++  int m_stretch43{ViewModeNormal}; //!< what the view mode was last set with
++  //! Whether the edges of the chroma of a video are to be cleaned: its picture profile, else the setting
++  bool ChromaEdgesAsked(unsigned int video) const;
++  //! The planes of the picture of this buffer with its bands smoothed (m_extrasGl), once a picture, for the pictures of
++  //! this Render(); false: as they are. With the picture uploaded
++  bool BandsDraw(int index);
++  //! ... those planes bound to the units 0 to 2 of the YUV shaders, read as the picture's own are
++  void BindSmoothed(int index) const;
++  //! ... for a picture that the bridge draws with the upscaler (CWinSystemGbmGLESContext::RenderUpscaled()): nothing
++  //! where it has none to smooth
++  std::function<void(CDVBridgeGLES::Layer&)> BandsForBridge(int index);
++  //! What is drawn next goes into a framebuffer of its own, for SharpEnd() to copy it sharpened into the one that is
++  //! bound; false: it is drawn straight there, as it is
++  bool SharpBegin(int index);
++  //! \return false where it could not be copied: the framebuffer that was bound is bound again, and the picture is to
++  //! be drawn into it as it is
++  bool SharpEnd();
++  //! The graphics did not keep up: what was taken back, for kodi.log. \param measured how it was found
++  void ExtraTaken(KODI::PICTURE_EXTRAS::Extra extra, const std::string& measured) const;
++  //! The stretch of the pictures that Kodi's shaders draw now, by the view mode (1: linear)
++  static double StretchNow();
++  //! Draws a quad as the strip {0, 1, 3, 2} of its corners does, read along the curve of m_stretch across the picture:
++  //! \param corners the four places, \param coords for each of the count textures its four coordinates
++  void DrawStretched(GLint vertexLoc,
++                     const GLfloat (*corners)[3],
++                     const GLint* coordLocs,
++                     const GLfloat (*coords)[4][2],
++                     int count) const;
++  std::unique_ptr<KODI::PICTURE_EXTRAS::CExtrasGLES> m_extrasGl; //!< made with the first picture that has any
++  KODI::PICTURE_EXTRAS::CMeter m_extras; //!< of the pictures that this renderer draws itself
++  int m_bandsIndex = -1; //!< the buffer drawn from the planes of BandsDraw() in this Render(); -1: none
++  bool m_bandsOn = false; //!< asked for the picture in hand
++  bool m_bandsDither = false; //!< ... and dithered by Kodi's shaders into the 8 bits of the window
++  std::optional<KODI::PICTURE_EXTRAS::BandsWhy> m_bandsWhy; //!< as last written to the log
++  float m_sharpness = 0.0f; //!< of the picture in hand, 0 to 1; 0: none
++  bool m_sharpTarget = false; //!< Kodi's shaders draw for SharpEnd(): without a dither, which the copy puts
++  bool m_sharpLink = false; //!< ... into the 8 bits of an Intel link (LinkDitherTake())
++  uint64_t m_extrasPicture = 0; //!< the last one drawn with any of them (CPictureBuffer::repeatSerial)
++  //! Told with the flip of a picture that has any (KodiPictureDrawn()): over the levels of the chroma
++  static constexpr int EXTRAS_TAG = 1000;
++  GLint m_windowRedBits = 8; //!< the bits of what SharpEnd() copies into
++  bool m_extrasIn = false; //!< the picture is being drawn for the output (DrawFrame()), not for a capture
++  std::string m_sharpTold; //!< as last written to the log
++  double m_stretch = 1.0; //!< of the picture that Render() draws (KODI::PICTURE_EXTRAS::StretchedAt()); 1: linear
++  bool m_stretchTold = false; //!< the upscaler left out for it, said in the log
++  bool m_userDithering = false; //!< videoscreen.dither (m_useDithering: whether the shaders do it now)
++
+   Shaders::GLES::CLut3dGLES m_lut3d;
+   //! the LUT of the window system whose table m_lut3d holds (compared, never read: the window system keeps it), and the
+   //! signature of its file
+@@ -466,15 +528,15 @@ protected:
+   //! (NV12, NV12_RRG; the planar YV12 formats of 4:2:0 only: they also carry 4:2:2 and 4:4:4)
+   bool Chroma420();
+   //! The filter of the chroma of this video's progressive pictures (KODI where it is not 4:2:0)
+-  KODI::CHROMA::Filter ChromaFilter();
++  KODI::CHROMA::Drawn ChromaFilter();
+   //! Set the size of the chroma textures (in texels) and the siting of the video on a shader, and
+   //! the filter that its way of taking the chroma reads them with (those bound to units 1 and 2)
+   void SetChroma(Shaders::GLES::BaseYUV2RGBGLSLShader* shader, int width, int height) const;
+   //! Say in the log, once a video and at each change, how its chroma is drawn
+-  void TellChroma(KODI::CHROMA::Filter filter);
++  void TellChroma(KODI::CHROMA::Drawn drawn);
+   //! The GPU time of the pictures drawn with a filter of more than one sample
+   //! (GL_EXT_disjoint_timer_query): around their drawing, and what has come back, to the step-down
+-  void ChromaTimerMark(bool begin);
++  void ChromaTimerMark(bool begin, unsigned int extras = 0);
+   void ChromaTimerCollect();
+   //! Hades: how the pictures of a video are measured for the step-down: their GPU time where the GPU has a usable
+   //! timer, else the refreshes that their commits miss where the window system reads the flips, else not at all
+@@ -486,6 +548,7 @@ protected:
+   void ReleaseChromaTimers();
+   KODI::CHROMA::CStepDown m_chroma;
+   int m_chromaLocation{0}; //!< VideoPicture::chroma_position of the video
++  bool m_chromaEdgesFailed{false}; //!< this GPU does not take the shader that cleans its edges
+   bool m_chromaTold{false}; //!< the log said how this video's chroma is drawn
+   struct ChromaTimer
+   {
+@@ -494,6 +557,7 @@ protected:
+     bool begun{false};
+     bool pending{false};
+     bool invalid{false};
++    unsigned int extras{0}; //!< it is of what the picture has besides (m_extras): the generation measured; 0: of the chroma
+   };
+   std::array<ChromaTimer, 4> m_chromaTimers{};
+   unsigned int m_chromaTimerIndex{0};
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtras.h b/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtras.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f692984ad88f66341912105ffa32c52147e6c027
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtras.h
+@@ -0,0 +1,316 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "cores/VideoPlayer/VideoRenderers/ChromaStepDown.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <optional>
++
++/*!
++ * \file
++ * \brief Hades: what a picture is given besides being drawn as it is: the bands of an 8-bit SDR video smoothed, its
++ *        sharpness, and the stretch that widens the edges of a 4:3 picture more than its middle.
++ *
++ * Which of them a picture has, why not, and which is taken back where the graphics do not keep up. Nothing of them is
++ * for native Dolby Vision, whose output is bit for bit what the specification composes. Nothing of GL, of the settings or of
++ * the window system is here: the host tests build it alone (tools/regress/kodi-host, extras).
++ */
++namespace KODI::PICTURE_EXTRAS
++{
++
++//! videoscreen.hadesdeband
++enum class Bands
++{
++  OFF = 0,
++  AUTOMATIC = 1,
++};
++
++//! What the bands of a picture are decided by
++struct BandsFacts
++{
++  int setting = 0; //!< Bands, with the value of the picture profile
++  bool hdr = false; //!< the picture is not SDR
++  bool planes = false; //!< 4:2:0 in planes that the pass reads
++  int depth = 0; //!< the bits of its samples
++  bool field = false; //!< a field of an interlaced picture
++  bool deep = false; //!< what it is drawn into has more than 8 bits
++  bool dither = false; //!< ... or it can be dithered into the 8 it has
++  bool failed = false; //!< the GPU did not take the pass
++  bool slow = false; //!< taken back in this video (CMeter)
++};
++
++enum class BandsWhy
++{
++  USE,
++  OFF,
++  HDR,
++  DEPTH,
++  PLANES,
++  FIELD,
++  OUTPUT,
++  FAILED,
++  SLOW,
++};
++
++//! Whether the bands are smoothed, or the first reason why not
++constexpr BandsWhy Decide(const BandsFacts& f)
++{
++  if (f.setting != static_cast<int>(Bands::AUTOMATIC))
++    return BandsWhy::OFF;
++  if (f.hdr)
++    return BandsWhy::HDR;
++  if (!f.planes)
++    return BandsWhy::PLANES;
++  if (f.depth != 8)
++    return BandsWhy::DEPTH;
++  if (f.field)
++    return BandsWhy::FIELD;
++  if (!f.deep && !f.dither)
++    return BandsWhy::OUTPUT;
++  if (f.failed)
++    return BandsWhy::FAILED;
++  if (f.slow)
++    return BandsWhy::SLOW;
++  return BandsWhy::USE;
++}
++
++//! For kodi.log
++constexpr const char* WhyText(BandsWhy why)
++{
++  switch (why)
++  {
++    case BandsWhy::USE:
++      return "the bands of this 8-bit video are smoothed, never more than half a code from what it carries";
++    case BandsWhy::OFF:
++      return "off in the settings";
++    case BandsWhy::HDR:
++      return "the video is HDR";
++    case BandsWhy::DEPTH:
++      return "the video has more than 8 bits";
++    case BandsWhy::PLANES:
++      return "the video is not 4:2:0 in planes that the pass reads";
++    case BandsWhy::FIELD:
++      return "the pictures are drawn a field at a time";
++    case BandsWhy::OUTPUT:
++      return "the output has 8 bits and cannot be dithered on this GPU: the values between its codes would be lost";
++    case BandsWhy::FAILED:
++      return "the pass could not be drawn on this GPU";
++    case BandsWhy::SLOW:
++      return "the graphics did not keep up with it earlier in this video";
++  }
++  return "";
++}
++
++//! What the player information (key O) says of one of them
++enum class Shown
++{
++  NONE, //!< nothing: not asked for, or not for this video
++  ON,
++  SLOW, //!< taken back: the graphics did not keep up
++  FAILED, //!< this GPU does not run it
++  NATIVE_DV, //!< the video goes out as native Dolby Vision, which nothing changes
++};
++
++//! What the pictures of the video are drawn with now, for the player information
++struct Told
++{
++  BandsWhy bands{BandsWhy::OFF};
++  Shown edges{Shown::NONE};
++  Shown sharpened{Shown::NONE};
++  float sharpness{0.0f}; //!< as asked for
++  bool stretched{false}; //!< more at the sides than in the middle
++};
++
++/*!
++ * \brief The sharpness of a picture, 0 (none) to 1
++ * \param video what the video settings of the player keep for this video (below 0 is of other renderers: none)
++ * \param profile what the picture profile of the video gives, in %
++ * \param comparing two profiles are compared: the profile's goes first, or both would look the same
++ */
++constexpr float Sharpness(float video, std::optional<int> profile, bool comparing)
++{
++  // (written so that a value that is no number is none)
++  const float own = video > 0.0f ? std::min(video, 1.0f) : 0.0f;
++  const float given = profile ? static_cast<float>(std::clamp(*profile, 0, 100)) / 100.0f : 0.0f;
++  if (comparing && profile)
++    return given;
++  return own > 0.0f ? own : given;
++}
++
++//! How red, green and blue weigh in the luma of what is drawn in these primaries (ITU-R BT.709, BT.2020; DCI-P3 with
++//! the white of D65)
++enum class Primaries
++{
++  BT709,
++  BT2020,
++  P3_D65,
++};
++
++constexpr std::array<float, 3> Luma(Primaries primaries)
++{
++  switch (primaries)
++  {
++    case Primaries::BT2020:
++      return {0.2627f, 0.6780f, 0.0593f};
++    case Primaries::P3_D65:
++      return {0.2290f, 0.6917f, 0.0793f};
++    case Primaries::BT709:
++      break;
++  }
++  return {0.2126f, 0.7152f, 0.0722f};
++}
++
++/*!
++ * \brief The levels that a sharpened picture is written with, dithered, where they are fewer than those of the
++ *        framebuffer (0: those of the framebuffer; dvbridge_gl_copier_levels())
++ *
++ * It is what Kodi's own dither would have quantized the picture to: the shaders that draw it leave their dither
++ * out while the picture is sharpened (sharpening the dither would be grain), and the copy that sharpens puts it there.
++ *
++ * \param linkQuant the codes that the link carries, in the scale of the window, where it drops bits of it (LinkDither.h)
++ * \param userDither videoscreen.dither
++ * \param userDepth videoscreen.ditherdepth (0: automatic)
++ * \param hdrDisplay the depth of the window is that of the display (Kodi takes 8 bits for an SDR one)
++ * \param windowBits the bits of the window
++ */
++constexpr float SharpenedLevels(float linkQuant, bool userDither, unsigned int userDepth, bool hdrDisplay, int windowBits)
++{
++  if (linkQuant > 0.0f)
++    return linkQuant;
++  if (!userDither)
++    return 0.0f;
++  const int depth = userDepth ? static_cast<int>(userDepth) : hdrDisplay ? windowBits : 8;
++  return depth > 0 && depth < windowBits ? static_cast<float>((1 << depth) - 1) : 0.0f;
++}
++
++/*!
++ * \brief Where the source is read for a place across the picture, both from 0 at its left edge to 1 at its right one:
++ *        the non-linear stretch of Kodi's OpenGL renderer (gl_yuv2rgb_basic.glsl), which keeps the middle closer to its own
++ *        shape and takes what is missing from the edges
++ * \param stretch the pixel ratio of the view mode to the power of <nonlinearstretchratio> (advancedsettings.xml);
++ *        1: linear
++ */
++constexpr double StretchedAt(double place, double stretch)
++{
++  const double x = place - 0.5;
++  const double bent = 2.0 * x * (x < 0.0 ? -x : x);
++  return bent + (x - bent) * stretch + 0.5;
++}
++
++/*!
++ * \brief The steps across the picture that the stretch is drawn in: between two of them the source is read in a
++ *        straight line. The curve bends by 4 |1 - stretch| at most: with this many the line is never further from it
++ *        than |1 - stretch| / 131072 of the width, 0.02 of a sample of a picture 3840 wide stretched by 1.7.
++ */
++constexpr int STRETCH_STEPS = 256;
++
++//! Whether a pixel ratio is stretched by the curve (as Kodi's OpenGL renderer asks)
++constexpr bool Stretches(bool asked, float pixelRatio)
++{
++  return asked && pixelRatio > 0.0f && (pixelRatio < 0.999f || pixelRatio > 1.001f);
++}
++
++inline double StretchOf(float pixelRatio, float ratio)
++{
++  return std::pow(static_cast<double>(pixelRatio), static_cast<double>(ratio));
++}
++
++//! What can be taken back where the graphics do not keep up
++enum class Extra
++{
++  BANDS,
++  SHARPNESS,
++};
++
++/*!
++ * \brief What is taken back where the GPU does not keep up with the pictures of a video that have any of these
++ *
++ * Measured as the filter of the chroma is (KODI::CHROMA::CStepDown: the GPU time of whole pictures or, without a
++ * timer, the refreshes that they miss; the same windows and the same marks). While a picture has any of them its
++ * time says nothing about the chroma or the upscaler alone, so these go first, one at a time and measured again after each: the bands,
++ * which nobody asked for by hand, then the sharpness. What is drawn as the video has it never pays for them. A thing taken back
++ * stays so until the video ends.
++ */
++class CMeter
++{
++public:
++  using Measure = KODI::CHROMA::CStepDown::Measure;
++
++  //! A new video
++  void Start(Measure measure)
++  {
++    m_measure = measure;
++    m_bandsOut = m_sharpnessOut = false;
++    Again();
++  }
++
++  bool Out(Extra extra) const { return extra == Extra::BANDS ? m_bandsOut : m_sharpnessOut; }
++  bool Timing() const { return m_steps.Timing(); }
++  bool CountingRefreshes() const { return m_steps.CountingRefreshes(); }
++  //! Counts what is measured since what is measured changed: a result of another generation is of something else
++  unsigned int Generation() const { return m_generation; }
++  const KODI::CHROMA::CStepDown::Window& Last() const { return m_steps.Last(); }
++
++  //! What the pictures have now: measured from the start where it changed
++  void Has(bool bands, bool sharpness)
++  {
++    if (bands == m_bands && sharpness == m_sharpness)
++      return;
++    m_bands = bands;
++    m_sharpness = sharpness;
++    Again();
++  }
++  bool Any() const { return m_bands || m_sharpness; }
++
++  //! A picture timed. \return what was taken back with it
++  std::optional<Extra> Timed(double ms, double periodMs)
++  {
++    return Any() && m_steps.Timed(ms, periodMs) ? Take() : std::nullopt;
++  }
++  //! ... or presented, on a GPU without a timer
++  std::optional<Extra> Presented(bool late, double periodMs)
++  {
++    return Any() && m_steps.Presented(late, periodMs) ? Take() : std::nullopt;
++  }
++  //! Taken back for another reason (the pictures of the upscaler found too slow). \return what was, if anything
++  std::optional<Extra> Take()
++  {
++    if (!Any())
++      return std::nullopt;
++    const Extra extra = m_bands ? Extra::BANDS : Extra::SHARPNESS;
++    (extra == Extra::BANDS ? m_bandsOut : m_sharpnessOut) = true;
++    (extra == Extra::BANDS ? m_bands : m_sharpness) = false;
++    m_last = m_steps.Last();
++    Again();
++    return extra;
++  }
++  //! The window that took the last one back
++  const KODI::CHROMA::CStepDown::Window& Decided() const { return m_last; }
++
++private:
++  void Again()
++  {
++    m_steps.Start(-1, m_measure);
++    ++m_generation;
++  }
++
++  KODI::CHROMA::CStepDown m_steps;
++  KODI::CHROMA::CStepDown::Window m_last;
++  Measure m_measure = Measure::NONE;
++  unsigned int m_generation = 0;
++  bool m_bands = false;
++  bool m_sharpness = false;
++  bool m_bandsOut = false;
++  bool m_sharpnessOut = false;
++};
++
++} // namespace KODI::PICTURE_EXTRAS
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtrasGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtrasGLES.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..c68fc7ae4012af35c3bf719cad06a881fc62734d
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtrasGLES.cpp
+@@ -0,0 +1,227 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "PictureExtrasGLES.h"
++
++#include "RepeatedPictureGLES.h"
++
++#include <algorithm>
++#include <cmath>
++
++extern "C"
++{
++#include "dvbridge_gl_deband.h"
++#include "dvbridge_gl_pack.h"
++}
++
++#include "system_gl.h"
++
++#ifndef GL_RGBA16_EXT
++#define GL_RGBA16_EXT 0x805B
++#endif
++
++namespace KODI::PICTURE_EXTRAS
++{
++
++struct CExtrasGLES::GL
++{
++  dvbridge_gl_deband deband{};
++  dvbridge_gl_copier* copier = nullptr;
++  GLuint texture = 0;
++  GLuint framebuffer = 0;
++  GLint width = 0;
++  GLint height = 0;
++  GLint into = 0;
++
++  void DropTarget()
++  {
++    if (framebuffer)
++      glDeleteFramebuffers(1, &framebuffer);
++    if (texture)
++      glDeleteTextures(1, &texture);
++    framebuffer = texture = 0;
++    width = height = 0;
++  }
++
++  //! A framebuffer of that size: 16 bits a channel, or half floats where those cannot be drawn into
++  bool Target(GLint w, GLint h)
++  {
++    if (framebuffer && w == width && h == height)
++      return true;
++    DropTarget();
++    GLint unit = 0;
++    GLint bound = 0;
++    GLint boundTexture = 0;
++    glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
++    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &bound);
++    glActiveTexture(GL_TEXTURE0);
++    glGetIntegerv(GL_TEXTURE_BINDING_2D, &boundTexture);
++    while (glGetError() != GL_NO_ERROR)
++      ;
++    bool made = false;
++    for (const GLenum format : {static_cast<GLenum>(GL_RGBA16_EXT), static_cast<GLenum>(GL_RGBA16F)})
++    {
++      glGenTextures(1, &texture);
++      glBindTexture(GL_TEXTURE_2D, texture);
++      glTexStorage2D(GL_TEXTURE_2D, 1, format, w, h);
++      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++      glGenFramebuffers(1, &framebuffer);
++      glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
++      made = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE && glGetError() == GL_NO_ERROR;
++      if (made)
++        break;
++      while (glGetError() != GL_NO_ERROR)
++        ;
++      DropTarget();
++    }
++    glBindTexture(GL_TEXTURE_2D, boundTexture);
++    glActiveTexture(unit);
++    glBindFramebuffer(GL_FRAMEBUFFER, bound);
++    if (made)
++    {
++      width = w;
++      height = h;
++    }
++    return made;
++  }
++};
++
++CExtrasGLES::CExtrasGLES() : m_gl(std::make_unique<GL>())
++{
++}
++
++CExtrasGLES::~CExtrasGLES()
++{
++  dvbridge_gl_deband_free(&m_gl->deband);
++  dvbridge_gl_copier_destroy(m_gl->copier);
++  m_gl->DropTarget();
++}
++
++bool CExtrasGLES::Smooth(
++    uint64_t picture, int width, int height, const std::array<Plane, 3>& planes, bool planar, bool crAlpha)
++{
++  if (picture != 0 && picture == m_picture)
++    return true;
++  m_picture = 0;
++  if (m_smoothFailed)
++    return false;
++  dvbridge_gl_plane in[3]{};
++  dvbridge_gl_plane out[3]{};
++  const int count = planar ? 3 : 2;
++  for (int p = 0; p < count; ++p)
++    in[p] = {planes[p].texture, planes[p].width, planes[p].height};
++  if (!dvbridge_gl_deband_draw(&m_gl->deband, width, height, in, planar, crAlpha, out))
++  {
++    m_smoothFailed = true;
++    return false;
++  }
++  for (int p = 0; p < 3; ++p)
++  {
++    const dvbridge_gl_plane& from = out[std::min(p, count - 1)];
++    m_smoothed[p] = {from.texture, from.width, from.height};
++  }
++  m_picture = picture;
++  return true;
++}
++
++const CExtrasGLES::Plane& CExtrasGLES::Smoothed(int plane) const
++{
++  return m_smoothed[std::clamp(plane, 0, 2)];
++}
++
++bool CExtrasGLES::Begin()
++{
++  if (m_sharpenFailed || glIsEnabled(GL_BLEND) || glIsEnabled(GL_STENCIL_TEST))
++    return false;
++  GLboolean mask[4] = {GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE};
++  glGetBooleanv(GL_COLOR_WRITEMASK, mask);
++  if (!mask[0] || !mask[1] || !mask[2])
++    return false;
++  if (!m_gl->copier)
++    m_gl->copier = dvbridge_gl_copier_create();
++  GLint viewport[4];
++  glGetIntegerv(GL_VIEWPORT, viewport);
++  const GLint width = viewport[0] + viewport[2];
++  const GLint height = viewport[1] + viewport[3];
++  if (!m_gl->copier || width < 1 || height < 1 || !m_gl->Target(width, height))
++  {
++    m_sharpenFailed = true;
++    return false;
++  }
++  glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &m_gl->into);
++  glBindFramebuffer(GL_FRAMEBUFFER, m_gl->framebuffer);
++  GLfloat clear[4];
++  glGetFloatv(GL_COLOR_CLEAR_VALUE, clear);
++  const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
++  glDisable(GL_SCISSOR_TEST);
++  glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
++  glClear(GL_COLOR_BUFFER_BIT);
++  glClearColor(clear[0], clear[1], clear[2], clear[3]);
++  if (scissor)
++    glEnable(GL_SCISSOR_TEST);
++  return true;
++}
++
++bool CExtrasGLES::End(
++    const float x[4], const float y[4], float strength, const std::array<float, 3>& luma, float levels)
++{
++  GLint bound = 0;
++  glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &bound);
++  glBindFramebuffer(GL_FRAMEBUFFER, m_gl->into);
++  // (what drew the picture bound another one: what is here may not be the whole picture)
++  if (static_cast<GLuint>(bound) != m_gl->framebuffer)
++    return false;
++  GLint viewport[4];
++  glGetIntegerv(GL_VIEWPORT, viewport);
++  GLint scissor[4];
++  const bool scissorOn = glIsEnabled(GL_SCISSOR_TEST);
++  if (scissorOn)
++    glGetIntegerv(GL_SCISSOR_BOX, scissor);
++  // the pixels that the picture covers, those inside the viewport and the scissor box; where an edge of it passes too near
++  // the centre of a pixel to tell on which side it falls, that pixel too
++  KODI::REPEAT::Rect r{};
++  if (!KODI::REPEAT::CoveredPixels(x, y, viewport, scissorOn ? scissor : nullptr, r))
++  {
++    constexpr float NEAR = 0.5f + 1.0f / 16;
++    const auto span = [](const float v[4], GLint first, GLint size, GLint& low, GLint& high)
++    {
++      const auto [least, most] = std::minmax_element(v, v + 4);
++      const float past = static_cast<float>(first + size);
++      if (!std::isfinite(*least) || !std::isfinite(*most))
++      {
++        low = first;
++        high = first + size;
++        return;
++      }
++      low = static_cast<GLint>(std::clamp(std::ceil(*least - NEAR), static_cast<float>(first), past));
++      high = static_cast<GLint>(std::clamp(std::floor(*most + NEAR), static_cast<float>(first), past));
++    };
++    span(x, viewport[0], viewport[2], r[0], r[2]);
++    span(y, viewport[1], viewport[3], r[1], r[3]);
++    if (scissorOn)
++      r = {std::max(r[0], scissor[0]), std::max(r[1], scissor[1]), std::min(r[2], scissor[0] + scissor[2]),
++           std::min(r[3], scissor[1] + scissor[3])};
++  }
++  r = {std::max(r[0], 0), std::max(r[1], 0), std::min(r[2], m_gl->width), std::min(r[3], m_gl->height)};
++  if (r[2] <= r[0] || r[3] <= r[1])
++    return true; // (nothing of it is seen)
++  const dvbridge_gl_rect rect{r[0], r[1], r[2] - r[0], r[3] - r[1]};
++  dvbridge_gl_copier_sharpen(m_gl->copier, strength, luma.data());
++  dvbridge_gl_copier_levels(m_gl->copier, levels);
++  if (dvbridge_gl_copy_moved(m_gl->copier, m_gl->texture, static_cast<unsigned int>(m_gl->into), m_gl->width,
++                             m_gl->height, &rect, &rect, 0, 0, false, false))
++    return true;
++  m_sharpenFailed = true;
++  return false;
++}
++
++} // namespace KODI::PICTURE_EXTRAS
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtrasGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtrasGLES.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..bb1922b756d063497ab3d5a4a808d12972020335
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtrasGLES.h
+@@ -0,0 +1,84 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <array>
++#include <cstdint>
++#include <memory>
++
++/*!
++ * \file
++ * \brief Hades: the GL of what CLinuxRendererGLES gives a picture besides drawing it (PictureExtras.h): the planes of an
++ *        8-bit one with its bands smoothed (dvbridge_gl_deband.h), and the framebuffer that a sharpened one is drawn into
++ *        and copied from (dvbridge_gl_copier_sharpen()).
++ */
++namespace KODI::PICTURE_EXTRAS
++{
++
++class CExtrasGLES
++{
++public:
++  CExtrasGLES();
++  //! (the GL objects are deleted: the context that made them is current)
++  ~CExtrasGLES();
++  CExtrasGLES(const CExtrasGLES&) = delete;
++  CExtrasGLES& operator=(const CExtrasGLES&) = delete;
++
++  struct Plane
++  {
++    unsigned int texture = 0;
++    int width = 0;
++    int height = 0;
++  };
++
++  /*!
++   * \brief The planes of an 8-bit 4:2:0 picture with its bands smoothed, once a picture
++   * \param picture counts the pictures; 0: not known (drawn again each time)
++   * \param planes Y, Cb and Cr (planar), or Y and CbCr
++   * \param crAlpha Cr is in the alpha of its plane (dvbridge_gl_deband_draw())
++   * \return Smoothed() has them; false: the picture is drawn from its own
++   */
++  bool Smooth(uint64_t picture, int width, int height, const std::array<Plane, 3>& planes, bool planar, bool crAlpha);
++  //! The texture where the shaders of Kodi read a plane (0 Y, 1 Cb, 2 Cr), read as the one it was made from
++  const Plane& Smoothed(int plane) const;
++  //! ... whether they are of that picture
++  bool Has(uint64_t picture) const { return picture != 0 && picture == m_picture; }
++  //! The GPU did not take the pass, or failed in it: it is not asked again
++  bool SmoothFailed() const { return m_smoothFailed; }
++
++  /*!
++   * \brief What is drawn until End() goes into a framebuffer of this class, as large as the viewport reaches, black
++   *        where nothing is drawn
++   * \return false: nothing changed (what is drawn blends with what is there, a channel is masked, or the GPU has no
++   *         such framebuffer)
++   */
++  bool Begin();
++  /*!
++   * \brief The picture drawn since Begin() copied, sharpened, into the framebuffer that was bound then, which is bound
++   *        again, and nothing else of it
++   * \param x, y the corners of the picture in window coordinates (CMatrixGL::Project())
++   * \param strength 0 to 1
++   * \param luma how red, green and blue weigh in the luma
++   * \param levels SharpenedLevels()
++   * \return false where it could not be: nothing was copied
++   */
++  bool End(const float x[4], const float y[4], float strength, const std::array<float, 3>& luma, float levels);
++  //! The GPU did not take it: it is not asked again
++  bool SharpenFailed() const { return m_sharpenFailed; }
++
++private:
++  struct GL;
++  std::unique_ptr<GL> m_gl;
++  std::array<Plane, 3> m_smoothed{};
++  uint64_t m_picture = 0;
++  bool m_smoothFailed = false;
++  bool m_sharpenFailed = false;
++};
++
++} // namespace KODI::PICTURE_EXTRAS
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 887b70bbd01a5af83b6667f2bd767460376468aa..17134c87fd5fe021c0b9b91895b067350fbd781a 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -327,6 +327,9 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoplayer.hadesupscaleranime",
+     "videoplayer.hadesupscalerfast",
+     "videoplayer.hadesupscaleranimefolder",
++    "videoscreen.hadesdeband",
++    "videoscreen.hadeschromaedges",
++    "videoscreen.hadessharpness",
+     "videoplayer.hadesfilmfields",
+     "videoplayer.hades3dmvc",
+     "videoplayer.hades3dmvcbase",
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 96be8beac34522167ccd6a134b7599536a5eaccb..6f30817f5dbf0235be509acb61b55b8e1838e770 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -134,6 +134,11 @@ public:
+   static constexpr auto SETTING_VIDEOPLAYER_HADESUPSCALERFAST = "videoplayer.hadesupscalerfast";
+   static constexpr auto SETTING_VIDEOPLAYER_HADESUPSCALERANIMEFOLDER =
+       "videoplayer.hadesupscaleranimefolder";
++  //! Hades: what a picture is given besides being drawn as it is (VideoRenderers/PictureExtras.h): the bands of 8-bit
++  //! SDR smoothed, the sharpness that a picture profile gives, and the chroma drawn without halos at its edges
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDEBAND = "videoscreen.hadesdeband";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESSHARPNESS = "videoscreen.hadessharpness";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESCHROMAEDGES = "videoscreen.hadeschromaedges";
+   static constexpr auto SETTING_VIDEOPLAYER_USESUPERRESOLUTION = "videoplayer.usesuperresolution";
+   static constexpr auto SETTING_VIDEOPLAYER_HIGHPRECISIONPROCESSING = "videoplayer.highprecision";
+   static constexpr auto SETTING_VIDEOPLAYER_USEMEDIACODEC = "videoplayer.usemediacodec";
+diff --git a/xbmc/video/dialogs/GUIDialogVideoSettings.cpp b/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+index d00fd1fbc94497985a2b7a5e220a0c714fc93d5d..dbd70b666a9b5853eefe60c6fce8ffe720ed8477 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+@@ -47,6 +47,7 @@
+ #include "settings/PictureDefaultsSetting.h"
+ #endif
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ #define SETTING_VIDEO_VIEW_MODE           "video.viewmode"
+@@ -493,10 +494,18 @@ void CGUIDialogVideoSettings::InitializeSettings()
+     AddSlider(groupVideo, SETTING_VIDEO_VDPAU_NOISE, 16312, SettingLevel::Basic,
+               videoSettings.m_NoiseReduction, "{:2.2f}", 0.0f, 0.01f, 1.0f, 16312, usePopup);
+   if (appPlayer->Supports(RENDERFEATURE_SHARPNESS))
++#ifdef HAVE_DVBRIDGE
++    // Hades: from none (0) up: this renderer does not blur (PictureExtras.h). Its help says what it is not for
++    AddSlider(groupVideo, SETTING_VIDEO_VDPAU_SHARPNESS, 66524, SettingLevel::Basic,
++              std::max(videoSettings.m_Sharpness, 0.0f), "{:2.2f}", 0.0f, 0.02f, 1.0f, 66524, usePopup,
++              false, true, 66525);
++#else
+     AddSlider(groupVideo, SETTING_VIDEO_VDPAU_SHARPNESS, 16313, SettingLevel::Basic,
+               videoSettings.m_Sharpness, "{:2.2f}", -1.0f, 0.02f, 1.0f, 16313, usePopup);
++#endif
+   if (appPlayer->Supports(RENDERFEATURE_NONLINSTRETCH))
+-    AddToggle(groupVideo, SETTING_VIDEO_NONLIN_STRETCH, 659, SettingLevel::Basic, videoSettings.m_CustomNonLinStretch);
++    AddToggle(groupVideo, SETTING_VIDEO_NONLIN_STRETCH, 659, SettingLevel::Basic, videoSettings.m_CustomNonLinStretch,
++              false, true, 66526);
+ 
+   // tone mapping
+   if (appPlayer->Supports(RENDERFEATURE_TONEMAP))
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 2f9bb47e7292245451ccd45e5f7c8af6b6c8f47d..94a6c0ab1f8adfa16137bd3b0322341dd8c38ab4 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -5438,7 +5438,10 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeHdr10AdaptMapping(const Vid
+   return mapping;
+ }
+ 
+-void CWinSystemGbmGLESContext::Hdr10AdaptTimerMark(bool begin, bool adapted, bool upscaled)
++void CWinSystemGbmGLESContext::Hdr10AdaptTimerMark(bool begin,
++                                                    bool adapted,
++                                                    bool upscaled,
++                                                    bool extras)
+ {
+   if (!m_hdr10AdaptTimersMade)
+   {
+@@ -5481,6 +5484,7 @@ void CWinSystemGbmGLESContext::Hdr10AdaptTimerMark(bool begin, bool adapted, boo
+     timer.begun = true;
+     timer.adapted = adapted;
+     timer.upscaled = upscaled;
++    timer.extras = extras ? m_bridgeExtras.Generation() : 0;
+   }
+   else if (timer.begun)
+   {
+@@ -5500,7 +5504,10 @@ void CWinSystemGbmGLESContext::Hdr10AdaptTimerCollect()
+   if (GpuDisjointLost(m_hdr10AdaptDisjoint))
+     for (auto& timer : m_hdr10AdaptTimers)
+       if (timer.pending)
++      {
+         timer.adapted = timer.upscaled = false;
++        timer.extras = 0;
++      }
+   // Hades: ... and those of the passes of the bridge (libplacebo leaves this state to Kodi)
+   ConversionTimesDisjoint();
+   const double period = DVRefreshPeriodMs();
+@@ -5515,7 +5522,7 @@ void CWinSystemGbmGLESContext::Hdr10AdaptTimerCollect()
+       break;
+     timer.pending = false;
+     m_hdr10AdaptTimerRead = (m_hdr10AdaptTimerRead + 1) % m_hdr10AdaptTimers.size();
+-    if (!timer.upscaled && !timer.adapted)
++    if (!timer.upscaled && !timer.adapted && !timer.extras)
+       continue;
+     GLuint64 start = 0, finish = 0;
+     m_glGetQueryObjectui64vEXT(timer.begin, GL_QUERY_RESULT_EXT, &start);
+@@ -5534,9 +5541,72 @@ void CWinSystemGbmGLESContext::Hdr10AdaptTimerCollect()
+       record(m_upscaleStats);
+     if (timer.adapted)
+       record(m_hdr10AdaptStats);
++    // Hades: ... and to what the picture has besides, where that is still what is measured
++    if (timer.extras && timer.extras == m_bridgeExtras.Generation())
++      if (const auto extra = m_bridgeExtras.Timed(ms, period))
++      {
++        const auto& w = m_bridgeExtras.Decided();
++        BridgeExtraTaken(*extra,
++                         StringUtils::Format("{} of {} pictures took too much of a refresh of {:.1f} ms: {:.1f} ms of "
++                                             "GPU time on average, {:.1f} at most",
++                                             w.over, w.frames, w.periodMs, w.averageMs, w.maxMs));
++      }
+   }
+ }
+ 
++void CWinSystemGbmGLESContext::PictureExtrasStart()
++{
++  m_bridgeExtras.Start(GpuTimestampBits() > 0 ? KODI::PICTURE_EXTRAS::CMeter::Measure::GPU_TIME
++                                              : KODI::PICTURE_EXTRAS::CMeter::Measure::NONE);
++  m_bridgeExtrasSerial = 0;
++  m_pictureTold = {};
++}
++
++bool CWinSystemGbmGLESContext::BridgeExtras(bool bands,
++                                             bool lowered,
++                                             KODI::PICTURE_EXTRAS::Primaries primaries)
++{
++  using KODI::PICTURE_EXTRAS::Extra;
++  const float strength =
++      lowered || m_bridgeExtras.Out(Extra::SHARPNESS) ? 0.0f : m_bridgeSharpness;
++  m_bridgeExtras.Has(bands && !m_bridgeExtras.Out(Extra::BANDS), strength > 0.0f);
++  m_dvConvertBridge->SetSharpness(strength, KODI::PICTURE_EXTRAS::Luma(primaries));
++  // (the edges of the chroma go with the first of them that is taken back: they cost the least)
++  m_dvConvertBridge->SetChromaEdges(m_bridgeChromaEdges && !m_bridgeExtras.Out(Extra::BANDS) &&
++                                    !m_bridgeExtras.Out(Extra::SHARPNESS));
++  return m_bridgeExtras.Any();
++}
++
++bool CWinSystemGbmGLESContext::BridgeExtrasNew(unsigned int serial)
++{
++  // (one shown again costs its copy alone, and says nothing of what a picture takes)
++  if (serial != 0 && serial == m_bridgeExtrasSerial)
++    return false;
++  m_bridgeExtrasSerial = serial;
++  return true;
++}
++
++void CWinSystemGbmGLESContext::BridgeExtraTaken(KODI::PICTURE_EXTRAS::Extra extra,
++                                                 const std::string& why)
++{
++  CLog::Log(LOGINFO, "Picture: the graphics do not keep up: {} for the rest of this video ({})",
++            extra == KODI::PICTURE_EXTRAS::Extra::BANDS ? "its bands are not smoothed"
++                                                        : "it is not sharpened",
++            why);
++}
++
++bool CWinSystemGbmGLESContext::SdrLinkDropsTo8()
++{
++  const auto now = std::chrono::steady_clock::now();
++  if (now - m_sdrLinkAsked >= std::chrono::seconds(1))
++  {
++    m_sdrLinkAsked = now;
++    const std::string driver = m_DRM ? m_DRM->DriverName() : std::string();
++    m_sdrLink8 = (driver == "i915" || driver == "xe") && OutputBpcSaid(false) == 8;
++  }
++  return m_sdrLink8;
++}
++
+ void CWinSystemGbmGLESContext::Hdr10AdaptStatsLog(
+     bool end, std::chrono::steady_clock::time_point now)
+ {
+@@ -6824,6 +6894,10 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+   if (KODI::UTILS::STEREO3D::TimerBegins(m_stereoRole))
+     ProfileMappingsReread();
+   m_dvConvertBridge->SetConversionMapping(m_dvConvertMapping);
++  // Hades: sharpened as it is copied, where that is asked for (not where the step-down lowered its fidelity by itself:
++  // the graphics have nothing left for it)
++  const bool sharpened = BridgeExtras(false, m_stereoLevel > 0 && m_convStep.Forced() < 0,
++                                      ConversionPrimaries());
+   // Hades: kept in the form that the copy into the window needs (dvbridge_render_hdr10_store())
+   m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor(),
+                                          GetOutputCodeBits());
+@@ -6835,10 +6909,12 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+   // 85 % of a refresh or more), and the step-down begins again once it is off
+   BridgeUpscaler();
+   const bool upscaling = m_upscaleMethod.load(std::memory_order_relaxed) != 0;
+-  if (m_convUpscaled && !upscaling)
++  // Hades: ... and so with the sharpening, where the GPU has a timer (m_bridgeExtras)
++  const bool apart = upscaling || (sharpened && GpuTimestampBits() > 0);
++  if (m_convUpscaled && !apart)
+     m_convStep.Restart();
+-  m_convUpscaled = upscaling;
+-  if (upscaling && KODI::UTILS::STEREO3D::TimerBegins(m_stereoRole))
++  m_convUpscaled = apart;
++  if (apart && KODI::UTILS::STEREO3D::TimerBegins(m_stereoRole))
+     Hdr10AdaptTimerCollect();
+   // Hades: at the fidelity step-down level of its format, where the GPU cannot keep up (CDVConvertStep: the level 0,
+   // the faithful picture, where it keeps up); the GPU times of the pictures before it taken first
+@@ -6862,8 +6938,8 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+   // upscaler, by its own timers)
+   if (KODI::UTILS::STEREO3D::TimerBegins(m_stereoRole))
+   {
+-    if (upscaling)
+-      Hdr10AdaptTimerMark(true);
++    if (apart)
++      Hdr10AdaptTimerMark(true, false, upscaling, sharpened && BridgeExtrasNew(serial));
+     else
+       ConvTimerMark(true);
+   }
+@@ -6898,11 +6974,14 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+   {
+     if (KODI::UTILS::STEREO3D::TimerEnds(m_stereoRole))
+     {
+-      if (upscaling)
++      if (apart)
+       {
+         Hdr10AdaptTimerMark(false);
+-        ++m_upscaleStats.notMapped;
+-        UpscaleStatsLog(false);
++        if (upscaling)
++        {
++          ++m_upscaleStats.notMapped;
++          UpscaleStatsLog(false);
++        }
+       }
+       else
+         ConvTimerMark(false);
+@@ -6938,17 +7017,20 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+     }
+     if (KODI::UTILS::STEREO3D::TimerEnds(m_stereoRole))
+     {
+-      if (upscaling)
++      if (apart)
+       {
+         Hdr10AdaptTimerMark(false);
+-        ++(reconstructed ? m_upscaleStats.mapped : m_upscaleStats.kept);
+-        UpscaleStatsLog(false);
++        if (upscaling)
++        {
++          ++(reconstructed ? m_upscaleStats.mapped : m_upscaleStats.kept);
++          UpscaleStatsLog(false);
++        }
+       }
+       else
+         ConvTimerMark(false, frame);
+     }
+-    // (Hades: one drawn with the upscaler is none of the step-down's, above)
+-    m_convStepDrawn = upscaling ? CDVConvertStep::Frame() : frame;
++    // (Hades: one drawn with the upscaler, or sharpened, is none of the step-down's, above)
++    m_convStepDrawn = apart ? CDVConvertStep::Frame() : frame;
+   }
+   // Hades: the video analyser, while it is open: this picture as composed, and as the settings saved map it
+   // where the picture profile changed them (ScopesAside()), after the time of its own passes
+@@ -7164,6 +7246,8 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   if (KODI::UTILS::STEREO3D::TimerBegins(m_stereoRole))
+     ProfileMappingsReread();
+   m_dvConvertBridge->SetConversionMapping(m_dvConvertMapping);
++  // Hades: sharpened as it is copied, where that is asked for (PictureSharpness())
++  const bool sharpened = BridgeExtras(false, false, ConversionPrimaries());
+   m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor(),
+                                          GetOutputCodeBits());
+   // Hades: adapted to the display (an HDR10 target): what it costs, in the line of every 10 s
+@@ -7184,10 +7268,11 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   const bool upscaling = m_upscaleMethod.load(std::memory_order_relaxed) != 0;
+   // HDR10 adaptation and the upscaler draw the same picture. Share one timer
+   // so a slow upscaler can be turned off without turning off the mapping.
+-  if (adapted || upscaling)
++  // (Hades: and the sharpening, which goes before the upscaler: m_bridgeExtras)
++  if (adapted || upscaling || sharpened)
+   {
+     Hdr10AdaptTimerCollect();
+-    Hdr10AdaptTimerMark(true, adapted, upscaling);
++    Hdr10AdaptTimerMark(true, adapted, upscaling, sharpened && BridgeExtrasNew(serial));
+   }
+   else
+     ConversionTimesDisjoint();
+@@ -7204,7 +7289,7 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+       (mapped || m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE) &&
+       m_dvConvertBridge->CopyConversion(KODI::RENDERING::OutputFramebuffer(), m_nWidth,
+                                         m_nHeight, UseLimitedColor(), &area, shiftX, shiftY);
+-  if (adapted || upscaling)
++  if (adapted || upscaling || sharpened)
+     Hdr10AdaptTimerMark(false);
+   // Timestamp the completed picture once for the pass, HDR10 and scaler reports.
+   const auto now = std::chrono::steady_clock::now();
+@@ -7527,7 +7612,8 @@ int CWinSystemGbmGLESContext::RenderUpscaled(const CDVBridgeGLES::Layer& layer,
+                                              const dvbridge_plain& plain,
+                                              const CRect& source,
+                                              const CRect& dest,
+-                                             unsigned int serial)
++                                             unsigned int serial,
++                                             const std::function<void(CDVBridgeGLES::Layer&)>& bands)
+ {
+   // As a picture mapped to SDR is drawn (RenderPlainMapping()): the part of the source that Kodi
+   // shows, at the place Kodi gives it, into the window alone; drawn as it is (no mapping), with the
+@@ -7574,11 +7660,20 @@ int CWinSystemGbmGLESContext::RenderUpscaled(const CDVBridgeGLES::Layer& layer,
+   if (!ConversionBridge(false))
+     return -1;
+   m_dvConvertBridge->SetConversionMapping(dvbridge_hdr10_mapping{});
++  // Hades: what it has besides: the bands of an 8-bit one smoothed in its planes, and sharpened as it is copied
++  const bool extras = BridgeExtras(static_cast<bool>(bands), false,
++                                   plain.sdr == DVBRIDGE_PLAIN_HDR ||
++                                           plain.sdr_container == DVBRIDGE_PLAIN_PRIM_BT2020
++                                       ? KODI::PICTURE_EXTRAS::Primaries::BT2020
++                                       : KODI::PICTURE_EXTRAS::Primaries::BT709);
+   m_dvConvertBridge->SetConversionTarget(into, limited, sdrAsHdr10 ? 10 : GetOutputCodeBits());
+   if (!BridgeUpscaler())
+     return -1;
+   Hdr10AdaptTimerCollect();
+-  Hdr10AdaptTimerMark(true);
++  Hdr10AdaptTimerMark(true, false, true, extras && BridgeExtrasNew(serial));
++  CDVBridgeGLES::Layer smoothed = layer;
++  if (bands && !m_bridgeExtras.Out(KODI::PICTURE_EXTRAS::Extra::BANDS))
++    bands(smoothed);
+   // Hades: the 3D LUT of the display (DisplayLut.h): an SDR picture drawn as it is takes the LUT for SDR, of the
+   // container it goes out in (BT.709, or BT.2020: dvbridge_plain::sdr_container); an HDR one goes out for the display
+   // to map, and takes none
+@@ -7590,7 +7685,7 @@ int CWinSystemGbmGLESContext::RenderUpscaled(const CDVBridgeGLES::Layer& layer,
+                    plain.sdr_container == DVBRIDGE_PLAIN_PRIM_BT2020 ? DISPLAY_LUT::GAMUT_BT2020
+                                                                      : DISPLAY_LUT::GAMUT_BT709));
+   const bool drawn =
+-      m_dvConvertBridge->PreparePlain(layer, plain, view, m_nWidth, m_nHeight, serial);
++      m_dvConvertBridge->PreparePlain(smoothed, plain, view, m_nWidth, m_nHeight, serial);
+   LutDrawn(drawn, m_dvConvertBridge->LutApplied(), m_dvConvertBridge->LutFailed());
+   // ... or the picture before it, drawn whole, where this one could not be (none: Kodi draws it)
+   const dvbridge_gl_rect area{place.dstX + shiftX, place.dstY + shiftY, place.dstWidth,
+@@ -7628,6 +7723,22 @@ DISPLAY_LUT::Output CWinSystemGbmGLESContext::ConversionLutOutput() const
+                                                                 : DISPLAY_LUT::Output::HDR_MAPPED;
+ }
+ 
++KODI::PICTURE_EXTRAS::Primaries CWinSystemGbmGLESContext::ConversionPrimaries() const
++{
++  using KODI::PICTURE_EXTRAS::Primaries;
++  if (!m_dvConvertMapping.enabled || m_dvConvertMapping.target != DVBRIDGE_HDR10_TARGET_SDR)
++    return Primaries::BT2020;
++  switch (ConversionSdrGamut())
++  {
++    case DISPLAY_LUT::GAMUT_BT2020:
++      return Primaries::BT2020;
++    case DISPLAY_LUT::GAMUT_P3_D65:
++      return Primaries::P3_D65;
++    default:
++      return Primaries::BT709;
++  }
++}
++
+ DISPLAY_LUT::Gamut CWinSystemGbmGLESContext::ConversionSdrGamut() const
+ {
+   // (the container of HDR mapped to SDR: videoscreen.hadessdrhdrgamut, as the mapping took it)
+@@ -8070,6 +8181,7 @@ void CWinSystemGbmGLESContext::UpscaleStatsLog(
+   const char* name = dvbridge_upscale_name(method);
+   const double period = DVRefreshPeriodMs();
+   bool confirm = false;
++  bool again = false;
+   if (s.mapped || s.kept || s.notMapped)
+   {
+     // (its passes are in the line of the pictures of the conversion bridge: ConversionPassTimes())
+@@ -8088,7 +8200,17 @@ void CWinSystemGbmGLESContext::UpscaleStatsLog(
+     // frame cost more than all others together and they kept up without it.
+     // A second overload or a sustained one still stops the scaler here.
+     const double limit = 0.85 * period;
+-    if (method != 0 && slow.TooSlow())
++    // Hades: what the pictures have besides goes before the upscaler, one thing at a time and measured again after it
++    if (method != 0 && m_bridgeExtras.Any() &&
++        (slow.TooSlow() || (period > 0 && s.timed >= 24 && s.gpuSumMs / s.timed >= limit)))
++    {
++      const std::string why = StringUtils::Format(
++          "with the upscaler, {:.1f} ms of GPU time on average for a refresh of {:.1f} ms",
++          s.gpuSumMs / std::max(s.timed, 1u), period);
++      BridgeExtraTaken(*m_bridgeExtras.Take(), why);
++      again = true;
++    }
++    else if (method != 0 && slow.TooSlow())
+       DisableUpscaler(StringUtils::Format("{} pictures in a row took {:.1f} ms of GPU time on average, far "
+                                           "too much for a refresh of {:.1f} ms",
+                                           slow.pictures, slow.gpuMs / slow.pictures, period)
+@@ -8110,7 +8232,7 @@ void CWinSystemGbmGLESContext::UpscaleStatsLog(
+   }
+   s = {};
+   s.start = now;
+-  if (m_upscaleMethod.load(std::memory_order_relaxed) != 0)
++  if (m_upscaleMethod.load(std::memory_order_relaxed) != 0 && !again)
+     s.slow = slow; // (pictures in a row go on)
+   m_upscaleConfirmOverload = confirm;
+ }
+@@ -17492,6 +17614,59 @@ unsigned int CWinSystemGbmGLESContext::OutputBpcSaid(bool again)
+   return bpc;
+ }
+ 
++//! Hades: the rows of the Video page of what the picture is given besides being drawn as it is: what it has, or why it
++//! has not what was asked for; none of what was not, or is not for this video
++static void PictureExtrasInfo(const KODI::PICTURE_EXTRAS::Told& told, std::map<std::string, std::string>& info)
++{
++  using KODI::PICTURE_EXTRAS::BandsWhy;
++  using KODI::PICTURE_EXTRAS::Shown;
++  const auto text = [](uint32_t id)
++  { return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(id); };
++  const auto state = [&text](Shown shown, const std::string& on) -> std::string
++  {
++    switch (shown)
++    {
++      case Shown::NONE:
++        return "";
++      case Shown::ON:
++        return on;
++      case Shown::SLOW:
++        return text(66533);
++      case Shown::FAILED:
++        return text(66534);
++      case Shown::NATIVE_DV:
++        return text(66538);
++    }
++    return "";
++  };
++  switch (told.bands)
++  {
++    case BandsWhy::USE:
++      info["hades.video.bands"] = text(66531);
++      break;
++    case BandsWhy::OUTPUT:
++      info["hades.video.bands"] = text(66532);
++      break;
++    case BandsWhy::SLOW:
++      info["hades.video.bands"] = text(66533);
++      break;
++    case BandsWhy::FAILED:
++      info["hades.video.bands"] = text(66534);
++      break;
++    case BandsWhy::FIELD:
++      info["hades.video.bands"] = text(66535);
++      break;
++    case BandsWhy::OFF:
++    case BandsWhy::HDR:
++    case BandsWhy::DEPTH:
++    case BandsWhy::PLANES:
++      break;
++  }
++  info["hades.video.edges"] = state(told.edges, text(66536));
++  info["hades.video.sharpness"] = state(told.sharpened, StringUtils::Format("{:.2f}", told.sharpness));
++  info["hades.video.stretch"] = told.stretched ? text(66537) : "";
++}
++
+ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary, std::optional<bool> visible)
+ {
+   auto* gui = CServiceBroker::GetGUI();
+@@ -17662,6 +17837,10 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary, std::optional<boo
+       {"hades.video.zoom", ""},
+       {"hades.video.projector", ""},
+       {"hades.video.lut", ""},
++      {"hades.video.bands", ""},
++      {"hades.video.edges", ""},
++      {"hades.video.sharpness", ""},
++      {"hades.video.stretch", ""},
+       {"hades.video.decoding", ""},
+       {"hades.video.api", ""},
+       // Hades: the settings that change the picture from the film (settings/PictureDefaults.h): their
+@@ -18235,6 +18414,8 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary, std::optional<boo
+ #ifdef HAVE_DVBRIDGE
+     // Hades: the 3D LUT of the display: its file where it is applied, or why it is not (DisplayLut.h)
+     info["hades.video.lut"] = LutLine();
++    // Hades: what the picture is given besides being drawn as it is, or why not where it was asked for (PictureExtras.h)
++    PictureExtrasInfo(m_pictureTold, info);
+ #endif
+     // the sound: the speakers that its layout lights (the bed of an object-based stream says what
+     // is lit, not the channels of its core) and its badge
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index a427d8b8efeeaead9a7522237a1bc34131bdd655..7392ebb27745f5d35cb344a59b579477bcf80fb8 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -66,6 +66,7 @@
+ #include "PresentLag.h"
+ #include "cores/VideoPlayer/Interface/TimingConstants.h"
+ #include "cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h"
++#include "cores/VideoPlayer/VideoRenderers/PictureExtras.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
+ #include "cores/VideoPlayer/VideoRenderers/UpscalerChoice.h"
+ #include "drm/DVBridgeLink.h"
+@@ -499,11 +500,34 @@ public:
+    *         -1: nothing was drawn (the caller draws it its own way)
+    *         -2: nothing was to be drawn into the window (DVBRIDGE::CONVERSION_NOT_ASKED)
+    */
++  //! \param bands puts in the layer the planes with the bands of an 8-bit picture smoothed, where it can
++  //!        (PictureExtras.h), once a picture; its GPU time counts with the picture's. Empty: the planes as they are
+   int RenderUpscaled(const CDVBridgeGLES::Layer& layer,
+                      const dvbridge_plain& plain,
+                      const CRect& source,
+                      const CRect& dest,
+-                     unsigned int serial);
++                     unsigned int serial,
++                     const std::function<void(CDVBridgeGLES::Layer&)>& bands = {});
++  /*!
++   * \brief Hades: what the pictures that the conversion bridge draws are given besides (PictureExtras.h): their
++   *        sharpness, 0 to 1, and whether the edges of their chroma are cleaned (but for Dolby Vision, whose chroma its
++   *        specification scales up), asked for by the renderer with each of them, before it is drawn (render thread).
++   *        Never for native Dolby Vision nor for HDR over the tunnel, which this bridge does not draw.
++   */
++  void PictureSharpness(float strength, bool chromaEdges)
++  {
++    m_bridgeSharpness = strength;
++    m_bridgeChromaEdges = chromaEdges;
++  }
++  //! Hades: ... what the pictures of the video are drawn with now, for the player information
++  void PictureExtrasTold(const KODI::PICTURE_EXTRAS::Told& told) { m_pictureTold = told; }
++  //! Hades: ... the renderer is configured: what was taken back is tried again
++  void PictureExtrasStart();
++  //! Hades: ... whether it was taken back, where the graphics did not keep up with the pictures of the bridge
++  bool PictureExtraOut(KODI::PICTURE_EXTRAS::Extra extra) const { return m_bridgeExtras.Out(extra); }
++  //! Hades: ... whether an SDR picture leaves an Intel pipe at 8 bits, which drops what the window has between them
++  //! (LinkDither.h; asked once a second: render thread)
++  bool SdrLinkDropsTo8();
+   //! Hades: the upscaler failed, or was too slow on this GPU: not used again in this video, said in
+   //! the log (and on the screen, where it was too slow); any thread
+   void DisableUpscaler(const char* reason, bool tellOnScreen = false);
+@@ -1305,12 +1329,32 @@ private:
+     bool begun = false, pending = false;
+     // A query can belong to both reports. Its result may arrive after a settings change.
+     bool adapted = false, upscaled = false;
++    // Hades: ... and to what the picture has besides (m_bridgeExtras): the generation measured, 0: none
++    unsigned int extras = 0;
+   };
+   std::array<Hdr10AdaptTimer, 4> m_hdr10AdaptTimers{};
+   unsigned int m_hdr10AdaptTimerIndex = 0;
+   unsigned int m_hdr10AdaptTimerRead = 0;
+   bool m_hdr10AdaptTimersMade = false;
+-  void Hdr10AdaptTimerMark(bool begin, bool adapted = false, bool upscaled = true);
++  void Hdr10AdaptTimerMark(bool begin,
++                           bool adapted = false,
++                           bool upscaled = true,
++                           bool extras = false);
++  // Hades: what the pictures of the conversion bridge have besides (PictureSharpness()), and what is taken back of it
++  // where the graphics do not keep up: before the upscaler, and before the fidelity of Dolby Vision rebuilt
++  float m_bridgeSharpness = 0.0f;
++  bool m_bridgeChromaEdges = false;
++  KODI::PICTURE_EXTRAS::Told m_pictureTold;
++  KODI::PICTURE_EXTRAS::CMeter m_bridgeExtras;
++  unsigned int m_bridgeExtrasSerial = 0; //!< the last picture timed with them
++  //! Sets the sharpness of the bridge's copies for the picture in hand (before SetConversionTarget()). \param lowered the
++  //! fidelity of the picture was lowered to keep up: it is not sharpened. \return the picture has something besides
++  bool BridgeExtras(bool bands, bool lowered, KODI::PICTURE_EXTRAS::Primaries primaries);
++  //! ... whether this picture is a new one, to be timed with them
++  bool BridgeExtrasNew(unsigned int serial);
++  void BridgeExtraTaken(KODI::PICTURE_EXTRAS::Extra extra, const std::string& why);
++  std::chrono::steady_clock::time_point m_sdrLinkAsked{};
++  bool m_sdrLink8 = false;
+   void Hdr10AdaptTimerCollect();
+   void Hdr10AdaptStatsLog(bool end,
+                           std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+@@ -1377,6 +1421,8 @@ private:
+   //! what the conversion bridge draws now goes out as (m_dvConvertMapping), and the gamut of an SDR output of it
+   DISPLAY_LUT::Output ConversionLutOutput() const;
+   DISPLAY_LUT::Gamut ConversionSdrGamut() const;
++  //! Hades: ... the primaries that those pictures are drawn in, for the weights of their luma (m_bridgeExtras)
++  KODI::PICTURE_EXTRAS::Primaries ConversionPrimaries() const;
+   //! the words of a reason, in the language of the interface
+   static std::string LutWords(DISPLAY_LUT::Reason why);
+   Hdr10AdaptStats m_upscaleStats{};
