@@ -363,3 +363,36 @@ TEST(AudioMix, ADiscontinuityStaysSeparateFromAFadingTail)
     }
   }
 }
+
+TEST(AudioMix, ShortLeadStillUsesItsLimiter)
+{
+  for (auto layout : {AE_FMT_FLOAT, AE_FMT_FLOATP})
+  {
+    for (const int n : {1, 2})
+    {
+      auto format = Stereo(layout);
+      Mixer mixer;
+      CActiveAEBufferPool pool(format);
+      Input first(format, 1, mixer);
+      Input second(format, 2, mixer);
+      ASSERT_TRUE(pool.Create(10));
+      ASSERT_TRUE(mixer.Prepare(format, first, second));
+      auto* lead = pool.GetFreeBuffer();
+      ASSERT_TRUE(first.Queue(lead, FIRST));
+      ASSERT_TRUE(second.Queue(pool.GetFreeBuffer(), 0.0f));
+      lead->pkt->nb_samples = n;
+      first.Amplify();
+
+      auto* out = mixer.Step();
+      ASSERT_TRUE(out);
+      ASSERT_EQ(n, out->pkt->nb_samples);
+      for (int p = 0; p < out->pkt->planes; ++p)
+      {
+        const auto* data = reinterpret_cast<const float*>(out->pkt->data[p]);
+        for (int i = 0; i < 2 * n / out->pkt->planes; ++i)
+          EXPECT_FLOAT_EQ(2 * FIRST, data[i]) << "Lead length " << n;
+      }
+      out->Return();
+    }
+  }
+}
