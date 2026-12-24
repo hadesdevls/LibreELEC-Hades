@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 24 Oct 2026 21:49:41 +0100
+Subject: [PATCH] [Video][Stacks] Keep the Play part resume offset for
+ bookmarks without a state
+
+Resuming the chosen part through STARTOFFSET_RESUME makes
+GetStackPartAndOptions() read the resume bookmark from the database
+again. If that differs from the item's resume point (eg. one supplied
+by an add-on), the chosen part and its position are lost.
+
+Only use STARTOFFSET_RESUME when the bookmark has a player state, which
+needs it to be restored. Other bookmarks keep the offset, as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit b2e07be47b1fb0f1a865289e7ef936368b20349f)
+---
+ xbmc/video/guilib/VideoPlayActionProcessor.cpp | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/video/guilib/VideoPlayActionProcessor.cpp b/xbmc/video/guilib/VideoPlayActionProcessor.cpp
+index 7b4cad9fed65cc416cbec020d7232d988a982b86..1a20ee0313c0d25f2d7c01a317f3aa2364ab57d1 100644
+--- a/xbmc/video/guilib/VideoPlayActionProcessor.cpp
++++ b/xbmc/video/guilib/VideoPlayActionProcessor.cpp
+@@ -27,6 +27,7 @@
+ #include "utils/URIUtils.h"
+ #include "utils/Variant.h"
+ #include "utils/log.h"
++#include "video/VideoInfoTag.h"
+ #include "video/VideoUtils.h"
+ #include "video/guilib/VideoGUIUtils.h"
+ 
+@@ -189,10 +190,12 @@ void CVideoPlayActionProcessor::SetResumeData()
+       SetStartData(); // No resume point in the chosen part
+       return;
+     }
+-    // The resume point is in the chosen part, so load it through the resume path, which also
+-    // restores its player state
+     item->SetStartPartNumber(m_chosenStackPart);
+-    item->SetStartOffset(STARTOFFSET_RESUME);
++    // A player state (DVD/Blu-ray) is only restored through the resume path
++    if (item->GetVideoInfoTag()->GetResumePoint().HasSavedPlayerState())
++      item->SetStartOffset(STARTOFFSET_RESUME);
++    else
++      item->SetStartOffset(offset);
+   }
+   else
+   {
