@@ -56,7 +56,7 @@ MUTANTS = {
     'watched-moved': ('guards', H + 'WebLibrary.cpp', '  const int first = NextAt();\n', '  const int first = 0;\n', '^FAIL: queue: only what comes next'),
     'moved-by-place': ('core', H + 'NextUp.h', '    if (next[i] == title && ', '    if (i == place && ', '^FAIL: queue: '),
     'moved-too-far': ('core', H + 'NextUp.h', 'after < from ? after + 1 : after', 'after + 1', '^FAIL: queue: '),
-    'moved-of-two': ('core', H + 'NextUp.h', ' && (found < 0 || std::abs(i - place) < std::abs(found - place))', '', '^FAIL: queue: '),
+    'moved-of-two': ('core', H + 'NextUp.h', ' &&\n          (found < 0 || std::abs(i - place) < std::abs(found - place))', '', '^FAIL: queue: '),
     'moved-after-gone': ('core', H + 'NextUp.h', 'move.after == watched ? ', 'true ? ', '^FAIL: queue: the one it goes after was taken off'),
     'moved-more-said': ('core', H + 'NextUp.h', '  if (at != end || !move.title', '  if (!move.title', '^FAIL: queue: that is not one'),
     'code-of-before': ('guards', 'xbmc/dialogs/GUIDialogHadesPhone.cpp', '  LookAtTheNetwork();\n  if (', '  if (', '^FAIL: code: '),
