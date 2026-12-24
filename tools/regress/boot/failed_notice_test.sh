@@ -8,7 +8,8 @@
 #
 # Usage: failed_notice_test.sh <busybox> <kodi-failed-notice> <functions>
 # (functions: packages/sysutils/busybox/scripts)
-# With a script that does nothing, 15 checks fail; with one that does not look for the drive, 7. Exit 0 when every check passes, 1 when one fails, 2 when the test
+# With a script that does nothing, 16 checks fail; with one that does not look for the drive, 8; with one that takes the mapping of an
+# encrypted storage for its drive, 1. Exit 0 when every check passes, 1 when one fails, 2 when the test
 # could not run.
 set -u
 BBI=${1:-}; S=${2:-}; F=${3:-}
@@ -104,6 +105,12 @@ fresh; drive /flash/SYSTEM running; start 1000; rm "$T/sys/8:1" "$T/sys/8:2"; st
 check "also when Kodi ended cleanly" "$(gone)" "$yes"
 fresh; drive /flash/SYSTEM running; start 1000; echo offline > "$T/dev/sda/device/state"; stop 1100 signal 11
 check "and when the kernel gave the drive up and its device is still there" "$(gone)" "$yes"
+# an encrypted storage is mounted from its mapping (254:0), which stays when the drive goes
+mapped() { mkdir -p "$T/dev/dm-0/slaves/sda2"; echo 8:2 > "$T/dev/dm-0/slaves/sda2/dev"; ln -s ../dev/dm-0 "$T/sys/254:0"; }
+fresh; drive /dev/SYSTEM running; mapped; mounts 8:1 254:0; start 1000; rm "$T/sys/8:1" "$T/sys/8:2"; stop 1100 signal 7
+check "the drive of an encrypted storage, the system in memory: said, by its name" "$(gone)" "$yes"
+fresh; drive /dev/SYSTEM running; mapped; mounts 8:1 254:0; start 1000; stop 1100 signal 7
+check "and not while it is there" "$(gone)" "//"
 fresh; drive /dev/SYSTEM running; mounts 8:1 0:40; start 1000; rm "$T/sys/8:1"; stop 1003 success 0
 check "the system in memory and nothing of it on the drive: taking the drive out is no failure" "$(gone)" "//"
 fresh; drive /flash/SYSTEM running; mounts 0:41 0:42; start 1000; stop 1100 success 0

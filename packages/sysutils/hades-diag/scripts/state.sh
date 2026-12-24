@@ -3,7 +3,7 @@
 # Copyright (C) 2026 LibreELEC Hades
 #
 # state.sh: how LibreELEC Hades itself is set up on this PC, for the diagnostics: what the seal and the protection
-# level found in this start, the menu of systems, the last update, Hades in the browser, the screens before the
+# level found in this start, whether the storage is encrypted and what opened it, the menu of systems, the last update, Hades in the browser, the screens before the
 # interface, and the settings that somebody changed. Written to stdout, a section "== ..." for each. It only reads, and
 # it only says what the system wrote of itself: how many phones there are and what they may, never their names or keys;
 # whether a file is there, never what somebody wrote in it. The settings of Kodi are the exception that needs a list:
@@ -19,6 +19,9 @@ echo "== protection of this start (Settings > LibreELEC > System)"
 echo "seal: $(one /dev/.hades_seal)"
 echo "protection: $(one /dev/.hades_protection)"
 echo "system copy that started: $(one /dev/.hades_system)"
+# (init, the encryption of the storage: "open tpm", "open pin", "open recovery", "closed" or "failed"; no file, not encrypted)
+crypt=$(one /dev/.hades_crypt)
+echo "encrypted storage: ${crypt:-no}"
 echo "key of this computer: $(head -n 1 "$R/dev/.hades_key" 2>/dev/null | cut -c1-100)"
 echo "kernel: seal=$(one /sys/kernel/security/hades/seal) refused=$(one /sys/kernel/security/hades/refused)"
 # (the first line says how many of the things that start by themselves were allowed or refused; the rest names them)

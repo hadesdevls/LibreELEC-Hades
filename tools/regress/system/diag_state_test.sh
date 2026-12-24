@@ -34,6 +34,7 @@ mkdir -p "$R"/dev "$R"/run/hades "$R"/run/kodi-failed-notice "$R"/flash "$R"/sys
 echo 'not sealed: hades-unsealed' > "$R/dev/.hades_seal"
 echo 'level=2 seal=off notices=on ask=0' > "$R/dev/.hades_protection"
 printf 'tpm not given: PCR\nSECRETline\n' > "$R/dev/.hades_key"
+echo 'open pin' > "$R/dev/.hades_crypt"
 printf 'refused 2\n[{"path": "/storage/.config/SECRET.sh"}]\n' > "$R/dev/.hades_autorun"
 echo 'menu=on text=off default=windows system=hades' > "$R/dev/.hades_systems"
 echo 3 > "$R/run/kodi-failed-notice/count"
@@ -74,6 +75,7 @@ n=0
 while IFS= read -r l; do grep -q -x -F -- "$l" "$O" || { echo "       not said: $l"; n=1; }; done <<'L'
 seal: not sealed: hades-unsealed 
 protection: level=2 seal=off notices=on ask=0 
+encrypted storage: open pin 
 key of this computer: tpm not given: PCR
 what starts by itself: refused 2
 menu: menu=on text=off default=windows system=hades 
@@ -103,7 +105,7 @@ grep -q 'audiooutput.channels' "$O" && n=1
 [ "$(sed -n '/^== settings/,$p' "$O" | grep -c .)" = 14 ] || n=1
 check "3 each setting that was changed, with its value where it is a number, yes or no, or names hardware" $n
 run "$T/none" "$O.none"; rc=$?
-[ $rc = 0 ] && [ "$(grep -c '^== ' "$O.none")" = "$(grep -c '^== ' "$O")" ] && [ ! -s "$O.none.err" ] && [ ! -s "$O.err" ]
+[ $rc = 0 ] && grep -q -x 'encrypted storage: no' "$O.none" && [ "$(grep -c '^== ' "$O.none")" = "$(grep -c '^== ' "$O")" ] && [ ! -s "$O.none.err" ] && [ ! -s "$O.err" ]
 st=$?; cat "$O.none.err" "$O.err"
 check "4 with none of it there: every section, and no error" $st
 echo "DIAGSTATE: $PASS checks passed, $FAILS failed"

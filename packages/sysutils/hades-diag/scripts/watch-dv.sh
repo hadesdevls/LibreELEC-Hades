@@ -43,6 +43,8 @@
 (
 dev=$(awk '$2 == "/storage" { print $1 }' /proc/mounts)
 part=${dev#/dev/}
+# (an encrypted storage is mounted from a mapping: the partition under it)
+for p in "/sys/class/block/$(basename "$(readlink -f "$dev")")"/slaves/*; do [ -e "$p" ] && part=${p##*/}; done
 if [ -e "/sys/block/$part" ]; then blk=$part; else blk=$(basename "$(readlink -f "/sys/class/block/$part/.." 2>/dev/null)"); fi
 st=/sys/block/$blk/stat
 L=/run/hades-io.log

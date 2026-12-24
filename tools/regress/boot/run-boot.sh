@@ -12,7 +12,7 @@
 # (installer-bootmenus takes older menus and gives them the words of today), so the older forms stay under test.
 # Also:
 #   notice       kodi-failed-notice (packages/mediacenter/kodi/scripts) as kodi.service runs it, with the busybox of
-#                the image (failed_notice_test.sh); a script that does nothing must fail 15 of its checks
+#                the image (failed_notice_test.sh); a script that does nothing must fail 16 of its checks
 #   themeupdate  the theme of the boot menu in an update in place (update.sh, theme_update) through the busybox of
 #                the initramfs, the menus of today and the theme of REGRESS_LE_OLD (default v1.0) as the one updated
 #                from (theme_update_test.sh), and with Secure Boot (sb_update) GRUB first, shim and MokManager only
@@ -405,6 +405,9 @@
 #                and 200, with "encrypt decrypt keys mutants"). cryptstart and cryptcut need a build folder with cryptsetup, or
 #                REGRESS_CRYPT_FROM: the folders, with colons, of packages of cryptsetup, libdevmapper and json-c installed for
 #                the image (NOT-RUN without them)
+#   cryptplaces  (3.0) what looks for the disk of the storage finds it under the mapping of an encrypted one
+#                (crypt_places_test.sh): the disks that the settings may keep away, and the record of the drive in the
+#                diagnostics; each of the two without it must fail (kodi-failed-notice is in notice)
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -516,7 +519,7 @@ stage_notice() {
   : > "$RG_W/empty-notice"
   L=$RG_W/logs/failed-notice-empty.log
   rg_log "$L" bash "$HERE/failed_notice_test.sh" "$bb" "$RG_W/empty-notice" "$RG_W/le-notice/packages/sysutils/busybox/scripts/functions"
-  v=$(rg_fails "$L" 15 "^FAIL ")
+  v=$(rg_fails "$L" 16 "^FAIL ")
   rg_item failed-notice.empty "$(rg_say "$v")" "$(rg_rest "$v")"
 }
 
@@ -2467,4 +2470,27 @@ stage_cryptcut() {
   rg_rm "$RG_W/crypt-cut" "$T"
 }
 
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup settingscopy wifips settingshelp settingswindows checkfromskin wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage cryptstart cryptcut" "$@"
+# (3.0) what looks for the disk of the storage, with an encrypted one
+stage_cryptplaces() {
+  local L v m bb T=$RG_W/le-cryptplaces C=packages/sysutils/busybox/scripts/internal-disk-choice W=packages/sysutils/hades-diag/scripts/watch-dv.sh
+  bb=$(busybox_of_image)
+  rg_le_tree "$T" $C $W
+  if [ -z "$bb" ] || [ ! -f "$T/$C" ] || [ ! -f "$T/$W" ]; then
+    rg_item crypt-places FAILED "no busybox of the image, or no internal-disk-choice or watch-dv.sh at $REGRESS_LE_REF"; return 1
+  fi
+  L=$RG_W/logs/crypt-places.log
+  rg_log "$L" bash "$HERE/crypt_places_test.sh" "$bb" "$T/$C" "$T/$W"
+  v=$(rg_pass "$L" '^crypt places: 0 failed$' '^FAIL')
+  rg_item crypt-places "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  for m in $C $W; do
+    cp "$T/$m" "$T/kept"; grep -v '/slaves/' "$T/kept" > "$T/$m"
+    L=$RG_W/logs/crypt-places.$(basename $m).log
+    rg_log "$L" bash "$HERE/crypt_places_test.sh" "$bb" "$T/$C" "$T/$W"
+    v=$(rg_fails "$L" 1 '^FAIL: ')
+    rg_item crypt-places.mut.$(basename $m) "$(rg_say "$v")" "$(rg_rest "$v")"
+    cp "$T/kept" "$T/$m"
+  done
+  rg_rm "$T"
+}
+
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup settingscopy wifips settingshelp settingswindows checkfromskin wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage cryptstart cryptcut cryptplaces" "$@"

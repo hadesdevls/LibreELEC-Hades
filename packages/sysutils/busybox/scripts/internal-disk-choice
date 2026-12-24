@@ -200,7 +200,8 @@ function keyof(i) {
   dk = ENVIRON["D_" i "_KIND"]; dm = enc(trim(ENVIRON["D_" i "_MODEL"])); ds = enc(trim(ENVIRON["D_" i "_SERIAL"]))
   return dk " " dm " " ds
 }
-# whether a block device of the disk i holds /flash or /storage (dev: its devices with commas)
+# whether a block device of the disk i holds /flash or /storage (dev: its devices with commas). An encrypted storage is
+# mounted from a mapping (/dev/mapper): UNDER has the partitions that hold those
 function own(dev,    a, j, nd, x, r) {
   nd = split(dev, a, ",")
   for (x in mounted) for (j = 1; j <= nd; j++) {
@@ -245,6 +246,7 @@ function disks(    i, nd, k, v, dv, tellable) {
 }
 MODE == "list" && FILENAME == MOUNTS {
   if (HASLIST && !listdone) endlist()
+  if ($2 == "/storage" && $1 ~ /^\/dev\/mapper\//) for (i = split(UNDER, under, " "); i > 0; i--) mounted[under[i]] = 1
   if (($2 == "/flash" || $2 == "/storage") && substr($1, 1, 5) == "/dev/") mounted[substr($1, 6)] = 1
   next
 }
@@ -529,14 +531,16 @@ do_list() {
   esac
   echo "others $others"
   echo "this $(this_start "$state")"
+  under=""
+  for p in "$SYS"/class/block/dm-*/slaves/*; do [ -e "$p" ] && under="$under ${p##*/}"; done
   # (the list is read first, so that what goes for each disk is known when it comes; without a list that can
   # be read, what goes for all is what the init does: shown without a list, hidden with a damaged one)
   if [ $has = 1 ] && [ "$st" = ok ]; then
     awk -v MODE=list -v HASLIST=1 -v DAMAGED=0 -v FORCE= -v MOUNTS="$MOUNTS" -v STATEF="$state" -v LINE=$LINE -v MAX=$MAX \
-      -v INPUT=0 "$PROG" "$LIST" "$MOUNTS" "$state"
+      -v INPUT=0 -v UNDER="$under" "$PROG" "$LIST" "$MOUNTS" "$state"
   else
     awk -v MODE=list -v HASLIST=0 -v DAMAGED=0 -v FORCE=$others -v MOUNTS="$MOUNTS" -v STATEF="$state" -v LINE=$LINE \
-      -v MAX=$MAX -v INPUT=0 "$PROG" "$MOUNTS" "$state"
+      -v MAX=$MAX -v INPUT=0 -v UNDER="$under" "$PROG" "$MOUNTS" "$state"
   fi || exit 4
   for r in "$SYS"/bus/pci/drivers/ahci/*:*:*.*/hades_raid_disks; do
     [ -f "$r" ] && awk -v MODE=raid "$PROG" "$r" 2>/dev/null

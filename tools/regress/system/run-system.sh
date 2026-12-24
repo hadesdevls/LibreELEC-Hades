@@ -426,7 +426,8 @@ stage_diagstate() {
   v=$(rg_pass "$L" '^DIAGSTATE: 4 checks passed, 0 failed$' '^  FAIL ')
   rg_item diagstate "$(rg_say "$v")" "$(rg_rest "$v")"
   # the mutants, <name>@<what is in it once>@<what takes its place>@<how many checks fail>@<which, and they only>: a phone
-  # with its name, a password of digits said as a number, any text said, and a setting as it came that is listed
+  # with its name, a password of digits said as a number, any text said, a setting as it came that is listed, and an
+  # encrypted storage said not to be
   while IFS=@ read -r m old new n ids; do
     rg_fresh "$M"
     python3 -I - "$T/$SD/state.sh" "$M/state.sh" "$old" "$new" <<'PY' || { rg_item "diagstate.mut.$m" FAILED "its text is not in state.sh once"; continue; }
@@ -445,6 +446,7 @@ names@n[$3]++; t++@n[$3]++; t++; print $NF@1@1
 digits@ && id !~ /(pin|password|token|name|user|address|server|workgroup|uuid|confirmed|folder|path)$/@@2@[13]
 texts@(id in text && v != "\001")@(v != "\001")@2@[13]
 asitcame@ && !/default="true"/@@1@3
+notencrypted@echo "encrypted storage: ${crypt:-no}"@echo "encrypted storage: no"@1@2
 MUT
   rg_rm "$RG_W/diagstate"
 }
