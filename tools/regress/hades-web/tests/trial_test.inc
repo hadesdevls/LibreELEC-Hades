@@ -83,6 +83,15 @@ void InKodi()
   Check(*P::Override(CM40.c_str(), P::SETTINGS_SAVED) == 4 && !P::Override(CURVE.c_str(), P::SETTINGS_SAVED) &&
             *P::Override(CURVE.c_str(), 80) == 5 && !P::Override(CURVE.c_str(), 81),
         "the picture of before beside it is the one without them");
+  {
+    P::Profile another;
+    another.sets.push_back({CURVE, 7});
+    const P::CAsIf as(another);
+    Check(*P::Override(CURVE.c_str(), 80) == 7 && !P::Override(CM40.c_str(), 80) && *P::Override(CM40.c_str(), P::SETTINGS_SAVED) == 4 &&
+              Has(CURVE) == 5 && D::told == 1,
+          "another profile can be asked about, and nothing of the picture changes");
+  }
+  Check(*P::Override(CURVE.c_str(), 80) == 5 && *P::Override(CM40.c_str(), 80) == 1, "and no longer than that");
   Check(!T::Put({{CURVE, 2}, {"videoscreen.screenmode", 1}}) && Has(CURVE) == 5 && D::told == 1,
         "one that is not of the picture: none of them");
   Check(files == clean && P::saved == two && !Choice(), "nothing is saved, nor chosen for the film");

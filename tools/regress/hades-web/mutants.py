@@ -117,6 +117,8 @@ MUTANTS = {
     'trial-any-setting': ('trial', P, 'return IsProfileSetting(s.setting) && ValidFor(', 'return ValidFor(', '^FAIL: (one that is not of the picture|held, the one|another profile chosen)'),
     'trial-before': ('trial', P, 'return g_trial.Shows() ? ValueFor(*g_trial.Base(), setting) : std::nullopt;', 'return std::nullopt;',
                      '^FAIL: the picture of before beside it'),
+    'trial-as-if-stays': ('trial', P, 'CAsIf::~CAsIf()\n{\n  t_asIf = nullptr;', 'CAsIf::~CAsIf()\n{', '^FAIL: '),
+    'trial-as-if-saved': ('trial', P, 'if (t_asIf && video != SETTINGS_SAVED)', 'if (t_asIf)', '^FAIL: another profile can be asked about'),
     'trial-untold': ('trial', P, '    g_kept[0].decision = shown;\n  changed.changed = true;\n  return true;\n}\n\nbool Hold', '    g_kept[0].decision = shown;\n  return true;\n}\n\nbool Hold',
                      '^FAIL: (the film that plays has them|one that is not of the picture|held, the one|another profile chosen)'),
     'trial-another-profile': ('trial', P, ' ||\n        profiles[static_cast<size_t>(base->profile)].name != base->name)', ')', '^FAIL: (the profiles changed at the TV|in its profile)'),

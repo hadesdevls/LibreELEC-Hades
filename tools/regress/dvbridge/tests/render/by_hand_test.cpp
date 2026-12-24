@@ -6,18 +6,24 @@
  * are read; a curve that would leave the film in the dark refused; what the integers of the settings make of the shape
  * and the colour, nothing at 0; what is said of each part, for every way that a picture goes out; and what is said of a
  * file that is not read, in plain text whatever is in the file.
+ *
+ * Usage: by_hand_test <curves.txt> [write]. That file has curves, and what each makes of some lights: the page for a
+ * phone draws a curve by itself while a finger moves it, and its test (../../../hades-web/tests/page) reads the same.
  */
 #include "windowing/gbm/PictureByHand.h"
 
 extern "C"
 {
+#include "dvbridge_colorimetry.h"
 #include "dvbridge_lut.h"
 }
 
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <random>
 #include <set>
+#include <sstream>
 #include <string>
 
 using namespace KODI::WINDOWING::GBM::BY_HAND;
@@ -177,6 +183,163 @@ static void Drawing()
   Check(light && seen > 5000, "of 20000 drawn at random, none that is taken is dark (" + std::to_string(seen) + " taken)");
 }
 
+// What is drawn from somewhere else: the text of one curve, the text of all of them again, and those that nobody saved
+static void Drafts()
+{
+  const std::string one = "fixed|600|0.5:0.4,200:190.25|Night, 2";
+  const auto curve = CurveOf(one, 7);
+  Check(curve && curve->id == 7 && curve->fixed && curve->peak == 600.0f && curve->points.size() == 2 && curve->name == "Night, 2",
+        "the text of one curve is read, for the number that is given");
+  bool refused = true;
+  for (const char* bad : {"", "|", "fixed|600|0.5:0.4,200:190", "fixed|600|0.5:0.4,200:190|", "fixed|600|0.5:0.4,200:190|A|B", "fixed|600||A",
+                          "fixed|600|,|A", "fixed|x|1:1,200:190|A", "Fixed|600|1:1,200:190|A", "fixed|600|1:1,200:nan|A", "fixed|600|1:1,200:inf|A",
+                          "fixed|600|1:1,200:190|A;B", "fixed|600|1:1,200:190|A\nB", "fixed|600|200:190,1:1|A", "fixed|600|100:0.1|A", "fixed|600|-1:1,200:190|A",
+                          "1|fixed|600|1:1,200:190|A"})
+    refused = refused && !CurveOf(bad, 1);
+  std::string most = "over|800|";
+  for (int i = 0; i < DVBRIDGE_SHAPE_POINTS; ++i)
+    most += (i ? "," : "") + std::to_string(100 + i * 10) + ":" + std::to_string(100 + i * 10);
+  Check(refused && CurveOf(most + "|A", 1) && !CurveOf(most + ",900:900|A", 1), "what is no curve, has a point too many or leaves the film in the dark is none");
+
+  // the text of any of them is read as the same curve, and gives the same text
+  std::mt19937 random(11);
+  std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+  int taken = 0, wrong = 0;
+  for (int n = 0; n < 5000; ++n)
+  {
+    std::vector<Curve> some(1 + n % 3);
+    for (size_t i = 0; i < some.size(); ++i)
+    {
+      Curve& c = some[i];
+      c.id = static_cast<int>(i) * 37 + 1;
+      c.name = "Curva " + std::to_string(n) + ", \xC3\xA1";
+      c.fixed = unit(random) < 0.5f;
+      c.peak = std::pow(10.0f, 1.7f + 2.3f * unit(random));
+      float film = 0.02f, display = 0.01f;
+      for (int k = 0, points = 1 + static_cast<int>(unit(random) * 15); k < points; ++k)
+        c.points.push_back({film *= 1.05f + 3.0f * unit(random), display *= 1.05f + 3.0f * unit(random)});
+    }
+    if (!std::all_of(some.begin(), some.end(), CurveValid))
+      continue;
+    ++taken;
+    const std::string text = CurvesText(some);
+    const auto back = CurvesOf(text);
+    bool same = back && back->size() == some.size() && CurvesText(*back) == text;
+    for (size_t i = 0; same && i < some.size(); ++i)
+    {
+      same = (*back)[i].id == some[i].id && (*back)[i].name == some[i].name && (*back)[i].fixed == some[i].fixed && (*back)[i].points.size() == some[i].points.size();
+      // (a thousandth of a light, or less than one part in 2000 of it)
+      for (size_t k = 0; same && k < some[i].points.size(); ++k)
+        for (const int w : {0, 1})
+          same = std::abs((*back)[i].points[k][w] - some[i].points[k][w]) <= std::max(0.00011f, some[i].points[k][w] / 2000.0f);
+    }
+    wrong += !same;
+  }
+  Check(taken > 500 && !wrong, "curves drawn at random are written and read back as they are (" + std::to_string(taken) + " texts, " + std::to_string(wrong) + " wrong)");
+
+  // those that nobody saved: a number that no saved one has, the same for the same, and no more than what is named
+  CDrafts drafts;
+  std::set<int> named;
+  const auto still = [&named](int id) { return named.contains(id); };
+  std::vector<Curve> saved{Drawn(false, 800, {{100, 120}})};
+  const int first = drafts.Keep(Drawn(false, 800, {{100, 120}}), saved, still);
+  named.insert(first);
+  Check(first >= CDrafts::FIRST && first <= MAX_CURVE_ID && drafts.Find(first) && drafts.Find(first)->id == first && !drafts.Find(1),
+        "one that is drawn has a number of its own, past those that are saved");
+  Check(drafts.Keep(Drawn(false, 800, {{100, 120}}), saved, still) == first, "the same drawn again keeps its number");
+  Curve other = Drawn(false, 800, {{100, 120}});
+  other.name = "Other";
+  const int second = drafts.Keep(other, saved, still);
+  named.insert(second);
+  Check(second && second != first && drafts.Find(second)->name == "Other", "with another name it is another");
+  named.erase(first);
+  const int third = drafts.Keep(Drawn(true, 800, {{100, 120}}), saved, still);
+  Check(third && third != second && drafts.Find(second) && !(first != third && drafts.Find(first)), "one that nothing names any longer is forgotten, and one that something names stays");
+  saved.front().id = MAX_CURVE_ID;
+  Check(CDrafts{}.Keep(other, saved, [](int) { return false; }) != MAX_CURVE_ID, "a number that a saved one has is not taken");
+  Check(!drafts.Keep(Drawn(false, 800, {{100, 1}}), saved, still) && !drafts.Keep(Drawn(false, 800, {}), saved, still), "what is no curve has no number");
+  CDrafts full;
+  int kept = 0;
+  for (int i = 0; i < 300; ++i)
+    kept += full.Keep(Drawn(false, 800, {{100, 120.0f + static_cast<float>(i)}}), {}, [&kept](int id) { return kept || id != CDrafts::FIRST; }) != 0;
+  Check(kept == 1, "with every number named but one, that one is all there is (" + std::to_string(kept) + ")");
+}
+
+// A line for each: the text of the curve, the brightest of the scene and the peak of the display (cd/m2), "yes" or "no" as
+// it is taken, and what 33 lights evenly spaced in PQ come out as, in PQ: before the automatic curve, or on the display
+static std::string LineOf(const std::string& text, double most, double peak)
+{
+  std::ostringstream line;
+  line << text << '\t' << most << '\t' << peak << '\t';
+  const auto curve = CurveOf(text, 1);
+  line << (curve ? "yes" : "no") << '\t';
+  if (!curve)
+    return line.str();
+  const dvbridge_shape shape = ShapeOf(0, 0, 0, 0, 0, &*curve);
+  line.precision(9);
+  for (int i = 0; i <= 32; ++i)
+  {
+    const double x = i / 32.0;
+    line << (i ? " " : "") << (curve->fixed ? dvbridge_shape_at(&shape, x, 0.0, dvbridge_pq_of(most), 0.0, dvbridge_pq_of(peak))
+                                           : dvbridge_shape_before(&shape, x, dvbridge_pq_of(most)));
+  }
+  return line.str();
+}
+
+static void OfThePage(const char* file, bool write)
+{
+  if (write)
+  {
+    std::ofstream out(file, std::ios::binary);
+    std::mt19937 random(5);
+    const auto unit = [&random] { return static_cast<double>(random() >> 8) / 16777216.0; };
+    for (int n = 0; n < 120; ++n)
+    {
+      Curve curve = Drawn(n % 2 == 1, static_cast<float>(std::round(std::pow(10.0, 1.7 + 2.3 * unit()))), {});
+      std::set<double> films;
+      for (int i = 0, points = 1 + static_cast<int>(unit() * (n % 10 ? 7 : 17)); i < points; ++i)
+        films.insert(std::pow(10.0, 6.1 * unit() - 2.3));
+      double display = 0.0;
+      for (const double film : films)
+      {
+        display = std::max(display * (n % 7 ? 1.0 : 0.9), film * std::pow(10.0, 0.7 * unit() - 0.45));
+        curve.points.push_back({static_cast<float>(film), static_cast<float>(display)});
+      }
+      std::string text = CurvesText({curve});
+      text = text.substr(text.find('|') + 1);
+      const double most = std::round(std::pow(10.0, 2.0 + 2.0 * unit())), peak = std::round(std::pow(10.0, 1.7 + 1.5 * unit()));
+      out << LineOf(text, std::max(most, peak), peak) << '\n';
+    }
+  }
+  std::ifstream in(file, std::ios::binary);
+  int lines = 0, taken = 0, wrong = 0;
+  for (std::string line; std::getline(in, line); ++lines)
+  {
+    const auto parts = Split(line, '\t');
+    if (parts.size() < 4)
+    {
+      ++wrong;
+      continue;
+    }
+    std::istringstream was{line}, is{LineOf(std::string(parts[0]), NumberOf(parts[1]).value_or(0), NumberOf(parts[2]).value_or(0))};
+    std::string a, b;
+    for (int i = 0; i < 4; ++i)
+    {
+      std::getline(was, a, '\t');
+      std::getline(is, b, '\t');
+      wrong += a != b;
+    }
+    taken += a == "yes";
+    double x = 0, y = 0;
+    int values = 0;
+    for (; was >> x && is >> y; ++values)
+      wrong += !(std::abs(x - y) < 1e-7);
+    wrong += values != (a == "yes" ? 33 : 0);
+  }
+  Check(lines == 120 && taken > 40 && taken < 110 && !wrong,
+        "the curves that the page is tried with are what is drawn (" + std::to_string(lines) + ", " + std::to_string(taken) + " taken, " + std::to_string(wrong) + " wrong)");
+}
+
 static void Integers()
 {
   const dvbridge_shape none = ShapeOf(0, 0, 0, 0, 0, nullptr);
@@ -319,13 +482,15 @@ static void Refused()
   }
 }
 
-int main()
+int main(int argc, char** argv)
 {
   Refused();
   Fine();
   In3D();
   OwnColours();
   Drawing();
+  Drafts();
+  OfThePage(argc > 1 ? argv[1] : "", argc > 2);
   Integers();
   States();
   std::printf(g_failures ? "FAILED: %d of %d\n" : "PASSED: %d failed of %d\n", g_failures, g_checks);

@@ -29,7 +29,11 @@ def cut(source, start, stop):
     return source[at:source.index(stop, at)]
 
 
-override = cut(kodi, 'std::optional<int> Override(const char* setting, unsigned int video)', '\n}\n') + '\n}\n'
+header = open(os.path.join(tree, 'xbmc/settings/HadesProfilesKodi.h'), encoding='utf-8').read()
+# (Override() with who asks it as if there was another profile: CAsIf)
+override = (cut(header, 'class CAsIf\n', '\n};\n') + '\n};\n' + cut(kodi, 'namespace\n{\nthread_local const Profile* t_asIf', '\n}\n') + '\n}\n' +
+            cut(kodi, 'CAsIf::CAsIf(const Profile& profile)', 'std::optional<int> Override(') +
+            cut(kodi, 'std::optional<int> Override(const char* setting, unsigned int video)', '\n}\n') + '\n}\n')
 end = '// END_OF_PICTURE_STORE\n'
 if text.count(end) != 1 or text.count('\nint main()\n') != 1:
     raise ValueError('the test of the choices for a film')

@@ -11,6 +11,8 @@
 //     with nothing set; then the cases of a list that hand_check.py makes, each with its values, and written for
 //     hand_check.py, which works out every one of them in double precision from the picture with nothing set;
 //   - what dvbridge_lut_chain_at() says is what is drawn;
+//   - and the curve that dvbridge_render_curve() says is the one that the greys of the picture have, in every way and with
+//     every shape, and that of another peak of the film the one of a film of that peak;
 //   - every value in its centre: nothing applied, the same bytes;
 //   - to compare: the left half with the film's colour alone, the right one with all of it, to the bit;
 //   - Low-Latency takes all of it, and native Dolby Vision none: the same bytes;
@@ -422,6 +424,54 @@ static double FurthestLight(const struct route* route, const struct dvbridge_lut
   return most;
 }
 
+// The greys of the ramp of the picture drawn, against the curve that the renderer says of a mapping, or of it as a film of
+// another peak: the furthest that one is from the other, in codes of 12-bit PQ
+static const uint16_t* g_chart;
+
+static double FurthestCurve(const struct dvbridge_renderer* r, const struct route* route, const struct dvbridge_hdr10_mapping* m,
+                            float of_peak, const float* drawn, struct dvbridge_curve* told)
+{
+  enum { GREYS = W / 5 };
+  static float film[GREYS][3], shown[GREYS][3];
+  static double place[GREYS];
+  double most = 0.0;
+  if (!dvbridge_render_curve(r, m, of_peak, film[0], shown[0], 1, told))
+    return 1e9;
+  // (a curve that stays the same for every film goes on over all that a film may have, and one that takes a film up over
+  // what is in it; the others, over what the display shows too)
+  const double peak = m->shape.curve == DVBRIDGE_SHAPE_FIXED ? 10000.0
+                      : m->expand                             ? (double)told->brightest
+                                                              : fmax((double)told->brightest, (double)m->peak);
+  for (int i = 0; i < GREYS; ++i)
+  {
+    const double e = fmin(fmax(((double)g_chart[128 * W + i * 5] - 64.0) / 876.0, 0.0), 1.0);
+    double light = dvbridge_pq_nits(e);
+    if (route->plain.hlg)
+    {
+      // (BT.2100: the light of the scene, and what a display of that peak shows of it)
+      const double scene = e <= 0.5 ? e * e / 3.0 : (exp((e - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+      light = (double)told->film_peak * pow(scene, 1.2 * pow(1.111, log2((double)told->film_peak / 1000.0)));
+    }
+    // (its sixteenth of an octave: where it begins, its middle, its end, and how far into it this light is)
+    int octave = 0;
+    const double share = frexp(fmin(light / peak, 1.0 - 1e-9), &octave) * 32.0 - 16.0, cell = floor(share);
+    for (int k = 0; k < 3; ++k)
+      film[i][k] = (float)(peak * ldexp((16.0 + cell + 0.5 * k) / 32.0, octave));
+    place[i] = share - cell;
+  }
+  if (!dvbridge_render_curve(r, m, of_peak, film[0], shown[0], 3 * GREYS, told))
+    return 1e9;
+  for (int i = 0; i < GREYS; ++i)
+  {
+    const float* p = drawn + (128 * W + i * 5) * 4;
+    const double got = route->fine.pq ? (double)p[1] : dvbridge_pq_of((double)m->peak * pow(fmax((double)p[1], 0.0), route->fine.gamma));
+    const double a = (double)shown[i][0], half = (double)shown[i][1], b = (double)shown[i][2], t = place[i];
+    const double said = a + t * (4.0 * half - 3.0 * a - b + t * (2.0 * (a + b) - 4.0 * half));
+    most = fmax(most, 4095.0 * fabs(got - dvbridge_pq_of(fmax(said, 0.0))));
+  }
+  return most;
+}
+
 // --- the same steps in the shaders of Kodi's own renderer (dvbridge_lut_glsl.h, gles_lut3d.frag)
 
 #define KW 240
@@ -751,6 +801,7 @@ int main(int argc, char** argv)
     free(curve);
     free(table);
   }
+  g_chart = chart;
   Random_curves();
   Routes();
 
@@ -817,7 +868,8 @@ int main(int argc, char** argv)
   dvbridge_fine_centre(&centre.fine);
   int cases = 0, asked = 0, centred = 0, applied = 0, unread = 0, refused = 0, read = 0;
   double furthest = 0.0, furthest_light = 0.0, kodi = 0.0, kodi_light = 0.0;
-  int kodi_drawn = 0, kodi_asked = 0;
+  int kodi_drawn = 0, kodi_asked = 0, curves = 0, curves_wrong = 0;
+  double curve_far = 0.0, curve_least = 1e9;
   for (char *line = strtok(list, "\n"), *next; line; line = strtok(NULL, "\n"))
   {
     char name[64], what[512];
@@ -850,6 +902,35 @@ int main(int argc, char** argv)
       const int same = ok && Make(route, &centre, files, &d) && dvbridge_lut_chain_empty(&d.chain) &&
                        Draw(r, &b.frame, &route->plain, &d.m, &d.chain, with) && !dvbridge_render_lut_applied(r) && Same(off, with);
       centred += same;
+      struct dvbridge_curve told = {0};
+      if (ok && route->m.enabled)
+      {
+        const double far = FurthestCurve(r, route, &d.m, 0.0f, with, &told);
+        printf("curve %s: %.3g codes of 12 bits apart; peak %g, black %g, brightest %g, %s%s%s\n", rest, far, (double)told.peak,
+               (double)told.black, (double)told.brightest, told.sdr ? "sdr " : "", told.scene ? "scene " : "", told.own_curve ? "its own" : "");
+        const float brightest = told.brightest;
+        curve_far = fmax(curve_far, far);
+        // ... and as a film of 1000 cd/m2, which is then drawn; the one of now is another where that one is
+        if (!route->plain.hlg)
+        {
+          struct dvbridge_plain other = {.max_luma = 1000.0f, .min_luma = 0.005f};
+          const double was = FurthestCurve(r, route, &d.m, 1000.0f, with, &told);
+          const int drew = Draw(r, &b.frame, &other, &d.m, &d.chain, again);
+          const double now = drew ? FurthestCurve(r, route, &d.m, 0.0f, again, &told) : 1e9;
+          printf("curve %s of 1000 cd/m2: %.3g apart; what is drawn was %.3g from it\n", rest, now, was);
+          curve_far = fmax(curve_far, now);
+          // (a display that shows all of both shows each as it is)
+          if ((brightest < 900.0f || brightest > 1100.0f) && route->m.peak < fmaxf(brightest, 1000.0f))
+            curve_least = fmin(curve_least, was);
+          // (what it says of another film peak is what the film of that peak has)
+          Draw(r, &b.frame, &route->plain, &d.m, &d.chain, with);
+          const double same_film = FurthestCurve(r, route, &d.m, 1000.0f, again, &told);
+          curve_far = fmax(curve_far, same_film);
+          ++curves;
+          curves_wrong += told.scene || told.own_curve || told.brightest > 1000.5f;
+        }
+        ++curves;
+      }
       if (!ok || !Write(out, name, off) || !same)
       {
         snprintf(what, sizeof what, "%s: drawn (%d), and every value in its centre the same bytes (%d)", rest, ok, same);
@@ -912,6 +993,15 @@ int main(int argc, char** argv)
         if (!drew || (d.chain.part[DVBRIDGE_LUT_PART_COLOUR] ? light > 0.01 : signal > 1.0 / 16384.0))
           printf("kodi %s %d: drawn %d, %.3g apart, %.3g of the light\n", name, k ? 300 : 100, drew, signal, light);
       }
+    // ... and the curve that is said is the one of the picture, where nothing else changes its greys
+    if (ok && empty && d.m.enabled)
+    {
+      struct dvbridge_curve told = {0};
+      const double curve = FurthestCurve(r, route, &d.m, 0.0f, with, &told);
+      printf("curve %s: %.3g apart\n", name, curve);
+      curve_far = fmax(curve_far, curve);
+      ++curves;
+    }
     if (!ok || !took || !Write(out, name, with))
     {
       snprintf(what, sizeof what, "%s: drawn (%d), its steps applied (%d)", name, ok, took);
@@ -930,6 +1020,9 @@ int main(int argc, char** argv)
     Check(furthest <= 1.0 / 16384.0 && furthest_light > 0.0 && furthest_light <= 0.01, what);
     snprintf(what, sizeof what, "the shaders of Kodi's own renderer draw the same steps (%d of %d, GLSL ES 1.00 in full range and 3.00 in limited, to compare too): at most %.2g apart, and with colour %.2g of a pixel's light", kodi_drawn, kodi_asked, kodi, kodi_light);
     Check(kodi_asked > 0 && kodi_drawn == kodi_asked && kodi <= 1.0 / 16384.0 && kodi_light > 0.0 && kodi_light <= 0.01, what);
+    snprintf(what, sizeof what, "the curve that dvbridge_render_curve() says is the one that is drawn (%d curves, %d wrong in what else is said): at most "
+             "%.2g codes of 12-bit PQ apart, where a film of another peak is %.2g or more", curves, curves_wrong, curve_far, curve_least);
+    Check(curves > 0 && !curves_wrong && curve_far <= 1.0 && curve_least > 4.0, what);
     snprintf(what, sizeof what, "the files that cannot be done exactly are refused, with why (%d; %d read)", refused, read);
     Check(refused > 0 && !read, what);
   }
