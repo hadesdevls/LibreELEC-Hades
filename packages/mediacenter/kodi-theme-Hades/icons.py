@@ -157,3 +157,10 @@ Icon().line((42, 26), (110, 26), (110, 94), (42, 94), (10, 60), closed=True).lin
 Icon().line((12, 50), (12, 74), (108, 74), (108, 50)).save("key-space")
 word("áéö").save("key-accents")
 word("abc").save("key-letters")
+
+# in place of a picture that is not there, in the cards that fit it whole: with its margin, and in the grey of the rest
+for name in ("livetv", "radio", "record", "timer", "search"):
+    drawing = Image.open(out / f"{name}.png").getchannel("A")
+    alpha = Image.new("L", (200, 200), 0)
+    alpha.paste(drawing, (40, 40))
+    Image.merge("RGBA", [Image.new("L", (200, 200), level) for level in (198, 201, 208)] + [alpha]).save(out / f"card-{name}.png", optimize=True)
