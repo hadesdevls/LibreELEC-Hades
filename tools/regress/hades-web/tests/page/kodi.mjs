@@ -212,15 +212,15 @@ export function answers(l = 0) {
   // (a projector of JVC that is on, asked for by somebody who looks: xbmc/network/hadesweb/WebProjector.cpp)
   const LEVELS = [['0', w('Low', 'Bajo')], ['2', w('Mid', 'Medio')], ['1', w('High', 'Alto')]], SWITCH = [['0', w('Off', 'Apagado')], ['1', w('On', 'Encendido')]];
   const MODES = [['01', 'Cinema'], ['03', 'Natural'], ['04', 'HDR10', 1], ['0B', 'Frame Adapt HDR'], ['14', 'HLG'], ['15', 'HDR10+'], ['17', 'Filmmaker Mode'], ['0C', 'User 1']];
-  const thing = (id, en, es, more) => ({id, n: w(en, es), at: {mode: 'picture', gamma: 'picture', hdrlevel: 'picture', eshift: 'picture', latency: 'more', mask: 'lens', lenslock: 'aid', pattern: 'aid'}[id] ?? 'light', ...more});
+  const thing = (id, en, es, more) => ({id, n: w(en, es), at: {mode: 'picture', gamma: 'picture', hdrlevel: 'picture', eshift: 'picture', latency: 'more', stereo: 'more', mask: 'lens', lenslock: 'aid', pattern: 'aid'}[id] ?? 'light', ...more});
   const ofIt = [thing('light', 'Light output', 'Potencia de la luz', {values: LEVELS}), thing('laser', 'Laser power, by number', 'Potencia del láser, por número', {least: 109, most: 219}),
     thing('dynamic', 'Dynamic light control', 'Control dinámico de la luz', {values: [['0', w('Off', 'Apagado')], ['1', w('Low', 'Bajo')], ['3', w('Balanced', 'Equilibrado')], ['2', w('High', 'Alto')]]}),
     thing('black', 'Deep Black', 'Negro profundo', {values: SWITCH, sw: ['0', '1']}), thing('gamma', 'Gamma', 'Gamma', {values: [['00', '2.2'], ['08', '2.4'], ['15', 'HDR (auto)'], ['04', 'Custom 1']]}),
     thing('hdrlevel', 'HDR level', 'Nivel de HDR', {values: [['0', 'Auto'], ['1', '-2'], ['2', '-1'], ['3', '0'], ['4', '1'], ['5', '2']]}),
     thing('eshift', 'e-shift (more pixels)', 'e-shift (más píxeles)', {values: SWITCH, sw: ['0', '1']}), thing('latency', 'Low latency', 'Baja latencia', {values: SWITCH, sw: ['0', '1']})];
-  const at = {light: '2', laser: 160, dynamic: '3', black: '1', gamma: '15', hdrlevel: '0', eshift: '1', latency: '0', mask: '2', lenslock: '0', pattern: '0'};
+  const at = {light: '2', laser: 160, dynamic: '3', black: '1', gamma: '15', hdrlevel: '0', eshift: '1', latency: '0', stereo: '1', mask: '2', lenslock: '0', pattern: '0'};
   const beam = {rev: 7, brand: 'JVC', allowed: true, model: 'B8A2', state: w('On', 'Encendido'), power: 'on', problem: false, switch: true, mine: true, reading: false, lens: 0,
-    items: [thing('mode', 'Picture mode', 'Modo de imagen', {values: MODES, v: '0B', t: 'Frame Adapt HDR'}), ...ofIt, thing('mask', 'Mask the edges', 'Tapar los bordes', {values: [['2', w('Off', 'Apagado')], ['1', w('On', 'Encendido')]], sw: ['2', '1']}),
+    items: [thing('mode', 'Picture mode', 'Modo de imagen', {values: MODES, v: '0B', t: 'Frame Adapt HDR'}), ...ofIt, thing('stereo', '3D', '3D', {values: [['0', '2D'], ['1', 'Auto'], ['3', 'Side By Side'], ['4', 'Top and Bottom']]}), thing('mask', 'Mask the edges', 'Tapar los bordes', {values: [['2', w('Off', 'Apagado')], ['1', w('On', 'Encendido')]], sw: ['2', '1']}),
       thing('lenslock', 'Lens lock', 'Bloqueo de la lente', {values: SWITCH, sw: ['0', '1']}), thing('pattern', 'Lens test pattern', 'Patrón de prueba de la lente', {values: SWITCH, sw: ['0', '1']})]
       .map(i => i.id in at ? {...i, v: at[i.id], t: i.values?.find(v => v[0] === at[i.id])?.[1] ?? String(at[i.id])} : i),
     memories: ['16:9', '2.40:1', '2.76:1', '1.85:1', '4:3', '6', '7', '8', '9', '10'], hours: 1284, in: {w: 3840, h: 2160, r: 2398, depth: '12', space: '4:2:2', colorimetry: 'BT.2020', hdr: 'HDR10'},
@@ -229,6 +229,7 @@ export function answers(l = 0) {
       n, '', v, '-1', [['-1', w('Leave it as it is', 'Dejarlo como está')], ...MODES.map(m => m.slice(0, 2))]), extras}))};
   const lamps = category('system.projector', w('Projector', 'Proyector'), [[w('Projector', 'Proyector'), bool('hadesprojectorlens', w('Lens memory by the shape of the film', 'Memoria de lente según la forma'), '', true, false),
     bool('hadesprojectorpoweron', w('Turn it on with the PC', 'Encenderlo con el PC'), '', false, false), bool('hadesprojectorpoweroff', w('Turn it off with the PC', 'Apagarlo con el PC'), '', false, false),
+    bool('hadesprojectorstereo', w('Switch the projector to 3D', 'Poner el proyector en 3D'), '', true, true),
     bool('hadesprojectorhours', w('Notices of the hours of its light', 'Avisos de las horas de su luz'), '', true, false)]]);
   // (the calibration of a screen: xbmc/network/hadesweb/WebCalibration.cpp)
   const greys = (...by) => Array.from({length: 17}, (_, i) => by.map(f => Math.round(10000 * i / 16 + 100 * f(i / 16)))).flat();
@@ -255,7 +256,7 @@ export function answers(l = 0) {
     86: {level: 3, cats: names, all: finds},
     137: {on: true, most: 16, list: [{n: w('Dark room', 'Sala a oscuras'), f: 'dv', fn: 'Dolby Vision', p: [0, 1000], pn: w('1000 nits or less', '1000 nits o menos'), s: [
       [S.brighter.id, 1, S.brighter.n, S.brighter.o[1][1]], [S.cm.id, 1, S.cm.n, w('Yes', 'Sí')]]},
-    {n: w('Old films', 'Películas antiguas'), f: 'sdr', fn: 'SDR', vn: '1920 × 1080', v: {w: 1920, h: 1080}, s: [[S.bands.id, 1, S.bands.n, S.bands.o[1][1]], [S.sharp.id, 20, S.sharp.n, '20 %']]}],
+    {n: w('Old films', 'Películas antiguas'), f: 'sdr', fn: 'SDR', vn: '1920×1080 · 2D', v: {w: 1920, h: 1080, r: 0, s: 0, e: 1}, s: [[S.bands.id, 1, S.bands.n, S.bands.o[1][1]], [S.sharp.id, 20, S.sharp.n, '20 %']]}],
     formats: [['any', w('Any format', 'Cualquier formato')], ['dv', 'Dolby Vision'], ['hdr10', 'HDR10'], ['hlg', 'HLG'], ['sdr', 'SDR']], rates: [23.976, 24, 25, 50, 59.94, 60],
     controls: [own(S.lift, 'try', true, '12'), own(S.brighter, 'profile', true, '1'), own(S.cm, 'normal', true), own(S.curve, 'set', false), own(S.light, 'normal', false),
       own(S.detail, 'normal', false), own(S.edges, 'normal', false), own(S.bands, 'normal', false), own(S.sharp, 'normal', false),

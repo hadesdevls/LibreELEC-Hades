@@ -1168,6 +1168,18 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       });
       await press(page, 'rules');
       check(await reads(page, '.rule.now', 'Dolby Vision, 1000 nits or less'), 'picture: the rule in use, in words');
+      const chosen = name => page.run(`document.querySelector('[aria-label="${T[name]}"]').value`);
+      const chooses = (name, value) => page.run(`(() => { const s = document.querySelector('[aria-label="${T[name]}"]'); s.value = '${value}';
+        s.dispatchEvent(new Event('change')); })()`);
+      await does(far, 'picture: a line for what is shown in 3D, of the same size', o => o.length === 1 && o[0][1] === '2' &&
+        same(JSON.parse(o[0][2]).v, {w: 1920, h: 1080, r: 0, s: 0, e: 2}), async () => {
+        await touch(page, '.rule:not(.now)');
+        check(await chosen('rule.seen') === '1' && await page.run(`document.querySelector('[aria-label="${T['rule.video']}"]').selectedOptions[0].text`) === '1920×1080',
+          'picture: its size, and apart whether it is shown in 3D');
+        await chooses('rule.seen', 2);
+        await press(page, 'save');
+        check(await page.until(`!document.querySelector('.sheet')`), 'picture: it closes when it is saved');
+      });
       await does(far, 'picture: a line up, and out', [['rulemove', 2], ['ruleout', 2]], async () => {
         for (const what of ['rule.up', 'rule.out']) {
           await touch(page, '.rule:not(.now)');
@@ -1176,9 +1188,9 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
         }
       });
       await does(far, 'picture: a new line', o => o.length === 1 && o[0][1] === '0' && same(JSON.parse(o[0][2]), {n: 'Dolby Vision', f: 'dv', p: [0, 1000], d: 'any',
-        s: {'videoscreen.hadesdvblacklift': 20}}), async () => {
+        v: {w: 0, h: 0, r: 0, s: 0, e: 0}, s: {'videoscreen.hadesdvblacklift': 20}}), async () => {
         await press(page, 'rule.add');
-        await page.run(`(() => { const s = document.querySelector('[aria-label="${T['rule.peak']}"]'); s.value = '0,1000'; s.dispatchEvent(new Event('change')); })()`);
+        await chooses('rule.peak', '0,1000');
         await press(page, 'save');
       });
       await press(page, 'tests');
@@ -1205,7 +1217,7 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       await press(page, 'rule.add');
       check(await page.until(`document.querySelector('.sheet [aria-label="${T['rule.format']}"]')?.value === 'sdr' && !document.querySelector('.sheet [aria-label="${T['rule.peak']}"]').checkVisibility()`),
         'picture: a line for SDR does not ask for a light that it does not say');
-      await does(far, 'picture: a line for SDR', o => o.length === 1 && same(JSON.parse(o[0][2]), {n: 'SDR', f: 'sdr', d: 'any', s: {'videoscreen.hadessharpness': 20}}), () => press(page, 'save'));
+      await does(far, 'picture: a line for SDR', o => o.length === 1 && same(JSON.parse(o[0][2]), {n: 'SDR', f: 'sdr', d: 'any', v: {w: 0, h: 0, r: 0, s: 0, e: 0}, s: {'videoscreen.hadessharpness': 20}}), () => press(page, 'save'));
       // HDR that goes as it is: the light is of the TV
       gives(far, '137', {...mine, film: {...mine.film, f: 'hdr10'}, controls: mine.controls.map(c => ({...c, here: c.id.endsWith('hadeschromaedges')}))});
       far.tell('pic', 3, pic({v: 6, try: {}, profile: -1, name: '', route: 'asis'}));
@@ -1774,6 +1786,8 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
         'projector: how it is, and what it receives');
       check(await page.run(`[...document.querySelectorAll('.cards h3')].filter(h => h.checkVisibility()).length`) === 5, 'projector: its cards');
       check(!await page.run(`document.querySelector('.cards').innerText.includes('Low latency')`), 'projector: what is for few is not in sight');
+      const by3d = `[...document.querySelectorAll('[data-id="videoscreen.hadesprojectorstereo"]')].some(e => e.checkVisibility())`;
+      check(!await page.run(by3d), 'projector: nor what it does with 3D');
       await does(far, 'projector: its light, its laser and a switch', [['projectorset', 'light', '1'], ['projectorset', 'laser', '200'], ['projectorset', 'black', '0']], async () => {
         await touch(page, '.cards .seg button:nth-child(3)');
         await sleep(100);
@@ -1791,6 +1805,16 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
         check(await reads(page, '.opens small', T['beam.refused']), 'projector: a mode that it did not take says so');
         await press(page, 'Natural');
       });
+      await press(page, 'advanced');
+      await does(far, 'projector: shown in 3D by hand, and by itself no more', [['projectorset', 'stereo', '3'], ['settingto', 'videoscreen.hadesprojectorstereo', 'false']], async () => {
+        await press(page, '3D');
+        await press(page, 'Side By Side');
+        await sleep(100);
+        await press(page, 'beam.with.3d');
+      });
+      change({items: beam.items.filter(i => i.id !== 'stereo')});
+      check(await page.until(`!${by3d}`), 'projector: one that has no such order is asked nothing');
+      await press(page, 'advanced.less');
       gives(far, '169', {waits: false, text: 'The projector is warming up.'});
       await press(page, 'e-shift (more pixels)');
       check(await page.until(`document.querySelector('#say.on')?.textContent === 'The projector is warming up.'`) &&
@@ -2039,6 +2063,9 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
     'beam-off-at-once': ['projector', 'projector.js', `now.power === 'on'\n    ? question(`, `now.power === 'never'\n    ? question(`, /off, not with one press/],
     'beam-refused-stays': ['projector', 'projector.js', `[came.last.item]`, `[]`, /is said, and is not there/],
     'beam-changed-unsaid': ['projector', 'projector.js', `out.push(rate(here));`, ``, /what gets there is not what goes out/],
+    'beam-3d-to-all': ['projector', 'projector.js', `!advanced.on() || !others.some(i => i.id === 'stereo')`, `!advanced.on()`, /has no such order/],
+    'rule-3d-unsent': ['picture', 'rules.js', `e: +seen.get()}`, `e: p?.v?.e || 0}`, /a line for what is shown in 3D/],
+    'rule-3d-in-size': ['picture', 'rules.js', `.filter(word => !/^[23]D$/.test(word))`, ``, /its size, and apart/],
     'beam-all-in-sight': ['projector', 'projector.js', `advanced.on() ? others : []`, `others`, /what is for few/],
     'lut-half-stays': ['calibration', 'halves.js', `if (!half?.isConnected ||`, `if (!half ||`, /closed, nothing is asked of it/],
     'lut-half-once': ['calibration', 'halves.js', `beat = setTimeout(pulse, 3000);`, ``, /for as long as it is asked for/],
