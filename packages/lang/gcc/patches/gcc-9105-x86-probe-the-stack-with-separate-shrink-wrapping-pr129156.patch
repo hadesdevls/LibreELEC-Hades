@@ -1,0 +1,112 @@
+From 78530c060b2385284733b370b2604d6af4d020b7 Mon Sep 17 00:00:00 2001
+From: Lili Cui <lili.cui@intel.com>
+Date: Fri, 4 Dec 2026 13:32:25 +0800
+Subject: [PATCH] x86: Fix separate shrink wrap missing stack clash probe with
+ red zone [PR129156]
+
+When a function uses both the red zone and separate shrink wrapping,
+ix86_expand_prologue allocates the whole frame in the red-zone register
+save path.  The allocation therefore does not go through the common
+allocation path and misses the ix86_adjust_stack_and_probe check, so no
+probe is emitted.  Remove that allocation and restore the setting of
+red_zone_used.
+
+This makes two changes, shown here for the new test with
+-fstack-clash-protection:
+
+  1. The registers saved in the main prologue are now stored in the red
+     zone with a mov before the stack adjustment, like other functions
+     on this path.
+  2. The frame is allocated by the common code, so the stack clash probe
+     (orb) is now emitted.
+
+    Before:
+        subq    $4104, %rsp
+        movq    %r12, 4088(%rsp)
+
+    After:
+        movq    %r12, -16(%rsp)      <-- 1. red-zone mov before the sub
+        subq    $4096, %rsp
+        orb     $0, (%rsp)           <-- 2. stack clash probe
+        subq    $8, %rsp
+
+gcc/ChangeLog:
+
+	PR target/129156
+	* config/i386/i386.cc (ix86_expand_prologue): Remove the frame
+	allocation for separate shrink wrapping from the red-zone
+	register save path.  Set red_zone_used there.
+
+gcc/testsuite/ChangeLog:
+
+	PR target/129156
+	* gcc.target/i386/pr129156.c: New test.
+
+(cherry picked from commit 804c0a04557c75997cbb131d43f075dc78a01efa)
+---
+ gcc/config/i386/i386.cc                  | 13 +---------
+ gcc/testsuite/gcc.target/i386/pr129156.c | 30 ++++++++++++++++++++++++
+ 2 files changed, 31 insertions(+), 12 deletions(-)
+ create mode 100644 gcc/testsuite/gcc.target/i386/pr129156.c
+
+diff --git a/gcc/config/i386/i386.cc b/gcc/config/i386/i386.cc
+index ce9ed0f..545cbb3 100644
+--- a/gcc/config/i386/i386.cc
++++ b/gcc/config/i386/i386.cc
+@@ -9525,19 +9525,8 @@ ix86_expand_prologue (void)
+ 		&& (! TARGET_STACK_PROBE
+ 		    || frame.stack_pointer_offset < CHECK_STACK_LIMIT))
+ 	{
+-	  HOST_WIDE_INT allocate_offset;
+-	  if (crtl->shrink_wrapped_separate)
+-	    {
+-	      allocate_offset = m->fs.sp_offset - frame.stack_pointer_offset;
+-
+-	      /* Adjust the total offset at the beginning of the function.  */
+-	      pro_epilogue_adjust_stack (stack_pointer_rtx, stack_pointer_rtx,
+-					 GEN_INT (allocate_offset), -1,
+-					 m->fs.cfa_reg == stack_pointer_rtx);
+-	      m->fs.sp_offset = cfun->machine->frame.stack_pointer_offset;
+-	    }
+-
+ 	  ix86_emit_save_regs_using_mov (frame.reg_save_offset);
++	  cfun->machine->red_zone_used = true;
+ 	  int_registers_saved = true;
+ 	}
+     }
+diff --git a/gcc/testsuite/gcc.target/i386/pr129156.c b/gcc/testsuite/gcc.target/i386/pr129156.c
+new file mode 100644
+index 0000000..a4fd1c6
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/i386/pr129156.c
+@@ -0,0 +1,30 @@
++/* PR target/129156 */
++/* { dg-do compile { target { ! ia32 } } } */
++/* { dg-require-effective-target supports_stack_clash_protection } */
++/* { dg-skip-if "no red zone and no separate shrink wrapping" { *-*-mingw* *-*-cygwin* } } */
++/* { dg-options "-O2 -fstack-clash-protection -mtune=generic -fomit-frame-pointer -fno-stack-protector -fdump-rtl-pro_and_epilogue" } */
++
++/* The locals fit in the probe interval, but the 4104 bytes allocated for
++   the locals and the two saved registers do not, so the allocation must
++   be probed.  %r12 is saved in the red zone before the allocation.  */
++
++void bar (char *);
++
++long
++foo (long x)
++{
++  register long r12 __asm__ ("r12") = x;
++  __asm__ volatile ("" : "+r" (r12));
++  if (x < 0)
++    return r12;
++
++  char buf[4080];
++  register long r13 __asm__ ("r13") = x;
++  __asm__ volatile ("" : "+r" (r13));
++  bar (buf);
++  return r12 + r13;
++}
++
++/* { dg-final { scan-rtl-dump "The components we wrap separately are \\\[sep 41\\\]" "pro_and_epilogue" } } */
++/* { dg-final { scan-assembler "mov\[lq\]\[ \t\]+%r12, -16\\(%\[re\]sp\\)" } } */
++/* { dg-final { scan-assembler-times "or\[qlb\]\[ \t\]+\\\$0, \\(%\[re\]sp\\)" 1 } } */
