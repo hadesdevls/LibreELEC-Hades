@@ -1,0 +1,315 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Fri, 4 Dec 2026 14:42:24 +0000
+Subject: [PATCH] [Bluray] Know a cached disc image is a bluray without
+ mounting it
+
+A scan asks whether a disc image is a bluray once for each episode on
+it, and each probe looks for the disc's index in the image's volume.
+Kodi's directory cache answers that without a mount while it holds the
+disc's listing, but it holds only 50 folders, so where other discs are
+read in between, as when a scan reads discs ahead (#30426), it has often
+dropped a disc's listing by the time the scan reaches the disc. On a
+Raspberry Pi 4, with four discs read at once, the scan's thread then
+mounted 25 TV disc images once for each of their episodes, 162 mounts,
+6.3 s, where with two at once it mounted 34, and the movie disc images
+77 times, 3.6 s, against 14.
+
+A disc whose playlists the disc cache holds was read as a bluray, so
+where the directory cache holds none of the disc's listing,
+IsBlurayDiscImage() asks the disc cache, and probes only a disc it
+doesn't know, or one replaced since at the same path: the image's
+modification time and size, which the disc's listing checks the cache
+against already, must still be those its playlists were read from. A
+stat of the image is a round trip where a mount was several. Where the
+directory cache holds the listing it still answers first, from memory,
+as before.
+
+CheckDisc() now drops the playlists, and their maps and streams, read
+before the disc had a fingerprint, as when its image couldn't be stat-ed
+then, once it has one: they may be another disc's, and HasMaps() would
+vouch for maps made from them under the new fingerprint. They are read
+again; the disc's name and the like are kept.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 1f57a5fc6b518a3b6f7fed25b97d755da4d993df)
+
+Hades: without its test over UDF, whose file this branch has not.
+---
+ xbmc/filesystem/BlurayDirectory.cpp          |  6 +-
+ xbmc/filesystem/BlurayDiscCache.cpp          | 35 +++++++++-
+ xbmc/filesystem/BlurayDiscCache.h            | 15 +++++
+ xbmc/filesystem/test/TestBlurayDiscCache.cpp | 71 ++++++++++++++++++++
+ xbmc/utils/DiscsUtils.cpp                    | 29 ++++++++
+ 5 files changed, 152 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/filesystem/BlurayDirectory.cpp b/xbmc/filesystem/BlurayDirectory.cpp
+index 630f3acd8c1a218535dc19bbc06fed5c58f8e772..cdde20783e0379000d843cd6bcb01ee39aab0d46 100644
+--- a/xbmc/filesystem/BlurayDirectory.cpp
++++ b/xbmc/filesystem/BlurayDirectory.cpp
+@@ -100,9 +100,9 @@ std::string GetCachePath(const CURL& url, const std::string& realPath)
+ //! while its index or image is unchanged
+ void CheckCachedDisc(const std::string& cachePath, const std::string& discFile)
+ {
+-  if (struct __stat64 st{}; CFile::Stat(discFile, &st) == 0)
+-    CServiceBroker::GetBlurayDiscCache()->CheckDisc(cachePath,
+-                                                    fmt::format("{}:{}", st.st_mtime, st.st_size));
++  const std::string fingerprint{CBlurayDiscCache::GetFingerprint(discFile)};
++  if (!fingerprint.empty())
++    CServiceBroker::GetBlurayDiscCache()->CheckDisc(cachePath, fingerprint);
+ }
+ 
+ bool GetPlaylistInfoFromCache(const CURL& url,
+diff --git a/xbmc/filesystem/BlurayDiscCache.cpp b/xbmc/filesystem/BlurayDiscCache.cpp
+index b0b3d4186cbd0388cc360825c647d2d501c5c0fb..bed5ae787708792858c1a7a8cab4eba843d72fc3 100644
+--- a/xbmc/filesystem/BlurayDiscCache.cpp
++++ b/xbmc/filesystem/BlurayDiscCache.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "BlurayDiscCache.h"
+ 
++#include "File.h"
+ #include "URL.h"
+ #include "bluray/PlaylistStructure.h"
+ #include "utils/URIUtils.h"
+@@ -16,6 +17,8 @@
+ #include <algorithm>
+ #include <ranges>
+ 
++#include <fmt/format.h>
++
+ using namespace XFILE;
+ 
+ namespace
+@@ -156,6 +159,18 @@ bool CBlurayDiscCache::GetMaps(const std::string& path,
+   return false;
+ }
+ 
++bool CBlurayDiscCache::HasMaps(const std::string& path, std::string& fingerprint) const
++{
++  std::unique_lock lock(m_cs);
++
++  const Disc* disc{Find(path)};
++  if (!disc || !disc->mapsSet)
++    return false;
++
++  fingerprint = disc->fingerprint;
++  return true;
++}
++
+ bool CBlurayDiscCache::GetClipStreamInfo(const std::string& path,
+                                          const std::string& clipFiles,
+                                          StreamMap& streams) const
+@@ -273,7 +288,25 @@ void CBlurayDiscCache::CheckDisc(const std::string& path, const std::string& fin
+     m_cache.erase(GetDiscKey(path));
+   }
+ 
+-  FindOrCreate(path).fingerprint = fingerprint;
++  Disc& disc{FindOrCreate(path)};
++  // The playlists and their streams read before the disc could be told apart, as when it couldn't
++  // be stat-ed then, may be another disc's, so they are read again. Its name and the like are kept.
++  if (disc.fingerprint != fingerprint)
++  {
++    disc.mapsSet = false;
++    disc.playlists.clear();
++    disc.streamMap.clear();
++  }
++  disc.fingerprint = fingerprint;
++}
++
++std::string CBlurayDiscCache::GetFingerprint(const std::string& discFile)
++{
++  struct __stat64 st = {};
++  if (CFile::Stat(discFile, &st) != 0)
++    return {};
++
++  return fmt::format("{}:{}", st.st_mtime, st.st_size);
+ }
+ 
+ void CBlurayDiscCache::Clear()
+diff --git a/xbmc/filesystem/BlurayDiscCache.h b/xbmc/filesystem/BlurayDiscCache.h
+index f16041f89be328e2b0efa82417705094a25198a4..ed598c8cb21c7daabdfa24441a0e1f171dcc63c7 100644
+--- a/xbmc/filesystem/BlurayDiscCache.h
++++ b/xbmc/filesystem/BlurayDiscCache.h
+@@ -89,6 +89,14 @@ public:
+                PlaylistMap& playlistmap,
+                ClipMap& clipmap,
+                CFileItemList& itemmap) const;
++  /*!
++   \brief Get whether the disc's playlists have been read, without copying them as GetMaps() does.
++   A disc they were read from is a bluray, while it is still the disc at the path.
++   \param[out] fingerprint of the disc they were read from, as CheckDisc() was last given it; set
++   only when true is returned
++   \return true if the disc's playlists have been read
++   */
++  bool HasMaps(const std::string& path, std::string& fingerprint) const;
+   bool GetClipStreamInfo(const std::string& path,
+                          const std::string& clipFiles,
+                          StreamMap& streams) const;
+@@ -137,6 +145,13 @@ public:
+    */
+   void CheckDisc(const std::string& path, const std::string& fingerprint);
+ 
++  /*!
++   \brief Identify a disc's content by the modification time and size of its index or image, as
++   CheckDisc() is given it.
++   \return empty if the file can't be found
++   */
++  static std::string GetFingerprint(const std::string& discFile);
++
+ private:
+   /*!
+    \brief Find a disc, recording that it has been used. m_cs must be held.
+diff --git a/xbmc/filesystem/test/TestBlurayDiscCache.cpp b/xbmc/filesystem/test/TestBlurayDiscCache.cpp
+index 1ec220cb408317710496fc7e290b68cb45a8b605..cfe2aa314a4129e23a2c0850ef26b80604f2da3a 100644
+--- a/xbmc/filesystem/test/TestBlurayDiscCache.cpp
++++ b/xbmc/filesystem/test/TestBlurayDiscCache.cpp
+@@ -6,6 +6,7 @@
+  *  See LICENSES/README.md for more information.
+  */
+ 
++#include "FileItemList.h"
+ #include "ServiceBroker.h"
+ #include "filesystem/BlurayDirectory.h"
+ #include "filesystem/BlurayDiscCache.h"
+@@ -128,6 +129,39 @@ TEST(TestBlurayDiscCache, ProbeDisc_DropsWhatAReplacedDiscCached)
+     CServiceBroker::UnregisterBlurayDiscCache();
+ }
+ 
++// A disc is held once anything is cached for it, but only one whose playlists were read is known to
++// have them, and from which disc they were read
++TEST(TestBlurayDiscCache, HasMaps_OnlyOnceTheDiscsPlaylistsAreRead)
++{
++  CBlurayDiscCache cache;
++  cache.CheckDisc(DISC, "1:1");
++  cache.SetMenuSupport(DISC, true);
++  std::string fingerprint;
++  EXPECT_FALSE(cache.HasMaps(DISC, fingerprint));
++
++  cache.SetMaps(DISC, {}, {}, {});
++  EXPECT_TRUE(cache.HasMaps(DISC, fingerprint));
++  EXPECT_EQ("1:1", fingerprint);
++  EXPECT_FALSE(cache.HasMaps("D:\\Movies\\Other\\", fingerprint));
++}
++
++// A disc is told from one replaced at its path by its index's or image's time and size, which a
++// file that isn't there has none of
++TEST(TestBlurayDiscCache, GetFingerprint_OnlyOfAFileThatIsThere)
++{
++  const std::string disc{
++      CSpecialProtocol::TranslatePath("special://temp/TestBlurayDiscCacheFingerprint/")};
++  ASSERT_TRUE(CDirectory::Create(disc));
++  ASSERT_TRUE(CDirectory::Create(URIUtils::AddFileToFolder(disc, "BDMV")));
++  WriteIndex(disc, "a disc");
++  const std::string index{URIUtils::AddFileToFolder(disc, "BDMV", "index.bdmv")};
++  const std::string fingerprint{CBlurayDiscCache::GetFingerprint(index)};
++  CDirectory::RemoveRecursive(disc);
++
++  EXPECT_TRUE(fingerprint.ends_with(":6")) << fingerprint;
++  EXPECT_TRUE(CBlurayDiscCache::GetFingerprint(index).empty());
++}
++
+ TEST(TestBlurayDiscCache, CheckDisc_KeepsTheSameDisc)
+ {
+   CBlurayDiscCache cache;
+@@ -141,6 +175,43 @@ TEST(TestBlurayDiscCache, CheckDisc_KeepsTheSameDisc)
+   EXPECT_EQ(title, "Movie");
+ }
+ 
++// Playlists and their streams read while the disc couldn't be told apart, as when its index or
++// image couldn't be stat-ed, may be another disc's once it can be, so they are read again - the
++// maps a listing makes as well as the playlists it makes them from. Its name is kept.
++TEST(TestBlurayDiscCache, CheckDisc_DropsPlaylistsReadBeforeTheDiscWasKnown)
++{
++  CBlurayDiscCache cache;
++  cache.SetDiscTitle(DISC, "Movie");
++  cache.SetPlaylistInfo(DISC, 800, Playlist({{848, 10min}}));
++  const std::string clipFiles{GetStreamClipFiles(Playlist({{848, 10min}}))};
++  StreamMap streams;
++  streams.emplace(0x1011, std::make_shared<TSVideoStreamInfo>());
++  cache.SetClipStreamInfo(DISC, clipFiles, streams);
++  cache.SetMaps(DISC, {}, {}, {});
++
++  cache.CheckDisc(DISC, "1:100");
++
++  std::string fingerprint;
++  EXPECT_FALSE(cache.HasMaps(DISC, fingerprint));
++  PlaylistMap playlists;
++  ClipMap clips;
++  CFileItemList items;
++  EXPECT_FALSE(cache.GetMaps(DISC, playlists, clips, items));
++  BlurayPlaylistInformation playlist;
++  EXPECT_FALSE(cache.GetPlaylistInfo(DISC, 800, playlist));
++  StreamMap found;
++  EXPECT_FALSE(cache.GetClipStreamInfo(DISC, clipFiles, found));
++  std::string title;
++  EXPECT_TRUE(cache.GetDiscTitle(DISC, title));
++  EXPECT_EQ(title, "Movie");
++
++  // Read again, they are the known disc's
++  cache.SetMaps(DISC, {}, {}, {});
++  cache.CheckDisc(DISC, "1:100");
++  EXPECT_TRUE(cache.HasMaps(DISC, fingerprint));
++  EXPECT_EQ("1:100", fingerprint);
++}
++
+ TEST(TestBlurayDiscCache, CheckDisc_DropsAReplacedDisc)
+ {
+   CBlurayDiscCache cache;
+diff --git a/xbmc/utils/DiscsUtils.cpp b/xbmc/utils/DiscsUtils.cpp
+index 43305d834ed54084e51ca2dcbce9cf55c108e955..fd47c0abc978337d87dc3a78e7a6d2ef83cdd11e 100644
+--- a/xbmc/utils/DiscsUtils.cpp
++++ b/xbmc/utils/DiscsUtils.cpp
+@@ -9,6 +9,7 @@
+ #include "DiscsUtils.h"
+ 
+ #include "FileItem.h"
++#include "ServiceBroker.h"
+ #include "URIUtils.h"
+ #include "URL.h"
+ 
+@@ -16,9 +17,14 @@
+ // dvd inputstream so they can be used by other components. Or just use libdvdnav directly.
+ #include "cores/VideoPlayer/DVDInputStreams/DVDInputStreamNavigator.h"
+ #include "filesystem/File.h"
++#if defined(HAVE_LIBBLURAY)
++#include "filesystem/BlurayDiscCache.h"
++#include "filesystem/DirectoryCache.h"
++#endif
+ 
+ #include <algorithm>
+ #include <array>
++#include <memory>
+ #include <string>
+ #include <string_view>
+ 
+@@ -61,6 +67,29 @@ bool UTILS::DISCS::IsBlurayDiscImage(const std::string& path)
+   CURL url("udf://");
+   url.SetHostName(path);
+ 
++#if defined(HAVE_LIBBLURAY)
++  // The directory cache answers the probe from memory while it holds the disc's listing, so it is
++  // asked first, as a stat of the image is a round trip. It doesn't hold a listing for long while
++  // other discs are read, though, and a scan asks once for each episode on a disc. A disc whose
++  // playlists the disc cache holds was read as a bluray, so it isn't mounted again to be probed
++  // while the image is the one they were read from.
++  const std::string disc{url.Get()};
++  const auto isListed{[&url](std::string_view file)
++                      {
++                        url.SetFileName(std::string(file));
++                        bool inCache{false};
++                        return g_directoryCache.FileExists(URIUtils::SubstitutePath(url), inCache);
++                      }};
++  if (std::ranges::any_of(blurayFiles, isListed))
++    return true;
++
++  const std::shared_ptr<XFILE::CBlurayDiscCache> cache{CServiceBroker::GetBlurayDiscCache()};
++  std::string fingerprint;
++  if (cache && cache->HasMaps(disc, fingerprint) && !fingerprint.empty() &&
++      fingerprint == XFILE::CBlurayDiscCache::GetFingerprint(path))
++    return true;
++#endif
++
+   return std::ranges::any_of(blurayFiles,
+                              [&url](std::string_view file)
+                              {
