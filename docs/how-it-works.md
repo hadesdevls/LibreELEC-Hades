@@ -729,7 +729,9 @@ A display learns the layout of a 3D picture from the HDMI vendor InfoFrame, whic
 
 - frame packing, which keeps both eyes at full resolution, where the display and the graphics driver have it. HDMI has it for 1080p at 24 Hz and 720p at 50 and 60 Hz, and Hades uses no 3D mode with fewer lines than a 3D film (1080) unless Kodi's own mode has fewer, so a film gets frame packing only with Kodi's *Player > Videos > Adjust display refresh rate* on (at 1080p also with a 2160p desktop, unless a whitelist of modes leaves 1080p at 24 Hz out). Expect one more change of display mode when a 3D video starts and when it stops;
 - otherwise the half-resolution layout that Kodi draws (top-and-bottom or side-by-side), by a mode where the driver has one, else by the InfoFrame alone;
-- otherwise the 2D mode, in which the display shows the two halves as they are and is switched to 3D by hand, as in LibreELEC.
+- otherwise the 2D mode, in which the display shows the two halves as they are and is switched to 3D by hand, as in LibreELEC, or by Hades where the projector is a JVC that has the command (`ProjectorStereo.h`): `IS3D`, asked for before it is sent and read again after it. What the projector had is written to `hades-projector.txt` before the change, with its address, so that it can be given back to the same projector after a power cut.
+
+Where the display declares the half layouts only up to 1080p and Kodi's mode has more lines, the 1080p one is used and the first film asks whether to keep the lines instead (`StereoLines.cpp`): the answer is *Automatic, keep 2160p*, or a note of that display so that it is not asked again. No answer changes nothing, and the question comes back after the next start.
 
 In frame packing, the lines of the active space between the two eyes are made black before each frame goes out (`StereoGap.h`), in the buffers of the window and in Kodi's own; they kept what the buffer had before.
 

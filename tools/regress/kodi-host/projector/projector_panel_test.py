@@ -82,7 +82,7 @@ ITEMS = {'PMPM': 'mode', 'PMLP': 'light', 'PMCV': 'laser', 'PMDC': 'dynamic', 'P
          'PMAN': 'clearblack', 'PMGT': 'gamma', 'PMGC': 'gammabase', 'PMCL': 'temperature', 'PMPR': 'profile',
          'PMHL': 'hdrlevel', 'PMHP': 'hdrprocess', 'PMCT': 'content', 'PMTM': 'tonemapping', 'PMNM': 'optimizer',
          'PMNL': 'optimizerlevel', 'PMUS': 'eshift', 'PMGM': 'graphic', 'PMCM': 'motion', 'PMLL': 'latency',
-         'ISIL': 'inputlevel', 'ISMA': 'mask', 'INVS': 'anamorphic', 'INLL': 'lenslock', 'INIP': 'pattern',
+         'ISIL': 'inputlevel', 'ISMA': 'mask', 'INVS': 'anamorphic', 'INLL': 'lenslock', 'INIP': 'pattern', 'IS3D': 'stereo',
          'IFLT': 'hours', 'PMLA': 'iris', 'IFIS': 'source', 'IFRH': 'width', 'IFRV': 'height', 'IFFV': 'rate',
          'IFDC': 'depth', 'IFXV': 'space', 'IFCM': 'colorimetry', 'IFHR': 'hdr', 'IFLR': 'link', 'IFMC': 'maxcll',
          'IFMF': 'maxfall', 'IFSV': 'version', 'INMA': 'name10', **{'INM%d' % n: 'name%d' % n for n in range(1, 10)}}

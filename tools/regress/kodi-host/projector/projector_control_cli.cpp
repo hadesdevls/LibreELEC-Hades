@@ -7,9 +7,10 @@
 //
 // usage: projector_control_cli <folder of its file> <op>...
 //   set=ID=VALUE (without "videoscreen.hadesprojector"), start, stop, for=SECONDS, play=0|1, feed=KIND (sdr, hdr10; told
-//   again from then on), shape=RATIO (a picture presented, the same), goes=off|suspend, answer=1|-1|0, woke, restarts, look=0|1 (from then on
+//   again from then on), shape=RATIO (a picture presented, the same), stereo=none|sbs|tab (3D that the display is told
+//   nothing of, the same), can (whether it can be switched to 3D), crash (this ends here, as it is), goes=off|suspend, answer=1|-1|0, woke, restarts, look=0|1 (from then on
 //   each second), ask=ITEM:VALUE, askmemory=N, test (that of the connection, from the settings)
-// Prints LOG (DEBUG where only its debug level has it), NOTICE, QUESTION lines as they come, "WENT <what> <seconds since goes=>", "SLOW <call> <ms>" for a call
+// Prints "CAN no|yes|unknown", LOG (DEBUG where only its debug level has it), NOTICE, QUESTION lines as they come, "WENT <what> <seconds since goes=>", "SLOW <call> <ms>" for a call
 // that took this thread more than 100 ms, and "STOPPED <ms>".
 #include "ProjectorControl.h"
 #include "ProjectorDialog.h"
@@ -69,6 +70,7 @@ auto Quick(const char* what, F call)
 std::string g_kind;
 bool g_look = false;
 double g_shape = 0.0;
+UntoldStereo g_stereo = UntoldStereo::NONE;
 double g_lookedAt = 0.0;
 double g_goesAt = 0.0;
 
@@ -103,7 +105,10 @@ void For(double seconds)
     if (message.first)
       OnMessage(message.first, message.second);
     if (!g_kind.empty())
-      FeedSignal(g_kind, g_kind, false, "3840x2160@24");
+    {
+      FeedSignal(g_kind, g_kind, g_stereo != UntoldStereo::NONE, "3840x2160@24");
+      FeedUntoldStereo(g_stereo);
+    }
     if (g_shape > 0.0)
       FeedPicture(g_shape, 1600, 0, nullptr, true);
     if (g_look && Seconds() - g_lookedAt > 1.0)
@@ -144,6 +149,15 @@ int main(int argc, char** argv)
       g_kind = v;
     else if (is("shape="))
       g_shape = std::atof(v.c_str());
+    else if (is("stereo="))
+      g_stereo = v == "sbs" ? UntoldStereo::SIDE_BY_SIDE : v == "tab" ? UntoldStereo::TOP_AND_BOTTOM : UntoldStereo::NONE;
+    else if (a == "can")
+    {
+      const CanStereo can = Quick("CanSwitchToStereo", [] { return CanSwitchToStereo(); });
+      World().Say(can == CanStereo::YES ? "CAN yes" : can == CanStereo::NO ? "CAN no" : "CAN unknown");
+    }
+    else if (a == "crash")
+      std::_Exit(0);
     else if (is("goes="))
     {
       g_goesAt = Seconds();

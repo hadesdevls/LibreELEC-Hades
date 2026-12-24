@@ -253,6 +253,14 @@ check(all('<condition setting="videoscreen.hadesprojector" operator="is">1</cond
                     'videoscreen.hadesprojectoranamorphicwidest')), 'the anamorphic modes are shown for JVC only')
 check('<dependency type' not in setting('videoscreen.hadesprojectorosd'),
       'the player controls inside a scope picture is shown with no projector chosen too (always, by hand)')
+check('<dependency type="visible" setting="videoscreen.hadesprojector">1</dependency>' in setting('videoscreen.hadesprojectorstereo') and
+      '<default>true</default>' in setting('videoscreen.hadesprojectorstereo'), 'switched to 3D: for JVC only, on')
+gl = (tree / 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp').read_text(encoding='utf-8')
+check(re.search(r'const STEREO::Shown shown = StereoOutputShown\(\);\s*PROJECTOR::FeedUntoldStereo\(KODI::GUILIB::STEREO_OUTPUT::WholeEyesFrame'
+                r'\(m_nWidth, m_nHeight\)\s*\? PROJECTOR::UntoldStereo::NONE\s*'
+                r': shown == STEREO::Shown::SIDE_BY_SIDE_UNTOLD \? PROJECTOR::UntoldStereo::SIDE_BY_SIDE\s*'
+                r': shown == STEREO::Shown::OVER_UNDER_UNTOLD \? PROJECTOR::UntoldStereo::TOP_AND_BOTTOM\s*'
+                r': PROJECTOR::UntoldStereo::NONE\);', gl), 'only for 3D that the display is told nothing of')
 # ---- 3.0: the projector's own controls, and the projector with the PC
 app = (tree / 'xbmc/application/ApplicationMessageHandling.cpp').read_text(encoding='utf-8')
 for msg, does in (('POWERDOWN', 'if (m_app.SetExitCode(EXITCODE_POWERDOWN))'), ('HIBERNATE', 'CServiceBroker::GetPowerManager().Hibernate();'),

@@ -320,11 +320,135 @@ def epson():
     check(('cmd', 'PWR OFF') in s.commands and len(went(out)) == 1 and went(out)[0] < 8.0, 'an Epson is told, and says so only once it is off: the PC does not wait for it (%s)' % went(out))
 
 
+SBS = ('play=1', 'feed=sdr', 'stereo=sbs', 'start')
+KEPT = '1 %s 0 0 -1 0 0 1 %s'
+
+
+def in3d_and_back():
+    s = jvc()
+    out, kept = run(s.host, 'can', *SBS, 'for=2', 'can', 'for=4', 'can', 'stereo=none', 'play=0', 'for=6')
+    s.stop()
+    check(ops_of(s) == ['IS3D3', 'IS3D1'], 'a film side by side that it is told nothing of: 3D, and what it had once it ends (%s)' % ops_of(s))
+    check(said(out, 'CAN') == ['no', 'unknown', 'yes'], 'whether it can: not before the control is there, then asked, then known (%s)' % said(out, 'CAN'))
+    check(kept == [] or len(kept) == 7, 'and nothing is left to give back (%s)' % kept)
+    check(not said(out, 'NOTICE'), 'with no notice (%s)' % said(out, 'NOTICE'))
+    s = jvc(model='A2B3')
+    out, kept = run(s.host, 'play=1', 'feed=sdr', 'stereo=tab', 'start', 'for=5', 'stereo=sbs', 'for=5', 'stereo=none', 'for=5')
+    s.stop()
+    check(ops_of(s) == ['IS3D4', 'IS3D3', 'IS3D1'], 'top and bottom; another layout; and back in 2D, though the film goes on (%s)' % ops_of(s))
+
+
+def in3d_after_the_picture_mode():
+    s = jvc()
+    out, kept = run(s.host, KINDS, 'set=mode3d=11', 'set=modesdr=1', *SBS, 'for=7', 'stereo=none', 'for=7')
+    s.stop()
+    check(ops_of(s)[0] == 'IS3D3', '3D goes before the picture mode and the rest (%s)' % ops_of(s))
+    first = [o for o in ops_of(s) if o == 'IS3D1' or o.startswith('PMPM')]
+    check(first[-2:] == ['IS3D1', 'PMPM01'], 'and so it does when it ends (%s)' % ops_of(s))
+
+
+def in3d_not_there():
+    s = jvc(model='D8A2')
+    out, kept = run(s.host, *SBS, 'for=1', 'can', 'for=5', 'can', 'stereo=none', 'for=4')
+    s.stop()
+    check(ops_of(s) == [] and 'IS3D' not in [c[1] for c in s.commands] and said(out, 'CAN') == ['unknown', 'no'] and not said(out, 'NOTICE'),
+          'a model whose document has no such command: nothing is sent, and nothing said (%s, %s)' % (s.commands, said(out, 'CAN')))
+    s = jvc()
+    out, kept = run(s.host, 'set=stereo=false', *SBS, 'can', 'for=6', 'can')
+    s.stop()
+    check(s.connections == 0 and said(out, 'CAN') == ['no', 'no'], 'nor with the setting off (%d)' % s.connections)
+    s = jvc()
+    out, kept = run(s.host, 'feed=sdr', 'stereo=sbs', 'start', 'for=6')
+    s.stop()
+    check(s.connections == 0, 'nor for the menus in 3D, with no video (%d)' % s.connections)
+
+
+def in3d_of_theirs():
+    s = jvc()
+    s.state['IS3D'] = '3'
+    out, kept = run(s.host, *SBS, 'for=6', 'stereo=none', 'for=5')
+    s.stop()
+    check(ops_of(s) == [] and s.state['IS3D'] == '3', 'somebody has it that way already: it is theirs, and stays (%s)' % ops_of(s))
+    s = jvc()
+    timer = threading.Timer(7, lambda: s.state.__setitem__('IS3D', '0'))
+    timer.start()
+    out, kept = run(s.host, *SBS, 'for=10', 'stereo=none', 'for=5')
+    s.stop()
+    check(ops_of(s) == ['IS3D3'] and s.state['IS3D'] == '0' and len(kept) == 7, 'somebody chose 2D by hand meanwhile: it stays (%s, %s)' % (ops_of(s), kept))
+
+
+def in3d_when_kodi_ends():
+    s = jvc()
+    out, kept = run(s.host, *SBS, 'for=6', 'stop')
+    s.stop()
+    stopped = [float(x) for x in said(out, 'STOPPED')]
+    check(ops_of(s) == ['IS3D3', 'IS3D1'] and stopped and stopped[0] < 3000 and len(kept) == 7,
+          'Kodi ends in the middle of the film: what it had is given back first (%s, %s ms, %s)' % (ops_of(s), stopped, kept))
+    s = jvc()
+    out, kept = run(s.host, *SBS, 'for=6', 'crash')
+    check(ops_of(s) == ['IS3D3'] and kept[7:] == ['1', s.host], 'the PC loses its power: what it had is written (%s, %s)' % (ops_of(s), kept))
+    out, kept = run(s.host, 'start', 'for=3', memory=' '.join(kept))
+    s.stop()
+    check(ops_of(s) == ['IS3D3', 'IS3D1'] and len(kept) == 7, 'and the next start gives it back (%s, %s)' % (ops_of(s), kept))
+
+
+def in3d_another_projector():
+    s = jvc()
+    s.state['IS3D'] = '3'
+    out, kept = run(s.host, 'start', 'for=4', memory=KEPT % (boot(), '192.168.7.9'))
+    s.stop()
+    check(s.connections == 0 and kept[7:] in ([], ['1', '192.168.7.9']), 'what another projector had is not given to this one (%d, %s)' % (s.connections, kept))
+    for bad in ('1 %s 0 0 -1 0 0 7 %s', '1 %s 0 0 -1 0 0 3;PW0 %s', '1 %s 0 0 -1 0 0 1 x%s'):
+        s = jvc()
+        s.state['IS3D'] = '3'
+        out, kept = run(s.host, 'start', 'for=3', memory=bad % (boot(), s.host))
+        s.stop()
+        check(s.connections == 0, 'nor what is no value of it, or no address (%s)' % bad)
+
+
+def in3d_when_the_pc_goes():
+    s = jvc()
+    out, kept = run(s.host, OFF, *SBS, 'for=6', 'goes=off', 'for=6', memory=MINE % boot())
+    s.stop()
+    check(ops_of(s) == ['IS3D3', 'IS3D1', 'PW0'] and len(went(out)) == 1 and went(out)[0] < 4.0 and len(kept) == 7,
+          'the PC goes off in the middle, and the projector with it: its 2D first (%s, %s, %s)' % (ops_of(s), went(out), kept))
+
+
+def in3d_not_done():
+    s = jvc(ignore=('IS3D3',))
+    out, kept = run(s.host, 'set=modesdr=1', 'set=mode3d=11', *SBS, 'for=16', 'stereo=none', 'for=5')
+    s.stop()
+    sent = ops_of(s)
+    check(sent.count('IS3D3') == 5 and 'PMPM0B' in sent and 'IS3D1' not in sent, 'acknowledged and not done: five times, and the rest is sent all the same (%s)' % sent)
+    check(len(said(out, 'NOTICE')) == 1 and 'stereo: Side By Side' in said(out, 'NOTICE')[0] and len(kept) == 7,
+          'then it is said, once, and nothing is left to give back (%s, %s)' % (said(out, 'NOTICE'), kept))
+    s = jvc(silent=('IS3D',))
+    early = []
+    timer = threading.Timer(15, lambda: early.extend(ops_of(s)))
+    timer.start()
+    out, kept = run(s.host, 'set=mode3d=11', *SBS, 'for=1', 'can', 'for=13', 'can', 'for=22', 'can')
+    s.stop()
+    check(early == ['PMPM0B'] == ops_of(s) and said(out, 'CAN') == ['unknown', 'unknown', 'no'],
+          'it does not answer: its picture mode does not wait for it, and it is not taken for one that can (%s, %s, %s)' %
+          (early, ops_of(s), said(out, 'CAN')))
+    s = jvc()
+    timer = threading.Timer(7, lambda: setattr(s, 'power', '0'))
+    timer.start()
+    out, kept = run(s.host, *SBS, 'for=9', 'stereo=none', 'play=0', 'for=9')
+    check(ops_of(s) == ['IS3D3'] and kept[7:] == ['1', s.host], 'turned off in the middle: what it had is kept (%s, %s)' % (ops_of(s), kept))
+    s.power = '1'
+    out, kept = run(s.host, 'start', 'for=3', memory=' '.join(kept))
+    s.stop()
+    check(ops_of(s) == ['IS3D3', 'IS3D1'], 'and given back once it is on (%s)' % ops_of(s))
+
+
 with ThreadPoolExecutor(32) as pool:
     for done in [pool.submit(f) for f in (
             as_it_comes, off_mine, off_of_others, off_yes, off_no, off_already, off_mute, off_nobody, off_twice,
             off_while_the_lens_moves, on_with_the_pc, on_when_it_wakes, on_with_a_late_network, restarts_keep_it,
-            what_goes_with_a_film, what_is_refused, a_film_before_who_looks, goes_away, the_log, the_hours, epson)]:
+            what_goes_with_a_film, what_is_refused, a_film_before_who_looks, goes_away, the_log, the_hours, epson,
+            in3d_and_back, in3d_after_the_picture_mode, in3d_not_there, in3d_of_theirs, in3d_when_kodi_ends, in3d_another_projector,
+            in3d_when_the_pc_goes, in3d_not_done)]:
         done.result()
 check(re.fullmatch(r'[0-9a-f-]{36}', boot()) is not None, 'the kernel says which start this is')
 

@@ -72,7 +72,8 @@ L = {
                         ('videoscreen.hadesamdhdr10plusvrr', 3),
                         ('videoscreen.hadescontenttype', 3)]),
         ('3', '14126', [('videoscreen.whitelist', 3), ('videoscreen.hadeswholemultiple', 3)]),
-        ('4', '14232', [('videoscreen.stereoscopicmode', 2), ('videoscreen.hades3doutput', 3)]),
+        ('4', '14232', [('videoscreen.stereoscopicmode', 2), ('videoscreen.hades3doutput', 3),
+                         ('videoscreen.hades3dlines', 4)]),
         ('5', '496', [('videoscreen.guicalibration', 3)]),
         # (1.3: the reset of the settings of Hades ends Display)
         ('13', '63710', [('videoscreen.hadesreset', 1)]),
@@ -138,6 +139,7 @@ L = {
                          ('videoscreen.hadesprojectormodesdrp3', 3),
                          ('videoscreen.hadesprojectormodehdr10', 2), ('videoscreen.hadesprojectormodehlg', 2),
                          ('videoscreen.hadesprojectormodedv', 2), ('videoscreen.hadesprojectormode3d', 2),
+                         ('videoscreen.hadesprojectorstereo', 2),
                          ('videoscreen.hadesprojectorosd', 2)]),
     ],
     ('system', 'picturecalibration'): [

@@ -54,6 +54,7 @@ FT = 'xbmc/guilib/GUIFontTTFGLES.cpp'
 TEXTBOX = 'xbmc/guilib/GUITextBox.cpp'
 VPL = 'xbmc/cores/VideoPlayer/VideoPlayer.cpp'
 PRL, PRP, PRF = 'xbmc/network/ProjectorLink.cpp', 'xbmc/network/ProjectorPolicy.h', 'xbmc/network/ProjectorFeed.cpp'
+PRC, PRS, STL = 'xbmc/network/ProjectorControl.cpp', 'xbmc/network/ProjectorStereo.h', 'xbmc/windowing/gbm/StereoLines.cpp'
 PRO, PRN = 'xbmc/network/ProjectorCommands.h', 'xbmc/network/ProjectorPanel.cpp'
 PRT = 'xbmc/network/ProjectorControl.cpp'
 PRW = 'xbmc/dialogs/GUIDialogHadesProjector.cpp'
@@ -4271,6 +4272,32 @@ MUTANTS = [
 
     # ---- the network control of a projector (xbmc/network/Projector*): each rule of its protocols, of its policy and
     # of the addresses it takes, changed
+    # ---- (3.0) a projector switched to 3D where it is told nothing of it (ProjectorStereo.h), and the question about a film
+    # that goes out with fewer lines (StereoLines.cpp)
+    m('projector-stereo-not-given-back', PRS, [('  return {had, had};\n}', '  return {"", ""};\n}')], {'projector_control': 7, 'projector_commands': 1}),
+    m('projector-stereo-over-theirs', PRS, [('    if (now == wanted)\n      return {"", had};', '    if (now == wanted)\n      return {"", had.empty() ? "1" : had};')],
+      {'projector_control': 1, 'projector_commands': 1}),
+    m('projector-stereo-by-hand-undone', PRS, [(' || !ForcedStereo(now))', ')')], {'projector_control': 1, 'projector_commands': 1}),
+    m('projector-stereo-asked-for-ever', PRS, [('    return ++m_tries < TRIES;', '    return ++m_tries > 0;')], {'projector_control': 1}),
+    m('projector-stereo-kept-after-it-is-sent', PRC, [('      if (had != m_memory.stereo && (had.Any()', '      if (sent && had != m_memory.stereo && (had.Any()')],
+      {'projector_control': 10}),
+    m('projector-stereo-not-read-again', PRC, [('    has = step.send.empty();\n    if (has || sent)', '    has = step.send.empty() || sent;\n    if (has || sent)')],
+      {'projector_control': 2}),
+    m('projector-stereo-kodi-ends-without-it', PRC, [('  if (m_configRead)\n    GiveStereoBack(m_config);\n  EndTalk();', '  EndTalk();')], {'projector_control': 1}),
+    m('projector-stereo-off-without-it', PRC, [('power == Power::ON && !StereoToGiveBack(config).empty())', 'power == Power::ON && false)')], {'projector_control': 1}),
+    m('projector-stereo-to-another-one', PRC, [('  return m_memory.stereo.address == config.address && ', '  return ')], {'projector_control': 1}),
+    m('projector-stereo-the-rest-waits', PRC, [('  else if (result.failure == Failure::NO_ANSWER && settling)', '  else if (false)')], {'projector_control': 1}),
+    m('projector-stereo-on-every-jvc', 'xbmc/network/ProjectorCommands.h',
+      [('MODEL::OF_2015 | MODEL::OF_2018 | MODEL::OF_2025, Form::LIST, VALUES::STEREO', 'MODEL::JVC, Form::LIST, VALUES::STEREO')],
+      {'projector_control': 1, 'projector_commands': 1, 'projector_panel': 6}),
+    m('3d-lines-asked-of-everyone', STL, [(' Stays(settings->GetString(CSettings::SETTING_VIDEOSCREEN_HADES3DLINES), display) ||', '')], {'stereolines': 3}),
+    m('3d-lines-asked-with-no-film', STL, [('  return !g_application.IsStopping() && player && player->IsPlayingVideo()', '  return !g_application.IsStopping() && player')],
+      {'stereolines': 3}),
+    m('3d-lines-no-answer-is-no', STL, [('DialogResponse::CHOICE_NO && !dialog->IsAutoClosed()', 'DialogResponse::CHOICE_NO')], {'stereolines': 1}),
+    m('3d-lines-over-another-question', STL, [('!dialog || dialog->IsDialogRunning() ||', '!dialog ||')], {'stereolines': 2}),
+    m('3d-lines-projector-not-waited-for', STL, [(' || (can == PROJECTOR::CanStereo::UNKNOWN && waited < 10s)', '')], {'stereolines': 1}),
+    m('3d-lines-one-display-a-start', STL, [('    g_asked = false;\n  }\n  // (the resolution', '  }\n  // (the resolution')], {'stereolines': 1}),
+    m('3d-lines-kept-at-the-next-film', STL, [('  if (answered.setting && StillThere())', '  if (false)')], {'stereolines': 1}),
     m('projector-jvc-salt', PRL, [('const std::string JVC_SALT = "JVCKWPJ";', 'const std::string JVC_SALT = "JVCKWP";')],
       {'projector_link': 3}),
     m('projector-jvc-one-form', PRL, [('    if (answer == "PJNAK" && (hashFirst || m_sha256))', '    if (false)')],

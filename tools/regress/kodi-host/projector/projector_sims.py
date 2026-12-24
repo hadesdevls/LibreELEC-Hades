@@ -304,9 +304,11 @@ JVC_OF_ALL = {
     'INM1': ('16:9      ', None), 'INM2': ('SCOPE 2.40', None), 'INM3': ('          ', None),
     'INM4': ('          ', None), 'INM5': ('          ', None)}
 JVC_TEN = {'INM%s' % n: ('          ', None) for n in '6789A'}
+# (the documents of 2015, 2018 and 2025; that of 2024 has none)
+JVC_STEREO = {'IS3D': ('1', _of('0 1 3 4'))}
 JVC_MODELS = {
     # DLA-NZ800 (document PJ14010001B)
-    'B8A2': dict(JVC_OF_ALL, **JVC_TEN, **{
+    'B8A2': dict(JVC_OF_ALL, **JVC_TEN, **JVC_STEREO, **{
         'PMPM': ('0B', _of('00 01 03 04 0B 0C 0D 0E 0F 10 11 14 15 17 18 19 1B 1C 1D 1E')),
         'PMLP': ('2', _of('0 1 2')), 'PMCV': ('00A0', 'number'), 'PMDC': ('3', _of('0 1 2 3')), 'PMBK': ('0', _of('0 1')),
         'PMGT': ('15', _of('00 08 09 01 02 0A 0B 07 0C 15 16 04 05 06')),
@@ -331,7 +333,7 @@ JVC_MODELS = {
         'INVS': ('0', _of('0 1 2 3 4')), 'IFXV': ('0', None), 'IFCM': ('0', None), 'IFHR': ('0', None),
         'IFLR': ('0', None), 'IFMC': ('0000', None), 'IFMF': ('0000', None)}),
     # DLA-NX5 (PJ09020002B): a lamp, an aperture, no e-shift
-    'A2B3': dict(JVC_OF_ALL, **JVC_TEN, **{
+    'A2B3': dict(JVC_OF_ALL, **JVC_TEN, **JVC_STEREO, **{
         'PMPM': ('04', _of('01 03 04 0C 0D 0E 0F 10 11 14')), 'PMLP': ('0', _of('0 1')), 'PMDI': ('1', _of('0 1 2')),
         'PMGT': ('0C', _of('00 08 09 01 02 0A 0B 07 0C 04 05 06')),
         'PMGC': ('15', _of('01 02 05 06 07 08 09 0A 0B 0C 0D 14 15 04')),
@@ -340,7 +342,7 @@ JVC_MODELS = {
         'ISMA': ('2', _of('1 2')), 'INVS': ('0', _of('0 1 2 3')), 'IFXV': ('1', None), 'IFCM': ('9', None),
         'IFHR': ('2', None), 'IFMC': ('03E8', None), 'IFMF': ('0190', None)}),
     # DLA-X550R (PJ06030001B): one digit for the gamma and the temperature, clear black, five memories
-    'XHP1': dict(JVC_OF_ALL, **{
+    'XHP1': dict(JVC_OF_ALL, **JVC_STEREO, **{
         'PMPM': ('01', _of('01 02 03 0C 0D 0E 0F 10 11')), 'PMLP': ('0', _of('0 1')), 'PMDI': ('2', _of('0 1 2')),
         'PMAN': ('1', _of('0 1 2')), 'PMGT': ('A', _of('0 1 2 3 7 4 5 6 A B')),
         'PMGC': ('00', _of('00 01 02 03 14 05 06 07 08 09 0A 0B 0C 0D 0E 0F 04')),
@@ -360,7 +362,7 @@ class JvcOfManual(Jvc):
     answer to a reference, and nothing at all to what it does not have, does not take, or while it is not on.
     opts: model; power; late {command: seconds}, the answer to a reference that comes late (somebody has its menu
     open), as many times as late_times; cut {command}, half an answer; other {command}, the answer to something else;
-    silent {command}; refuse {command and value}; warm, seconds to warm up; gone {command}: the connection ends there;
+    silent {command}; refuse {command and value}; ignore {command and value}, acknowledged and not done; warm, seconds to warm up; gone {command}: the connection ends there;
     says {command: the bytes of its answer, whatever they are}"""
 
     def __init__(self, **opts):
@@ -414,7 +416,8 @@ class JvcOfManual(Jvc):
                     conn.sendall(ack)
                 elif name in table and table[name][1] and body not in o.get('refuse', ()) and (
                         value in table[name][1] if table[name][1] != 'number' else len(value) == 4):
-                    self.state[name] = value
+                    if body not in o.get('ignore', ()):
+                        self.state[name] = value
                     conn.sendall(ack)
                 continue
             if name not in table:

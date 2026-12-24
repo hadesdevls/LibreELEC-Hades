@@ -5,6 +5,7 @@
 // film and the notices of the hours of its light (ProjectorPanel.cpp), built as they are.
 // Prints "ok: ..." or "FAIL: ..." for each check and "PROJECTOR-COMMANDS PASSED" or "PROJECTOR-COMMANDS FAILED (n)".
 #include "ProjectorPanel.h"
+#include "ProjectorStereo.h"
 
 #include <cstdio>
 #include <set>
@@ -124,7 +125,8 @@ int main()
     places[static_cast<size_t>(PartOf(static_cast<Item>(i)))] += std::string(" ") + ITEM_IDS[i];
   Check(places[0] == " light laser dynamic aperture black clearblack" &&
             places[1] == " mode gamma temperature profile hdrlevel eshift" && places[3] == " mask anamorphic" &&
-            places[4] == " lenslock pattern" && places[2].find(" motion") != std::string::npos,
+            places[4] == " lenslock pattern" && places[2].find(" motion") != std::string::npos &&
+            places[2].find(" stereo") != std::string::npos,
         "each control has its place");
   bool film = true;
   for (size_t i = 0; i < SETTABLE; ++i)
@@ -166,6 +168,46 @@ int main()
   Check(KindNamed("3d") == Signal::THREE_D && KindNamed("") == Signal::NONE && KindNamed("none") == Signal::NONE &&
             std::string(IdOfKind(Signal::SDR_P3)) == "sdrp3",
         "the kinds by their names");
+
+  // ---- 3D that it is told nothing of
+  const Row* stereo = RowOf(Item::STEREO, MODEL::NZ900);
+  Check(stereo && !RowOf(Item::STEREO, MODEL::NZ500) && !RowOf(Item::STEREO, MODEL::JVC_OTHER) && !RowOf(Item::STEREO, MODEL::EPSON) &&
+            RowOf(Item::STEREO, MODEL::NX5) && RowOf(Item::STEREO, MODEL::X550),
+        "the 3D setting is on the models whose document has it");
+  Check(stereo && Takes(*stereo, MODEL::NZ900, std::string(StereoCode(UntoldStereo::SIDE_BY_SIDE))) &&
+            Takes(*stereo, MODEL::NZ900, std::string(StereoCode(UntoldStereo::TOP_AND_BOTTOM))) &&
+            StereoCode(UntoldStereo::NONE).empty() && !Takes(*stereo, MODEL::NZ900, "2") && !OfAFilm(Item::STEREO),
+        "with the values that it takes, and it goes with no kind of film");
+  const auto step = [](const char* wanted, const char* now, const char* had, const char* send, const char* keeps)
+  {
+    const StereoStep s = NextStereoStep(wanted, now, had);
+    return s.send == send && s.had == keeps;
+  };
+  Check(step("3", "1", "", "3", "1") && step("3", "3", "1", "", "1") && step("4", "3", "1", "4", "1") && step("4", "0", "", "4", "0"),
+        "switched, with what it had kept from the first time");
+  Check(step("3", "3", "", "", ""), "it was so already: nothing is Hades's to give back");
+  Check(step("", "3", "1", "1", "1") && step("", "4", "0", "0", "0") && step("", "1", "1", "", "") && step("", "0", "1", "", "") &&
+            step("", "3", "", "", "") && step("", "3", "3", "", ""),
+        "over: given back only where it still shows 3D whatever arrives");
+  CStereoFollow follow;
+  Check(!follow.Update(0, true, UntoldStereo::SIDE_BY_SIDE, "a") && !follow.Update(2.9, true, UntoldStereo::SIDE_BY_SIDE, "a") &&
+            !follow.Update(3.0, true, UntoldStereo::SIDE_BY_SIDE, "b") && !follow.Update(5.9, true, UntoldStereo::SIDE_BY_SIDE, "b") &&
+            follow.Update(6.0, true, UntoldStereo::SIDE_BY_SIDE, "b") && !follow.Update(20, true, UntoldStereo::SIDE_BY_SIDE, "b"),
+        "taken once the output lasted, its mode too");
+  Check(follow.Due(6.0, false, false) && !follow.Update(21, false, UntoldStereo::NONE, "b") && follow.Taken() == UntoldStereo::SIDE_BY_SIDE,
+        "and with nothing told it stays");
+  follow.Done();
+  Check(!follow.Due(30, true, false) && follow.Due(30, true, true), "done: not asked again, unless somebody wants to know");
+  follow.Later(40);
+  Check(!follow.Due(39, true, true) && follow.Due(40, true, true), "nor before its time");
+  Check(!follow.Update(50, true, UntoldStereo::NONE, "b") && follow.Update(53, true, UntoldStereo::NONE, "b") && follow.Due(53, true, false) &&
+            !follow.Due(53, false, false),
+        "over: due only where there is something to give back");
+  int tries = 1;
+  while (follow.Again(60 + tries))
+    ++tries;
+  Check(tries == CStereoFollow::TRIES && !follow.Due(60 + tries, true, false) && follow.Due(60 + tries + 2, true, false),
+        "tried enough (" + std::to_string(tries) + ")");
 
   // ---- the hours
   HoursSaid said;
