@@ -90,6 +90,9 @@ rm -f p2.img
 bootuuid=$(blkid -p -o value -s UUID --offset $(( $(field vm.img 1 start) * 512 )) vm.img 2> /dev/null)
 diskuuid=$(blkid -p -o value -s UUID --offset $((start * 512)) vm.img 2> /dev/null)
 echo "== vm $(date -u +%T)"
+# (the line is put in the menus of this copy, or the seal would stop the start: lib/menu_line.py)
+line="boot=UUID=$bootuuid disk=UUID=$diskuuid grub_portable quiet video=Virtual-1:1920x1080 console=ttyS0,115200"
+python3 -I "$HERE/../lib/menu_line.py" "$R/vm.img" set "$line" > /dev/null || exit 1
 pgrep -f "Xvfb $DISP" > /dev/null || { setsid nohup Xvfb $DISP -screen 0 1920x1080x24 +extension GLX -nolisten tcp > xvfb.log 2>&1 < /dev/null & sleep 2; }
 export DISPLAY=$DISP LIBGL_ALWAYS_SOFTWARE=1 SDL_VIDEODRIVER=x11
 setsid nohup timeout 5400 systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 \
@@ -99,7 +102,7 @@ setsid nohup timeout 5400 systemd-run --user --scope -q -p MemoryMax=6G -p Memor
   -monitor unix:$R/qm.sock,server,nowait \
   -serial file:$R/serial.log -serial unix:$R/sh.sock,server,nowait \
   -drive if=none,id=d0,file=$R/vm.img,format=raw -device virtio-blk-pci,drive=d0 \
-  -kernel "$Q/$IMG.kernel" -append "boot=UUID=$bootuuid disk=UUID=$diskuuid grub_portable quiet video=Virtual-1:1920x1080 console=ttyS0,115200" \
+  -kernel "$Q/$IMG.kernel" -append "$line" \
   > qemu.log 2>&1 < /dev/null &
 sleep 5
 timeout 4800 python3 -I "$HERE/cq.py" "$R" "$want" > drive.log 2>&1

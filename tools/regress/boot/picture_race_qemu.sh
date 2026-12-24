@@ -112,11 +112,14 @@ dd if=p2.img of=vm.img bs=1M oflag=seek_bytes seek=$((s2 * 512)) conv=notrunc st
 rm -f p1.img p2.img
 
 # --- the guest
+# (the line is put in the menus of this copy, or the seal would stop the start: lib/menu_line.py)
+LINE="boot=UUID=$BOOTUUID disk=UUID=$DISKUUID grub_portable quiet video=Virtual-1:1920x1080 video=Virtual-2:1280x720e console=ttyS0,115200"
+python3 -I "$KIT/../lib/menu_line.py" "$W/vm.img" set "$LINE" > /dev/null || early "cannot put the kernel line in the menus"
 qemu-system-x86_64 -enable-kvm -machine q35 -m 4096 -smp 4 -cpu host \
   -display none -device virtio-vga,max_outputs=2,xres=1920,yres=1080 -nic none \
   -monitor unix:$W/qm.sock,server,nowait -serial file:$W/serial.log -serial unix:$W/sh.sock,server,nowait \
   -drive if=none,id=d0,file=$W/vm.img,format=raw -device virtio-blk-pci,drive=d0 \
-  -kernel "$KERNEL" -append "boot=UUID=$BOOTUUID disk=UUID=$DISKUUID grub_portable quiet video=Virtual-1:1920x1080 video=Virtual-2:1280x720e console=ttyS0,115200" \
+  -kernel "$KERNEL" -append "$LINE" \
   > qemu.log 2>&1 < /dev/null &
 QPID=$!
 # one command in the guest, through its root shell; its output on stdout

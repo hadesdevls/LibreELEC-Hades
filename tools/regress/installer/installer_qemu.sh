@@ -170,7 +170,7 @@ fi
 # USB drives the files of DRIVES (usb.img when it is not set), in that order, the first one first in the boot order,
 # each <file>[:<more properties of its usb-storage>] (its device stick<n> from 0, for the monitor)
 vm() {
-  local name=$1 how=$2 more=${3:-} args i=0 f p dev=()
+  local name=$1 how=$2 more=${3:-} args i=0 f p line dev=()
   args=(-enable-kvm -machine q35 -m 3072 -smp 2 -cpu host -display none -nic none
         -serial "file:$R/$name-serial.log" -serial "file:$R/$name-sh.log"
         -monitor "unix:$R/$name-qm.sock,server,nowait" -device ich9-usb-ehci1,id=ehci)
@@ -181,12 +181,15 @@ vm() {
     i=$((i + 1))
   done
   if [ "$how" = kernel ]; then
+    # (the line is put in the menus of this copy, or the seal would stop the start: lib/menu_line.py)
+    line="boot=UUID=$bootuuid disk=UUID=$diskuuid grub_portable quiet console=ttyS0,115200 $more"
+    python3 -I "$HERE/../lib/menu_line.py" "$R/vm.img" set "$line" > /dev/null || fail "$name: cannot put the kernel line in the menus"
     for f in "${dev[@]}"; do args+=(-device "$f"); done
     # (a display, as the other tests that start Kodi have: kodi.service, which starts autostart.sh and so the commands, waits
     # for the graphical target, which needs one)
     args+=(-vga none -device virtio-vga -drive "if=none,id=d0,file=$R/vm.img,format=raw" -device virtio-blk-pci,drive=d0
            -drive "if=none,id=d1,file=$R/data.img,format=raw,readonly=on" -device virtio-blk-pci,drive=d1
-           -kernel "$B.kernel" -append "boot=UUID=$bootuuid disk=UUID=$diskuuid grub_portable quiet console=ttyS0,115200 $more")
+           -kernel "$B.kernel" -append "$line")
   else
     # (the drive first: -kernel takes boot index 0 for itself, so only this start names one)
     args+=(-device "${dev[0]},bootindex=0")
