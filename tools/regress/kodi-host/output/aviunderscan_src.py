@@ -78,7 +78,8 @@ need('"' + ID + '",' in reset, 'reset with the settings of Hades (HADES_RESET)')
 
 # ---- listened to, and looked at
 ctor = body(wg, 'CWinSystemGbm::CWinSystemGbm()')
-need('AVI_UNDERSCAN::SETTING' in ctor[ctor.find('RegisterCallback('):],
+watched = re.search(r'SettingsContainer watched\{([^}]*)\};', ctor)
+need(watched is not None and 'AVI_UNDERSCAN::SETTING' in watched.group(1) and 'RegisterCallback(this, watched);' in ctor,
      'the window system listens to the setting for its lifetime')
 osc = body(wg, 'void CWinSystemGbm::OnSettingChanged(')
 need(re.search(r'if \(setting && setting->GetId\(\) == AVI_UNDERSCAN::SETTING\)\n'

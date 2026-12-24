@@ -74,7 +74,7 @@ expect('glMatrixProject->Ortho2D(0, static_cast<float>(width), 0, static_cast<fl
        'CaptureVideoOwnSize(): its top at y = 0 (Ortho2D(0, w, 0, h))')
 off = cap.find('m_lut3d.SetSignal(!m_fullRange, false);')
 draw = cap.find('RenderSinglePass(index, FIELD_FULL);')
-back = cap.find('m_lut3d.SetSignal(!m_fullRange, m_lut3dShaders && m_lut3d.Valid());')
+back = cap.find('m_lut3d.SetSignal(!m_fullRange, m_lut3dShaders);')
 expect(0 < off < draw < back, 'CaptureVideoOwnSize(): drawn again without the display\'s 3D LUT, which is put back after')
 expect('saveRotatedCoords();' in cap and cap.find('restoreRotatedCoords();') > draw,
        'CaptureVideoOwnSize(): the corners of the window put back')

@@ -100,7 +100,10 @@ need(re.search(r'\(window && !m_sdrInMenus &&\s*window->SdrAsHdr10Wanted\(pictur
                r'std::memory_order_relaxed\)\)\) != m_sdrAsHdr10;', body(r, 'bool CLinuxRendererGLES::DVBridgeConfigChanged('))
      is not None, 'configured again when the answer changes')
 need('m_renderOrientation != 0 || m_sdrAsHdr10)' in r, 'no capture of the renderer\'s own')
-need('  if (!window || m_sdrAsHdr10 || target !=' in r, 'no 3D LUT of the SDR of the display')
+take = body(r, 'void CLinuxRendererGLES::Lut3dTake()')
+need('  const bool inHdr = m_sdrAsHdr10 || m_sdrInMenus;\n' in take and
+     re.search(r'window->LutFor\(inHdr\s*\? LUT::Output::SDR_IN_HDR\n', take) is not None,
+     'no 3D LUT of the SDR of the display (only the colour that the user gives the film)')
 need('    m_hdrFboActive = false;\n    m_sdrAsHdr10 = false;\n' in body(r, 'void CLinuxRendererGLES::UnInit('),
      'it ends with its renderer')
 
@@ -118,7 +121,8 @@ need(order(now, 'if (now.mode != CSdrAsHdr10::OFF)\n  {\n', 'IsHDRDisplaySetting
 up = body(c, 'int CWinSystemGbmGLESContext::RenderUpscaled(')
 need('const bool sdrAsHdr10 = m_sdrAsHdr10 && m_dvMenusSdrBound;' in up and
      'SetConversionTarget(into, limited, sdrAsHdr10 ? 10 : GetOutputCodeBits());' in up and
-     'const bool limited = !sdrAsHdr10 && UseLimitedColor();' in up and 'sdrAsHdr10\n          ? nullptr' in up and
+     'const bool limited = !sdrAsHdr10 && UseLimitedColor();' in up and
+     re.search(r'LutFor\(sdrAsHdr10\s*\? DISPLAY_LUT::Output::SDR_IN_HDR\n', up) is not None and
      'CopyConversion(into, m_nWidth, m_nHeight, limited, &area, shiftX, shiftY)' in up,
      'an upscaler draws into its framebuffer, in full range, without the 3D LUT')
 need('{"hades.out.sdrashdr10", m_sdrAsHdr10Shown.load()},' in c, 'the player information is told')
