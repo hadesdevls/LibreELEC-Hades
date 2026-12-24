@@ -232,8 +232,10 @@ checks() { # the checks, on the init $1
   check "11 a yes: no count of either" "none none" "$(count) $([ -e "$F/hades-confirm-wrong" ] && echo there || echo none)"
   # 10
   setup sysroot ro; answer 1 1 'wrong 0' "$NOTYET"; start 'hades_confirm older "LibreELEC-Hades-2.0.1.tar"'
-  check "10 what the program is given" "/usr/bin/python3 -I /usr/lib/libreelec/hades-confirm 60 --what older --detail LibreELEC-Hades-2.0.1.tar --lang en_gb --tries 3 --locked start" "$(arg 1)"
+  check "10 what the program is given" "/usr/bin/python3 -I /usr/lib/libreelec/hades-confirm 60 --what older --detail LibreELEC-Hades-2.0.1.tar --facts  --lang en_gb --tries 3 --locked start" "$(arg 1)"
   check "10 the kernel log" "asked: older (LibreELEC-Hades-2.0.1.tar); $NOTYET" "$(cat "$R/kmsg")"
+  setup sysroot ro; answer 1 1 'wrong 0' "$NOTYET"; start 'hades_confirm othersb "Another build" 34679,34681'
+  check "10 what the person should know besides" "--detail Another build --facts 34679,34681 --lang en_gb" "$(arg 1 | grep -o -- '--detail .* --lang [^ ]*')"
 }
 
 echo "== the init"

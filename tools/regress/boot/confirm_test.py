@@ -22,10 +22,11 @@ the clock and the console:
     English where the language has no text or a text with a wrong %, and never a folder that a crafted language would
     name; the settings that send a person to that screen (#31611, #31623, #31625, #31627, #31631) say what it asks:
     the power button, or the code with the arrows and then OK or Enter, within the seconds that the init gives;
+  - (3.0) the facts that a question says besides what it asks (--facts); only those that the program knows;
   - the devices, each looked at once: one that is gone is forgotten, and what comes under its name is looked at;
   - the arguments, and the requests of evdev (EVIOCGID, EVIOCGPHYS, EVIOCGBIT, EVIOCGKEY) as linux/input.h makes them;
   - the init asks only what the program knows (once, always, menu, any, approved, older, installer, line, nokey,
-    sealfail, writable, shell, rescue, internal, boot, script), for 60 seconds; each question says what it is about (the release, the
+    sealfail, writable, shell, rescue, internal, boot, script, othersb), for 60 seconds; each question says what it is about (the release, the
     kernel line, why the seal was refused, the partitions, the step), and those whose "no" turns the computer off
     (installer, line, nokey, sealfail, rescue, internal) say so instead of "nothing changes", with the code and with
     the power button only;
@@ -75,12 +76,12 @@ DEV = {
     'vbutton': (0x06, 'LNXPWRBN/button/input0', {POWER}),
     'vkeyboard': (0x06, 'py-evdev-uinput', {ENTER, POWER} | ARROWS),
 }
-IDS = list(range(31660, 31675)) + list(range(31770, 31780)) + [31840, 31914, 34600]
+IDS = list(range(31660, 31675)) + list(range(31770, 31780)) + [31840, 31914, 34600, 34677, 34678, 34679, 34680, 34681]
 # (the texts of the settings that send a person to that screen)
 ASKED_IN_SETTINGS = (31611, 31623, 31625, 31627, 31631)
 # (what the init does not let start at a "no", and what each question says it is about)
 TURNS_OFF = {'installer', 'line', 'nokey', 'sealfail', 'rescue', 'internal'}
-DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot', 'script'}
+DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot', 'script', 'othersb'}
 SPANISH = ('es_es', 'es_ar', 'es_mx')
 
 
@@ -255,7 +256,7 @@ class Run:
     drawn"""
 
     def __init__(self, mod, names, play, tries=3, what='once', detail='', lang='en_gb', locked='start', held=None,
-                 draw=None, folder=LANGUAGES, vt=None):
+                 draw=None, folder=LANGUAGES, vt=None, facts=''):
         self.codes = []
         real = draw or mod.new_code
 
@@ -268,7 +269,7 @@ class Run:
         dev = Devices(mod, clock, names, held or {})
         dev.play = play(self.codes)
         args = mod.arguments(['60', '--what', what, '--detail', detail, '--lang', lang, '--tries', str(tries),
-                              '--locked', locked])
+                              '--locked', locked, '--facts', facts])
         console, out, std = (VTConsole(vt) if vt else io.StringIO()), io.StringIO(), io.StringIO()
         self.console_writes = console.writes if vt else None
         kw = {'font': mod.Font(console, vt.ioctl, vt.sleep)} if vt else {}
@@ -414,7 +415,8 @@ def font_checks(mod, say):
                 detail = ('L' * 89 + '.img.gz (8589934592 bytes) SHA-256 ' + 'abcd' * 16
                           if what == 'other' else 'W' * 40 + ' (' + 'W' * 58 + ') Boot0001' if what == 'boot' else
                           'LibreELEC-Hades-2.0')
-                s = mod.Screen(io.StringIO(), t, what, detail, locked)
+                facts = {'other': [34677], 'othersb': [34679, 34681]}.get(what, [])
+                s = mod.Screen(io.StringIO(), t, what, detail, locked, facts)
                 tall = 0
                 for tries, first in ((3, False), (0, True)):
                     s.console = io.StringIO()
@@ -560,7 +562,7 @@ def checks(mod, say):
     # (the questions of the seal: what each is about, and what a "no" does)
     for what, n in (('installer', 31770), ('line', 31771), ('nokey', 31772), ('sealfail', 31773), ('writable', 31774),
                     ('shell', 31775), ('rescue', 31776), ('internal', 31777), ('other', 31914),
-                    ('boot', 31840), ('script', 34600)):
+                    ('boot', 31840), ('script', 34600), ('othersb', 34678)):
         detail = 'DETAIL-%s' % what
         for tries in (3, 0):
             r = Run(mod, ['keyboard', 'button'], lambda c: iter(idle(8)), what=what, detail=detail, tries=tries)
@@ -575,6 +577,11 @@ def checks(mod, say):
             say((ends[0] in f, ends[1] in f) == (off, not off),
                 f'{what} ({tries} attempts): the end of the question says '
                 f'{"the computer turns off" if off else "nothing changes"}')
+    for what, some in (('other', [34677]), ('othersb', [34679, 34681]), ('othersb', [34680])):
+        r = Run(mod, ['button'], lambda c: iter(idle(8)), what=what, detail='A-1.0.img.gz', facts=','.join(map(str, some)))
+        f = flat(r.console)
+        say(all(tx(n) in f for n in some) and f.index(tx(some[0])) < f.index('press the power button'),
+            f'another build, {what}: what it does with Secure Boot is said before how to allow it: {some}')
     # --- the devices: gone, and back under the same name
     class Dev(mod.Devices):
         pass
@@ -662,7 +669,8 @@ def checks(mod, say):
         f'the arguments: what is not given is 3 attempts, "start", en_gb: {a}')
     bad = (['60', '--what', 'nope'], ['60', '--what', 'once', '--tries', 'x'], ['x', '--what', 'once'],
            ['60', '--what', 'once', '--locked', 'never'], ['60', '--bogus', '1', '--what', 'once'],
-           ['60', '--what'], ['60'])
+           ['60', '--what'], ['60'], ['60', '--what', 'other', '--facts', '31661'],
+           ['60', '--what', 'other', '--facts', '34677,x'])
     say(all(mod.arguments(b) is None for b in bad), 'arguments that are not right: none taken')
     say((mod.ioc(2, 0x02, 8), mod.ioc(2, 0x07, 64), mod.ioc(2, 0x20, 4), mod.ioc(2, 0x21, 96), mod.ioc(2, 0x18, 96)) ==
         (0x80084502, 0x80404507, 0x80044520, 0x80604521, 0x80604518) and (mod.KEY_MAX + 8) // 8 == 96,
@@ -687,7 +695,7 @@ def strings_and_init(say):
     mod = load(SOURCE, 'hades_confirm_texts')
     en = po(os.path.join(LANGUAGES, 'resource.language.en_gb', 'strings.po'))
     say(all(len(en.get(n, [])) == 1 and en[n][0] == (mod.TEXTS[n], '') for n in IDS),
-        'en_gb: #31660 to #31674, #31770 to #31779, #31840, #31914 and #34600 once each, msgid as the screen has it, msgstr empty')
+        f'en_gb: #31660 to #31674, #31770 to #31779 and {", ".join(f"#{n}" for n in IDS[25:])} once each, msgid as the screen has it, msgstr empty')
     for n in IDS:
         if len(en.get(n, [])) == 1 and en[n][0][0] != mod.TEXTS[n]:
             print(f'  #{n}: {en[n][0][0]!r}\n   screen: {mod.TEXTS[n]!r}')
@@ -700,7 +708,7 @@ def strings_and_init(say):
     for lang in langs:
         tr = po(os.path.join(LANGUAGES, f'resource.language.{lang}', 'strings.po'))
         ok = all(len(tr.get(n, [])) == 1 for n in IDS)
-        say(ok, f'{lang}: #31660 to #31674, #31770 to #31779, #31840, #31914 and #34600 once each')
+        say(ok, f'{lang}: each of them once too')
         if not ok:
             continue
         say(all(tr[n][0][0] == mod.TEXTS[n] for n in IDS), f'{lang}: the msgids are the English ones')
@@ -719,7 +727,7 @@ def strings_and_init(say):
     names = {c for c in calls if c != '"$what"'} | (whats if '"$what"' in calls else set())
     say(names == set(mod.WHAT), f'the init asks what the program knows, each of it: {sorted(names)}')
     say(not re.search(r'hades_confirm "[A-Za-z ]', init), 'the init asks no sentence of its own')
-    say(re.search(r'hades-confirm 60 --what "\$1" --detail "\$2" \\\n\s+--lang "\$\(hades_confirm_lang\)" '
+    say(re.search(r'hades-confirm 60 --what "\$1" --detail "\$2" --facts "\$3" \\\n\s+--lang "\$\(hades_confirm_lang\)" '
                   r'--tries \$tries --locked \$why >\$log 2>&1', init) is not None,
         'the init asks for 60 seconds, with what, the release, the language and the attempts')
     # (what the settings tell a person to do there is what the screen asks, #31667: the power button, or the code and
@@ -779,8 +787,16 @@ MUTANTS = {
     'P19 every question says that the computer turns off': (
         'ENDS = {False: (31668, 31673), True: (31778, 31779)}', 'ENDS = {False: (31778, 31779), True: (31778, 31779)}'),
     'P20 the kernel line and the step not shown': (
-        "DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot', 'script'}",
-        "DETAILED = {'approved', 'older'}"),
+        "DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot', 'script',\n"
+        "            'othersb'}", "DETAILED = {'approved', 'older'}"),
+    'P23 what follows from it not said': (
+        "args['locked'], args['facts'])\n    font = ", "args['locked'])\n    font = "),
+    'P24 any text of the screen as a fact': (
+        "            if not all(n.isdigit() and int(n) in FACTS for n in value.split(',') if n):\n",
+        "            if not all(n.isdigit() for n in value.split(',') if n):\n"),
+    'P29 the rows without what the question says besides': (
+        "        top = '\\n' + self.para(t(31660)) + self.para(self.asked) + self.facts\n",
+        "        top = '\\n' + self.para(t(31660)) + self.para(self.asked)\n"),
     'P26 a device that comes back under its name is not looked at': (
         "            except OSError:\n                self.forget(p)\n", "            except OSError:\n                self.seen[p] = None\n"),
     'P27 a device whose name is gone stays': (

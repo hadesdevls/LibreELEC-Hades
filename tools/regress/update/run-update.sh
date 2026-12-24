@@ -134,12 +134,12 @@ must_fail() {
 # (9613 changes texts of the seal next to texts that 9612 changes: it applies only after 9612, and leaves with it;
 # 9730 changes the client of 9200, and 9731 texts of 9613; the patches made on top of these leave with them: 9720 (on
 # 9200), 9740, 9790, 9791, 9795 and 9798 (on 9731), 9796 and 9797 (on 9730), and 9867 (on 9798))
-# (and 9870 to 9873, 9907 and 9923, on the client as these leave it; 9910, 9911, 9921, 9922, 9924, 9925 and 9931, on the
-# pages and the texts of 9795, 9798 and 9893)
-WITHOUT="9200 9201 9610 9612 9613 9730 9731 9720 9740 9790 9791 9795 9796 9797 9798 9867 9870 9871 9872 9873 9893 9907 9910 9911 9921 9922
-  9923 9924 9925 9931"
+# (and 9870 to 9873, 9907 and 9923, on the client as these leave it; 9910, 9911, 9913, 9921, 9922, 9924, 9925, 9927 to 9929 and
+# 9931, on the pages and the texts of 9795, 9798 and 9893)
+WITHOUT="9200 9201 9610 9612 9613 9730 9731 9720 9740 9790 9791 9795 9796 9797 9798 9867 9870 9871 9872 9873 9893 9907 9910 9911 9913 9921
+  9922 9923 9924 9925 9927 9928 9929 9931"
 # (made on top of the pages and the texts of the patches that these tests leave out, and nothing that they look at)
-LATER="9910 9911 9921 9922 9924 9925 9931"
+LATER="9910 9911 9913 9921 9922 9924 9925 9927 9928 9929 9931"
 # (a third argument: one patch more, which must fail alone too: <name>.without-<patch>; a fourth: the patches made on
 # top of it, which leave with it; a fifth: the start of the names of its own checks, one of which must fail then)
 addon_stage() {
@@ -171,7 +171,7 @@ addon_stage() {
   rg_rm "$T"
 }
 # (9730: the folder of the trust read and written only as a folder of its own; 9796, 9797, 9873 and 9907 are made on top
-# of it, and 9910 to 9925, but 9923, on the texts of these)
+# of it, and 9910 to 9929, but 9923, on the texts of these)
 stage_client() { addon_stage client client_test.py 9730 "9796 9797 9873 9893 9907 $LATER" 'trust folder: '; }
 # (9923: a policy that the storage cannot keep)
 stage_ui() { addon_stage ui ui_test.py 9923 "" 'policy not kept: '; }
@@ -214,7 +214,7 @@ stage_restore() {
   for kind in with alone without; do
     mkdir -p "$T/$kind"
     if [ $kind != without ]; then
-      why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF" $([ $kind = with ] || echo 9907)) &&
+      why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF" $([ $kind = with ] || echo 9907 9929)) &&
         git -C "$REGRESS_LE_GIT" show "$REGRESS_LE_REF:$SP/scripts/backup-restore" >"$T/$kind/backup-restore"
     else
       why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF" 9612 9613 9731 9740 9790 9791 9795 9798 9867 9872 9893 9907 $LATER) &&
@@ -231,7 +231,7 @@ stage_restore() {
   rg_item restore.without "$(rg_say "$v")" \
     "without LibreELEC-settings-9612, 9613, 9731, 9740, 9790, 9791, 9795, 9798, 9867, 9872, 9893, 9907, ${LATER// /, }, backup-restore of $BEFORE: $(rg_rest "$v")"
   v=$(must_fail "$RG_W/logs/restore-alone.log")
-  rg_item restore.without-9907 "$(rg_say "$v")" "without LibreELEC-settings-9907 alone: $(rg_rest "$v")"
+  rg_item restore.without-9907 "$(rg_say "$v")" "without LibreELEC-settings-9907 alone (and 9929, made on top of it): $(rg_rest "$v")"
   rg_rm "$T"
 }
 
@@ -269,11 +269,28 @@ stage_other() {
   L=$RG_W/logs/other.log
   rg_log "$L" python3 -I -B "$HERE/other_test.py" "$T/addon" "$T/$I" "$bb"
   v=$(rg_pass "$L" '^OK$' '^(FAIL|ERROR)')
-  if [ "$(grep -ac '^test_.* \.\.\. ok$' "$L")" -ne 25 ]; then
-    rg_item other FAILED "the 25 checks of the selected build did not all run"
+  if [ "$(grep -ac '^test_.* \.\.\. ok$' "$L")" -ne 27 ]; then
+    rg_item other FAILED "the 27 checks of the selected build did not all run"
   else
     rg_item other "$(rg_say "$v")" "$(rg_rest "$v")"
   fi
+  # (3.0: a drive prepared for Secure Boot; each with one rule taken out must fail)
+  local id file expr what
+  while IFS='~' read -r id file expr where what; do
+    cp "$T/$file" "$T/kept"
+    sed -i "$expr" "$T/$file"
+    L=$RG_W/logs/other.$id.log
+    rg_log "$L" python3 -I -B "$HERE/other_test.py" "$T/addon" "$T/$I" "$bb"
+    if cmp -s "$T/kept" "$T/$file"; then rg_item other.mut.$id FAILED "it changes nothing ($what)"
+    elif grep -a -q "^FAIL: $where " "$L"; then rg_item other.mut.$id PASSED "$what: $where fails"
+    else rg_item other.mut.$id FAILED "$where passes ($what)"; fi
+    cp "$T/kept" "$T/$file"
+  done << MUT
+S1~$I~s/^  if \[ "\$HADES_DRIVE_SB" = yes \] && { ! hades_sb_installed .*; then\$/  if false; then/~test_prepared_for_secure_boot~a build that nothing could sign is asked about
+S2~$I~s/^  \[ "\$HADES_DRIVE_SB" = yes \] || ! hades_sb_installed || facts=34677\$/  :/~test_prepared_for_secure_boot~what follows for Secure Boot is not said
+S3~addon/resources/lib/hades_update.py~s/return 'secureboot=no' not in f.read().split()/return True/~test_secure_boot_is_the_start~Secure Boot off is not looked at
+S4~addon/resources/lib/modules/updates.py~s/dialog.textviewer(title, oe._(34689))/pass/~test_dialog~the settings do not say what follows
+MUT
   rg_rm "$T"
 }
 

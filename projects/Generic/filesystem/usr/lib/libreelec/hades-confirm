@@ -27,13 +27,14 @@ small on a TV seen from across the room. For the question the font is the kernel
 wide, where the font is shorter and the screen holds the question in it; after it, the font of before is put back as
 it was. Where any of that fails, the question is shown in the font that is there.
 
-usage: hades-confirm SECONDS --what WHAT [--detail TEXT] [--lang LANG] [--tries N] [--locked WHY]
+usage: hades-confirm SECONDS --what WHAT [--detail TEXT] [--facts N,N...] [--lang LANG] [--tries N] [--locked WHY]
   WHAT    what is asked: once, always, menu, any, approved, older, installer, line, nokey, sealfail, writable, shell,
-          rescue, internal, boot, script. Where the init turns the computer off at a "no" (installer, line, nokey, sealfail, rescue,
+          rescue, internal, other, othersb, boot, script. Where the init turns the computer off at a "no" (installer, line, nokey, sealfail, rescue,
           internal), the screen says so instead of "nothing changes"
-  TEXT    what it is about: the release (approved, older), the kernel line (line), why the seal was refused
+  TEXT    what it is about: the release (approved, older), the build (other, othersb), the kernel line (line), why the seal was refused
           (sealfail), the partitions (writable), the step of the init (shell, rescue), the name that another system
           of the computer has in the firmware (boot), the name of a script of the boot partition (script)
+  N,N...  more of what the person should know, by the number of each text (FACTS)
   LANG    the language of Kodi (es_es...)
   N       the attempts that this question may take (3 when not given; 0: only the power button)
   WHY     what ends them, said on the screen once there are none: start (the 3 of a start, when not given), all (the
@@ -71,11 +72,15 @@ CODE_LENGTH = 12
 TRIES = 3
 WHAT = {'once': 31661, 'always': 31662, 'menu': 31663, 'any': 31664, 'approved': 31665, 'older': 31666,
         'installer': 31770, 'line': 31771, 'nokey': 31772, 'sealfail': 31773, 'writable': 31774, 'shell': 31775,
-        'rescue': 31776, 'internal': 31777, 'other': 31914, 'boot': 31840, 'script': 34600}
+        'rescue': 31776, 'internal': 31777, 'other': 31914, 'boot': 31840, 'script': 34600,
+        'othersb': 34678}
 # (their text says --detail)
-DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot', 'script'}
+DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot', 'script',
+            'othersb'}
 # (a kernel line, the kernel's reason, PARTUUIDs, a name with its file: up to 300 characters; else 100)
-LONG = {'other', 'line', 'sealfail', 'writable', 'boot'}
+LONG = {'other', 'line', 'sealfail', 'writable', 'boot', 'othersb'}
+# what may be said besides (--facts): what another build does with Secure Boot (other, othersb)
+FACTS = {34677, 34679, 34680, 34681}
 # what the init does not let start at a "no": the computer turns off, and the end of the question says so
 TURNS_OFF = {'installer', 'line', 'nokey', 'sealfail', 'rescue', 'internal'}
 ENDS = {False: (31668, 31673), True: (31778, 31779)}  # (the code, the power button only)
@@ -136,6 +141,16 @@ TEXTS = {
            'Hades, and any program running on it, can choose it for the next start.',
     34600: 'Running the script %s of the boot partition at every start, before the system, as root. It is asked once for '
            'each version of the script.',
+    34677: 'This drive can start with Secure Boot too, which is off now. The build is installed without a signature, so it '
+           'starts while Secure Boot stays off. To use Secure Boot again, write the drive with the installer of LibreELEC '
+           'Hades.',
+    34678: 'Signing this build with the Secure Boot key of this computer, so that it starts here: %s',
+    34679: 'This build does not sign its own updates: after its next update it starts only with Secure Boot off. The key '
+           'of this computer is erased from the drive, as nothing would keep it safe there. To use Secure Boot with '
+           'LibreELEC Hades again, write the drive with its installer.',
+    34680: 'This build signs its own updates, so the key of this computer stays on the drive, where the build can use it.',
+    34681: 'The kernel of this build does not say that it stays closed with Secure Boot on: what runs on it may load any '
+           'code into it.',
 }
 
 
@@ -244,10 +259,11 @@ class Question:
 class Screen:
     """what the console shows: the question, how to allow it, the code; and a line of what was typed and the seconds"""
 
-    def __init__(self, console, texts, what, detail, locked):
+    def __init__(self, console, texts, what, detail, locked, facts=()):
         self.console, self.t, self.locked = console, texts, locked
         self.asked = (texts(WHAT[what], clean(detail, 300 if what in LONG else 100) or '?') if what in DETAILED else
                       texts(WHAT[what]))
+        self.facts = ''.join(self.para(texts(n)) for n in facts)
         self.ends = ENDS[what in TURNS_OFF]
 
     def para(self, text, indent='  '):
@@ -261,14 +277,14 @@ class Screen:
         """the rows of the tallest screen of this question (a new code after a wrong one, or the power button only),
         with the line of what was typed"""
         t = self.t
-        top = '\n' + self.para(t(31660)) + self.para(self.asked)
+        top = '\n' + self.para(t(31660)) + self.para(self.asked) + self.facts
         code = self.para(t(31669, TRIES)) + self.para(t(31667, seconds)) + '\n\n' + self.para(t(self.ends[0]))
         locked = self.para(t(LOCKED[self.locked])) + self.para(t(self.ends[1], seconds))
         return top.count('\n') + max(code.count('\n'), locked.count('\n')) + 1
 
     def show(self, q, first, left):
         t = self.t
-        out = '\033[H\033[J\n' + self.para(t(31660)) + self.para(self.asked)
+        out = '\033[H\033[J\n' + self.para(t(31660)) + self.para(self.asked) + self.facts
         if q.code is not None:
             if not first:
                 out += self.para(t(31669, q.left))
@@ -537,19 +553,24 @@ def ask(devices, screen, q, seconds, out, clock=time.monotonic):
 
 
 def arguments(argv):
-    """{seconds, what, detail, lang, tries, locked}, or None"""
+    """{seconds, what, detail, facts, lang, tries, locked}, or None"""
     if not argv or not argv[0].isdigit():
         return None
-    got = {'seconds': int(argv[0]), 'what': None, 'detail': '', 'lang': 'en_gb', 'tries': TRIES, 'locked': 'start'}
+    got = {'seconds': int(argv[0]), 'what': None, 'detail': '', 'facts': [], 'lang': 'en_gb', 'tries': TRIES,
+           'locked': 'start'}
     rest = argv[1:]
     while rest:
-        if len(rest) < 2 or rest[0] not in ('--what', '--detail', '--lang', '--tries', '--locked'):
+        if len(rest) < 2 or rest[0] not in ('--what', '--detail', '--facts', '--lang', '--tries', '--locked'):
             return None
         name, value = rest[0][2:], rest[1]
         if name == 'tries':
             if not value.isdigit():
                 return None
             value = int(value)
+        elif name == 'facts':
+            if not all(n.isdigit() and int(n) in FACTS for n in value.split(',') if n):
+                return None
+            value = [int(n) for n in value.split(',') if n]
         got[name] = value
         rest = rest[2:]
     if got['what'] not in WHAT or got['locked'] not in LOCKED:
@@ -560,7 +581,7 @@ def arguments(argv):
 def confirm(args, console, devices, out, clock=time.monotonic, draw=new_code, folder=LANGUAGES, font=None):
     """the question that the arguments say, on the console, answered by the devices"""
     q = Question(args['tries'], draw)
-    screen = Screen(console, Texts(args['lang'], folder), args['what'], args['detail'], args['locked'])
+    screen = Screen(console, Texts(args['lang'], folder), args['what'], args['detail'], args['locked'], args['facts'])
     font = font or Font(console)
     font.bigger(screen.rows(args['seconds']), WIDTH)
     try:
@@ -576,7 +597,7 @@ def main():
     try:
         console = open('/dev/console', 'w', encoding='utf-8', errors='replace')
     except OSError:
-        if args['what'] == 'other':
+        if args['what'] in ('other', 'othersb'):
             sys.exit(2)
         console = open(os.devnull, 'w')
         args['tries'] = 0  # (a code that cannot be shown: only the power button)

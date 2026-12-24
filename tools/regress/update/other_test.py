@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -286,7 +287,7 @@ class Switch(unittest.TestCase):
         vfs = SimpleNamespace(File=Mock(return_value=stream))
         power = Mock()
         env = dict(oe=oe, xbmcgui=gui, os=SimpleNamespace(path=SimpleNamespace(
-            join=os.path.join, lexists=lambda p: secure)), os_tools=power, hades_update=client,
+            join=os.path.join)), os_tools=power, hades_update=client,
             shutil=SimpleNamespace(disk_usage=lambda d: SimpleNamespace(free=1 << 40 if ok else 1)))
         handler = method('updates', 'install_another_build', env)
         instance = SimpleNamespace()
@@ -296,23 +297,31 @@ class Switch(unittest.TestCase):
         stage = Mock(side_effect=lambda *args: put(*args, **self.paths))
         with (patch.dict(sys.modules, hades_other=other, xbmcvfs=vfs),
               patch.object(other, 'UPDATE', str(self.updates)), patch.object(other, 'stage', stage),
-              patch.object(client, 'room_needed', lambda size: size * 2)):
+              patch.object(client, 'room_needed', lambda size: size * 2),
+              patch.object(client, 'secure_boot', lambda: secure)):
             handler(instance, object())
         self.assertEqual(hasattr(instance, 'update_in_progress'), busy)
-        if secure or busy:
+        # (3.0: with Secure Boot, what follows from it is said first, and the rest is the same)
+        if secure and not busy:
+            screen.textviewer.assert_called_once_with('31900', '34689')
+            names = [c[0] for c in screen.method_calls]
+            self.assertLess(names.index('textviewer'), names.index('browse'))
+        else:
+            screen.textviewer.assert_not_called()
+        if busy:
             screen.browse.assert_not_called()
             vfs.File.assert_not_called()
         else:
             stream.close.assert_called_once()
             if ok:
                 bar.close.assert_called_once()
-        if ok and not (cancel or secure or busy):
+        if ok and not (cancel or busy):
             screen.yesno.assert_called_once()
             call = screen.yesno.call_args
             self.assertEqual(call.kwargs['defaultbutton'], 11)
             self.assertNotIn('server', call.args[1])
             self.assertIn('Example.tar', call.args[1])
-        if ok and confirm is True and not (cancel or secure or busy):
+        if ok and confirm is True and not (cancel or busy):
             power.execute.assert_called_once_with('/usr/bin/systemctl --no-block reboot')
             self.assertTrue((self.stage / 'ready').is_file())
             self.assertFalse(list(self.updates.iterdir()))
@@ -322,9 +331,11 @@ class Switch(unittest.TestCase):
 
     def test_dialog(self):
         for opts in (dict(cancel=True), dict(secure=True), dict(busy=True), dict(confirm=False),
-                     dict(confirm=None), dict(ok=False), {}):
+                     dict(confirm=None), dict(ok=False), dict(secure=True, confirm=False),
+                     dict(secure=True, busy=True), {}):
             with self.subTest(opts=opts):
                 self.dialog(**opts)
+            shutil.rmtree(self.stage, ignore_errors=True)
 
     def test_prepare_changes_nothing(self):
         services = Mock(NET_LABELS={'test': 34144})
@@ -334,20 +345,38 @@ class Switch(unittest.TestCase):
         oe = SimpleNamespace(_=label, dictModules={'services': services})
         for present in (True, False):
             screen = Mock()
-            env = dict(oe=oe, xbmcDialog=screen, os=SimpleNamespace(path=SimpleNamespace(
-                join=os.path.join, lexists=lambda p: present)))
-            with patch.dict(sys.modules, hades_update=client):
+            env = dict(oe=oe, xbmcDialog=screen)
+            with patch.dict(sys.modules, hades_update=client), patch.object(client, 'secure_boot', lambda: present):
                 method('system', 'prepare_another_build', env)(SimpleNamespace(), object())
             screen.textviewer.assert_called_once()
-            intro = '31910' if present else '31912 32005 > 31900'
+            intro = '31912 32005 > 31900' + ('[CR][CR]34689' if present else '')
             screen.textviewer.assert_called_once_with(
                 '31909', intro + '[CR][CR]31913 34144 / 34145 / 32001 > 34140')
             screen.reset_mock()
-            with patch.dict(sys.modules, hades_update=client), patch.dict(oe.dictModules, {}, clear=True):
+            with (patch.dict(sys.modules, hades_update=client), patch.dict(oe.dictModules, {}, clear=True),
+                  patch.object(client, 'secure_boot', lambda: present)):
                 method('system', 'prepare_another_build', env)(SimpleNamespace(), object())
             screen.textviewer.assert_called_once_with('31909', intro + '[CR][CR]31915 32001 > 34140')
         services.set_net_access.assert_not_called()
         services.choose_net_access.assert_not_called()
+
+    def test_secure_boot_is_the_start(self):
+        # (3.0) The files of the boot partition say that it is prepared; the kernel, whether this start is one of Secure Boot
+        flash, state = self.root / 'esp', self.root / 'seal'
+        flash.mkdir()
+        self.assertFalse(client.secure_boot(str(flash), str(state)))
+        for name in client.SECURE_BOOT_FILES:
+            (flash / name).parent.mkdir(exist_ok=True, parents=True)
+            (flash / name).touch()
+        for text, want in ((None, True), ('unsealed secureboot=yes\n', True), ('unsealed secureboot=no\n', False),
+                           ('sealed\n', True), ('xsecureboot=now\n', True)):
+            if text is not None:
+                state.write_text(text)
+            self.assertIs(client.secure_boot(str(flash), str(state)), want, text)
+        state.write_bytes(b'secureboot=no \xff')
+        self.assertTrue(client.secure_boot(str(flash), str(state)))
+        (flash / client.SECURE_BOOT_FILES[0]).unlink()
+        self.assertFalse(client.secure_boot(str(flash), str(state)))
 
     def boot(self, action, *, answer=1, slot='empty', secure='no', missing='', failure=0, running='no',
              set=''):
@@ -363,7 +392,7 @@ class Switch(unittest.TestCase):
             if name == 'check_is_compatible':
                 fn = fn[:fn.index('  old_project_arch=')] + '  return 77\n}'
             if name == 'hades_update_gate':
-                fn = fn[:fn.index('  hades_sb_installed && return 0')] + '  return 77\n}'
+                fn = fn[:fn.index('  hades_sb_on && return 0')] + '  return 77\n}'
             fn = re.sub(r'(?<![\w$])/(storage|sysroot|tmp|update|flash)(?=[/$";\s])', r'$R/\1', fn)
             fn = fn.replace('"/$IMAGE_KERNEL"', '"$R/$IMAGE_KERNEL"')
             self.assertNotRegex(fn, r'(?<![\w$R])/(storage|sysroot|tmp|update|flash)\b')
@@ -404,7 +433,8 @@ hades_update_fail() { echo failure; }
 hades_sb_installed() { [ "$SECURE" = yes ]; }
 hades_sb_slot_state() { echo "$SLOT"; }
 hades_sb_missing() { echo "$MISSING"; }
-hades_confirm() { echo "ask $1 $2"; return "$ANSWER"; }
+hades_drive_setup() { HADES_DRIVE_SB=$RUNNING; }
+hades_confirm() { echo "ask $1 $2${3:+ [$3]}"; return "$ANSWER"; }
 hades_in_sysroot() {
     echo "call $5"
     case "$5" in
@@ -417,8 +447,8 @@ hades_in_sysroot() {
 }
 '''
         env = dict(R=str(self.root), PATH=str(bb), ANSWER=str(answer), SLOT=slot, SECURE=secure,
-                   MISSING=missing, FAILURE=str(failure), HADES_DRIVE_SB=running)
-        script = pre + set + '\n' + '\n'.join(functions) + '\n' + action + '\necho "rc=$? other=$HADES_OTHER root=$UPDATE_ROOT"\n'
+                   MISSING=missing, FAILURE=str(failure), RUNNING=running)
+        script = pre + set + '\n' + '\n'.join(functions) + '\n' + action + '\necho "rc=$? other=$HADES_OTHER root=$UPDATE_ROOT${HADES_OTHER_WHY:+ why=$HADES_OTHER_WHY}"\n'
         p = subprocess.run([BUSYBOX, 'sh'], input=script, cwd=self.root, env=env,
                            text=True, capture_output=True, timeout=10, check=True)
         self.assertEqual(p.stderr, '')
@@ -445,11 +475,32 @@ hades_in_sysroot() {
             self.assertIn('unpack demo in ' + str(self.stage) + '\n', output)
             self.assertIn(f'rc={failure} other=yes', output)
 
-    def test_secure_unchanged(self):
+    def test_prepared_for_secure_boot(self):
+        # (3.0) Secure Boot off: as on any other drive, and what follows is said where the drive is prepared for it. On:
+        # only where the key of this computer can sign it; the init asks again before that (hades_sb_update).
+        gate = 'hades_other_prepare && hades_update_gate'
+        for opts, asked in ((dict(slot='key'), 'ask other Example.tar'), (dict(slot=''), 'ask other Example.tar'),
+                            (dict(secure='yes', slot='key'), '[34677]\n'), (dict(secure='yes'), '[34677]\n'),
+                            (dict(secure='yes', slot='key', running='yes'), 'SHA-256 demo\n')):
+            self.put()
+            output = self.boot(gate, answer=0, **opts)
+            self.assertIn(asked, output)
+            self.assertIn('rc=0 other=yes root=' + str(self.stage), output)
+            (self.stage / 'ready').unlink(missing_ok=True)
+        for opts in (dict(running='yes'), dict(running='yes', slot='key'), dict(running='yes', secure='yes'),
+                     dict(running='yes', secure='yes', slot='')):
+            self.put()
+            output = self.boot(gate, answer=0, **opts)
+            self.assertNotIn('ask other', output)
+            self.assertIn('rc=1 other=no', output)
+            self.assertIn('why=Secure Boot is on, and this drive has no key', output)
+            self.assertFalse((self.stage / 'selected.tar').exists())
+            (self.stage / 'ready').unlink(missing_ok=True)
+
+    def test_refused(self):
         self.put()
         (self.root / 'link').symlink_to('nothing')
-        for opts in (dict(slot='key'), dict(slot=''), dict(secure='yes'),
-                     dict(missing='certificate'), dict(running='yes'), dict(set='LIVE=yes'),
+        for opts in (dict(missing='certificate'), dict(set='LIVE=yes'),
                      dict(set='UPDATE_DISABLED=yes'), dict(set='disk='), dict(set='HADES_UPDATE_UNSURE=1'),
                      dict(set='REFUSED=yes'), dict(set=': > $R/flash/journal'),
                      dict(set='rm $R/flash/journal; HADES_UPDATE_TRUST=$R/link')):
@@ -583,9 +634,9 @@ hades_in_sysroot() {
         self.assertLess(body.index('  hades_other_recover\n'), body.index(steps[0]))
         positions = [body.index(step) for step in steps]
         self.assertEqual(positions, sorted(positions))
-        self.assertIn('[ "$HADES_OTHER" = yes ] || update_bootloader', body)
+        self.assertIn('[ "$HADES_OTHER" = yes ] || [ "$HADES_BOOTLOADER" = no ] || update_bootloader', body)
         self.assertEqual(len(re.findall(r'^\s*HADES_OTHER=yes$', SCRIPT, re.M)), 1)
-        self.assertIn('if ! hades_confirm other "$detail"; then', SCRIPT)
+        self.assertIn('if ! hades_confirm other "$detail" "$facts"; then', SCRIPT)
         for flag in ('.nocheck', '.nocompat'):
             self.assertIn('if [ "$HADES_OTHER" = yes ] || [ ! -f "$UPDATE_ROOT/' + flag + '" ]; then', body)
 

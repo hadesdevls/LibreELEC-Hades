@@ -11,7 +11,8 @@
 #     (hades_in_sysroot, whose /tmp that file system is, with the storage of the start), whose signatures check; the
 #     bind mounts are gone after; hades_sb_drop takes the file system away; one MB of memory less than it needs: the
 #     update is not applied, it says so, nothing is mounted or written; a signature that cannot be made: the same, and
-#     the file system gone; do_cleanup takes it away before it cleans up the temporary update folder;
+#     the file system gone; while Secure Boot is off, both go on with a kernel that is not signed, which is said;
+#     do_cleanup takes it away before it cleans up the temporary update folder;
 #   - hades_sb_renew: the request of the settings (sbkey) read once, never through a link, and only as one of its forms
 #     ("renew" or "retry" with four digits, "cancel", "keep", "forget" with four digits and a key); nothing in a start without the seal, in Live or in one
 #     that restarts into another system, nothing without a request when no renewal is under way, or when one was left (phase kept) and its record is in the storage
@@ -44,7 +45,8 @@ mkdir -p "$W/bb" "$W/fx" || exit 2
 W=$(readlink -f "$W")
 for a in $("$BBI" --list); do ln -s "$BBI" "$W/bb/$a"; done
 R=$W/root
-FNS="hades_sb_drop hades_sb_installed hades_sb_slot_state hades_in_sysroot hades_sb_fail hades_sb_update hades_request_file hades_sb_renew"
+FNS="hades_sb_drop hades_sb_installed hades_sb_slot_state hades_in_sysroot hades_sb_fail hades_sb_unsigned hades_sb_update hades_request_file
+  hades_sb_renew"
 MAGIC="hades-secureboot-slot 1"
 K_SIZE=$((8 * 1048576 + 3)); G_SIZE=$((1048576 + 5))
 NEED=$(( (2 * K_SIZE + 2 * G_SIZE + 4 * 1048576 + 1048575) / 1048576 ))
@@ -150,6 +152,7 @@ UPDATE_ROOT=\$R/storage/.update
 UPDATE_DIR=\$UPDATE_ROOT/.tmp/upd/target
 UPDATE_KERNEL=KERNEL
 HADES_REQ=\$R/storage/.hades-requests
+hades_drive_setup() { HADES_DRIVE_SB=yes; [ ! -f \$R/sboff ] || HADES_DRIVE_SB=no; }
 hades_unsealed_always() { [ -f \$R/unsealed ]; }
 hades_decisions_read() { echo "read \$(md5sum < \$R/sysroot/flash/HADES-SB.CER)" >> \$R/decisions; }
 hades_decisions_again() { echo "again \$(md5sum < \$R/sysroot/flash/HADES-SB.CER)" >> \$R/decisions; }
@@ -237,6 +240,18 @@ checks() { # the checks, on the init $1
      'a signature that cannot be made: not applied, and said'
   ok $([ -z "$(mounts_under)" ] && [ ! -e "$R/tmp/hades-sb" ] && [ "$before" = "$(storage_list)" ] &&
        has out '^HADES_SB_DIR=\[\] HADES_SB_WORK=\[\]'; echo $?) 'a signature that cannot be made: the file system gone, nothing written'
+
+  # ---- the same two while Secure Boot is off: nothing asks for a signature
+  setup key $((LIMIT - 1)); : > "$R/sboff"
+  harness 'hades_sb_update; echo "returned $?"'
+  ok $(has out '^returned 0$' && has out "It is not signed for Secure Boot (there is not enough memory to sign the update ($LIMIT MB needed" &&
+       has kmsg 'it starts while Secure Boot stays off' && [ ! -s "$R/result" ] && has out '^HADES_SB_DIR=\[\] HADES_SB_WORK=\[\]' &&
+       [ -z "$(mounts_under)" ]; echo $?) 'Secure Boot off, too little memory: goes on unsigned, and that is said'
+  setup other $LIMIT; : > "$R/sboff"
+  harness 'hades_sb_update; echo "returned $?"'
+  ok $(has out '^returned 0$' && has kmsg 'could not be signed with the key of this computer' && [ ! -s "$R/result" ] &&
+       has out '^HADES_SB_DIR=\[\] HADES_SB_WORK=\[\]' && [ -z "$(mounts_under)" ] && [ ! -e "$R/tmp/hades-sb" ]; echo $?) \
+     'Secure Boot off, a signature that cannot be made: goes on unsigned, the file system gone'
 
   # ---- do_cleanup and hades_seal_prepare (where they call them)
   v=$(awk '/^do_cleanup\(\) \{$/ {in_cleanup = 1}
@@ -400,6 +415,8 @@ I23|s#= "\$cer" \] || hades_decisions_again$#= "$cer" ] || :#
 I24|s#= "\$cer" \] || hades_decisions_again$#= "" ] || hades_decisions_again#
 I25|s#^      "forget "\[0-9]\[0-9]\[0-9]\[0-9]" "\[0-9a-f]\*) ;;$#      "forget "*) ;;#
 I26|/^      "forget "\[0-9]/d
+I27|/^hades_sb_unsigned() {$/,/^}$/s#^  if \[ "\$HADES_DRIVE_SB" = yes \]; then$#  if false; then#
+I28|/^hades_sb_unsigned() {$/,/^}$/s#^  if \[ "\$HADES_DRIVE_SB" = yes \]; then$#  if true; then#
 MUT
 echo "$CAUGHT of $M mutations caught"
 echo "$VERDICT"

@@ -45,7 +45,8 @@
 #     the boot partition is written; hades_update_used after the gate and after the proof of Secure Boot.
 # The functions are taken from the init (each from "<name>() {" to its first "}" alone) with their absolute paths
 # (/update, /sysroot, /tmp, "/flash/) moved under a folder of the test; hades_in_sysroot, StartProgress, StopProgress,
-# hades_update_say, hades_update_result, hades_update_fail, hades_sb_installed, hades_sb_say, hades_sb_fail,
+# hades_update_say, hades_update_result, hades_update_fail, hades_sb_installed, hades_sb_on,
+# hades_sb_say, hades_sb_fail,
 # hades_confirm, hades_confirm_flash, mount and sync are stand-ins.
 # Usage: init_test.sh <busybox> <init> [<hades-verity>] (an init of before 3.0 needs none)
 # Then each of its mutations (a copy of the init with one rule taken out) must fail at least one check: "mutation Mn
@@ -111,6 +112,8 @@ hades_update_say() { echo "\$1" >> \$R/kmsg; }
 hades_update_result() { echo "\$1 \$2 \$3" >> \$R/result; }
 hades_update_fail() { echo "\$1 \$2 \$3" >> \$R/result; }
 hades_sb_installed() { [ -f \$R/sb ]; }
+# (sb: the boot partition is prepared for Secure Boot; sboff: it is off in the firmware)
+hades_sb_on() { [ -f \$R/sb ] && [ ! -f \$R/sboff ]; }
 hades_sb_say() { echo "\$1" >> \$R/kmsg; }
 hades_sb_fail() { echo "sb-fail: \$1" >> \$R/result; }
 hades_confirm() { echo "\$1|\$2" >> \$R/asked; return \$(cat \$R/press); }
@@ -185,6 +188,8 @@ checks() { # the checks, on the init $1
   ok $([ ! -f "$R/calls" ] && has out 'returned 0'; echo $?) 'incoming: with "any" (as in LibreELEC), nothing is asked'
   setup; echo any > "$R/storage/.cache/hades-update/manual-updates"; : > "$R/sb"; harness hades_update_incoming
   ok $(has calls 'check-incoming'; echo $?) 'incoming: with Secure Boot, asked even with "any"'
+  setup; echo any > "$R/storage/.cache/hades-update/manual-updates"; : > "$R/sb"; : > "$R/sboff"; harness hades_update_incoming
+  ok $([ ! -f "$R/calls" ] && has out 'returned 0'; echo $?) 'incoming: prepared for Secure Boot, and it is off: with "any", as on any other drive'
   setup; rm -f "$R/sysroot$CLIENT"; harness hades_update_incoming
   ok $([ ! -f "$R/calls" ] && has out 'returned 0' && has kmsg 'not checked'; echo $?) \
     'incoming: a system without its client lets it through, and says so'
@@ -256,6 +261,9 @@ checks() { # the checks, on the init $1
     'gate: "any" without a yes: not installed, left in the folder, and updates placed by hand are asked about again'
   setup; echo "$signed" > "$R/answer"; harness hades_update_gate
   ok $(has out 'returned 0' && [ ! -f "$R/asked" ] && has calls 'check-update'; echo $?) 'gate: a signed update, nothing asked'
+  setup; echo "$approved" > "$R/answer"; echo '{}' > "$S/approved-update.json"; : > "$R/sb"; : > "$R/sboff"; harness hades_update_gate
+  ok $(has asked "^approved|$TARN\$" && has out 'returned 0'; echo $?) \
+    'gate: prepared for Secure Boot, and it is off: an approved update is installed with a yes, as on any other drive'
   setup; echo "$approved" > "$R/answer"; echo '{}' > "$S/approved-update.json"; harness hades_update_gate
   ok $(has asked "^approved|$TARN\$" &&
        has out 'returned 0' && [ ! -e "$S/approved-update.json" ]; echo $?) \
@@ -479,7 +487,7 @@ while IFS='|' read -r m prog; do
 done << 'MUT'
 M1|s/\[ -f "\$f" \] .* dd if=/[ -f "$f" ] \&\& dd if=/
 M2|/^  hades_update_result incompatible 0 "The update was not installed/{n;s/^  return 1$/  return 0/}
-M3|s/^  if ! hades_sb_installed .* = any \]; then$/  if false; then/
+M3|s/^  if ! hades_sb_on .* = any \]; then$/  if false; then/
 M4|s/reserve=\$(( OLD_KERNEL + OLD_SYSTEM + 16 \* 1024 \* 1024 ))/reserve=$(( OLD_KERNEL + OLD_SYSTEM ))/
 M5|s/^  \[ -L "\$HADES_UPDATE_TRUST" \] || rm -f "\$HADES_UPDATE_TRUST\/rollback.json"$/  :/
 M6|s/\/backup-before-update" 2>\/dev\/null)" = no \]/\/backup-before-update" 2>\/dev\/null)" = never ]/
@@ -525,6 +533,8 @@ M45|s/^    hades_flash_open hades-verity drop \/flash hades-update-anchor$/    :
 M46|s/ || hades_anchor_keep \/tmp\/hades-anchor-in$/ || :/
 M47|s/^  hades_flash_open hades-verity put \/flash hades-update-anchor .*$/  :/
 M48|s/^  \[ -z "\$why" \] || HADES_UPDATE_UNSURE=.*$/  :/
+M49|/^hades_update_gate() {$/,/^}$/s/^  hades_sb_on \&\& return 0$/  hades_sb_installed \&\& return 0/
+M50|/^hades_update_incoming() {$/,/^}$/s/^  if ! hades_sb_on /  if ! hades_sb_installed /
 MUT
 echo "$CAUGHT of $N mutations caught"
 [ $rc = 0 ] && [ $CAUGHT = $N ] && exit 0

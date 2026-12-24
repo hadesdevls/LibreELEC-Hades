@@ -555,6 +555,8 @@ is_compatible() {
 }
 
 # determine if the new SYSTEM file is compatible with the current SYSTEM file
+# (no: the steps of the boot loader that the new system brings are not run)
+HADES_BOOTLOADER=yes
 check_is_compatible() {
   local update_filename="${1}"
   local old_project_arch new_project_arch
@@ -814,6 +816,19 @@ hades_roll_strip() { # the kernel, the copy
   rm -rf $d
 }
 
+# whether the kernel $1 has no signature (one that was written while Secure Boot was off: hades_sb_unsigned)
+hades_roll_plain() {
+  local sign=/usr/lib/hades-secureboot/hades-sb-sign log=/tmp/hades-roll-plain rc=1
+  rm -f $log
+  if [ -x "/sysroot$sign" ] && [ -x /sysroot/usr/bin/python3 ] && mount --bind /flash /sysroot/flash; then
+    hades_in_sysroot $log /usr/bin/python3 -I $sign check --in "$1"
+    umount /sysroot/flash
+    grep -q "^$1: Authenticode sha256 [0-9a-f]*, 0 signature(s)\$" $log 2>/dev/null && rc=0
+  fi
+  rm -f $log
+  return $rc
+}
+
 # Going back to the system of before, with Secure Boot, where KERNEL is no longer the one of before (hades_update_restore):
 # its kernel has to be signed for this computer again. Asked of a person at the computer (hades_confirm older, with the
 # release of before: the power button or the code), by the programs of the system on the boot partition (the new one,
@@ -924,6 +939,8 @@ hades_roll_sign() { # MD5 of the copy, release of before, MD5 of the new SYSTEM
 HADES_ROLL_RECOVER=""
 hades_roll_forward() { # MD5 of the new KERNEL, of the new SYSTEM
   local k="/flash/$IMAGE_KERNEL" s="/flash/$IMAGE_SYSTEM" ksrc="$HADES_SB_DIR/KERNEL.signed" try ok
+  # (one that goes unsigned, where Secure Boot is off: hades_sb_unsigned)
+  [ -n "$HADES_SB_DIR" ] || ksrc="$UPDATE_DIR/$UPDATE_KERNEL"
   if [ -z "$1" ] || [ -z "$2" ]; then
     [ "$HADES_ROLL_RECOVER" = yes ] || return 1
   else
@@ -938,7 +955,7 @@ hades_roll_forward() { # MD5 of the new KERNEL, of the new SYSTEM
     fi
     if [ "$(hades_md5_of "$k")" != "$1" ]; then
       ok=0
-      if [ -n "$HADES_SB_DIR" ] && [ "$(hades_md5_of "$ksrc")" = "$1" ]; then
+      if [ "$(hades_md5_of "$ksrc")" = "$1" ]; then
         for try in 1 2; do
           if hades_flash_write "$ksrc" "$k.new" "$1" "Updating Kernel (signed for Secure Boot) " &&
              hades_flash_replace "$k.new" "$k" && [ "$(hades_md5_of "$k")" = "$1" ]; then
@@ -958,7 +975,8 @@ hades_roll_forward() { # MD5 of the new KERNEL, of the new SYSTEM
 # The files of before back in their place, from the copy in the storage, as the journal names them. 0: the boot
 # partition holds the system of before again, and the journal is gone (HADES_ROLL_KERNEL=yes where KERNEL was written
 # back); 4: the new system stays, as the update wrote it, and the journal is gone (with Secure Boot, where going back was
-# not allowed at the computer: hades_roll_sign, hades_roll_forward); 1: neither
+# not allowed at the computer: hades_roll_sign, hades_roll_forward); 5: the new system is in its place, and only the
+# name of its kernel was missing; 1: neither
 HADES_ROLL_KERNEL=""
 hades_update_restore() {
   local k="/flash/$IMAGE_KERNEL" s="/flash/$IMAGE_SYSTEM" old_k old_s copy_k new_k new_s rel src want ok=1 try
@@ -971,6 +989,16 @@ hades_update_restore() {
   [ -n "$old_k" ] && [ -n "$old_s" ] || return 1
   HADES_ROLL_KERNEL=""
   src="$HADES_FLASH_OLD/KERNEL" want=$old_k
+  # (a build that does not sign itself, with its two files whole and the key of this computer already erased for it
+  # (hades_sb_key_go): the system of before could sign no other one, so what was allowed is finished)
+  if [ -f "$k.new" ] && [ -n "$new_k" ] && [ -n "$new_s" ] && hades_sb_installed && [ "$(hades_sb_slot_state)" = empty ] &&
+     [ "$(hades_md5_of "$k.new")" = "$new_k" ] && [ "$(hades_md5_of "$s")" = "$new_s" ]; then
+    mount -o remount,rw /flash
+    if hades_flash_replace "$k.new" "$k" && [ "$(hades_md5_of "$k")" = "$new_k" ]; then
+      hades_update_done
+      return 5
+    fi
+  fi
   mount -o remount,rw /flash
   rm -f "$k.new"
   # (with Secure Boot, a kernel of before goes back only signed again, with a yes at the computer; a journal of before
@@ -1057,7 +1085,7 @@ hades_update_flash() {
   rm -rf "$HADES_FLASH_OLD"
   mkdir -p "$HADES_FLASH_OLD"
   StartProgress spinner "Keeping a copy of the system of before... "
-  if [ -n "$HADES_SB_DIR" ]; then
+  if hades_sb_installed && ! hades_roll_plain "$k"; then
     copy_k=$(hades_roll_strip "$k" "$HADES_FLASH_OLD/KERNEL")
   else
     copy_k=$old_k
@@ -1150,12 +1178,18 @@ hades_update_recover() {
       hades_update_tell "hades-update: the update was cut short at its very end, and going back to the system of before was not allowed at the computer: the new system stays"
       hades_update_result cut-short 0 "hades-update: an update was cut short at its very end, and going back to the system of before was not allowed at the computer: the new system stays"
       ;;
+    5)
+      hades_update_tell "hades-update: the update was cut short at its very end: the new system is whole, and starts now"
+      ;;
     *)
       hades_update_fail not-restored 0 "hades-update: the system of before could not be put back (its copy in the storage cannot be read)"
       ;;
   esac
   [ $mounted = 1 ] && umount /storage
   # (the kernel that runs is no longer the one on the boot partition: the system of before starts from its own)
+  if [ $rc = 5 ]; then
+    do_reboot
+  fi
   if [ $rc = 0 ] && [ "$HADES_ROLL_KERNEL" = yes ]; then
     hades_update_tell "hades-update: the system of before starts again, from its own kernel"
     do_reboot
@@ -2637,11 +2671,19 @@ hades_in_sysroot() {
 # check-kept, run by the Python, the client and the keys of the system that runs: the signature by one of its keys,
 # its channel and architecture, a newer release that can be installed over it, and the name, size and SHA-256 of the
 # .tar). An update made by hand, an image, or one of before 1.2, is not proven: it is installed with the installer for
-# Windows, which signs it for this computer. Without Secure Boot, nothing changes. 1: not proven (said on the screen and
-# in the kernel log).
+# Windows, which signs it for this computer. Without Secure Boot, nothing changes; nor where the drive is prepared for it
+# and this computer has it off (hades_update_gate then decided, as on any drive). One that a person allowed at the
+# computer (another build, HADES_SB_LET) needs no proof. 1: not proven (said on the screen and in the kernel log).
+HADES_SB_LET=""
+# (Secure Boot is on in this start, and the drive is prepared for it)
+hades_sb_on() {
+  hades_drive_setup
+  [ "$HADES_DRIVE_SB" = yes ] && hades_sb_installed
+}
+
 hades_sb_proof() {
   local log="$UPDATE_ROOT/.tmp/hades-sb-proof.log"
-  hades_sb_installed || return 0
+  hades_sb_on && [ "$HADES_SB_LET" != yes ] || return 0
   if [ -z "$UPDATE_TAR" ] || [ ! -f "$UPDATE_TAR" ]; then
     hades_sb_fail "the update is not a .tar of the update channel of this system"
     return 1
@@ -2799,8 +2841,9 @@ hades_update_anchor() {
 # channel added by hand): "hades_update.py check-update", run by the Python, the client and the keys of the system that
 # runs (hades_in_sysroot). Otherwise it is left where it is, not installed, and the system starts: the settings add-on
 # asks about it. The choice "any" (Settings > LibreELEC > Updates, "Ask before installing an update placed by hand"
-# off) installs any update, as LibreELEC does. With Secure Boot, hades_sb_proof decides, and takes only a signed one.
-# 1: not installed (said on the screen and in the kernel log).
+# off) installs any update, as LibreELEC does. With Secure Boot, hades_sb_proof decides, and takes only a signed one. On a
+# drive that is prepared for Secure Boot, in a computer that has it off, everything is as on one that is not: nothing asks
+# for a signature there. 1: not installed (said on the screen and in the kernel log).
 HADES_UPDATE_STATE=/storage/.cache/hades-update
 # (what the client keeps of the trust of the channel, the yes to going back to an older release and the copies of the
 # settings kept before updates: outside /storage/.cache, which LibreELEC's backups hold and its restore removes)
@@ -2825,7 +2868,7 @@ hades_update_used() {
 # kernel log say what it lacks. With "any" (as in LibreELEC), nothing is checked. 1: not installed.
 hades_update_incoming() {
   local log="$UPDATE_ROOT/.tmp/hades-incoming.log" dir="$UPDATE_ROOT/.tmp/incoming" ch=usr/share/hades/update f rc
-  if ! hades_sb_installed && [ "$HADES_OTHER" != yes ] && [ "$(cat "$HADES_UPDATE_STATE/manual-updates" 2>/dev/null)" = any ]; then
+  if ! hades_sb_on && [ "$HADES_OTHER" != yes ] && [ "$(cat "$HADES_UPDATE_STATE/manual-updates" 2>/dev/null)" = any ]; then
     return 0
   fi
   if [ ! -x /sysroot/usr/bin/python3 ] || [ ! -f "/sysroot$HADES_UPDATE_CLIENT" ]; then
@@ -2935,14 +2978,16 @@ hades_update_gate() {
     return 1
   fi
   if [ "$HADES_OTHER" = yes ]; then
-    # Only the exact private copy from hades_other_prepare. Secure Boot
-    # installations still require a signed update from this system's channel.
-    ! hades_sb_installed && [ "$UPDATE_ROOT" = /storage/.hades-other ] &&
+    # Only the exact private copy from hades_other_prepare, which a person
+    # allowed at the computer. With Secure Boot, hades_sb_update asks once
+    # more before it signs it for this computer.
+    [ "$UPDATE_ROOT" = /storage/.hades-other ] &&
       { [ "$UPDATE_TAR" = "$UPDATE_ROOT/selected.tar" ] ||
-        [ "$UPDATE_IMG_GZ" = "$UPDATE_ROOT/selected.img.gz" ]; }
-    return $?
+        [ "$UPDATE_IMG_GZ" = "$UPDATE_ROOT/selected.img.gz" ]; } || return 1
+    HADES_SB_LET=yes
+    return 0
   fi
-  hades_sb_installed && return 0
+  hades_sb_on && return 0
   if [ "$(cat "$HADES_UPDATE_STATE/manual-updates" 2>/dev/null)" = any ]; then
     # (Hades: with a yes at the computer, as everything that lowers the protection: a program can choose "any" for
     # itself. Without it, the choice goes back to asking, and the update waits in the folder as one that was not
@@ -3019,7 +3064,16 @@ hades_update_gate() {
 # MokManager); do_cleanup takes the file system away (hades_sb_drop). When that cannot be done (no key in the slot, a
 # new system that cannot start with Secure Boot, too little memory, a signature that does not check), the update is not
 # applied: the system starts as before, signed as before, and the screen and the kernel log say why. 1: not applied.
+# In a computer that has Secure Boot off nothing asks for that signature, so an update that cannot be signed goes on without
+# it (hades_sb_unsigned), and says that it starts while Secure Boot stays off.
+# Another build, chosen by a person (HADES_OTHER), that has no way to sign
+# itself gets its kernel signed all the same where Secure Boot is on, once the person at the computer knows what follows
+# from it (hades_confirm othersb): GRUB, shim and the menu stay the ones of this system, which start it. Its next update
+# is not signed, and nothing there would keep the key of this computer from what runs, so the slot of the key is emptied
+# (HADES_SB_KEY_GOES, hades_sb_key_go), after its new kernel is written and just before it takes the place of the one
+# of before. A build that can sign keeps the key, and that is said too. Without Secure Boot another build is not signed.
 HADES_SB_WORK=""
+HADES_SB_KEY_GOES=""
 
 hades_sb_drop() {
   # (the busybox of the initramfs has no rmdir; where the file system could not be unmounted, what is in it goes)
@@ -3041,22 +3095,67 @@ hades_sb_fail() {
   hades_update_result other 0 "Secure Boot: $1. The update was not applied."
 }
 
-hades_sb_update() {
-  local dir=/tmp/hades-sb sign=/usr/lib/hades-secureboot/hades-sb-sign rc=0 f in k g need avail
+# the name of the build at /update, as its os-release has it, for the question: read as data, never run
+hades_sb_build() {
+  [ -f /update/etc/os-release ] && [ ! -L /update/etc/os-release ] && [ ! -L /update/etc ] &&
+    awk '/^PRETTY_NAME=/ { v = substr($0, 13); gsub(/["\047]/, "", v); gsub(/[^ -~]/, "", v); print substr(v, 1, 80); exit }' \
+      /update/etc/os-release
+}
+
+# the update that cannot be signed for this computer ($1: why). 1: not applied (Secure Boot is on); 0: it goes on unsigned
+hades_sb_unsigned() {
+  if [ "$HADES_DRIVE_SB" = yes ]; then
+    hades_sb_fail "$1"
+    return 1
+  fi
   hades_sb_drop
+  echo "It is not signed for Secure Boot ($1): it starts while Secure Boot stays off."
+  hades_sb_say "the new kernel is not signed for this computer ($1): it starts while Secure Boot stays off"
+  return 0
+}
+
+# The slot of the key of this computer emptied: a start without it does not ask where it is (hades-sb-key goes first),
+# and its 4096 bytes are written over in their place. A copy stays in memory until KERNEL is replaced (hades_sb_kernel).
+# 1: it could not be
+hades_sb_key_go() {
+  cp "$HADES_SB_SLOT" "$HADES_SB_WORK/slot" || return 1
+  hades-verity drop /flash hades-sb-key 2>/dev/null
+  { echo "$HADES_SB_MAGIC"; dd if=/dev/zero bs=4072 count=1 2>/dev/null | tr '\000' '\n'; } >/tmp/hades-empty-slot &&
+    dd if=/tmp/hades-empty-slot of="$HADES_SB_SLOT" bs=4096 count=1 conv=notrunc,fsync 2>/dev/null
+  sync
+  rm -f /tmp/hades-empty-slot
+  [ "$(hades_sb_slot_state)" = empty ] || return 1
+  hades_sb_say "the key of this computer is erased from the drive: the build that takes the place of this system does not sign its own updates"
+}
+
+hades_sb_update() {
+  local dir=/tmp/hades-sb sign=/usr/lib/hades-secureboot/hades-sb-sign rc=0 f in k g need avail own=yes files="KERNEL grubx64.efi" facts
+  hades_sb_drop
+  HADES_SB_KEY_GOES=""
   hades_sb_installed || return 0
+  hades_drive_setup
   if [ ! -x "/update$sign" ] || [ ! -x /update/usr/bin/python3 ] || [ ! -f /update/usr/share/grub/bootx64.efi ] ||
      [ ! -f /update/usr/share/hades-secureboot/shimx64.efi ] || [ ! -f /update/usr/share/hades-secureboot/mmx64.efi ]; then
+    own=no
+    # (its own steps would put a boot loader that is not signed in the place of shim)
+    HADES_BOOTLOADER=no
+  fi
+  if [ "$HADES_DRIVE_SB" != yes ] && { [ "$HADES_OTHER" = yes ] || [ $own = no ]; }; then
+    hades_sb_unsigned "this computer has Secure Boot off"
+    return $?
+  fi
+  if [ $own = no ] && [ "$HADES_SB_LET" != yes ]; then
     hades_sb_fail "this update cannot start with Secure Boot (it brings no shim or no way to sign)"
     return 1
   fi
+  { [ "$HADES_OTHER" = yes ] || [ $own = no ]; } && files=KERNEL
   if [ ! -x "/sysroot$sign" ] || [ ! -x /sysroot/usr/bin/python3 ]; then
-    hades_sb_fail "this system cannot sign an update (no $sign)"
-    return 1
+    hades_sb_unsigned "this system cannot sign an update (no $sign)"
+    return $?
   fi
   if [ "$(hades_sb_slot_state)" != key ]; then
-    hades_sb_fail "the key of this computer is not in its storage (${HADES_SB_SLOT})"
-    return 1
+    hades_sb_unsigned "the key of this computer is not in its storage (${HADES_SB_SLOT})"
+    return $?
   fi
   # (MiB: the file system, for GRUB and the kernel, each as the update brings it and signed, and 4 MiB for the
   # signatures and the log; the memory that is left has to hold it and what the signer holds while it signs the kernel,
@@ -3064,48 +3163,66 @@ hades_sb_update() {
   k=$(stat -t "$UPDATE_DIR/$UPDATE_KERNEL" 2>/dev/null | awk '{ print $2 }')
   g=$(stat -t /update/usr/share/grub/bootx64.efi 2>/dev/null | awk '{ print $2 }')
   avail=$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null)
+  [ "$files" != KERNEL ] || g=0
   if [ -z "$k" ] || [ -z "$g" ]; then
-    hades_sb_fail "the new kernel or boot loader cannot be read"
-    return 1
+    hades_sb_unsigned "the new kernel or boot loader cannot be read"
+    return $?
   fi
   need=$(( (2 * k + 2 * g + 4 * 1048576 + 1048575) / 1048576 ))
   if [ -z "$avail" ] || [ "$avail" -lt $(( need + 7 * k / 1048576 + 64 )) ]; then
-    hades_sb_fail "there is not enough memory to sign the update ($(( need + 7 * k / 1048576 + 64 )) MB needed, ${avail:-0} MB free)"
-    return 1
+    hades_sb_unsigned "there is not enough memory to sign the update ($(( need + 7 * k / 1048576 + 64 )) MB needed, ${avail:-0} MB free)"
+    return $?
   fi
   StartProgress spinner "Signing for Secure Boot... "
   rm -rf "$dir"
   if ! mkdir -m 0700 "$dir" || ! mount -t tmpfs -o size=${need}m,mode=0700,nosuid,nodev,noexec hades-sb "$dir"; then
     StopProgress "FAILED"
     rm -rf "$dir"
-    hades_sb_fail "there is no memory of its own to sign the update in"
-    return 1
+    hades_sb_unsigned "there is no memory of its own to sign the update in"
+    return $?
   fi
   HADES_SB_WORK=$dir
   # (the paths of the signer are those of its /tmp: this file system)
   in=/tmp
-  if ! mkdir "$dir/tmp" || ! cp "$UPDATE_DIR/$UPDATE_KERNEL" "$dir/KERNEL.in" ||
-     ! cp /update/usr/share/grub/bootx64.efi "$dir/grubx64.efi.in" || ! cp /flash/HADES-SB.CER "$dir/cert.der"; then
+  if ! mkdir "$dir/tmp" || ! cp "$UPDATE_DIR/$UPDATE_KERNEL" "$dir/KERNEL.in" || ! cp /flash/HADES-SB.CER "$dir/cert.der" ||
+     { [ "$files" != KERNEL ] && ! cp /update/usr/share/grub/bootx64.efi "$dir/grubx64.efi.in"; }; then
     StopProgress "FAILED"
     hades_sb_drop
-    hades_sb_fail "there is not enough memory to sign the update"
-    return 1
+    hades_sb_unsigned "there is not enough memory to sign the update"
+    return $?
   fi
-  for f in KERNEL grubx64.efi; do
+  if [ "$files" = KERNEL ]; then
+    StopProgress "done"
+    # (what this build does not do is said before the yes: whether it signs its own updates, and whether its kernel says
+    # that it stays closed with Secure Boot)
+    facts=34679
+    [ $own = no ] || facts=34680
+    hades_in_sysroot "$dir/log" TMPDIR="$in/tmp" /usr/bin/python3 -I $sign closed --in "$in/KERNEL.in" ||
+      facts="$facts,34681"
+    if ! hades_confirm othersb "$(hades_sb_build)" "$facts"; then
+      hades_sb_drop
+      hades_sb_fail "nobody allowed at the computer that this build is signed for it"
+      return 1
+    fi
+    [ $own = yes ] || HADES_SB_KEY_GOES=yes
+    StartProgress spinner "Signing for Secure Boot... "
+  fi
+  for f in $files; do
     hades_in_sysroot "$dir/log" TMPDIR="$in/tmp" /usr/bin/python3 -I $sign sign \
         --key "$HADES_SB_SLOT" --cert "$in/cert.der" --in "$in/$f.in" --out "$in/$f.signed" &&
       hades_in_sysroot "$dir/log" TMPDIR="$in/tmp" /usr/bin/python3 -I $sign verify \
         --cert "$in/cert.der" --in "$in/$f.signed" || rc=1
   done
-  if [ $rc != 0 ] || [ ! -s "$dir/KERNEL.signed" ] || [ ! -s "$dir/grubx64.efi.signed" ]; then
+  if [ $rc != 0 ] || [ ! -s "$dir/KERNEL.signed" ] || { [ "$files" != KERNEL ] && [ ! -s "$dir/grubx64.efi.signed" ]; }; then
     StopProgress "FAILED"
+    HADES_SB_KEY_GOES=""
     [ -f "$dir/log" ] && tail -n 5 "$dir/log"
     hades_sb_drop
-    hades_sb_fail "the new kernel and boot loader could not be signed with the key of this computer"
-    return 1
+    hades_sb_unsigned "the new kernel and boot loader could not be signed with the key of this computer"
+    return $?
   fi
   StopProgress "done"
-  hades_sb_say "the new kernel and GRUB are signed with the key of this computer and checked, in memory: $(grep -c 'signed by' "$dir/log") signatures"
+  hades_sb_say "signed with the key of this computer and checked, in memory ($files): $(grep -c 'signed by' "$dir/log") signatures"
   HADES_SB_DIR="$dir"
   return 0
 }
@@ -3117,10 +3234,13 @@ hades_sb_kernel() {
   local k="/flash/$IMAGE_KERNEL" want
   want=$(hades_md5_of "$HADES_SB_DIR/KERNEL.signed")
   if [ -n "$want" ] && hades_flash_write "$HADES_SB_DIR/KERNEL.signed" "$k.new" "$want" "Updating Kernel (signed for Secure Boot) " &&
+     { [ "$HADES_SB_KEY_GOES" != yes ] || hades_sb_key_go; } &&
      hades_flash_replace "$k.new" "$k" && [ "$(hades_md5_of "$k")" = "$want" ]; then
     hades_sb_say "KERNEL is the new one, signed for this computer"
     return 0
   fi
+  # (the system of before stays: so does the key)
+  [ -f "$HADES_SB_WORK/slot" ] && dd if="$HADES_SB_WORK/slot" of="$HADES_SB_SLOT" bs=4096 count=1 conv=notrunc,fsync 2>/dev/null
   rm -f "$k.new"
   hades_sb_say "KERNEL could not be replaced"
   return 1
@@ -3420,9 +3540,10 @@ hades_update_leftovers() {
 # the answer at the computer. Nothing here changes the regular update policy.
 HADES_OTHER=no
 HADES_OTHER_RESERVED=no
+HADES_OTHER_WHY=""
 HADES_OTHER_CLIENT=/usr/share/kodi/addons/service.libreelec.settings/resources/lib/hades_other.pyc
 hades_other_prepare() {
-  local folder=/storage/.hades-other log=/tmp/hades-other.log detail rc
+  local folder=/storage/.hades-other log=/tmp/hades-other.log detail rc facts=""
   [ ! -L "$folder" ] && [ -d "$folder" ] && [ ! -L "$folder/ready" ] && [ -f "$folder/ready" ] || return 1
   [ -x /sysroot/usr/bin/python3 ] && [ -f "/sysroot$HADES_OTHER_CLIENT" ] || return 1
   StartProgress spinner "Checking the selected build... "
@@ -3437,12 +3558,18 @@ hades_other_prepare() {
   fi
   StopProgress "done"
   [ "$LIVE" != yes ] && [ "$UPDATE_DISABLED" != yes ] && [ -n "$disk" ] &&
-    [ "$HADES_DRIVE_SB" != yes ] && [ -z "$HADES_UPDATE_UNSURE" ] &&
-    [ -z "$(hades_sb_missing)" ] && ! hades_sb_installed &&
-    [ "$(hades_sb_slot_state)" = empty ] && [ ! -L "$HADES_UPDATE_TRUST" ] &&
+    [ -z "$HADES_UPDATE_UNSURE" ] && [ -z "$(hades_sb_missing)" ] && [ ! -L "$HADES_UPDATE_TRUST" ] &&
     [ ! -e "$HADES_FLASH_JOURNAL" ] && [ ! -L "$HADES_FLASH_JOURNAL" ] &&
     [ ! -b "/$IMAGE_KERNEL" ] || return 1
-  if ! hades_confirm other "$detail"; then
+  hades_drive_setup
+  if [ "$HADES_DRIVE_SB" = yes ] && { ! hades_sb_installed || [ "$(hades_sb_slot_state)" != key ]; }; then
+    # (nothing here could sign it, and it would not start)
+    HADES_OTHER_WHY="Secure Boot is on, and this drive has no key of this computer to sign the build with. Turn Secure Boot off to install it."
+    rm -f "$folder/selected.tar" "$folder/selected.img.gz"
+    return 1
+  fi
+  [ "$HADES_DRIVE_SB" = yes ] || ! hades_sb_installed || facts=34677
+  if ! hades_confirm other "$detail" "$facts"; then
     rm -f "$folder/selected.tar" "$folder/selected.img.gz"
     return 1
   fi
@@ -3533,7 +3660,7 @@ check_update() {
     # A pending regular update takes precedence. A request in storage must
     # never prevent it from being checked under the usual Hades policy.
     if ! hades_other_prepare; then
-      hades_update_fail other 0 "The change of build was not confirmed or could not be checked."
+      hades_update_fail other 0 "${HADES_OTHER_WHY:-The change of build was not confirmed or could not be checked.}"
     fi
   fi
   UPDATE_TAR=$(ls -1 "$UPDATE_DIR"/*.tar 2>/dev/null | head -n 1)
@@ -3887,7 +4014,8 @@ check_update() {
   fi
   # The installed boot menu already loads the two Generic files by UUID.
   # Never run a script from a different build in the Hades update environment.
-  [ "$HADES_OTHER" = yes ] || update_bootloader
+  # Nor one that would write its own boot loader over the one that is signed for this computer (hades_sb_update).
+  [ "$HADES_OTHER" = yes ] || [ "$HADES_BOOTLOADER" = no ] || update_bootloader
   do_cleanup
   do_reboot
 }
@@ -5396,6 +5524,7 @@ hades_confirm_lang() {
   esac
 }
 
+# $1: what is asked; $2: what it is about; $3: more of what the person should know (hades-confirm, --facts)
 hades_confirm() {
   local rc m bound="" total tries why wrong log=/tmp/hades-confirm.log
   total=$(hades_confirm_wrong)
@@ -5418,7 +5547,7 @@ hades_confirm() {
     done
   fi
   clear
-  hades_system /usr/bin/python3 -I /usr/lib/libreelec/hades-confirm 60 --what "$1" --detail "$2" \
+  hades_system /usr/bin/python3 -I /usr/lib/libreelec/hades-confirm 60 --what "$1" --detail "$2" --facts "$3" \
     --lang "$(hades_confirm_lang)" --tries $tries --locked $why >$log 2>&1
   rc=$?
   for m in $bound; do
