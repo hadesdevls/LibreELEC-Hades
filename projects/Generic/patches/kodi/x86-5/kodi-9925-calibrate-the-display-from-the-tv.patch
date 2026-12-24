@@ -1,0 +1,2645 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:01:02 +0000
+Subject: [PATCH] [Hades][Calibration] Calibrate the display from the TV
+
+A colour meter that is plugged in opens the guide, or is told in a notice
+where something plays; it is in the settings of the picture too, for who
+has none yet and wants to know what it is. The window has one thing to do
+at a time, goes away while the meter reads, and never covers its square.
+
+The guide has a thread of its own. What it needs of Kodi (the video, the
+settings, the files) is done where Kodi does it, and whatever cuts it (a
+film that somebody puts on, the end of Kodi, the power) leaves the picture
+of before.
+---
+ .../resources/strings.po                      |   2 +-
+ system/hades/README.txt                       |   3 +-
+ system/hades/overlays/DialogHadesMeter.xml    | 705 +++++++++++++
+ .../resource.language.es_ar/strings.po        |   6 +-
+ .../resource.language.es_es/strings.po        |   6 +-
+ .../resource.language.es_mx/strings.po        |   6 +-
+ system/settings/settings.xml                  |  14 +
+ tools/hades-playerinfo/make-playerinfo.py     |   3 +-
+ xbmc/application/Application.cpp              |   7 +
+ xbmc/dialogs/CMakeLists.txt                   |   2 +
+ xbmc/dialogs/GUIDialogHadesMeter.cpp          | 254 +++++
+ xbmc/dialogs/GUIDialogHadesMeter.h            |  53 +
+ xbmc/dialogs/GUIDialogHadesOverlay.cpp        |   2 +-
+ xbmc/guilib/GUIWindowManager.cpp              |   3 +
+ xbmc/guilib/WindowIDs.h                       |   2 +
+ xbmc/network/hadesweb/Windows.h               |   1 +
+ .../peripherals/PeripheralBusUSBLibUdev.cpp   |  16 +
+ xbmc/settings/DisplaySettings.cpp             |  10 +
+ xbmc/settings/Settings.cpp                    |   2 +-
+ xbmc/settings/Settings.h                      |   1 +
+ xbmc/windowing/gbm/WinSystemGbm.cpp           |   6 +
+ xbmc/windowing/gbm/measure/CMakeLists.txt     |  12 +-
+ xbmc/windowing/gbm/measure/Plugged.cpp        |  74 ++
+ xbmc/windowing/gbm/measure/Plugged.h          |  34 +
+ xbmc/windowing/gbm/measure/Session.cpp        | 944 ++++++++++++++++++
+ xbmc/windowing/gbm/measure/Session.h          |  86 ++
+ 26 files changed, 2236 insertions(+), 18 deletions(-)
+ create mode 100644 system/hades/overlays/DialogHadesMeter.xml
+ create mode 100644 xbmc/dialogs/GUIDialogHadesMeter.cpp
+ create mode 100644 xbmc/dialogs/GUIDialogHadesMeter.h
+ create mode 100644 xbmc/windowing/gbm/measure/Plugged.cpp
+ create mode 100644 xbmc/windowing/gbm/measure/Plugged.h
+ create mode 100644 xbmc/windowing/gbm/measure/Session.cpp
+ create mode 100644 xbmc/windowing/gbm/measure/Session.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index a34fa2d294387e86d2638bc63a9cbe592f6efb17..5cef3ed0d43ee99e5c4a84d71adaf5d777bc2d73 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -34944,7 +34944,7 @@ msgstr ""
+ #. Hades, the calibration with a colour meter: the first screen of the guide, with no colour meter
+ #: xbmc/windowing/gbm/measure/GuideWords.cpp
+ msgctxt "#67044"
+-msgid "No colour meter is plugged in. It is a small USB device that reads the light of a screen. These work: {0:s}. Plug one in and this goes on by itself."
++msgid "No colour meter is plugged in: a small USB device that reads the light of a screen. These work: {0:s}. Plug one in and this goes on."
+ msgstr ""
+ 
+ #. Hades, the calibration with a colour meter: the first screen of the guide
+diff --git a/system/hades/README.txt b/system/hades/README.txt
+index c3a802aeefd77d1ed2bee739b77339fa5b73dd2f..a8f1d258e1bacae2e8bb5bdf12b55fe247bdb458 100644
+--- a/system/hades/README.txt
++++ b/system/hades/README.txt
+@@ -25,4 +25,5 @@ Hades skin show too. They are drawn by packages/mediacenter/kodi-theme-Hades/sha
+ Hades: Copyright (C) 2026 Hades, under the Creative Commons Attribution-ShareAlike 4.0 licence.
+ 
+ Neither is the folder overlays: the windows that go over the video in every skin (CGUIDialogHadesOverlay,
+-CGUIDialogHadesMiniInfo), written for Hades under the same licence.
++CGUIDialogHadesMiniInfo) and the guide that calibrates the display with a colour meter (CGUIDialogHadesMeter), written
++for Hades under the same licence.
+diff --git a/system/hades/overlays/DialogHadesMeter.xml b/system/hades/overlays/DialogHadesMeter.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..a6cf2997a7355e58830012a530db76aed02b66e9
+--- /dev/null
++++ b/system/hades/overlays/DialogHadesMeter.xml
+@@ -0,0 +1,705 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!--
++  The guide that calibrates a display with a colour meter (CGUIDialogHadesMeter), for every skin that has no
++  DialogHadesMeter.xml of its own, in the coordinates of 1080p. The dialog has the properties look (card: in the middle;
++  side: at the left of the square that the meter is put on, which goes from 656,370 to 1264,711; below: under the colours
++  that are compared, from 480,270 to 1440,810; nothing: only the video), title, text, note, part (percent) and numbers
++  (yes: there are some). What can be chosen is in the list 50, 51 or 52, of each look: Label, Label2 (its note), and the
++  properties can (false: it is there, and its note says why it cannot be), is (it is the one of now) and value (what it is
++  set to). The numbers are in the list 60: Label, and the properties before and after. 70 is the progress bar.
++  Written for Hades: Copyright (C) 2026 Hades. SPDX-License-Identifier: GPL-2.0-or-later
++-->
++<window>
++	<defaultcontrol>50</defaultcontrol>
++	<controls>
++		<control type="image">
++			<left>0</left>
++			<top>0</top>
++			<width>1920</width>
++			<height>1080</height>
++			<texture colordiffuse="B3000000">special://xbmc/system/hades/colors-white.png</texture>
++			<visible>String.IsEqual(Window.Property(look),card)</visible>
++			<animation effect="fade" time="250">WindowOpen</animation>
++			<animation effect="fade" time="200">WindowClose</animation>
++		</control>
++		<control type="group">
++			<left>320</left>
++			<top>130</top>
++			<width>1280</width>
++			<height>820</height>
++			<visible>String.IsEqual(Window.Property(look),card)</visible>
++			<animation effect="fade" time="250">Visible</animation>
++			<animation type="WindowOpen">
++				<effect type="fade" time="250" />
++				<effect type="zoom" start="96" end="100" center="auto" time="250" tween="cubic" easing="out" />
++			</animation>
++			<animation effect="fade" time="200">WindowClose</animation>
++			<control type="image">
++				<width>1280</width>
++				<height>820</height>
++				<texture border="37" colordiffuse="FF15171C">special://xbmc/system/hades/shapes/r37.png</texture>
++			</control>
++			<control type="label">
++				<left>60</left>
++				<top>34</top>
++				<width>1160</width>
++				<height>50</height>
++				<label>$LOCALIZE[67040]</label>
++				<font>font13</font>
++				<textcolor>FFB4B8C2</textcolor>
++				<align>left</align>
++				<aligny>center</aligny>
++			</control>
++			<control type="label">
++				<left>60</left>
++				<top>86</top>
++				<width>1160</width>
++				<height>64</height>
++				<label>$INFO[Window.Property(title)]</label>
++				<font>font32_title</font>
++				<textcolor>FFF7F6F2</textcolor>
++				<align>left</align>
++				<aligny>center</aligny>
++				<visible>!String.IsEqual(Window.Property(title),$LOCALIZE[67040])</visible>
++			</control>
++			<control type="textbox">
++				<left>60</left>
++				<top>178</top>
++				<width>540</width>
++				<height>414</height>
++				<label>$INFO[Window.Property(text)]</label>
++				<font>font13</font>
++				<textcolor>FFF7F6F2</textcolor>
++				<align>left</align>
++				<aligny>top</aligny>
++				<autoscroll delay="4000" time="3000" repeat="8000">true</autoscroll>
++				<!-- (the first screens have no title: what they say is longer, and begins where it would be) -->
++				<animation effect="slide" end="0,-60" time="0" condition="String.IsEqual(Window.Property(title),$LOCALIZE[67040])">Conditional</animation>
++				<visible>!String.IsEqual(Window.Property(numbers),yes)</visible>
++			</control>
++			<control type="textbox">
++				<left>60</left>
++				<top>178</top>
++				<width>540</width>
++				<height>94</height>
++				<label>$INFO[Window.Property(text)]</label>
++				<font>font13</font>
++				<textcolor>FFF7F6F2</textcolor>
++				<align>left</align>
++				<aligny>top</aligny>
++				<autoscroll delay="4000" time="3000" repeat="8000">true</autoscroll>
++				<visible>String.IsEqual(Window.Property(numbers),yes) + !String.IsEmpty(Window.Property(text))</visible>
++			</control>
++			<control type="list" id="60">
++				<left>60</left>
++				<top>178</top>
++				<width>540</width>
++				<height>420</height>
++				<orientation>vertical</orientation>
++				<enable>false</enable>
++				<visible>String.IsEqual(Window.Property(numbers),yes)</visible>
++				<animation effect="slide" end="0,94" time="0" condition="!String.IsEmpty(Window.Property(text))">Conditional</animation>
++				<itemlayout width="540" height="84">
++					<control type="label">
++						<width>540</width>
++						<height>34</height>
++						<label>$INFO[ListItem.Label]</label>
++						<font>font12</font>
++						<textcolor>FFB4B8C2</textcolor>
++						<aligny>center</aligny>
++					</control>
++					<control type="label">
++						<top>32</top>
++						<width>540</width>
++						<height>42</height>
++						<label>$INFO[ListItem.Property(before)][COLOR FFFFDEB3]$INFO[ListItem.Property(after),   >   ][/COLOR]</label>
++						<font>font14</font>
++						<textcolor>FFF7F6F2</textcolor>
++						<aligny>center</aligny>
++					</control>
++				</itemlayout>
++				<focusedlayout width="540" height="84">
++					<control type="label">
++						<width>540</width>
++						<height>34</height>
++						<label>$INFO[ListItem.Label]</label>
++						<font>font12</font>
++						<textcolor>FFB4B8C2</textcolor>
++						<aligny>center</aligny>
++					</control>
++					<control type="label">
++						<top>32</top>
++						<width>540</width>
++						<height>42</height>
++						<label>$INFO[ListItem.Property(before)][COLOR FFFFDEB3]$INFO[ListItem.Property(after),   >   ][/COLOR]</label>
++						<font>font14</font>
++						<textcolor>FFF7F6F2</textcolor>
++						<aligny>center</aligny>
++					</control>
++				</focusedlayout>
++			</control>
++			<control type="progress" id="70">
++				<left>60</left>
++				<top>540</top>
++				<width>540</width>
++				<height>10</height>
++				<visible>!String.IsEmpty(Window.Property(part))</visible>
++				<texturebg border="5" colordiffuse="33FFFFFF">special://xbmc/system/hades/shapes/bar.png</texturebg>
++				<lefttexture />
++				<midtexture border="5" colordiffuse="FFFFDEB3">special://xbmc/system/hades/shapes/bar.png</midtexture>
++				<righttexture />
++			</control>
++			<control type="textbox">
++				<left>60</left>
++				<top>698</top>
++				<width>540</width>
++				<height>92</height>
++				<label>$INFO[Window.Property(note)]</label>
++				<font>font12</font>
++				<textcolor>FFB4B8C2</textcolor>
++				<align>left</align>
++				<aligny>top</aligny>
++				<autoscroll delay="4000" time="3000" repeat="8000">true</autoscroll>
++				<visible>String.IsEqual(Window.Property(numbers),yes) + !!String.IsEmpty(Container(50).ListItem.Label2)</visible>
++			</control>
++			<control type="textbox">
++				<left>60</left>
++				<top>698</top>
++				<width>540</width>
++				<height>92</height>
++				<label>$INFO[Container(50).ListItem.Label2]</label>
++				<font>font12</font>
++				<textcolor>FFB4B8C2</textcolor>
++				<align>left</align>
++				<aligny>top</aligny>
++				<autoscroll delay="4000" time="3000" repeat="8000">true</autoscroll>
++				<visible>String.IsEqual(Window.Property(numbers),yes) + !String.IsEmpty(Container(50).ListItem.Label2)</visible>
++			</control>
++			<control type="textbox">
++				<left>60</left>
++				<top>570</top>
++				<width>540</width>
++				<height>210</height>
++				<label>$INFO[Window.Property(note)]</label>
++				<font>font13</font>
++				<textcolor>FFB4B8C2</textcolor>
++				<align>left</align>
++				<aligny>top</aligny>
++				<autoscroll delay="4000" time="3000" repeat="8000">true</autoscroll>
++				<visible>!String.IsEqual(Window.Property(numbers),yes) + !!String.IsEmpty(Container(50).ListItem.Label2)</visible>
++			</control>
++			<control type="textbox">
++				<left>60</left>
++				<top>570</top>
++				<width>540</width>
++				<height>210</height>
++				<label>$INFO[Container(50).ListItem.Label2]</label>
++				<font>font13</font>
++				<textcolor>FFB4B8C2</textcolor>
++				<align>left</align>
++				<aligny>top</aligny>
++				<autoscroll delay="4000" time="3000" repeat="8000">true</autoscroll>
++				<visible>!String.IsEqual(Window.Property(numbers),yes) + !String.IsEmpty(Container(50).ListItem.Label2) + !String.IsEmpty(Window.Property(text))</visible>
++			</control>
++			<control type="textbox">
++				<left>60</left>
++				<top>178</top>
++				<width>540</width>
++				<height>378</height>
++				<label>$INFO[Container(50).ListItem.Label2]</label>
++				<font>font13</font>
++				<textcolor>FFF7F6F2</textcolor>
++				<align>left</align>
++				<aligny>top</aligny>
++				<autoscroll delay="4000" time="3000" repeat="8000">true</autoscroll>
++				<visible>!String.IsEqual(Window.Property(numbers),yes) + !String.IsEmpty(Container(50).ListItem.Label2) + String.IsEmpty(Window.Property(text))</visible>
++			</control>
++			<control type="list" id="50">
++				<left>660</left>
++				<top>178</top>
++				<width>560</width>
++				<height>574</height>
++				<orientation>vertical</orientation>
++				<scrolltime tween="cubic" easing="out">200</scrolltime>
++				<pagecontrol>80</pagecontrol>
++				<onup>50</onup>
++				<ondown>50</ondown>
++				<onleft>50</onleft>
++				<onright>50</onright>
++				<visible>String.IsEqual(Window.Property(look),card)</visible>
++				<animation effect="slide" end="0,-60" time="0" condition="String.IsEqual(Window.Property(title),$LOCALIZE[67040])">Conditional</animation>
++				<itemlayout width="560" height="82">
++					<control type="image">
++						<width>560</width>
++						<height>76</height>
++						<texture border="22" colordiffuse="1FFFFFFF">special://xbmc/system/hades/shapes/r22.png</texture>
++					</control>
++					<control type="image">
++						<left>510</left>
++						<top>29</top>
++						<width>18</width>
++						<height>18</height>
++						<texture colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texture>
++						<visible>String.IsEqual(ListItem.Property(is),true)</visible>
++					</control>
++					<control type="label">
++						<left>28</left>
++						<width>386</width>
++						<height>76</height>
++						<label>$INFO[ListItem.Label]</label>
++						<font>font13</font>
++						<textcolor>FFF7F6F2</textcolor>
++						<aligny>center</aligny>
++						<visible>String.IsEqual(ListItem.Property(can),true) + !String.IsEmpty(ListItem.Property(value))</visible>
++					</control>
++					<control type="label">
++						<left>28</left>
++						<width>474</width>
++						<height>76</height>
++						<label>$INFO[ListItem.Label]</label>
++						<font>font13</font>
++						<textcolor>FFF7F6F2</textcolor>
++						<aligny>center</aligny>
++						<visible>String.IsEqual(ListItem.Property(can),true) + String.IsEmpty(ListItem.Property(value))</visible>
++					</control>
++					<control type="label">
++						<left>28</left>
++						<width>474</width>
++						<height>76</height>
++						<label>$INFO[ListItem.Label]</label>
++						<font>font13</font>
++						<textcolor>60FFFFFF</textcolor>
++						<aligny>center</aligny>
++						<visible>String.IsEqual(ListItem.Property(can),false)</visible>
++					</control>
++					<control type="label">
++						<left>414</left>
++						<width>118</width>
++						<height>76</height>
++						<label>$INFO[ListItem.Property(value)]</label>
++						<font>font13</font>
++						<textcolor>FFFFDEB3</textcolor>
++						<align>right</align>
++						<aligny>center</aligny>
++					</control>
++				</itemlayout>
++				<focusedlayout width="560" height="82">
++					<control type="image">
++						<width>560</width>
++						<height>76</height>
++						<texture border="22" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r22.png</texture>
++					</control>
++					<control type="image">
++						<left>510</left>
++						<top>29</top>
++						<width>18</width>
++						<height>18</height>
++						<texture colordiffuse="FF0B0B0D">special://xbmc/system/hades/shapes/r14.png</texture>
++						<visible>String.IsEqual(ListItem.Property(is),true)</visible>
++					</control>
++					<control type="label">
++						<left>28</left>
++						<width>386</width>
++						<height>76</height>
++						<label>$INFO[ListItem.Label]</label>
++						<font>font13</font>
++						<textcolor>FF0B0B0D</textcolor>
++						<aligny>center</aligny>
++						<scroll>true</scroll>
++						<visible>String.IsEqual(ListItem.Property(can),true) + !String.IsEmpty(ListItem.Property(value))</visible>
++					</control>
++					<control type="label">
++						<left>28</left>
++						<width>474</width>
++						<height>76</height>
++						<label>$INFO[ListItem.Label]</label>
++						<font>font13</font>
++						<textcolor>FF0B0B0D</textcolor>
++						<aligny>center</aligny>
++						<scroll>true</scroll>
++						<visible>String.IsEqual(ListItem.Property(can),true) + String.IsEmpty(ListItem.Property(value))</visible>
++					</control>
++					<control type="label">
++						<left>28</left>
++						<width>474</width>
++						<height>76</height>
++						<label>$INFO[ListItem.Label]</label>
++						<font>font13</font>
++						<textcolor>800B0B0D</textcolor>
++						<aligny>center</aligny>
++						<scroll>true</scroll>
++						<visible>String.IsEqual(ListItem.Property(can),false)</visible>
++					</control>
++					<control type="label">
++						<left>414</left>
++						<width>118</width>
++						<height>76</height>
++						<label>$INFO[ListItem.Property(value)]</label>
++						<font>font13</font>
++						<textcolor>FF0B0B0D</textcolor>
++						<align>right</align>
++						<aligny>center</aligny>
++					</control>
++				</focusedlayout>
++			</control>
++			<control type="scrollbar" id="80">
++				<left>1236</left>
++				<top>182</top>
++				<width>8</width>
++				<height>560</height>
++				<orientation>vertical</orientation>
++				<texturesliderbackground />
++				<texturesliderbar border="4" colordiffuse="60FFFFFF">special://xbmc/system/hades/shapes/bar.png</texturesliderbar>
++				<texturesliderbarfocus border="4" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/bar.png</texturesliderbarfocus>
++				<showonepage>false</showonepage>
++				<visible>String.IsEqual(Window.Property(look),card)</visible>
++			</control>
++		</control>
++		<control type="group">
++			<left>40</left>
++			<top>160</top>
++			<width>576</width>
++			<height>760</height>
++			<visible>String.IsEqual(Window.Property(look),side)</visible>
++			<animation effect="fade" time="250">Visible</animation>
++			<animation type="WindowOpen">
++				<effect type="fade" time="250" />
++				<effect type="zoom" start="96" end="100" center="auto" time="250" tween="cubic" easing="out" />
++			</animation>
++			<animation effect="fade" time="200">WindowClose</animation>
++			<control type="image">
++				<width>576</width>
++				<height>760</height>
++				<texture border="37" colordiffuse="FF15171C">special://xbmc/system/hades/shapes/r37.png</texture>
++			</control>
++			<control type="label">
++				<left>44</left>
++				<top>30</top>
++				<width>488</width>
++				<height>50</height>
++				<label>$LOCALIZE[67040]</label>
++				<font>font12</font>
++				<textcolor>FFB4B8C2</textcolor>
++				<align>left</align>
++				<aligny>center</aligny>
++			</control>
++			<control type="textbox">
++				<left>44</left>
++				<top>84</top>
++				<width>488</width>
++				<height>92</height>
++				<label>$INFO[Window.Property(title)]</label>
++				<font>font32_title</font>
++				<textcolor>FFF7F6F2</textcolor>
++				<align>left</align>
++				<aligny>top</aligny>
++				<autoscroll delay="4000" time="3000" repeat="8000">true</autoscroll>
++			</control>
++			<control type="textbox">
++				<left>44</left>
++				<top>182</top>
++				<width>488</width>
++				<height>254</height>
++				<label>$INFO[Window.Property(text)]</label>
++				<font>font13</font>
++				<textcolor>FFF7F6F2</textcolor>
++				<align>left</align>
++				<aligny>top</aligny>
++				<autoscroll delay="4000" time="3000" repeat="8000">true</autoscroll>
++			</control>
++			<control type="textbox">
++				<left>44</left>
++				<top>440</top>
++				<width>488</width>
++				<height>138</height>
++				<label>$INFO[Window.Property(note)]</label>
++				<font>font13</font>
++				<textcolor>FFFFDEB3</textcolor>
++				<align>left</align>
++				<aligny>top</aligny>
++				<autoscroll delay="4000" time="3000" repeat="8000">true</autoscroll>
++			</control>
++			<control type="list" id="51">
++				<left>28</left>
++				<top>584</top>
++				<width>520</width>
++				<height>164</height>
++				<orientation>vertical</orientation>
++				<scrolltime tween="cubic" easing="out">200</scrolltime>
++				<onup>51</onup>
++				<ondown>51</ondown>
++				<onleft>51</onleft>
++				<onright>51</onright>
++				<visible>String.IsEqual(Window.Property(look),side)</visible>
++				<itemlayout width="520" height="82">
++					<control type="image">
++						<width>520</width>
++						<height>76</height>
++						<texture border="22" colordiffuse="1FFFFFFF">special://xbmc/system/hades/shapes/r22.png</texture>
++					</control>
++					<control type="image">
++						<left>470</left>
++						<top>29</top>
++						<width>18</width>
++						<height>18</height>
++						<texture colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texture>
++						<visible>String.IsEqual(ListItem.Property(is),true)</visible>
++					</control>
++					<control type="label">
++						<left>28</left>
++						<width>346</width>
++						<height>76</height>
++						<label>$INFO[ListItem.Label]</label>
++						<font>font13</font>
++						<textcolor>FFF7F6F2</textcolor>
++						<aligny>center</aligny>
++						<visible>String.IsEqual(ListItem.Property(can),true) + !String.IsEmpty(ListItem.Property(value))</visible>
++					</control>
++					<control type="label">
++						<left>28</left>
++						<width>434</width>
++						<height>76</height>
++						<label>$INFO[ListItem.Label]</label>
++						<font>font13</font>
++						<textcolor>FFF7F6F2</textcolor>
++						<aligny>center</aligny>
++						<visible>String.IsEqual(ListItem.Property(can),true) + String.IsEmpty(ListItem.Property(value))</visible>
++					</control>
++					<control type="label">
++						<left>28</left>
++						<width>434</width>
++						<height>76</height>
++						<label>$INFO[ListItem.Label]</label>
++						<font>font13</font>
++						<textcolor>60FFFFFF</textcolor>
++						<aligny>center</aligny>
++						<visible>String.IsEqual(ListItem.Property(can),false)</visible>
++					</control>
++					<control type="label">
++						<left>382</left>
++						<width>110</width>
++						<height>76</height>
++						<label>$INFO[ListItem.Property(value)]</label>
++						<font>font13</font>
++						<textcolor>FFFFDEB3</textcolor>
++						<align>right</align>
++						<aligny>center</aligny>
++					</control>
++				</itemlayout>
++				<focusedlayout width="520" height="82">
++					<control type="image">
++						<width>520</width>
++						<height>76</height>
++						<texture border="22" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r22.png</texture>
++					</control>
++					<control type="image">
++						<left>470</left>
++						<top>29</top>
++						<width>18</width>
++						<height>18</height>
++						<texture colordiffuse="FF0B0B0D">special://xbmc/system/hades/shapes/r14.png</texture>
++						<visible>String.IsEqual(ListItem.Property(is),true)</visible>
++					</control>
++					<control type="label">
++						<left>28</left>
++						<width>346</width>
++						<height>76</height>
++						<label>$INFO[ListItem.Label]</label>
++						<font>font13</font>
++						<textcolor>FF0B0B0D</textcolor>
++						<aligny>center</aligny>
++						<scroll>true</scroll>
++						<visible>String.IsEqual(ListItem.Property(can),true) + !String.IsEmpty(ListItem.Property(value))</visible>
++					</control>
++					<control type="label">
++						<left>28</left>
++						<width>434</width>
++						<height>76</height>
++						<label>$INFO[ListItem.Label]</label>
++						<font>font13</font>
++						<textcolor>FF0B0B0D</textcolor>
++						<aligny>center</aligny>
++						<scroll>true</scroll>
++						<visible>String.IsEqual(ListItem.Property(can),true) + String.IsEmpty(ListItem.Property(value))</visible>
++					</control>
++					<control type="label">
++						<left>28</left>
++						<width>434</width>
++						<height>76</height>
++						<label>$INFO[ListItem.Label]</label>
++						<font>font13</font>
++						<textcolor>800B0B0D</textcolor>
++						<aligny>center</aligny>
++						<scroll>true</scroll>
++						<visible>String.IsEqual(ListItem.Property(can),false)</visible>
++					</control>
++					<control type="label">
++						<left>382</left>
++						<width>110</width>
++						<height>76</height>
++						<label>$INFO[ListItem.Property(value)]</label>
++						<font>font13</font>
++						<textcolor>FF0B0B0D</textcolor>
++						<align>right</align>
++						<aligny>center</aligny>
++					</control>
++				</focusedlayout>
++			</control>
++		</control>
++		<control type="group">
++			<left>480</left>
++			<top>838</top>
++			<width>960</width>
++			<height>216</height>
++			<visible>String.IsEqual(Window.Property(look),below)</visible>
++			<animation effect="fade" time="250">Visible</animation>
++			<animation type="WindowOpen">
++				<effect type="fade" time="250" />
++				<effect type="zoom" start="96" end="100" center="auto" time="250" tween="cubic" easing="out" />
++			</animation>
++			<animation effect="fade" time="200">WindowClose</animation>
++			<control type="image">
++				<width>960</width>
++				<height>216</height>
++				<texture border="37" colordiffuse="F015171C">special://xbmc/system/hades/shapes/r37.png</texture>
++			</control>
++			<control type="label">
++				<left>40</left>
++				<top>14</top>
++				<width>880</width>
++				<height>80</height>
++				<label>$INFO[Window.Property(text)]</label>
++				<font>font13</font>
++				<textcolor>FFF7F6F2</textcolor>
++				<align>center</align>
++				<aligny>center</aligny>
++			</control>
++			<control type="list" id="52">
++				<left>32</left>
++				<top>108</top>
++				<width>904</width>
++				<height>82</height>
++				<orientation>horizontal</orientation>
++				<scrolltime tween="cubic" easing="out">200</scrolltime>
++				<onup>52</onup>
++				<ondown>52</ondown>
++				<onleft>52</onleft>
++				<onright>52</onright>
++				<visible>String.IsEqual(Window.Property(look),below)</visible>
++				<itemlayout width="452" height="82">
++					<control type="image">
++						<width>444</width>
++						<height>76</height>
++						<texture border="22" colordiffuse="1FFFFFFF">special://xbmc/system/hades/shapes/r22.png</texture>
++					</control>
++					<control type="image">
++						<left>394</left>
++						<top>29</top>
++						<width>18</width>
++						<height>18</height>
++						<texture colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texture>
++						<visible>String.IsEqual(ListItem.Property(is),true)</visible>
++					</control>
++					<control type="label">
++						<left>28</left>
++						<width>270</width>
++						<height>76</height>
++						<label>$INFO[ListItem.Label]</label>
++						<font>font13</font>
++						<textcolor>FFF7F6F2</textcolor>
++						<aligny>center</aligny>
++						<visible>String.IsEqual(ListItem.Property(can),true) + !String.IsEmpty(ListItem.Property(value))</visible>
++					</control>
++					<control type="label">
++						<left>28</left>
++						<width>358</width>
++						<height>76</height>
++						<label>$INFO[ListItem.Label]</label>
++						<font>font13</font>
++						<textcolor>FFF7F6F2</textcolor>
++						<aligny>center</aligny>
++						<visible>String.IsEqual(ListItem.Property(can),true) + String.IsEmpty(ListItem.Property(value))</visible>
++					</control>
++					<control type="label">
++						<left>28</left>
++						<width>358</width>
++						<height>76</height>
++						<label>$INFO[ListItem.Label]</label>
++						<font>font13</font>
++						<textcolor>60FFFFFF</textcolor>
++						<aligny>center</aligny>
++						<visible>String.IsEqual(ListItem.Property(can),false)</visible>
++					</control>
++					<control type="label">
++						<left>306</left>
++						<width>110</width>
++						<height>76</height>
++						<label>$INFO[ListItem.Property(value)]</label>
++						<font>font13</font>
++						<textcolor>FFFFDEB3</textcolor>
++						<align>right</align>
++						<aligny>center</aligny>
++					</control>
++				</itemlayout>
++				<focusedlayout width="452" height="82">
++					<control type="image">
++						<width>444</width>
++						<height>76</height>
++						<texture border="22" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r22.png</texture>
++					</control>
++					<control type="image">
++						<left>394</left>
++						<top>29</top>
++						<width>18</width>
++						<height>18</height>
++						<texture colordiffuse="FF0B0B0D">special://xbmc/system/hades/shapes/r14.png</texture>
++						<visible>String.IsEqual(ListItem.Property(is),true)</visible>
++					</control>
++					<control type="label">
++						<left>28</left>
++						<width>270</width>
++						<height>76</height>
++						<label>$INFO[ListItem.Label]</label>
++						<font>font13</font>
++						<textcolor>FF0B0B0D</textcolor>
++						<aligny>center</aligny>
++						<scroll>true</scroll>
++						<visible>String.IsEqual(ListItem.Property(can),true) + !String.IsEmpty(ListItem.Property(value))</visible>
++					</control>
++					<control type="label">
++						<left>28</left>
++						<width>358</width>
++						<height>76</height>
++						<label>$INFO[ListItem.Label]</label>
++						<font>font13</font>
++						<textcolor>FF0B0B0D</textcolor>
++						<aligny>center</aligny>
++						<scroll>true</scroll>
++						<visible>String.IsEqual(ListItem.Property(can),true) + String.IsEmpty(ListItem.Property(value))</visible>
++					</control>
++					<control type="label">
++						<left>28</left>
++						<width>358</width>
++						<height>76</height>
++						<label>$INFO[ListItem.Label]</label>
++						<font>font13</font>
++						<textcolor>800B0B0D</textcolor>
++						<aligny>center</aligny>
++						<scroll>true</scroll>
++						<visible>String.IsEqual(ListItem.Property(can),false)</visible>
++					</control>
++					<control type="label">
++						<left>306</left>
++						<width>110</width>
++						<height>76</height>
++						<label>$INFO[ListItem.Property(value)]</label>
++						<font>font13</font>
++						<textcolor>FF0B0B0D</textcolor>
++						<align>right</align>
++						<aligny>center</aligny>
++					</control>
++				</focusedlayout>
++			</control>
++		</control>
++	</controls>
++</window>
+diff --git a/system/language-overlay/resource.language.es_ar/strings.po b/system/language-overlay/resource.language.es_ar/strings.po
+index 3cd237eed70091122bd7052602d3c4df7777613a..075c6f9e3d3ca4fc258bacc00ea6695e340c130f 100644
+--- a/system/language-overlay/resource.language.es_ar/strings.po
++++ b/system/language-overlay/resource.language.es_ar/strings.po
+@@ -8329,8 +8329,8 @@ msgid "Meter: {0:s}"
+ msgstr "Medidor: {0:s}"
+ 
+ msgctxt "#67044"
+-msgid "No colour meter is plugged in. It is a small USB device that reads the light of a screen. These work: {0:s}. Plug one in and this goes on by itself."
+-msgstr "No hay ningún medidor de color enchufado. Es un aparato pequeño, por USB, que lee la luz de una pantalla. Sirven estos: {0:s}. Enchufá uno y esto sigue solo."
++msgid "No colour meter is plugged in: a small USB device that reads the light of a screen. These work: {0:s}. Plug one in and this goes on."
++msgstr "No hay ningún medidor de color enchufado: un aparato pequeño, por USB, que lee la luz de la pantalla. Sirven {0:s}. Enchufá uno y esto sigue solo."
+ 
+ msgctxt "#67045"
+ msgid "It corrects SDR, and the HDR and Dolby Vision that Hades adapts to this display. Native Dolby Vision stays as it is: there the TV makes the picture."
+@@ -8374,7 +8374,7 @@ msgstr "Este medidor lee primero su propia oscuridad. Ponele la tapa, o dejalo b
+ 
+ msgctxt "#67055"
+ msgid "Put the meter on the square"
+-msgstr "Poné el medidor sobre el cuadrado"
++msgstr "Ponelo sobre el cuadrado"
+ 
+ msgctxt "#67056"
+ msgid "Hang it over the top of the screen, with its lens flat against the grey square, and leave it still. With a projector, stand it facing the square. Turn the lights down."
+diff --git a/system/language-overlay/resource.language.es_es/strings.po b/system/language-overlay/resource.language.es_es/strings.po
+index 05d807c5a16378134d0611918dafa96a15985eed..24deb9ee0af20fda72075c791e35e4c67e83ec71 100644
+--- a/system/language-overlay/resource.language.es_es/strings.po
++++ b/system/language-overlay/resource.language.es_es/strings.po
+@@ -3101,8 +3101,8 @@ msgid "Meter: {0:s}"
+ msgstr "Medidor: {0:s}"
+ 
+ msgctxt "#67044"
+-msgid "No colour meter is plugged in. It is a small USB device that reads the light of a screen. These work: {0:s}. Plug one in and this goes on by itself."
+-msgstr "No hay ningún medidor de color enchufado. Es un aparato pequeño, por USB, que lee la luz de una pantalla. Valen estos: {0:s}. Enchufa uno y esto sigue solo."
++msgid "No colour meter is plugged in: a small USB device that reads the light of a screen. These work: {0:s}. Plug one in and this goes on."
++msgstr "No hay ningún medidor de color enchufado: un aparato pequeño, por USB, que lee la luz de la pantalla. Valen {0:s}. Enchufa uno y esto sigue solo."
+ 
+ msgctxt "#67045"
+ msgid "It corrects SDR, and the HDR and Dolby Vision that Hades adapts to this display. Native Dolby Vision stays as it is: there the TV makes the picture."
+@@ -3146,7 +3146,7 @@ msgstr "Este medidor lee primero su propia oscuridad. Ponle la tapa, o déjalo b
+ 
+ msgctxt "#67055"
+ msgid "Put the meter on the square"
+-msgstr "Pon el medidor sobre el cuadrado"
++msgstr "Ponlo sobre el cuadrado"
+ 
+ msgctxt "#67056"
+ msgid "Hang it over the top of the screen, with its lens flat against the grey square, and leave it still. With a projector, stand it facing the square. Turn the lights down."
+diff --git a/system/language-overlay/resource.language.es_mx/strings.po b/system/language-overlay/resource.language.es_mx/strings.po
+index 61a58914911f73b03b6a2a3e45f73e6a30be17c4..ccf3ec551df11b7340bd419a3194cd934ff27de7 100644
+--- a/system/language-overlay/resource.language.es_mx/strings.po
++++ b/system/language-overlay/resource.language.es_mx/strings.po
+@@ -3945,8 +3945,8 @@ msgid "Meter: {0:s}"
+ msgstr "Medidor: {0:s}"
+ 
+ msgctxt "#67044"
+-msgid "No colour meter is plugged in. It is a small USB device that reads the light of a screen. These work: {0:s}. Plug one in and this goes on by itself."
+-msgstr "No hay ningún medidor de color conectado. Es un aparato pequeño, por USB, que lee la luz de una pantalla. Sirven estos: {0:s}. Conecta uno y esto sigue solo."
++msgid "No colour meter is plugged in: a small USB device that reads the light of a screen. These work: {0:s}. Plug one in and this goes on."
++msgstr "No hay ningún medidor de color conectado: un aparato pequeño, por USB, que lee la luz de la pantalla. Sirven {0:s}. Conecta uno y esto sigue solo."
+ 
+ msgctxt "#67045"
+ msgid "It corrects SDR, and the HDR and Dolby Vision that Hades adapts to this display. Native Dolby Vision stays as it is: there the TV makes the picture."
+@@ -3990,7 +3990,7 @@ msgstr "Este medidor lee primero su propia oscuridad. Ponle la tapa, o déjalo b
+ 
+ msgctxt "#67055"
+ msgid "Put the meter on the square"
+-msgstr "Pon el medidor sobre el cuadrado"
++msgstr "Ponlo sobre el cuadrado"
+ 
+ msgctxt "#67056"
+ msgid "Hang it over the top of the screen, with its lens flat against the grey square, and leave it still. With a projector, stand it facing the square. Turn the lights down."
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 9965c39d86ce2ad8445f3dd0465bb58cf4d89220..6e4c789ea51fb441251f800433b749894efadb49 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -6894,6 +6894,20 @@
+       </group>
+     </category>
+     <category id="picturecalibration" label="63706" help="63707">
++      <!-- Hades (3.0): the guide that measures the display with a colour meter and makes what the rest of this page has
++           (windowing/gbm/measure): an action, which has no value. -->
++      <group id="0">
++        <setting id="videoscreen.hadesmeter" type="action" label="67040" help="67041">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <level>1</level>
++          <control type="button" format="action" />
++        </setting>
++      </group>
+       <!-- Hades: the 3D LUT of a display (windowing/gbm/DisplayLut.h, tools/dvbridge/dvbridge_lut.h): the last step of
+            the colour of what Hades maps to the display (HDR and Dolby Vision mapped to SDR, HDR10 adapted to the
+            display, Dolby Vision as HDR10 mapped to it, Dolby Vision Low-Latency) and of the SDR videos that the bridge
+diff --git a/tools/hades-playerinfo/make-playerinfo.py b/tools/hades-playerinfo/make-playerinfo.py
+index 6551a86666ee2dc124af7bc9ecd5093f4bb3d5f7..acd1718f1ce6c075b587894bf6a35a4ab1c397ec 100644
+--- a/tools/hades-playerinfo/make-playerinfo.py
++++ b/tools/hades-playerinfo/make-playerinfo.py
+@@ -430,7 +430,8 @@ outputs["README.txt"] = (
+     "Hades: Copyright (C) 2026 Hades, under the Creative Commons Attribution-ShareAlike 4.0 licence.\n"
+     "\n"
+     "Neither is the folder overlays: the windows that go over the video in every skin (CGUIDialogHadesOverlay,\n"
+-    "CGUIDialogHadesMiniInfo), written for Hades under the same licence.\n")
++    "CGUIDialogHadesMiniInfo) and the guide that calibrates the display with a colour meter (CGUIDialogHadesMeter), written\n"
++    "for Hades under the same licence.\n")
+ 
+ check = "--check" in sys.argv
+ stale = []
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index aa1deead4d4803434d672dab0e9cdc19a5532ab7..03db1122392b3a2aa7be136a1882ddf7946dc299 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -60,6 +60,7 @@
+ #include "dialogs/GUIDialogCache.h"
+ #ifdef HAVE_DVBRIDGE
+ #include "dialogs/GUIDialogHadesCompare.h"
++#include "windowing/gbm/measure/Session.h"
+ #endif
+ #include "dialogs/GUIDialogKaiToast.h"
+ #include "events/EventLog.h"
+@@ -2405,6 +2406,12 @@ bool CApplication::Stop(int exitCode)
+   bool success = true;
+   CStopSteps steps;
+ 
++#ifdef HAVE_DVBRIDGE
++  // Hades: a calibration that was on its way ends as if it had not begun, before the player and the settings do
++  steps.Step("colour meter");
++  KODI::WINDOWING::GBM::MEASURE::CSession::Get().Stop();
++#endif
++
+   CLog::Log(LOGINFO, "Stopping player");
+   steps.Step("player");
+   const auto appPlayer = GetComponent<CApplicationPlayer>();
+diff --git a/xbmc/dialogs/CMakeLists.txt b/xbmc/dialogs/CMakeLists.txt
+index 3b2c9da9ec549f50bf20df5832c098ac08252ab9..df4be64770f1f2a83315a94437002f769d369e73 100644
+--- a/xbmc/dialogs/CMakeLists.txt
++++ b/xbmc/dialogs/CMakeLists.txt
+@@ -75,6 +75,7 @@ endif()
+ if(ENABLE_DVBRIDGE)
+   list(APPEND SOURCES GUIDialogHadesBadges.cpp
+                       GUIDialogHadesCompare.cpp
++                      GUIDialogHadesMeter.cpp
+                       GUIDialogHadesMiniInfo.cpp
+                       GUIDialogHadesOverlay.cpp
+                       GUIDialogHadesPhone.cpp
+@@ -83,6 +84,7 @@ if(ENABLE_DVBRIDGE)
+                       HadesPanelActions.cpp)
+   list(APPEND HEADERS GUIDialogHadesBadges.h
+                       GUIDialogHadesCompare.h
++                      GUIDialogHadesMeter.h
+                       GUIDialogHadesMiniInfo.h
+                       GUIDialogHadesOverlay.h
+                       GUIDialogHadesPhone.h
+diff --git a/xbmc/dialogs/GUIDialogHadesMeter.cpp b/xbmc/dialogs/GUIDialogHadesMeter.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..842c039c44d0f397369b88e86705428d94651d3c
+--- /dev/null
++++ b/xbmc/dialogs/GUIDialogHadesMeter.cpp
+@@ -0,0 +1,254 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "GUIDialogHadesMeter.h"
++
++#include "FileItem.h"
++#include "guilib/GUIMessage.h"
++#include "guilib/GUIProgressControl.h"
++#include "guilib/WindowIDs.h"
++#include "input/actions/Action.h"
++#include "input/actions/ActionIDs.h"
++#include "network/hadesweb/Phones.h"
++#include "utils/Variant.h"
++#include "windowing/gbm/measure/Session.h"
++
++#include <algorithm>
++#include <memory>
++
++using namespace KODI::WINDOWING::GBM::MEASURE;
++
++namespace
++{
++// (one for each of the places where the guide draws)
++constexpr int LIST_CARD = 50;
++constexpr int LIST_SIDE = 51;
++constexpr int LIST_BELOW = 52;
++constexpr int LIST_NUMBERS = 60;
++constexpr int PROGRESS = 70;
++
++//! What a file calls itself is written by whoever made it
++std::string LabelOf(const Choice& choice)
++{
++  return choice.does.what == Press::FILE ? HADESWEB::CleanName(choice.label, 48) : choice.label;
++}
++
++const char* LookOf(Sheet::Look look)
++{
++  switch (look)
++  {
++    case Sheet::Look::CARD:
++      return "card";
++    case Sheet::Look::SIDE:
++      return "side";
++    case Sheet::Look::BELOW:
++      return "below";
++    case Sheet::Look::NOTHING:
++      break;
++  }
++  return "nothing";
++}
++} // namespace
++
++CGUIDialogHadesMeter::CGUIDialogHadesMeter()
++  : CGUIDialogHadesOverlay(WINDOW_DIALOG_HADES_METER,
++                           "DialogHadesMeter.xml",
++                           "special://xbmc/system/hades/overlays/DialogHadesMeter.xml")
++{
++  m_modalityType = DialogModalityType::MODAL;
++  m_loadType = LOAD_EVERY_TIME;
++}
++
++void CGUIDialogHadesMeter::OnInitWindow()
++{
++  m_shown = false;
++  m_row = -1;
++  // (what is shown and what is not depends on it: before the window is there)
++  SetProperty("look", CVariant{"nothing"});
++  CGUIDialogHadesOverlay::OnInitWindow();
++  Show();
++}
++
++void CGUIDialogHadesMeter::OnDeinitWindow(int nextWindowID)
++{
++  for (const int list : {LIST_CARD, LIST_SIDE, LIST_BELOW, LIST_NUMBERS})
++  {
++    CGUIMessage reset(GUI_MSG_LABEL_RESET, GetID(), list);
++    OnMessage(reset);
++  }
++  m_choices.Clear();
++  m_numbers.Clear();
++  CGUIDialogHadesOverlay::OnDeinitWindow(nextWindowID);
++  CSession::Get().WindowClosed();
++}
++
++void CGUIDialogHadesMeter::FrameMove()
++{
++  // (it is opened by its guide, and by nobody else)
++  if (!CSession::Get().IsOpen())
++  {
++    Close();
++    return CGUIDialogHadesOverlay::FrameMove();
++  }
++  CSession::Get().Frame();
++  Show();
++  Focus();
++  CGUIDialogHadesOverlay::FrameMove();
++}
++
++int CGUIDialogHadesMeter::List() const
++{
++  return m_sheet.look == Sheet::Look::CARD    ? LIST_CARD
++         : m_sheet.look == Sheet::Look::SIDE  ? LIST_SIDE
++         : m_sheet.look == Sheet::Look::BELOW ? LIST_BELOW
++                                              : 0;
++}
++
++void CGUIDialogHadesMeter::Show()
++{
++  Sheet sheet = CSession::Get().NowInWords();
++  const bool another = !m_shown || sheet.screen != m_sheet.screen;
++  const auto put = [this](const char* name, const std::string& before, const std::string& now)
++  {
++    if (!m_shown || before != now)
++      SetProperty(name, CVariant{now});
++  };
++  put("title", m_sheet.title, sheet.title);
++  put("text", m_sheet.text, sheet.text);
++  put("note", m_sheet.note, sheet.note);
++  put("look", LookOf(m_sheet.look), LookOf(sheet.look));
++  if (!m_shown || sheet.part != m_sheet.part)
++  {
++    SetProperty("part", CVariant{sheet.part < 0 ? std::string{} : std::to_string(sheet.part)});
++    if (auto* bar = dynamic_cast<CGUIProgressControl*>(GetControl(PROGRESS)))
++      bar->SetPercentage(static_cast<float>(std::max(sheet.part, 0)));
++  }
++  const int list = List();
++  m_sheet = std::move(sheet);
++  ShowNumbers(m_sheet);
++  ShowChoices(m_sheet, another || !m_shown || list != List());
++  m_shown = true;
++}
++
++/*!
++ * \param another it is another step: the focus goes to the one that this step begins with, and else it stays
++ */
++void CGUIDialogHadesMeter::ShowChoices(const Sheet& sheet, bool another)
++{
++  std::vector<std::string> rows;
++  for (const Choice& one : sheet.choices)
++    rows.push_back(LabelOf(one) + '\n' + one.note + '\n' + one.value + '\n' + (one.can ? 'y' : 'n') + (one.is ? 'y' : 'n'));
++  const int list = List();
++  if (!list || (!another && rows == m_rows))
++  {
++    m_rows = std::move(rows);
++    return;
++  }
++  CGUIMessage now(GUI_MSG_ITEM_SELECTED, GetID(), list);
++  OnMessage(now);
++  // (one more row, or one that says something else: whoever is there stays where they were)
++  const int row = another || rows.size() != m_rows.size() ? static_cast<int>(sheet.first) : now.GetParam1();
++  m_rows = std::move(rows);
++
++  m_choices.Clear();
++  for (const Choice& one : sheet.choices)
++  {
++    const auto item = std::make_shared<CFileItem>(LabelOf(one));
++    item->SetLabel2(one.note);
++    item->SetProperty("can", CVariant{one.can});
++    item->SetProperty("is", CVariant{one.is});
++    item->SetProperty("value", CVariant{one.value});
++    m_choices.Add(item);
++  }
++  CGUIMessage bind(GUI_MSG_LABEL_BIND, GetID(), list, row, 0, &m_choices);
++  OnMessage(bind);
++  m_row = row;
++}
++
++//! The list of a step takes the focus once it is seen, which may be some frames later
++void CGUIDialogHadesMeter::Focus()
++{
++  const int list = List();
++  if (!list || (m_row < 0 && GetFocusedControlID() == list))
++    return;
++  if (const CGUIControl* control = GetControl(list); !control || !control->IsVisible() || !control->CanFocus())
++    return;
++  CGUIMessage focus(GUI_MSG_SETFOCUS, GetID(), list, std::max(m_row, 0) + 1);
++  OnMessage(focus);
++  m_row = -1;
++}
++
++void CGUIDialogHadesMeter::ShowNumbers(const Sheet& sheet)
++{
++  if (static_cast<size_t>(m_numbers.Size()) == sheet.numbers.size() &&
++      std::ranges::equal(sheet.numbers, std::vector<std::shared_ptr<CFileItem>>(m_numbers.begin(), m_numbers.end()), {},
++                         [](const Reached& one) { return one.name + '\n' + one.before + '\n' + one.after; },
++                         [](const std::shared_ptr<CFileItem>& item)
++                         { return item->GetLabel() + '\n' + item->GetProperty("before").asString() + '\n' + item->GetProperty("after").asString(); }))
++    return;
++  m_numbers.Clear();
++  for (const Reached& one : sheet.numbers)
++  {
++    const auto item = std::make_shared<CFileItem>(one.name);
++    item->SetProperty("before", CVariant{one.before});
++    item->SetProperty("after", CVariant{one.after});
++    m_numbers.Add(item);
++  }
++  SetProperty("numbers", CVariant{sheet.numbers.empty() ? "" : "yes"});
++  CGUIMessage bind(GUI_MSG_LABEL_BIND, GetID(), LIST_NUMBERS, 0, 0, &m_numbers);
++  OnMessage(bind);
++}
++
++void CGUIDialogHadesMeter::Choose(int row)
++{
++  if (row < 0 || row >= static_cast<int>(m_sheet.choices.size()) || !m_sheet.choices[static_cast<size_t>(row)].can)
++    return;
++  // (of the step that was seen: if it is another by now, nothing is done)
++  CSession::Get().Do(m_sheet.choices[static_cast<size_t>(row)].does, m_sheet.screen);
++}
++
++bool CGUIDialogHadesMeter::OnMessage(CGUIMessage& message)
++{
++  if (message.GetMessage() == GUI_MSG_CLICKED && List() && message.GetSenderId() == List())
++  {
++    // (the mouse and the remote control; not its other menu)
++    if (message.GetParam1() == ACTION_SELECT_ITEM || message.GetParam1() == ACTION_MOUSE_LEFT_CLICK)
++    {
++      CGUIMessage now(GUI_MSG_ITEM_SELECTED, GetID(), List());
++      OnMessage(now);
++      Choose(now.GetParam1());
++    }
++    return true;
++  }
++  return CGUIDialogHadesOverlay::OnMessage(message);
++}
++
++bool CGUIDialogHadesMeter::OnAction(const CAction& action)
++{
++  const bool leaves = action.GetID() == ACTION_PREVIOUS_MENU || action.GetID() == ACTION_NAV_BACK;
++  if (m_sheet.look == Sheet::Look::NOTHING)
++  {
++    // (nothing says which button does what: any of them makes a pause. The volume and the like go on being what they are)
++    if (!m_sheet.choices.empty() &&
++        (leaves || (action.GetID() >= ACTION_MOVE_LEFT && action.GetID() <= ACTION_SELECT_ITEM) || action.GetID() == ACTION_STOP ||
++         action.GetID() == ACTION_PAUSE || action.GetID() == ACTION_PLAYER_PLAY || action.GetID() == ACTION_PLAYER_PLAYPAUSE ||
++         action.GetID() == ACTION_SHOW_INFO || action.GetID() == ACTION_CONTEXT_MENU || action.GetID() == ACTION_MOUSE_LEFT_CLICK))
++    {
++      CSession::Get().Do({Press::BACK, 0, {}}, m_sheet.screen);
++      return true;
++    }
++    return CGUIDialogHadesOverlay::OnAction(action);
++  }
++  if (leaves)
++  {
++    // (where the guide has a way back it is that one; where it is busy, it is over in a moment)
++    CSession::Get().Do({Press::BACK, 0, {}}, m_sheet.screen);
++    return true;
++  }
++  return CGUIDialogHadesOverlay::OnAction(action);
++}
+diff --git a/xbmc/dialogs/GUIDialogHadesMeter.h b/xbmc/dialogs/GUIDialogHadesMeter.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f9ec37ba7467872fbcf7c950301a495dcf28540
+--- /dev/null
++++ b/xbmc/dialogs/GUIDialogHadesMeter.h
+@@ -0,0 +1,53 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "FileItemList.h"
++#include "dialogs/GUIDialogHadesOverlay.h"
++#include "windowing/gbm/measure/GuideWords.h"
++
++#include <string>
++#include <vector>
++
++/*!
++ * \brief The guide that calibrates a display with a colour meter (windowing/gbm/measure), in every skin: it draws what the
++ *        guide says at each step (KODI::WINDOWING::GBM::MEASURE::Sheet), and tells it what was chosen
++ *
++ * The guide goes on without it: what is under it changes by itself, and a phone may have pressed something.
++ */
++class CGUIDialogHadesMeter : public CGUIDialogHadesOverlay
++{
++public:
++  CGUIDialogHadesMeter();
++
++  bool OnMessage(CGUIMessage& message) override;
++  bool OnAction(const CAction& action) override;
++  void FrameMove() override;
++
++protected:
++  void OnInitWindow() override;
++  void OnDeinitWindow(int nextWindowID) override;
++
++private:
++  using Sheet = KODI::WINDOWING::GBM::MEASURE::Sheet;
++
++  void Show();
++  void ShowChoices(const Sheet& sheet, bool another);
++  void ShowNumbers(const Sheet& sheet);
++  int List() const; //!< the one where the choices of this step are
++  void Focus();
++  void Choose(int row);
++
++  Sheet m_sheet;
++  bool m_shown = false; //!< m_sheet is what the window has
++  std::vector<std::string> m_rows; //!< ... of its list
++  int m_row = -1; //!< the one that is to have the focus; -1: it has it
++  CFileItemList m_choices;
++  CFileItemList m_numbers;
++};
+diff --git a/xbmc/dialogs/GUIDialogHadesOverlay.cpp b/xbmc/dialogs/GUIDialogHadesOverlay.cpp
+index a6c3942190eb894afb7d57b152308a97beb0aee7..075ef0760b573ed2d5da107ce5a07d52968f46db 100644
+--- a/xbmc/dialogs/GUIDialogHadesOverlay.cpp
++++ b/xbmc/dialogs/GUIDialogHadesOverlay.cpp
+@@ -34,7 +34,7 @@ bool CGUIDialogHadesOverlay::VideoIsFree()
+   constexpr int OVER[] = {WINDOW_DIALOG_VIDEO_OSD,       WINDOW_DIALOG_SEEK_BAR,
+                           WINDOW_DIALOG_FULLSCREEN_INFO, WINDOW_DIALOG_PLAYER_PROCESS_INFO,
+                           WINDOW_DIALOG_HADES_SCOPES,    WINDOW_DIALOG_HADES_PLAYER_INFO,
+-                          WINDOW_DIALOG_HADES_COMPARE};
++                          WINDOW_DIALOG_HADES_COMPARE,   WINDOW_DIALOG_HADES_METER};
+   return windows.GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO && !windows.HasModalDialog(true) &&
+          std::ranges::none_of(OVER, [&windows](int id) { return windows.IsWindowActive(id); });
+ }
+diff --git a/xbmc/guilib/GUIWindowManager.cpp b/xbmc/guilib/GUIWindowManager.cpp
+index 32a4d676aa0145ffeb3cd5140e5c9c82e3faa4cd..94ebfb5ec3e6bdb09c7eb6b937007bf62fd73763 100644
+--- a/xbmc/guilib/GUIWindowManager.cpp
++++ b/xbmc/guilib/GUIWindowManager.cpp
+@@ -134,6 +134,7 @@ void DiscardPayload(KODI::MESSAGING::ThreadMessage& msg)
+ #ifdef HAVE_DVBRIDGE
+ #include "dialogs/GUIDialogHadesBadges.h"
+ #include "dialogs/GUIDialogHadesCompare.h"
++#include "dialogs/GUIDialogHadesMeter.h"
+ #include "dialogs/GUIDialogHadesMiniInfo.h"
+ #include "dialogs/GUIDialogHadesPhone.h"
+ #include "dialogs/GUIDialogHadesPicture.h"
+@@ -317,6 +318,7 @@ void CGUIWindowManager::CreateWindows()
+   Add(new CGUIDialogHadesScopes);
+   Add(new CGUIDialogHadesBadges);
+   Add(new CGUIDialogHadesCompare);
++  Add(new CGUIDialogHadesMeter);
+   Add(new CGUIDialogHadesMiniInfo);
+   Add(new CGUIDialogHadesPhone);
+   Add(new CGUIDialogHadesPicture);
+@@ -473,6 +475,7 @@ bool CGUIWindowManager::DestroyWindows()
+     DestroyWindow(WINDOW_DIALOG_HADES_SCOPES);
+     DestroyWindow(WINDOW_DIALOG_HADES_BADGES);
+     DestroyWindow(WINDOW_DIALOG_HADES_COMPARE);
++    DestroyWindow(WINDOW_DIALOG_HADES_METER);
+     DestroyWindow(WINDOW_DIALOG_HADES_MINI_INFO);
+     DestroyWindow(WINDOW_DIALOG_HADES_PICTURE);
+ #endif
+diff --git a/xbmc/guilib/WindowIDs.h b/xbmc/guilib/WindowIDs.h
+index 4c76fc6f2091fd876ad4fd73f97916695dbbdedf..449d12a8995d8eb5eeee87435601ef585d67b606 100644
+--- a/xbmc/guilib/WindowIDs.h
++++ b/xbmc/guilib/WindowIDs.h
+@@ -81,6 +81,8 @@
+ #define WINDOW_DIALOG_HADES_PICTURE 10193
+ //! Hades: the projector's own controls (CGUIDialogHadesProjector)
+ #define WINDOW_DIALOG_HADES_PROJECTOR 10201
++//! Hades: the guide that calibrates the display with a colour meter (CGUIDialogHadesMeter)
++#define WINDOW_DIALOG_HADES_METER 10202
+ #define WINDOW_DIALOG_MUSIC_OSD           10120
+ #define WINDOW_DIALOG_VIS_SETTINGS        10121
+ #define WINDOW_DIALOG_VIS_PRESET_LIST     10122
+diff --git a/xbmc/network/hadesweb/Windows.h b/xbmc/network/hadesweb/Windows.h
+index 9468681c604b3f0f23820a334cb16f26894063da..e5f81c158f61e276bc2202e692f889a604f22366 100644
+--- a/xbmc/network/hadesweb/Windows.h
++++ b/xbmc/network/hadesweb/Windows.h
+@@ -150,6 +150,7 @@ inline constexpr std::array WINDOWS{
+     Window{WINDOW_DIALOG_HADES_COMPARE, Place::PICTURE},
+     Window{WINDOW_DIALOG_HADES_PICTURE, Place::PICTURE},
+     Window{WINDOW_DIALOG_HADES_PROJECTOR, Place::PICTURE},
++    Window{WINDOW_DIALOG_HADES_METER, Place::PICTURE},
+     // the settings, the add-ons (their manager, not what they show), the files, and what restarts the PC
+     Window{WINDOW_SETTINGS_MENU, Place::SETUP},
+     Window{WINDOW_SETTINGS_SYSTEM, Place::SETUP},
+diff --git a/xbmc/platform/linux/peripherals/PeripheralBusUSBLibUdev.cpp b/xbmc/platform/linux/peripherals/PeripheralBusUSBLibUdev.cpp
+index efe1f61637f4762092f433167ff83fcfa39b9d9d..538e1daf06acbb56c1e94d470bb21126adb7880f 100644
+--- a/xbmc/platform/linux/peripherals/PeripheralBusUSBLibUdev.cpp
++++ b/xbmc/platform/linux/peripherals/PeripheralBusUSBLibUdev.cpp
+@@ -14,6 +14,9 @@ extern "C" {
+ #include <cassert>
+ #include <poll.h>
+ #include "utils/log.h"
++#ifdef HAVE_DVBRIDGE
++#include "windowing/gbm/measure/Session.h"
++#endif
+ 
+ #ifndef USB_CLASS_PER_INTERFACE
+ #define USB_CLASS_PER_INTERFACE         0
+@@ -198,13 +201,26 @@ void CPeripheralBusUSB::Process(void)
+   CLog::Log(LOGDEBUG, "{} - initialised udev monitor", __FUNCTION__);
+ 
+   udev_monitor_enable_receiving(m_udevMon);
++  // Hades: a colour meter is none of the peripherals: it is looked for in the same events, and the guide that
++  // calibrates the display is told (nothing is asked of any device)
++  const auto lookForMeters = []
++  {
++#ifdef HAVE_DVBRIDGE
++    KODI::WINDOWING::GBM::MEASURE::CSession::Get().LookAtUsb();
++#endif
++  };
++
+   bool bUpdated(false);
+   ScanForDevices();
++  lookForMeters();
+   while (!m_bStop)
+   {
+     bUpdated = WaitForUpdate();
+     if (bUpdated && !m_bStop)
++    {
+       ScanForDevices();
++      lookForMeters();
++    }
+   }
+   udev_monitor_unref(m_udevMon);
+   udev_unref(m_udev);
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index e56562d66bbd7f9298e6ec3ec08810b8b91f0fc7..0ee39781e61b3687a94bbfd28c78eee861185c34 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -43,6 +43,9 @@
+ #include "windowing/GraphicContext.h"
+ #include "windowing/Mode48Trial.h"
+ #include "windowing/WinSystem.h"
++#ifdef HAVE_DVBRIDGE
++#include "windowing/gbm/measure/Session.h"
++#endif
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -644,6 +647,7 @@ constexpr std::string_view HADES_RESET_KEPT[] = {
+     "audiooutput.hadesequalizer",
+     "videoscreen.hadesprojectortest",
+     "videoscreen.hadesprojectorcontrols",
++    "videoscreen.hadesmeter",
+     "videoscreen.hadesreset",
+     // (the test patterns: an action too, it has no value)
+     "videoscreen.hadespatterns",
+@@ -737,6 +741,12 @@ void CDisplaySettings::OnSettingAction(const std::shared_ptr<const CSetting>& se
+   // Hades (3.0): the picture by hand: its window of sliders
+   if (CGUIDialogHadesPicture::ShowOf(settingId))
+     return;
++  // ... and the guide that measures the display with a colour meter
++  if (settingId == CSettings::SETTING_VIDEOSCREEN_HADESMETER)
++  {
++    KODI::WINDOWING::GBM::MEASURE::CSession::Get().Open();
++    return;
++  }
+ #endif
+   // Hades: the test of Dolby Vision through the converter behind the output (the window system has
+   // the output: CWinSystemGbm::TestDVConverter())
+diff --git a/xbmc/settings/Settings.cpp b/xbmc/settings/Settings.cpp
+index c61bac0bff22689b975cc491cd60c035e9be4766..372191c570e1af1f31f1c3a6e312ccf0cd1a448a 100644
+--- a/xbmc/settings/Settings.cpp
++++ b/xbmc/settings/Settings.cpp
+@@ -809,7 +809,7 @@ void CSettings::InitializeISettingCallbacks()
+        CSettings::SETTING_VIDEOSCREEN_3DLUT, CSettings::SETTING_VIDEOSCREEN_DISPLAYPROFILE,
+        CSettings::SETTING_VIDEOSCREEN_BLANKDISPLAYS, CSettings::SETTING_VIDEOSCREEN_WHITELIST,
+        CSettings::SETTING_VIDEOSCREEN_10BITSURFACES, CSettings::SETTING_VIDEOSCREEN_HADESRESET,
+-       CSettings::SETTING_VIDEOSCREEN_HADESPATTERNS,
++       CSettings::SETTING_VIDEOSCREEN_HADESPATTERNS, CSettings::SETTING_VIDEOSCREEN_HADESMETER,
+        CSettings::SETTING_VIDEOSCREEN_HADESFINESDR, CSettings::SETTING_VIDEOSCREEN_HADESFINEHDR,
+        CSettings::SETTING_VIDEOSCREEN_HADESDISPLAYCOLOURS, CSettings::SETTING_VIDEOSCREEN_HADESSCREENADJUST,
+        CSettings::SETTING_VIDEOSCREEN_HADESDVCONVERTERTEST,
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 222abbe128a8f9805e11c12ea87cfd85fe477903..a5dd92b9d69fd5ac99a432db8925e7e5607a8c9c 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -503,6 +503,7 @@ public:
+   // Hades: the gamut of the SDR output of an SDR video (KODI::UTILS::SDRWIDE): BT.709 by default
+   static constexpr auto SETTING_VIDEOSCREEN_HADESSDRGAMUT = "videoscreen.hadessdrgamut";
+   // Hades: the 3D LUT of a display (windowing/gbm/DisplayLut.h)
++  static constexpr auto SETTING_VIDEOSCREEN_HADESMETER = "videoscreen.hadesmeter";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESLUT3D = "videoscreen.hadeslut3d";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESLUT3DSDR = "videoscreen.hadeslut3dsdr";
+   // Hades: the wait for a slow display after a change of mode (windowing/gbm/DisplayWait.h)
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index b5d85c8f444f54bd4e3d22c153dffaa6a7bbcb94..c530fd5abc3b77ad69018296af423b1b11fc8d23 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -92,6 +92,7 @@
+ #include "windowing/gbm/HdmiVrrOff.h"
+ #ifdef HAVE_DVBRIDGE
+ #include "windowing/gbm/PictureByHand.h"
++#include "windowing/gbm/measure/Session.h"
+ #endif
+ #include "windowing/gbm/RgbRange.h"
+ #include "windowing/gbm/drm/DRMCommittedMode.h"
+@@ -6543,6 +6544,11 @@ void CWinSystemGbm::ShowDisplayValues(void* userptr)
+     winSystem->WriteDisplayValues();
+   winSystem->m_displayValuesShowing = false;
+   winSystem->m_displayValuesShown = key;
++  lock.unlock();
++#ifdef HAVE_DVBRIDGE
++  // (now that the settings are those of this display)
++  MEASURE::CSession::Recover(key);
++#endif
+ }
+ 
+ namespace
+diff --git a/xbmc/windowing/gbm/measure/CMakeLists.txt b/xbmc/windowing/gbm/measure/CMakeLists.txt
+index 3f5baf8d03481988814316f4ae790f3ee989801b..3018475790fca776bf4d4433105c61ff145e8d51 100644
+--- a/xbmc/windowing/gbm/measure/CMakeLists.txt
++++ b/xbmc/windowing/gbm/measure/CMakeLists.txt
+@@ -6,7 +6,8 @@ set(SOURCES Calibration.cpp
+             Guide.cpp
+             GuideWords.cpp
+             Kept.cpp
+-            MeterLink.cpp)
++            MeterLink.cpp
++            Plugged.cpp)
+ 
+ set(HEADERS Calibration.h
+             Codes.h
+@@ -17,11 +18,14 @@ set(HEADERS Calibration.h
+             Guide.h
+             GuideWords.h
+             Kept.h
+-            MeterLink.h)
++            MeterLink.h
++            Plugged.h)
+ 
+ if(ENABLE_DVBRIDGE)
+-  list(APPEND SOURCES Picture.cpp)
+-  list(APPEND HEADERS Picture.h)
++  list(APPEND SOURCES Picture.cpp
++                      Session.cpp)
++  list(APPEND HEADERS Picture.h
++                      Session.h)
+ endif()
+ 
+ core_add_library(windowing_gbm_measure)
+diff --git a/xbmc/windowing/gbm/measure/Plugged.cpp b/xbmc/windowing/gbm/measure/Plugged.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..faf4732fb7f02981fc053ae2929579517b97efbc
+--- /dev/null
++++ b/xbmc/windowing/gbm/measure/Plugged.cpp
+@@ -0,0 +1,74 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "Plugged.h"
++
++#include <algorithm>
++#include <array>
++#include <filesystem>
++#include <fstream>
++#include <string_view>
++#include <system_error>
++
++namespace KODI::WINDOWING::GBM::MEASURE
++{
++namespace
++{
++
++struct Model
++{
++  std::string_view id; //!< idVendor:idProduct
++  std::string_view name;
++};
++
++// Those of hades-meter (LibreELEC's packages/mediacenter/hades-meter, meters.c)
++constexpr std::array<Model, 8> MODELS{{
++    {"0765:5020", "i1Display, ColorChecker Display, ColorMunki Display"},
++    {"085c:0400", "Spyder4"},
++    {"085c:0500", "Spyder5"},
++    {"085c:0a00", "SpyderX"},
++    {"085c:0a0a", "SpyderX2"},
++    {"085c:0a0b", "Spyder, SpyderPro (2024)"},
++    {"273f:1001", "ColorHug"},
++    {"273f:1004", "ColorHug2"},
++}};
++
++//! The four digits of one of its files; empty: there is none
++std::string Id(const std::filesystem::path& file)
++{
++  std::ifstream in(file);
++  std::array<char, 5> text{};
++  in.read(text.data(), 4);
++  return in.gcount() == 4 ? std::string(text.data(), 4) : std::string{};
++}
++
++} // namespace
++
++MetersInUsb MetersPlugged(const std::string& folder)
++{
++  MetersInUsb found;
++  std::error_code error;
++  for (std::filesystem::directory_iterator one(folder, error), end; !error && one != end; one.increment(error))
++  {
++    const std::string id = Id(one->path() / "idVendor") + ':' + Id(one->path() / "idProduct");
++    if (const auto model = std::ranges::find(MODELS, id, &Model::id); model != MODELS.end())
++      found.emplace(one->path().filename().string(), model->name);
++  }
++  return found;
++}
++
++std::vector<std::string> NewOnes(const MetersInUsb& before, const MetersInUsb& now)
++{
++  std::vector<std::string> names;
++  for (const auto& [place, name] : now)
++    if (const auto was = before.find(place); was == before.end() || was->second != name)
++      names.push_back(name);
++  return names;
++}
++
++} // namespace KODI::WINDOWING::GBM::MEASURE
+diff --git a/xbmc/windowing/gbm/measure/Plugged.h b/xbmc/windowing/gbm/measure/Plugged.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..991cd7302a8a9967413f1af5d86bb049782f0b01
+--- /dev/null
++++ b/xbmc/windowing/gbm/measure/Plugged.h
+@@ -0,0 +1,34 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <map>
++#include <string>
++#include <vector>
++
++/*!
++ * \file
++ * \brief Hades: the colour meters that are plugged in, as the kernel lists the USB devices. Nothing is asked of any of
++ *        them, and their names are those of the table here, not what a device says of itself.
++ *
++ * Pure logic but for the folder that it reads: a host test runs it (tools/regress of LibreELEC, hades-meter).
++ */
++namespace KODI::WINDOWING::GBM::MEASURE
++{
++
++//! {the device's place in USB: the name of the model}
++using MetersInUsb = std::map<std::string, std::string>;
++
++//! \param folder where the kernel lists them
++MetersInUsb MetersPlugged(const std::string& folder = "/sys/bus/usb/devices");
++
++//! The names of those that are in `now` and were not `before`
++std::vector<std::string> NewOnes(const MetersInUsb& before, const MetersInUsb& now);
++
++} // namespace KODI::WINDOWING::GBM::MEASURE
+diff --git a/xbmc/windowing/gbm/measure/Session.cpp b/xbmc/windowing/gbm/measure/Session.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d56f21b5a64ad2a1608d6650a6d82384f32534b1
+--- /dev/null
++++ b/xbmc/windowing/gbm/measure/Session.cpp
+@@ -0,0 +1,944 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "Session.h"
++
++#include "Codes.h"
++#include "FileItem.h"
++#include "GUIPassword.h"
++#include "Kept.h"
++#include "MeterLink.h"
++#include "Picture.h"
++#include "ServiceBroker.h"
++#include "URL.h"
++#include "XBDateTime.h"
++#include "application/Application.h"
++#include "application/ApplicationComponents.h"
++#include "application/ApplicationPlayer.h"
++#include "dialogs/GUIDialogKaiToast.h"
++#include "filesystem/CurlFile.h"
++#include "filesystem/IFileTypes.h"
++#include "filesystem/SpecialProtocol.h"
++#include "guilib/GUIComponent.h"
++#include "guilib/GUIDialog.h"
++#include "guilib/GUIWindowManager.h"
++#include "guilib/VideoAlone.h"
++#include "guilib/WindowIDs.h"
++#include "messaging/ApplicationMessenger.h"
++#include "network/hadesweb/CalibrationFiles.h"
++#include "network/hadesweb/Parts.h"
++#include "network/hadesweb/Phones.h"
++#include "profiles/ProfileManager.h"
++#include "resources/LocalizeStrings.h"
++#include "resources/ResourcesComponent.h"
++#include "settings/DisplaySettings.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
++#include "settings/lib/Setting.h"
++#include "utils/Digest.h"
++#include "utils/DisplayInfo.h"
++#include "utils/StringUtils.h"
++#include "utils/log.h"
++#include "windowing/gbm/WinSystemGbmGLESContext.h"
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <condition_variable>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <iterator>
++#include <system_error>
++#include <thread>
++#include <utility>
++
++#include <fcntl.h>
++#include <pthread.h>
++#include <unistd.h>
++
++namespace KODI::WINDOWING::GBM::MEASURE
++{
++namespace
++{
++using namespace std::chrono_literals;
++namespace fs = std::filesystem;
++using KODI::GUILIB::CVideoAlone;
++
++// The files of a calibration are with those that the user brings (network/hadesweb/WebCalibration.cpp): of the display,
++// not of who watches it. What is only of the guide is in a folder that is not shown.
++constexpr const char* FILES = "special://masterprofile/hades-calibration/";
++constexpr const char* OWN = "special://masterprofile/hades-meter/";
++constexpr const char* RECORDS = "records";
++constexpr const char* CODES_FILE = "codes";
++constexpr size_t MOST_FILES = 24; //!< as many as the page keeps
++constexpr std::array<const char*, 2> CLIPS{"/usr/share/hades/patterns/hades-meter-sdr.mkv",
++                                           "/usr/share/hades/patterns/hades-meter-hdr10.mkv"};
++constexpr auto MOST_START = 25s; //!< a TV that changes to HDR takes some of them
++constexpr auto MOST_SHOW = 3s;
++constexpr double SHOWN = 0.15; //!< seconds from a frame that was presented to the light of any display
++
++std::string Text(uint32_t id)
++{
++  return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(id);
++}
++
++std::shared_ptr<CSettings> Settings()
++{
++  const auto component = CServiceBroker::GetSettingsComponent();
++  return component ? component->GetSettings() : nullptr;
++}
++
++CWinSystemGbmGLESContext* Output()
++{
++  return dynamic_cast<CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
++}
++
++std::shared_ptr<CApplicationPlayer> Player()
++{
++  return CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++}
++
++CGUIDialog* Window()
++{
++  auto* gui = CServiceBroker::GetGUI();
++  return gui ? gui->GetWindowManager().GetWindow<CGUIDialog>(WINDOW_DIALOG_HADES_METER) : nullptr;
++}
++
++std::string Path(const char* folder, const std::string& name = {})
++{
++  return CSpecialProtocol::TranslatePath(folder) + name;
++}
++
++bool MakeFolder(const char* folder)
++{
++  std::error_code error;
++  fs::create_directories(Path(folder), error);
++  return !error;
++}
++
++std::string ReadWhole(const std::string& path, size_t most)
++{
++  std::error_code error;
++  if (!fs::is_regular_file(path, error) || fs::file_size(path, error) > most || error)
++    return {};
++  std::ifstream file(path, std::ios::binary);
++  return {std::istreambuf_iterator<char>(file), {}};
++}
++
++//! All of it or nothing, and on the disk once it returns
++bool WriteWhole(const std::string& path, std::string_view text)
++{
++  const std::string part = path + ".part";
++  const int file = open(part.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
++  if (file < 0)
++    return false;
++  bool good = true;
++  for (size_t at = 0; good && at < text.size();)
++  {
++    const ssize_t now = write(file, text.data() + at, text.size() - at);
++    good = now > 0 || (now < 0 && errno == EINTR);
++    at += now > 0 ? static_cast<size_t>(now) : 0;
++  }
++  good = fsync(file) == 0 && good;
++  good = close(file) == 0 && good && rename(part.c_str(), path.c_str()) == 0;
++  if (!good)
++  {
++    unlink(part.c_str());
++    return false;
++  }
++  if (const int folder = open(fs::path(path).parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); folder >= 0)
++  {
++    fsync(folder);
++    close(folder);
++  }
++  return true;
++}
++
++//! The files of a folder that end in one of these, by their names
++template<typename Ends>
++std::vector<std::string> NamesIn(const char* folder, const Ends& ends)
++{
++  std::vector<std::string> names;
++  std::error_code error;
++  for (fs::directory_iterator one(Path(folder), error), end; !error && one != end && names.size() < 200; one.increment(error))
++  {
++    const std::string name = one->path().filename().string();
++    if (HADESWEB::IsLine(name) && !name.starts_with('.') && one->is_regular_file(error) &&
++        std::ranges::any_of(ends, [&name](std::string_view end) { return HADESWEB::EndsIn(name, end); }))
++      names.push_back(name);
++  }
++  std::ranges::sort(names);
++  return names;
++}
++
++//! A name that no file of the folder has
++std::string FreeName(const std::string& name, std::string_view end)
++{
++  std::string clean = HADESWEB::CleanFileName(name, end);
++  const std::string stem = clean.substr(0, clean.size() - end.size());
++  std::error_code error;
++  for (int i = 2; fs::exists(Path(FILES, clean), error) && i < 1000; ++i)
++    clean = StringUtils::Format("{} ({}){}", stem, i, end);
++  return clean;
++}
++
++std::string Date()
++{
++  return CDateTime::GetCurrentDateTime().GetAsDBDate();
++}
++
++//! The settings and the records (the application thread)
++class CShelf : public IShelf
++{
++public:
++  CShelf() : m_settings(Settings()) {}
++
++  std::string Get(std::string_view id) override
++  {
++    const auto setting = m_settings ? m_settings->GetSetting(std::string(id)) : nullptr;
++    return setting ? setting->ToString() : std::string{};
++  }
++
++  bool Set(std::string_view id, const std::string& value) override
++  {
++    const auto setting = m_settings ? m_settings->GetSetting(std::string(id)) : nullptr;
++    // (what is asked at the TV about some of them is asked by the guide already)
++    const CDisplaySettings::CConfirmedChange confirmed;
++    if (setting && setting->FromString(value))
++      return true;
++    CLog::Log(LOGERROR, "Colour meter: {} cannot be {}", id, value);
++    return false;
++  }
++
++  bool Save() override { return m_settings && m_settings->Save(); }
++  std::string Read() override { return ReadWhole(Path(OWN, RECORDS), CRecords::MOST_BYTES); }
++  bool Write(const std::string& text) override { return MakeFolder(OWN) && WriteWhole(Path(OWN, RECORDS), text); }
++
++  void Remove(const std::string& path) override
++  {
++    if (std::string_view name = path; name.starts_with(FILES))
++    {
++      name.remove_prefix(std::string_view(FILES).size());
++      if (HADESWEB::IsFileName(name))
++        unlink(Path(FILES, std::string(name)).c_str());
++    }
++  }
++
++private:
++  std::shared_ptr<CSettings> m_settings;
++};
++
++} // namespace
++
++// ----------------------------------------------------------------------------------------- the meter
++
++class CSession::CMeter : public IMeter
++{
++public:
++  std::string Open() override
++  {
++    return m_link.Open(CODES::Load(Path(OWN, CODES_FILE)));
++  }
++  std::string Choose(const std::string& kind) override { return m_link.Choose(kind); }
++  std::string Correct(const std::string& file) override
++  {
++    std::string what;
++    std::string word = m_link.Correct(file, what);
++    if (!word.empty())
++      CLog::Log(LOGINFO, "Colour meter: that correction is not taken: {} {}", word, what);
++    return word;
++  }
++  std::string Black() override { return m_link.Black(); }
++  Reading Read() override { return m_link.Read(); }
++  std::string Again() override { return m_link.Again(); }
++  CMeterLink::Meter What() override { return m_link.What(); }
++  void Cancel() override { m_link.Cancel(); }
++  void Close() override { m_link.Close(); }
++
++private:
++  CMeterLink m_link;
++};
++
++// ----------------------------------------------------------------------------------------- the player
++
++class CSession::CWorld : public IWorld
++{
++public:
++  explicit CWorld(CSession& session) : m_session(session) {}
++
++  std::vector<std::string> Plugged() override
++  {
++    std::vector<std::string> names;
++    for (const auto& [place, name] : MetersPlugged())
++      names.push_back(name);
++    return names;
++  }
++
++  Screen Display() override
++  {
++    Screen screen;
++    Now(
++        [&screen]
++        {
++          auto* output = Output();
++          const auto settings = Settings();
++          if (!output || !settings)
++          {
++            screen.sdr = screen.hdr = "no-gpu";
++            return;
++          }
++          screen.name = Name();
++          const bool hdr = output->IsHDRDisplay();
++          screen.sdr = hdr && settings->GetInt(AS_HDR) != 0 ? "as-hdr" : "";
++          screen.hdr = hdr ? "" : "none";
++          screen.adapts = settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESHDR10ADAPT) != 0;
++        });
++    return screen;
++  }
++
++  bool Film() override
++  {
++    bool film = false;
++    Now(
++        [&film]
++        {
++          const auto player = Player();
++          film = player && player->IsPlaying() && !IsOurs();
++        });
++    return film;
++  }
++
++  std::string Play(bool hdr) override
++  {
++    m_greys = m_cube = nullptr;
++    // (its window would not let that of the video be opened)
++    m_session.m_moving = true;
++    const std::string word = Start(hdr);
++    m_session.m_moving = false;
++    return word;
++  }
++
++  void End() override
++  {
++    CVideoAlone::Set(false);
++    m_greys = m_cube = nullptr;
++    bool was = false;
++    Now(
++        [&was]
++        {
++          if (auto* output = Output())
++          {
++            output->ShowLutHalf(0ms);
++            output->Measure(nullptr);
++          }
++          was = IsOurs();
++          if (was)
++            g_application.StopPlaying();
++        });
++    m_session.m_ours = false;
++    if (was)
++      Until([] { return !Player()->IsPlaying() && !IsFullScreen(); }, 5s);
++  }
++
++  void Alone(bool alone) override { CVideoAlone::Set(alone); }
++  bool Covered() override { return m_session.m_covered; }
++
++  bool Show(const Patch& patch) override
++  {
++    auto* output = Output();
++    if (!output || !m_session.m_ours)
++      return false;
++    auto picture = std::make_shared<Picture>();
++    picture->patch = patch;
++    picture->greys = m_greys;
++    picture->cube = m_cube;
++    picture->hdr = m_hdr;
++    picture->number = ++m_number;
++    output->Measure(std::move(picture));
++    const auto until = std::chrono::steady_clock::now() + MOST_SHOW;
++    while (std::chrono::steady_clock::now() < until && !m_session.m_stopping)
++    {
++      const auto told = output->MeasuredNow();
++      if (told.failed || told.why != DISPLAY_LUT::Reason::NONE)
++        return false;
++      if (static_cast<int>(told.number - m_number) >= 0)
++      {
++        Sleep(SHOWN);
++        return m_session.m_ours;
++      }
++      Sleep(0.004);
++    }
++    return false;
++  }
++
++  void Take(const Correction& correction) override
++  {
++    // (from the same text that is written to its file: what is tried is what is kept)
++    const auto lut = [](const std::string& text) -> std::shared_ptr<const dvbridge_lut>
++    {
++      std::string why;
++      auto made = LutOf(text, why);
++      if (!made)
++        CLog::Log(LOGERROR, "Colour meter: the correction that was made is not one: {}", why);
++      return made;
++    };
++    m_greys = correction.greys.at.empty() ? nullptr : lut(correction.greys.Text(""));
++    m_cube = correction.cube.side ? lut(correction.cube.Text("")) : nullptr;
++  }
++
++  void Half(bool half) override
++  {
++    if (auto* output = Output())
++      output->ShowLutHalf(half ? std::chrono::milliseconds(1h) : 0ms);
++  }
++
++  void Sleep(double seconds) override { std::this_thread::sleep_for(std::chrono::duration<double>(seconds)); }
++  double Clock() override
++  {
++    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++  }
++
++  Undo CanUndo(bool hdr) override
++  {
++    Undo undo;
++    Now(
++        [&undo, hdr]
++        {
++          CShelf shelf;
++          MEASURE::Recover(shelf, Key());
++          CRecords records;
++          records.Parse(shelf.Read());
++          const Record* one = records.Last(Key(), hdr);
++          undo.there = one && IsInUse(*one, [&shelf](std::string_view id) { return shelf.Get(id); });
++          undo.when = undo.there ? one->when : "";
++        });
++    return undo;
++  }
++
++  bool GoBack(bool hdr) override
++  {
++    bool good = false;
++    Now(
++        [&good, hdr]
++        {
++          CShelf shelf;
++          good = MEASURE::GoBack(shelf, Key(), hdr);
++          CLog::Log(LOGINFO, "Colour meter: the picture of {} goes back to what it was before its calibration: {}",
++                    hdr ? "HDR" : "SDR", good ? "done" : "it could not be written");
++        });
++    return good;
++  }
++
++  std::string Keep(const Result& result, const Wanted& wanted, bool adapts, const std::string& kind) override
++  {
++    Keeping keeping;
++    keeping.hdr = wanted.transfer == Transfer::PQ;
++    keeping.facts = result.facts;
++    keeping.white = result.white;
++    keeping.transfer = wanted.transfer;
++    keeping.corrected = result.Better();
++    keeping.adapts = adapts;
++    keeping.colours = keeping.hdr || !Display().hdr.empty();
++
++    const std::string name = StringUtils::Format("{} {} {}", Display().name, keeping.hdr ? "HDR" : "SDR", Date());
++    std::vector<std::string> written;
++    const auto write = [&written](const std::string& stem, const std::string& text, std::string& setting)
++    {
++      const std::string file = FreeName(stem, ".cube");
++      if (!WriteWhole(Path(FILES, file), text))
++        return false;
++      written.push_back(file);
++      setting = FILES + file;
++      return true;
++    };
++    const auto leave = [&written](const char* word)
++    {
++      for (const std::string& file : written)
++        unlink(Path(FILES, file).c_str());
++      return std::string(word);
++    };
++    if (!MakeFolder(FILES))
++      return "write";
++    const bool greys = keeping.corrected && !result.correction.greys.at.empty();
++    const bool cube = keeping.corrected && result.correction.cube.side > 0;
++    const size_t more = static_cast<size_t>(greys) + static_cast<size_t>(cube);
++    if (more && NamesIn(FILES, HADESWEB::ENDS).size() + more > MOST_FILES)
++      return "full";
++    if (greys && !write(name + " greys", result.correction.greys.Text(name), keeping.greys))
++      return leave("write");
++    if (cube && !write(name + " colours", result.correction.cube.Text(name), keeping.cube))
++      return leave("write");
++
++    Record record;
++    record.when = CDateTime::GetCurrentDateTime().GetAsLocalizedDate();
++    record.meter = m_session.Now().meter;
++    record.kind = kind;
++    bool good = false;
++    Now(
++        [&]
++        {
++          CShelf shelf;
++          record.display = Key();
++          good = MEASURE::Keep(shelf, std::move(record), keeping);
++        });
++    CLog::Log(LOGINFO, "Colour meter: the calibration of {} is kept: {}", keeping.hdr ? "HDR" : "SDR",
++              good ? "done" : "it could not be written");
++    return good ? std::string{} : leave("write");
++  }
++
++  std::vector<std::string> Files() override
++  {
++    return NamesIn(FILES, std::array<std::string_view, 2>{".ccss", ".ccmx"});
++  }
++
++  bool File(const std::string& name, std::string& data) override
++  {
++    const std::vector<std::string> names = Files();
++    if (std::ranges::find(names, name) == names.end())
++      return false;
++    data = ReadWhole(Path(FILES, name), CMeterLink::MOST_FILE);
++    return !data.empty();
++  }
++
++  std::string Report(const std::string& text) override
++  {
++    if (!MakeFolder(FILES))
++      return {};
++    const std::string name = FreeName("Calibration report " + Date(), ".txt");
++    return WriteWhole(Path(FILES, name), text) ? name : std::string{};
++  }
++
++  bool HasCodes() override { return CSession::HasCodes(); }
++  bool ForgetCodes() override { return m_session.ForgetCodes(); }
++
++  std::string Fetch(const std::function<bool()>& stop) override
++  {
++    // (a test has a server of its own. Wherever it comes from, only the file with that sum is used)
++    const char* other = std::getenv("HADES_METER_CODES_FROM");
++    std::string archive;
++    std::atomic<bool> leave{false}, over{false};
++    std::thread brings(
++        [&]
++        {
++          XFILE::CCurlFile file;
++          file.SetTimeout(20);
++          file.IoControl(XFILE::IOControl::READ_ABORT, &leave);
++          std::array<char, 65536> part;
++          if (file.Open(CURL(other ? other : CODES::ADDRESS)))
++            for (ssize_t now = 1; now > 0 && !leave && archive.size() <= CODES::BYTES;)
++            {
++              now = file.Read(part.data(), part.size());
++              if (now > 0)
++                archive.append(part.data(), static_cast<size_t>(now));
++            }
++          over = true;
++        });
++    // (whoever does not want to wait does not: a server that says nothing would take its time to be given up)
++    while (!over)
++    {
++      if (!leave && (stop() || m_session.m_stopping))
++        leave = true;
++      Sleep(0.05);
++    }
++    brings.join();
++    if (leave)
++      return "stopped";
++    CLog::Log(LOGINFO, "Colour meter: {} bytes came of the {} of the package of ArgyllCMS", archive.size(), CODES::BYTES);
++    return archive.size() < CODES::BYTES ? std::string("net") : m_session.GiveCodes(archive);
++  }
++
++  void Changed() override
++  {
++    m_session.Later([this] { m_session.Follow(); });
++  }
++
++  //! Carries out something on the application thread, and waits for it. false: it stops, and it was not
++  bool Now(const std::function<void()>& what)
++  {
++    struct Call
++    {
++      std::mutex lock;
++      std::condition_variable said;
++      bool begun = false;
++      bool done = false;
++      bool nobody = false; //!< who asked for it went away: what it would write to is not there
++    };
++    const auto call = std::make_shared<Call>();
++    HADESWEB::PARTS::OnApplication(
++        [call, &what]
++        {
++          {
++            const std::lock_guard lock(call->lock);
++            if (call->nobody)
++              return;
++            call->begun = true;
++          }
++          what();
++          const std::lock_guard lock(call->lock);
++          call->done = true;
++          call->said.notify_all();
++        });
++    std::unique_lock lock(call->lock);
++    while (!call->done)
++    {
++      call->said.wait_for(lock, 50ms);
++      if (m_session.m_stopping && !call->begun)
++      {
++        call->nobody = true;
++        return false;
++      }
++    }
++    return true;
++  }
++
++private:
++  static constexpr const char* AS_HDR = "videoscreen.hadessdrashdr10";
++
++  static std::string Key()
++  {
++    const auto* output = Output();
++    const std::string key = output ? output->DisplayLutKey() : std::string{};
++    return key.empty() ? "unknown" : key; // (one that does not say what it is)
++  }
++
++  static std::string Name()
++  {
++    const auto* output = Output();
++    const auto info = output ? output->DeclaredDisplay() : nullptr;
++    return info ? HADESWEB::CleanName(info->GetMake() + ' ' + info->GetModel(), 40) : std::string{};
++  }
++
++  static bool IsFullScreen()
++  {
++    return CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO;
++  }
++
++  //! The video that plays is the guide's (the application thread)
++public:
++  static bool IsOurs()
++  {
++    const auto player = Player();
++    if (!player || !player->IsPlayingVideo())
++      return false;
++    const std::string path = g_application.CurrentFile();
++    return std::ranges::any_of(CLIPS, [&path](const char* clip) { return path == clip; });
++  }
++
++private:
++  //! Whether something of the application came to be in that time
++  bool Until(const std::function<bool()>& is, std::chrono::steady_clock::duration most)
++  {
++    const auto until = std::chrono::steady_clock::now() + most;
++    for (bool there = false; std::chrono::steady_clock::now() < until && !m_session.m_stopping; Sleep(0.05))
++    {
++      Now([&] { there = is(); });
++      if (there)
++        return true;
++    }
++    return false;
++  }
++
++  std::string Start(bool hdr)
++  {
++    if (!Output())
++      return "way";
++    if (std::error_code error; !fs::exists(CLIPS[hdr], error))
++      return "clip";
++    Now(
++        []
++        {
++          if (auto* window = Window(); window && window->IsDialogRunning())
++            window->Close(true);
++          if (const auto player = Player(); player && player->IsPlaying())
++            g_application.StopPlaying();
++        });
++    if (!Until([] { return !Player()->IsPlaying() && !IsFullScreen(); }, 10s))
++      return "clip";
++    m_hdr = hdr;
++    Now(
++        [this, hdr]
++        {
++          // (before it plays: how HDR is adapted is decided once for each video)
++          auto picture = std::make_shared<Picture>();
++          picture->hdr = hdr;
++          picture->number = ++m_number;
++          Output()->Measure(std::move(picture));
++          auto item = std::make_unique<CFileItem>(CLIPS[hdr], false);
++          item->SetLabel(Text(67040));
++          CServiceBroker::GetAppMessenger()->PostMsg(TMSG_MEDIA_PLAY, 0, 0, static_cast<void*>(item.release()));
++        });
++    const auto until = std::chrono::steady_clock::now() + MOST_START;
++    while (std::chrono::steady_clock::now() < until && !m_session.m_stopping)
++    {
++      Sleep(0.05);
++      const auto told = Output()->MeasuredNow();
++      if (told.failed)
++        return "way";
++      if (!Player()->IsPlayingVideo())
++        continue;
++      if (told.why != DISPLAY_LUT::Reason::NONE && std::chrono::steady_clock::now() > until - MOST_START / 2)
++      {
++        CLog::Log(LOGINFO, "Colour meter: the video goes out in a way that is not corrected ({})", static_cast<int>(told.why));
++        return "way";
++      }
++      if (static_cast<int>(told.number - m_number) >= 0)
++      {
++        bool there = false;
++        Now([&there] { there = IsFullScreen() && IsOurs(); });
++        if (there)
++        {
++          m_session.m_ours = true;
++          return {};
++        }
++      }
++    }
++    return "clip";
++  }
++
++  CSession& m_session;
++  std::shared_ptr<const dvbridge_lut> m_greys;
++  std::shared_ptr<const dvbridge_lut> m_cube;
++  bool m_hdr = false;
++  // (never one that another guide gave: what was shown last says its number until something else is)
++  static inline std::atomic<unsigned int> m_number{0};
++};
++
++// ----------------------------------------------------------------------------------------- the guide
++
++struct CSession::Run
++{
++  explicit Run(CSession& session) : world(session), guide(world, meter) {}
++
++  CMeter meter;
++  CWorld world;
++  CGuide guide;
++  std::thread thread;
++};
++
++CSession& CSession::Get()
++{
++  static CSession session;
++  return session;
++}
++
++CSession::~CSession() = default;
++
++void CSession::Later(std::function<void()> what)
++{
++  if (!m_stopping)
++    HADESWEB::PARTS::OnApplication(
++        [this, what = std::move(what)]
++        {
++          if (!m_stopping)
++            what();
++        });
++}
++
++bool CSession::IsOpen() const
++{
++  const std::lock_guard lock(m_lock);
++  return m_run != nullptr;
++}
++
++State CSession::Now() const
++{
++  const std::lock_guard lock(m_lock);
++  return m_run ? m_run->guide.Now() : State{};
++}
++
++Sheet CSession::NowInWords() const
++{
++  return SheetOf(Now(), Text);
++}
++
++bool CSession::Do(const Pressed& pressed, unsigned int screen)
++{
++  std::shared_ptr<Run> run;
++  {
++    const std::lock_guard lock(m_lock);
++    run = m_run;
++  }
++  return run && run->guide.Do(pressed, screen);
++}
++
++bool CSession::Open()
++{
++  if (m_stopping)
++    return false;
++  // (one that has just ended goes first)
++  Follow();
++  if (IsOpen())
++    return true;
++  auto run = std::make_shared<Run>(*this);
++  {
++    const std::lock_guard lock(m_lock);
++    m_run = run;
++  }
++  m_moving = m_covered = m_ours = false;
++  CLog::Log(LOGINFO, "Colour meter: the guide is opened");
++  run->thread = std::thread(
++      [guide = &run->guide]
++      {
++        pthread_setname_np(pthread_self(), "ColourMeter");
++        guide->Run();
++      });
++  return true;
++}
++
++void CSession::Follow()
++{
++  if (!IsOpen() || m_moving)
++    return;
++  auto* window = Window();
++  if (Now().step == Step::CLOSED)
++  {
++    // (CLOSED is also what it is before its first step)
++    if (Now().screen == 0)
++      return;
++    std::shared_ptr<Run> run;
++    {
++      const std::lock_guard lock(m_lock);
++      run = std::exchange(m_run, nullptr);
++    }
++    if (run->thread.joinable())
++      run->thread.join();
++    CLog::Log(LOGINFO, "Colour meter: the guide is closed");
++    if (window && window->IsDialogRunning())
++      window->Close();
++    return;
++  }
++  if (window && !window->IsDialogRunning())
++    window->Open(false);
++}
++
++void CSession::Frame()
++{
++  auto* gui = CServiceBroker::GetGUI();
++  if (!gui || !IsOpen() || m_moving)
++    return;
++  const int top = gui->GetWindowManager().GetTopmostModalDialog(true);
++  m_covered = top != WINDOW_INVALID && top != WINDOW_DIALOG_HADES_METER;
++  if (!m_ours)
++    return;
++  m_ours = CWorld::IsOurs();
++  if (const auto player = Player(); !m_ours && player && player->IsPlaying())
++  {
++    // (somebody has put something else on: it is seen, and at once)
++    CLog::Log(LOGINFO, "Colour meter: something else plays: the guide ends");
++    CVideoAlone::Set(false);
++    if (auto* output = Output())
++      output->Measure(nullptr);
++    Do({Press::CLOSE, 0, {}}, 0);
++  }
++}
++
++void CSession::WindowClosed()
++{
++  if (m_moving || !IsOpen() || Now().step == Step::CLOSED)
++    return;
++  // (something of Kodi closed it: whoever was there does not see it any more)
++  Do({Press::CLOSE, 0, {}}, 0);
++}
++
++void CSession::Stop()
++{
++  m_stopping = true;
++  std::shared_ptr<Run> run;
++  {
++    const std::lock_guard lock(m_lock);
++    run = std::exchange(m_run, nullptr);
++  }
++  CVideoAlone::Set(false);
++  if (!run)
++    return;
++  run->guide.Quit();
++  if (run->thread.joinable())
++    run->thread.join();
++  if (auto* output = Output())
++    output->Measure(nullptr);
++}
++
++void CSession::LookAtUsb()
++{
++  if (m_stopping)
++    return;
++  MetersInUsb now = MetersPlugged();
++  const std::vector<std::string> added = m_looked ? NewOnes(m_plugged, now) : std::vector<std::string>{};
++  const bool other = m_looked && now != m_plugged;
++  m_plugged = std::move(now);
++  m_looked = true;
++  if (!other)
++    return;
++  Later(
++      [this, added]
++      {
++        std::shared_ptr<Run> run;
++        {
++          const std::lock_guard lock(m_lock);
++          run = m_run;
++        }
++        if (run)
++          return run->guide.Poke();
++        auto* gui = CServiceBroker::GetGUI();
++        if (added.empty() || !gui || !Output())
++          return;
++        const auto player = Player();
++        const auto profiles = CServiceBroker::GetSettingsComponent()->GetProfileManager();
++        const auto& windows = gui->GetWindowManager();
++        const int window = windows.GetActiveWindow();
++        const bool locked = profiles->GetMasterProfile().getLockMode() != LockMode::EVERYONE && !g_passwordManager.bMasterUser &&
++                            profiles->GetCurrentProfile().settingsLockLevel() != SettingsLock::NONE;
++        // (one that somebody plugs in is to be used: where nothing is on its way, there is nothing to look for)
++        if (player && !player->IsPlaying() && !windows.HasModalDialog(true) && !locked && window != WINDOW_INVALID &&
++            window != WINDOW_LOGIN_SCREEN && window != WINDOW_STARTUP_ANIM && window != WINDOW_SPLASH)
++        {
++          Open();
++          return;
++        }
++        CGUIDialogKaiToast::QueueNotification(
++            CGUIDialogKaiToast::Info, StringUtils::Format(Text(67043), added.front()),
++            StringUtils::Format(Text(67196), StringUtils::Format("{} > {}", Text(13000), Text(63706))), 10000);
++      });
++}
++
++void CSession::Recover(const std::string& display)
++{
++  CShelf shelf;
++  if (MEASURE::Recover(shelf, display))
++    CLog::Log(LOGWARNING, "Colour meter: a calibration was cut while it was written: the picture is the one of before it");
++}
++
++std::string CSession::GiveCodes(std::string_view archive)
++{
++  using KODI::UTILITY::CDigest;
++  if (archive.size() != CODES::BYTES ||
++      !StringUtils::EqualsNoCase(CDigest::Calculate(CDigest::Type::SHA256, archive.data(), archive.size()), CODES::SHA256))
++    return "bad";
++  const std::string codes = CODES::FromArchive(archive);
++  if (codes.empty())
++    return "bad";
++  if (!MakeFolder(OWN) || !CODES::Save(Path(OWN, CODES_FILE), codes))
++    return "write";
++  const std::lock_guard lock(m_lock);
++  if (m_run)
++    m_run->guide.Poke();
++  return {};
++}
++
++bool CSession::HasCodes()
++{
++  return !CODES::Load(Path(OWN, CODES_FILE)).empty();
++}
++
++bool CSession::ForgetCodes()
++{
++  return CODES::Forget(Path(OWN, CODES_FILE));
++}
++
++} // namespace KODI::WINDOWING::GBM::MEASURE
+diff --git a/xbmc/windowing/gbm/measure/Session.h b/xbmc/windowing/gbm/measure/Session.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..49082ad3d4f9870be97bd8a14163ec020e214c82
+--- /dev/null
++++ b/xbmc/windowing/gbm/measure/Session.h
+@@ -0,0 +1,86 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "Guide.h"
++#include "GuideWords.h"
++#include "Plugged.h"
++
++#include <atomic>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <string_view>
++
++/*!
++ * \file
++ * \brief Hades: the guide (Guide.h) in the player: its thread, the video that it is measured on, the settings and the
++ *        files that it leaves, and its window on the TV (CGUIDialogHadesMeter)
++ *
++ * There is one guide for the TV and for the page of the phones: whoever opens it finds it where it was. Nothing of it
++ * exists while it is closed: neither a thread nor a connection with the meter.
++ */
++namespace KODI::WINDOWING::GBM::MEASURE
++{
++
++class CSession
++{
++public:
++  static CSession& Get();
++
++  //! Opens the guide, or its window if it was open. The application thread. false: this build, or this screen, cannot
++  bool Open();
++  bool IsOpen() const;
++  //! What is seen now (CLOSED if it is not open); any thread
++  State Now() const;
++  Sheet NowInWords() const;
++  bool Do(const Pressed& pressed, unsigned int screen);
++
++  //! The USB devices are others (any thread, one at a time): a meter that was not there is said on the TV, or opens the
++  //! guide where nothing is on its way
++  void LookAtUsb();
++
++  //! The application stops, or its window was closed by something else (the application thread)
++  void Stop();
++  void WindowClosed();
++  //! Every frame of its window (the application thread): what is over it, and what plays
++  void Frame();
++
++  //! What a calibration of this display left in the middle goes back (the application thread, with its settings on)
++  static void Recover(const std::string& display);
++
++  //! The codes that some meters ask for, from the file that Debian publishes. Empty, or "bad", "write"
++  std::string GiveCodes(std::string_view archive);
++  static bool HasCodes();
++  bool ForgetCodes();
++
++private:
++  class CWorld;
++  class CMeter;
++  struct Run;
++
++  CSession() = default;
++  ~CSession();
++
++  void Follow(); //!< its window is there, or not, as the guide says (the application thread)
++  void Later(std::function<void()> what);
++
++  mutable std::mutex m_lock; //!< of m_run
++  std::shared_ptr<Run> m_run;
++  std::atomic<bool> m_stopping{false};
++  std::atomic<bool> m_covered{false};
++  std::atomic<bool> m_moving{false}; //!< its window is closed by the guide, that opens it again
++  std::atomic<bool> m_ours{false}; //!< what plays is the video of the guide
++  // (the thread of the USB devices)
++  MetersInUsb m_plugged;
++  bool m_looked = false;
++};
++
++} // namespace KODI::WINDOWING::GBM::MEASURE
