@@ -18,6 +18,16 @@ TESTS = (
     'AudioPackets.CoalescedPacketsKeepEveryBurstAndDateOnlyTheFirst',
     'AudioPackets.PriorityControlsKeepTheLastBurstAheadOfTheBarrier',
     'AudioPacketQueue.ClosingHonorsResumeOrCancelsBlockedOutput',
+    'AudioPackets.ShortFramesKeepLateDependentsAcrossAPause',
+    'AudioPackets.ASeekSeparatesShortFramesFromTheNextBurst',
+    'AudioPackets.ACompleteBurstNeedsNeitherLookaheadNorEndOfInput',
+    'AudioPackets.AnExplicitEndDiscardsATrailingShortUnit',
+    'AudioPackets.AShortUnitCannotExtendAcrossADiscontinuity',
+    'AudioPackets.ThePlayerBreaksShortUnitsOnlyForSkippedPackets',
+    'AudioPackets.RetryingATailAfterDrainingKeepsOneCopy',
+    'AudioPackets.RawLayoutFollowsTheChannelCountAfterAReset',
+    'AudioPackets.AShortSetCannotCrossSources',
+    'AudioPackets.ASourceChangeDrainsTheLastIndependentBeforeRetrying',
 )
 EXPECTED = {
     'positive': (),
@@ -29,9 +39,24 @@ EXPECTED = {
     'audio-drain-repeated': (TESTS[8],),
     'audio-close-no-cancel': (TESTS[9],),
     'audio-close-no-resume': (TESTS[9],),
-    'audio-close-outside-drain': (TESTS[9],),
+    'audio-close-outside-drain': (TESTS[9], TESTS[10]),
     'audio-close-no-wake': (TESTS[9],),
-    'eac3-lose-fragment': (TESTS[2], TESTS[3], TESTS[4]),
+    'eac3-lose-fragment': (TESTS[2], TESTS[3], TESTS[4], TESTS[13]),
+    'eac3-ignore-late-dependent': (TESTS[10], TESTS[13], TESTS[15], TESTS[16]),
+    'eac3-delay-full-burst': (
+        TESTS[7], TESTS[10], TESTS[11], TESTS[12], TESTS[13], TESTS[14], TESTS[15], TESTS[16],
+        TESTS[18],
+    ),
+    'eac3-keep-short-on-seek': (TESTS[11], TESTS[13], TESTS[14], TESTS[15]),
+    'eac3-keep-short-at-end': (TESTS[13],),
+    'eac3-keep-short-on-format': (TESTS[12],),
+    'eac3-cross-source': (TESTS[14], TESTS[18], TESTS[19]),
+    'eac3-rejoin-gap': (TESTS[14], TESTS[16]),
+    'eac3-extend-split-gap': (TESTS[13],),
+    'eac3-no-source-drain': (TESTS[19],),
+    'eac3-lose-source-hint': (TESTS[19],),
+    'eac3-allow-player-gap': (TESTS[15],),
+    'eac3-stale-layout': (TESTS[17],),
 }
 
 

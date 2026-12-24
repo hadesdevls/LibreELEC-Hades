@@ -22,6 +22,14 @@ def need(ok, what):
         fails += 1
 
 
+add = re.search(r'\nbool CDVDAudioCodecPassthrough::AddData\([^\n]*\)\n\{(.*?)\n\}\n', src, re.S)
+take = re.search(r'\nbool CDVDAudioCodecPassthrough::TakeParsedUnit\(\)\n\{(.*?)\n\}\n', src, re.S)
+need(add is not None and add.group(1).rstrip().endswith('return TakeParsedUnit();') and
+     take is not None and
+     '  if (m_format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_EAC3 &&\n'
+     '      m_eac3Burst.NeedsAssembly(m_format.m_streamInfo.m_repeat))\n'
+     '    JoinEAC3();' in take.group(1),
+     'parsed E-AC-3 frames reach the burst assembler')
 need(bool(body), 'JoinEAC3() is found')
 need('  const bool beginsSet = !m_eac3Burst.SeeksSet(perBurst) ||\n'
      '                         KODI::AE::DIALNORM::DETAIL::EAC3BeginsSet(m_buffer, m_dataSize);\n'

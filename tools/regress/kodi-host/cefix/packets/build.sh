@@ -21,11 +21,17 @@ sed -n '/^    else if (pMsg->IsType(CDVDMsg::GENERAL_EOF))$/,/^    }$/ {
   /else if (pMsg->IsType/d
   p
 }' "$player" > "$D/packet-end.inc"
+sed -n '/^      const bool skipAudio =$/,/^      if (bPacketDrop)$/ {
+  /if (bPacketDrop)/d
+  p
+}' "$player" > "$D/packet-drop.inc"
+test "$(grep -c 'm_pAudioCodec->Reset();' "$D/packet-drop.inc")" = 1
 test "$(grep -c '^    if (onlyPrioMsgs)$' "$D/packet-selection.inc")" = 1
 test "$(grep -c '^    {$' "$D/packet-end.inc")" = 1
 generated=$D
 if [[ $base != "$D" ]] && cmp -s "$D/packet-selection.inc" "$base/packet-selection.inc" &&
-   cmp -s "$D/packet-end.inc" "$base/packet-end.inc"; then
+   cmp -s "$D/packet-end.inc" "$base/packet-end.inc" &&
+   cmp -s "$D/packet-drop.inc" "$base/packet-drop.inc"; then
   generated=$base
 fi
 san=(-fsanitize=address,undefined -fno-sanitize-recover=undefined)

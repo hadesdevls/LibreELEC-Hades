@@ -188,6 +188,21 @@ protected:
     EXPECT_TRUE(std::all_of(wire + 8 + data.size(), wire + packer.GetSize(),
                             [](uint8_t byte) { return byte == 0; }));
   }
+
+  void FreshShortBurst()
+  {
+    const auto first = Unit(2, 1, 2);
+    const auto last = Unit(3, 1, 2);
+    ASSERT_EQ(MSGQ_OK, queue.Put(Message(first, 96000)));
+    ASSERT_NO_FATAL_FAILURE(Feed());
+    ASSERT_NO_FATAL_FAILURE(NoOutput());
+    ASSERT_EQ(MSGQ_OK, queue.Put(Message(last, 112000)));
+    ASSERT_NO_FATAL_FAILURE(Feed());
+    auto burst = first;
+    burst.insert(burst.end(), last.begin(), last.end());
+    ASSERT_NO_FATAL_FAILURE(ExpectBurst(burst, 96000));
+    ASSERT_NO_FATAL_FAILURE(NoOutput());
+  }
 };
 
 TEST_F(AudioPackets, AFragmentDoesNotDateTheNextUnit)
@@ -376,6 +391,12 @@ struct AudioRead
   int lastPriority{-1};
   std::shared_ptr<CDVDMsg> pMsg;
 
+  bool Discarded(bool bPacketDrop, bool eac3 = true)
+  {
+#include "packet-drop.inc"
+    return bPacketDrop || skipAudio;
+  }
+
   MsgQueueReturnCode Read()
   {
     pMsg.reset();
@@ -387,6 +408,345 @@ struct AudioRead
     return ret;
   }
 };
+
+TEST_F(AudioPackets, ShortFramesKeepLateDependentsAcrossAPause)
+{
+  constexpr unsigned int perBurst[]{6, 3, 2};
+  for (unsigned int code = 0; code < 3; ++code)
+  {
+    for (unsigned int split = 0; split + 1 < perBurst[code]; ++split)
+    {
+      for (unsigned int cut : {768, 1088, 1472})
+      {
+        SCOPED_TRACE(testing::Message() << code << "/" << split << "/" << cut);
+        codec.Reset();
+        Bytes burst;
+        for (unsigned int i = 0; i < perBurst[code]; ++i)
+        {
+          const auto unit = Unit(i, 4, code);
+          burst.insert(burst.end(), unit.begin(), unit.end());
+          const double pts = 64000 + i * 32000.0 / perBurst[code];
+          if (i == split)
+          {
+            // Only the first part is available when the queue runs dry.
+            ASSERT_EQ(MSGQ_OK, queue.Put(Message(Bytes(unit.begin(), unit.begin() + cut), pts)));
+            ASSERT_NO_FATAL_FAILURE(Feed());
+            ASSERT_NO_FATAL_FAILURE(NoOutput());
+            ASSERT_TRUE(queue.IsEmpty());
+            ASSERT_EQ(MSGQ_OK, queue.Put(Message(Bytes(unit.begin() + cut, unit.end()), pts + 1)));
+            AudioRead player(queue, &codec);
+            player.m_paused = true;
+            ASSERT_EQ(MSGQ_TIMEOUT, player.Read());
+            ASSERT_NO_FATAL_FAILURE(NoOutput());
+          }
+          else
+          {
+            ASSERT_EQ(MSGQ_OK, queue.Put(Message(unit, pts)));
+          }
+          ASSERT_NO_FATAL_FAILURE(Feed());
+          if (i + 1 < perBurst[code])
+          {
+            ASSERT_NO_FATAL_FAILURE(NoOutput());
+          }
+        }
+        ASSERT_NO_FATAL_FAILURE(ExpectBurst(burst, 64000));
+        ASSERT_NO_FATAL_FAILURE(NoOutput());
+        EXPECT_EQ(0, codec.GetBufferSize());
+      }
+    }
+  }
+}
+
+TEST_F(AudioPackets, ASeekSeparatesShortFramesFromTheNextBurst)
+{
+  const auto before = Unit(1, 2, 2);
+  ASSERT_EQ(MSGQ_OK, queue.Put(Message(Bytes(before.begin(), before.begin() + 768), 32000)));
+  ASSERT_NO_FATAL_FAILURE(Feed());
+  ASSERT_NO_FATAL_FAILURE(NoOutput());
+  codec.Reset();
+  ASSERT_EQ(MSGQ_OK, queue.Put(Message(Bytes(before.begin() + 768, before.end()), 33000)));
+  ASSERT_NO_FATAL_FAILURE(Feed());
+  ASSERT_NO_FATAL_FAILURE(NoOutput());
+  ASSERT_NO_FATAL_FAILURE(FreshShortBurst());
+}
+
+TEST_F(AudioPackets, ACompleteBurstNeedsNeitherLookaheadNorEndOfInput)
+{
+  constexpr unsigned int perBurst[]{6, 3, 2, 1};
+  for (unsigned int code = 0; code < 4; ++code)
+  {
+    SCOPED_TRACE(code);
+    codec.Reset();
+    for (unsigned int dep : {1, 2, 1})
+    {
+      Bytes burst;
+      for (unsigned int i = 0; i < perBurst[code]; ++i)
+      {
+        const auto unit = Unit(i, dep, code);
+        burst.insert(burst.end(), unit.begin(), unit.end());
+        ASSERT_EQ(MSGQ_OK, queue.Put(Message(unit, 32000 + i * 32000.0 / perBurst[code])));
+        ASSERT_NO_FATAL_FAILURE(Feed());
+        if (i + 1 < perBurst[code])
+        {
+          ASSERT_NO_FATAL_FAILURE(NoOutput());
+        }
+      }
+      ASSERT_NO_FATAL_FAILURE(ExpectBurst(burst, 32000));
+      ASSERT_NO_FATAL_FAILURE(NoOutput());
+      EXPECT_EQ(0, codec.GetBufferSize());
+    }
+  }
+
+  // A six-block unit between two short ones starts a new set.
+  codec.Reset();
+  ASSERT_EQ(MSGQ_OK, queue.Put(Message(Unit(1, 1, 2), 32000)));
+  ASSERT_NO_FATAL_FAILURE(Feed());
+  ASSERT_NO_FATAL_FAILURE(NoOutput());
+  const auto whole = Unit(4, 1);
+  ASSERT_EQ(MSGQ_OK, queue.Put(Message(whole, 64000)));
+  ASSERT_NO_FATAL_FAILURE(Feed());
+  ASSERT_NO_FATAL_FAILURE(ExpectBurst(whole, 64000));
+  ASSERT_NO_FATAL_FAILURE(FreshShortBurst());
+}
+
+TEST_F(AudioPackets, AnExplicitEndDiscardsATrailingShortUnit)
+{
+  const auto unit = Unit(1, 2, 2);
+  for (int prefix : {0, 1, 5, 8, 46})
+  {
+    SCOPED_TRACE(prefix);
+    codec.Reset();
+    ASSERT_EQ(MSGQ_OK, queue.Put(Message(Bytes(unit.begin(), unit.begin() + 768), 16000)));
+    ASSERT_NO_FATAL_FAILURE(Feed());
+    ASSERT_NO_FATAL_FAILURE(NoOutput());
+    if (prefix)
+    {
+      const Bytes partial(unit.begin() + 768, unit.begin() + 768 + prefix);
+      ASSERT_EQ(MSGQ_OK, queue.Put(Message(partial, 16100)));
+      ASSERT_NO_FATAL_FAILURE(Feed());
+      ASSERT_NO_FATAL_FAILURE(NoOutput());
+    }
+    codec.EndOfStream();
+    ASSERT_NO_FATAL_FAILURE(NoOutput());
+    ASSERT_EQ(0, codec.GetBufferSize());
+    ASSERT_NO_FATAL_FAILURE(FreshShortBurst());
+  }
+}
+
+TEST_F(AudioPackets, AShortUnitCannotExtendAcrossADiscontinuity)
+{
+  const auto unit = Unit(1, 2, 2);
+  for (int change = 0; change < 4; ++change)
+  {
+    for (int prefix : {0, 1, 5, 8, 46})
+    {
+      SCOPED_TRACE(testing::Message() << change << "/" << prefix);
+      codec.Reset();
+      const auto head = Message(Bytes(unit.begin(), unit.begin() + 768), 32000);
+      auto tag = [change](const Packet& p)
+      {
+        if (change == 0)
+          p->GetPacket()->iGroupId = 7;
+        if (change == 1)
+          p->GetPacket()->iStreamId = 3;
+        if (change == 2)
+          p->GetPacket()->demuxerId = 0x100000003;
+      };
+      tag(head);
+      ASSERT_EQ(MSGQ_OK, queue.Put(head));
+      ASSERT_NO_FATAL_FAILURE(Feed());
+      ASSERT_NO_FATAL_FAILURE(NoOutput());
+      if (prefix)
+      {
+        auto cut = Message(Bytes(unit.begin() + 768, unit.begin() + 768 + prefix), 32100);
+        tag(cut);
+        ASSERT_EQ(MSGQ_OK, queue.Put(cut));
+        ASSERT_NO_FATAL_FAILURE(Feed());
+        ASSERT_NO_FATAL_FAILURE(NoOutput());
+      }
+      if (change == 3)
+      {
+        DemuxPacket gap;
+        gap.m_inputDropped = true;
+        ASSERT_TRUE(codec.AddData(gap));
+      }
+      ASSERT_EQ(MSGQ_OK, queue.Put(Message(Bytes(unit.begin() + 768 + prefix, unit.end()), 33000)));
+      ASSERT_NO_FATAL_FAILURE(Feed());
+      ASSERT_NO_FATAL_FAILURE(NoOutput());
+      ASSERT_NO_FATAL_FAILURE(FreshShortBurst());
+    }
+  }
+}
+
+TEST_F(AudioPackets, ThePlayerBreaksShortUnitsOnlyForSkippedPackets)
+{
+  const auto unit = Unit(1, 2, 2);
+  for (int reason = 0; reason < 4; ++reason)
+  {
+    SCOPED_TRACE(reason);
+    codec.Reset();
+    ASSERT_EQ(MSGQ_OK, queue.Put(Message(Bytes(unit.begin(), unit.begin() + 768), 32000)));
+    ASSERT_NO_FATAL_FAILURE(Feed());
+    ASSERT_NO_FATAL_FAILURE(NoOutput());
+    AudioRead player(queue, &codec);
+    if (reason == 1)
+      player.m_speed = 2 * DVD_PLAYSPEED_NORMAL;
+    ASSERT_EQ(reason != 2, player.Discarded(reason == 0 || reason == 3, reason != 3));
+    ASSERT_EQ(MSGQ_OK, queue.Put(Message(Bytes(unit.begin() + 768, unit.end()), 32100)));
+    ASSERT_NO_FATAL_FAILURE(Feed());
+    ASSERT_NO_FATAL_FAILURE(NoOutput());
+    if (reason < 2)
+    {
+      ASSERT_NO_FATAL_FAILURE(FreshShortBurst());
+    }
+    else
+    {
+      const auto end = Unit(3, 1, 2);
+      ASSERT_EQ(MSGQ_OK, queue.Put(Message(end, 48000)));
+      ASSERT_NO_FATAL_FAILURE(Feed());
+      auto expected = unit;
+      expected.insert(expected.end(), end.begin(), end.end());
+      ASSERT_NO_FATAL_FAILURE(ExpectBurst(expected, 32000));
+      ASSERT_NO_FATAL_FAILURE(NoOutput());
+    }
+  }
+}
+
+TEST_F(AudioPackets, RetryingATailAfterDrainingKeepsOneCopy)
+{
+  const auto full = Unit(5, 1);
+  const auto shortUnit = Unit(6, 2, 2);
+  const auto end = Unit(7, 1, 2);
+  auto joined = full;
+  joined.insert(joined.end(), shortUnit.begin(), shortUnit.begin() + 768);
+  const auto head = Message(joined, 32000);
+  const auto tail = Message(Bytes(shortUnit.begin() + 768, shortUnit.end()), 64500);
+  const auto last = Message(end, 80000);
+  for (const auto& part : {head, tail, last})
+    part->GetPacket()->iGroupId = 42;
+  ASSERT_EQ(MSGQ_OK, queue.Put(head));
+  ASSERT_NO_FATAL_FAILURE(Feed());
+  ASSERT_FALSE(codec.AddData(*tail->GetPacket()));
+  DemuxPacket gap;
+  gap.m_inputDropped = true;
+  ASSERT_FALSE(codec.AddData(gap));
+  ASSERT_NO_FATAL_FAILURE(ExpectBurst(full, 32000));
+  ASSERT_NO_FATAL_FAILURE(NoOutput());
+  ASSERT_NO_FATAL_FAILURE(NoOutput());
+  ASSERT_TRUE(codec.AddData(*tail->GetPacket()));
+  ASSERT_NO_FATAL_FAILURE(NoOutput());
+  ASSERT_TRUE(codec.AddData(*last->GetPacket()));
+  auto expected = shortUnit;
+  expected.insert(expected.end(), end.begin(), end.end());
+  ASSERT_NO_FATAL_FAILURE(ExpectBurst(expected, 64000));
+  ASSERT_NO_FATAL_FAILURE(NoOutput());
+}
+
+TEST_F(AudioPackets, RawLayoutFollowsTheChannelCountAfterAReset)
+{
+  constexpr unsigned int flags[]{4, 15, 2, 4};
+  constexpr unsigned int expected[]{2, 6, 1, 2};
+  for (int step = 0; step < 4; ++step)
+  {
+    SCOPED_TRACE(step);
+    codec.Reset();
+    for (int i = 0; i < 2; ++i)
+    {
+      auto unit = Unit(i, 1);
+      unit[4] = unit[512 + 4] = static_cast<uint8_t>(0x30 | flags[step]);
+      ASSERT_EQ(MSGQ_OK, queue.Put(Message(unit, i * 32000)));
+      ASSERT_NO_FATAL_FAILURE(Feed());
+      ASSERT_NO_FATAL_FAILURE(ExpectBurst(unit, i * 32000));
+      const auto format = codec.GetFormat();
+      ASSERT_EQ(expected[step], format.m_streamInfo.m_channels);
+      ASSERT_EQ(expected[step], format.m_channelLayout.Count());
+      for (unsigned int channel = 0; channel < expected[step]; ++channel)
+        EXPECT_EQ(AE_CH_RAW, format.m_channelLayout[channel]);
+    }
+  }
+}
+
+TEST_F(AudioPackets, AShortSetCannotCrossSources)
+{
+  constexpr unsigned int perBurst[]{6, 3, 2};
+  for (unsigned int code = 0; code < 3; ++code)
+  {
+    for (unsigned int frames = 1; frames < perBurst[code]; ++frames)
+    {
+      for (int prefix : {0, 1, 5, 8, 511})
+      {
+        SCOPED_TRACE(testing::Message() << code << "/" << frames << "/" << prefix);
+        codec.Reset();
+        Bytes old;
+        for (unsigned int i = 0; i < frames; ++i)
+        {
+          const auto frame = Unit(i, 1, code);
+          old.insert(old.end(), frame.begin(), frame.end());
+        }
+        auto next = Unit(8, 1, code);
+        old.insert(old.end(), next.begin(), next.begin() + prefix);
+        const auto packet = Message(old, 32000);
+        const auto hint = Message(next, 48000);
+        packet->GetPacket()->iGroupId = hint->GetPacket()->iGroupId = 7;
+        codec.SetNextPacket(prefix ? nullptr : hint->GetPacket());
+        ASSERT_TRUE(codec.AddData(*packet->GetPacket()));
+        ASSERT_NO_FATAL_FAILURE(NoOutput());
+
+        Bytes expected;
+        for (unsigned int i = 0; i < perBurst[code]; ++i)
+        {
+          const auto frame = Unit(11 + i, 1, code);
+          expected.insert(expected.end(), frame.begin(), frame.end());
+          ASSERT_EQ(MSGQ_OK, queue.Put(Message(frame, 96000 + i * 32000.0 / perBurst[code])));
+          ASSERT_NO_FATAL_FAILURE(Feed());
+          if (i + 1 < perBurst[code])
+          {
+            ASSERT_NO_FATAL_FAILURE(NoOutput());
+          }
+        }
+        ASSERT_NO_FATAL_FAILURE(ExpectBurst(expected, 96000));
+        ASSERT_NO_FATAL_FAILURE(NoOutput());
+      }
+    }
+  }
+}
+
+TEST_F(AudioPackets, ASourceChangeDrainsTheLastIndependentBeforeRetrying)
+{
+  constexpr unsigned int perBurst[]{6, 3, 2, 1};
+  for (unsigned int code = 0; code < 4; ++code)
+  {
+    SCOPED_TRACE(code);
+    codec.Reset();
+    Bytes old;
+    for (unsigned int i = 0; i < perBurst[code]; ++i)
+    {
+      const auto frame = Unit(i, i + 1 == perBurst[code] ? 0 : 1, code);
+      old.insert(old.end(), frame.begin(), frame.end());
+    }
+    const auto before = Message(old, 32000);
+    before->GetPacket()->iStreamId = 6;
+    ASSERT_EQ(MSGQ_OK, queue.Put(before));
+    ASSERT_NO_FATAL_FAILURE(Feed());
+    ASSERT_NO_FATAL_FAILURE(NoOutput());
+
+    // The following header is a hint for the new stream only.
+    const auto next = Unit(21, 2);
+    const auto head = Message(Bytes(next.begin(), next.begin() + 768), 96000);
+    const auto tail = Message(Bytes(next.begin() + 768, next.end()), 96100);
+    codec.SetNextPacket(tail->GetPacket());
+    ASSERT_FALSE(codec.AddData(*head->GetPacket()));
+    ASSERT_FALSE(codec.AddData(*head->GetPacket()));
+    ASSERT_NO_FATAL_FAILURE(ExpectBurst(old, 32000));
+    ASSERT_NO_FATAL_FAILURE(NoOutput());
+    ASSERT_TRUE(codec.AddData(*head->GetPacket()));
+    ASSERT_NO_FATAL_FAILURE(NoOutput());
+    codec.SetNextPacket(nullptr);
+    ASSERT_TRUE(codec.AddData(*tail->GetPacket()));
+    ASSERT_NO_FATAL_FAILURE(ExpectBurst(next, 96000));
+    ASSERT_NO_FATAL_FAILURE(NoOutput());
+  }
+}
 
 TEST_F(AudioPackets, PriorityControlsKeepTheLastBurstAheadOfTheBarrier)
 {

@@ -1647,7 +1647,7 @@ packet_result() {
   local log=$1 name=$2 count=$3 result
   if [ "$(rg_san "$log")" = 0 ] &&
      result=$($RG_PY "$H/cefix/packets/check.py" "$log" "$name" "$count") &&
-     [ "$result" = "PASSED 10 packet tests, $count expected failures" ]; then
+     [ "$result" = "PASSED 20 packet tests, $count expected failures" ]; then
     echo "$result"
   else
     echo "FAILED packet tests $name, see the log"
