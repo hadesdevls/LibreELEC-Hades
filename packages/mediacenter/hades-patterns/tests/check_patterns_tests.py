@@ -35,7 +35,8 @@ import gen_patterns as g  # noqa: E402
 
 fails = 0
 # the peak of the mastering display of each format of HDR, in cd/m2: written here, not taken from gen_patterns.py
-PEAK = {"hdr10": 1000, "dv81": 1000, "dv81black": 4000, "converter": 1000, "hdr10plus": 1000}
+PEAK = {"hdr10": 1000, "dv81": 1000, "dv81black": 4000, "converter": 1000, "hdr10plus": 1000,
+        "dv20": 1000}
 # the metadata of the HDR10+ card, written here too: 3840x2160 with two patches of 100 cd/m2 (BT.709) of each
 # primary, on 3 cd/m2: in 1/100000 of 10000 cd/m2, so 1000 for 100 cd/m2 and 30 for the ground
 # (and 10 at 1 %: the bars of 0 cd/m2 are less than that, and the ones of 1 cd/m2 come next)
@@ -170,8 +171,9 @@ def main():
     meta = json.load(open(os.path.join(a.dir, "patterns.json"), encoding="utf-8"))
     check(meta["hold_ms"] == g.HOLD_MS, "patterns.json: hold of %d ms" % meta["hold_ms"])
     made = {e["format"]: e for e in meta["formats"]}
-    check(only or set(made) == {"sdr", "hdr10", "dv81", "dv81black", "converter", "hdr10plus", "3dfull", "3dsbs", "3dtab"}
-          and len(meta["formats"]) == 9, "one file for each calibration format, the two trials and the three of 3D")
+    check(only or set(made) == {"sdr", "hdr10", "dv81", "dv81black", "converter", "hdr10plus", "dv20", "3dfull", "3dsbs",
+                                "3dtab"} and len(meta["formats"]) == 10,
+          "one file for each calibration format, the three trials and the three of 3D")
     check(sorted(made) == sorted(f["id"] for f in g.FORMATS if not only or f["id"] in only),
           "patterns.json lists %s" % ", ".join(sorted(made)))
     for f in g.FORMATS:
@@ -184,12 +186,12 @@ def main():
         data = open(path, "rb").read()
         check(len(data) == e["bytes"] and hashlib.sha256(data).hexdigest() == e["sha256"],
               "%s: %d bytes, the SHA256 of patterns.json" % (e["file"], len(data)))
-        if f["id"] in ("converter", "hdr10plus"):
-            check(e["file"] == {"converter": "hades-converter-dv81.mkv",
-                                "hdr10plus": "hades-trial-hdr10plus.mkv"}[f["id"]] and g.HOLD_MS >= 35000,
+        if f["id"] in ("converter", "hdr10plus", "dv20"):
+            check(e["file"] == {"converter": "hades-converter-dv81.mkv", "hdr10plus": "hades-trial-hdr10plus.mkv",
+                                "dv20": "hades-trial-dv20.mkv"}[f["id"]] and g.HOLD_MS >= 35000,
                   "%s: the chart at the path Kodi plays, long enough for startup and confirmation" % f["id"])
             subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, "converter_test.py"),
-                            a.ffmpeg, path], check=True)
+                            a.ffmpeg, path] + (["ipt"] if f["id"] == "dv20" else []), check=True)
         pats = g.all_patterns(f["id"])
         n = len(pats)
         check(len(e["chapters"]) == n, "%s: %d patterns" % (f["id"], n))
@@ -198,10 +200,12 @@ def main():
         s = probe(a.ffprobe, path, "-show_streams", "-show_chapters")
         st = s["streams"][0]
         hdr = f["signal"] == "pq"
-        want = {"codec_name": "hevc", "width": f["width"], "height": f["height"], "color_range": "tv",
+        ipt = f["signal"] == "ipt"
+        want = {"codec_name": "hevc", "width": f["width"], "height": f["height"], "color_range": "pc" if ipt else "tv",
                 "pix_fmt": "yuv420p10le" if f["bits"] > 8 else "yuv420p",
-                "color_space": "bt2020nc" if hdr else "bt709", "color_transfer": "smpte2084" if hdr else "bt709",
-                "color_primaries": "bt2020" if hdr else "bt709", "r_frame_rate": "24000/1001"}
+                "color_space": "ipt-c2" if ipt else "bt2020nc" if hdr else "bt709",
+                "color_transfer": "smpte2084" if hdr or ipt else "bt709",
+                "color_primaries": "bt2020" if hdr or ipt else "bt709", "r_frame_rate": "24000/1001"}
         got = {k: st.get(k) for k in want}
         check(got == want, "%s: the stream: %s" % (f["id"], got))
         sd = {d.get("side_data_type"): d for d in st.get("side_data_list", [])}
@@ -224,9 +228,13 @@ def main():
                                                                         md.get("min_luminance")))
             check([cl.get("max_content"), cl.get("max_average")] == [e["max_cll"], e["max_fall"]],
                   "%s: MaxCLL %s, MaxFALL %s, as patterns.json" % (f["id"], cl.get("max_content"), cl.get("max_average")))
+        if ipt:
+            check("Mastering display metadata" not in sd and "Content light level metadata" not in sd,
+                  "%s: no metadata of HDR10 (its base layer is no picture by itself)" % f["id"])
         dv = sd.get("DOVI configuration record")
         if f.get("dovi_profile"):
-            check(dv is not None and dv.get("dv_profile") == 8 and dv.get("dv_bl_signal_compatibility_id") == 1
+            check(dv is not None and (dv.get("dv_profile"), dv.get("dv_bl_signal_compatibility_id")) ==
+                  ((20, 0) if f["id"] == "dv20" else (8, 1))
                   and dv.get("rpu_present_flag") == 1 and dv.get("el_present_flag") == 0,
                   "%s: Dolby Vision configuration %s" % (f["id"], {k: (dv or {}).get(k) for k in
                                                                  ("dv_profile", "dv_level", "dv_bl_signal_compatibility_id")}))

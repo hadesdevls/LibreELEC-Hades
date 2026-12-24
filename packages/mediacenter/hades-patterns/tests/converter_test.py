@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 Hades
 """Check decoded 10-bit samples of the converter card independently of the generator.
-Pass the path of the host ffmpeg followed by the file to test.
+Pass the path of the host ffmpeg followed by the file to test, and "ipt" for a card in IPT-PQ-c2 (profile 20).
 """
 import struct
 import subprocess
 import sys
 
 W, H = 3840, 2160
+IPT = sys.argv[3:] == ["ipt"]
+# the first code (black) and the last (100 cd/m2) of the grey steps
+BLACK, WHITE = (0, 520) if IPT else (64, 509)
 picture = subprocess.run([sys.argv[1], "-nostdin", "-v", "error", "-i", sys.argv[2], "-frames:v", "1",
                           "-pix_fmt", "yuv420p10le", "-f", "rawvideo", "-"],
                          check=True, stdout=subprocess.PIPE).stdout
@@ -34,6 +37,22 @@ def to_709(codes):
         p = v ** (32 / 2523)
         return 10000 * (max(0, p - 3424 / 4096) / (2413 / 128 - 2392 * p / 128)) ** (16384 / 2610)
 
+    if IPT:
+        # IPT-PQ-c2 as Dolby gives it for profile 5: I'P'T' to L'M'S' (the matrix of ICtCp's paper, "IPT"
+        # of Ebner and Fairchild), crosstalk of 2 %, and the L M S of BT.2020 with the cone fundamentals of
+        # Hunt, Pointer and Estevez adapted to D65
+        i, p, t = codes[0] / 1023, codes[1] / 1023 - .5, codes[2] / 1023 - .5
+        l, m, s = map(pq, (i + .0975689 * p + .205226 * t, i - .1138760 * p + .133217 * t,
+                           i + .0326151 * p - .676887 * t))
+        c = .02
+        # (the inverse of the crosstalk matrix: 1 - 2c on the diagonal, c elsewhere)
+        k, q = (1 - c) / (1 - 3 * c), -c / (1 - 3 * c)
+        l, m, s = k * l + q * (m + s), k * m + q * (l + s), k * s + q * (l + m)
+        x = 1.860068 * l - 1.129501 * m + .219885 * s
+        y = .361223 * l + .638804 * m
+        z = 1.089070 * s
+        return (3.240970 * x - 1.537383 * y - .498611 * z, -.969244 * x + 1.875968 * y + .041555 * z,
+                .055630 * x - .203977 * y + 1.056972 * z)
     y, u, v = (codes[0] - 64) / 876, (codes[1] - 512) / 896, (codes[2] - 512) / 896
     r, g, b = map(pq, (y + 1.4746 * v, y - .164553 * u - .571353 * v, y + 1.8814 * u))
     return (1.660491 * r - .587641 * g - .072850 * b,
@@ -53,10 +72,10 @@ for y in (112, 968):
     bars = [sample(512 + i * 128, y) for i in range(8)]
     check(all(cb == cr == 512 for _, cb, cr in bars) and
           all(a[0] < b[0] for a, b in zip(bars, bars[1:])) and
-          bars[0][0] == 64 and bars[-1][0] == 509, "eight neutral steps at y=%d" % y)
+          bars[0][0] == BLACK and bars[-1][0] == WHITE, "eight neutral steps at y=%d" % y)
 for x in (72, 1848):
     for y in (72, 1008):
-        check(sample(x, y) == (509, 512, 512), "corner %d,%d" % (x, y))
+        check(sample(x, y) == (WHITE, 512, 512), "corner %d,%d" % (x, y))
 # Central dialog up to 62 percent of the screen width, overscan of 5 percent at each edge.
 for w, h in ((1280, 720), (1920, 1080), (2560, 1080), (3840, 2160), (1440, 1080)):
     scale = min(w / 1920, h / 1080)

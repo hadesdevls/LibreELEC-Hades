@@ -6,10 +6,11 @@ pictures with an RPU each), every pattern a chapter of its own, and patterns.jso
 regions and their codes). And one more of Dolby Vision, "Dolby Vision black": the patterns near black, mastered
 for 4000 cd/m2, brighter than the peak any TV declares, so that a TV that maps the picture itself maps them and
 applies to them the black adjustment of Hades (videoscreen.hadesdvblackstep, which moves the trim offset of the
-metadata; issue #37: a TV applies trims only to a video mastered brighter than its own target). And two for the
-trials of a way of sending a signal (CWinSystemGbm::RunDVTrial()): one card in Dolby Vision, and in HDR10+. And
-three of 3D (3.0; views_3d()): a picture of its own for each eye, side by side with every pixel of each, side by
-side at half the width, and top and bottom at half the height. Runs at build time on the build host: x265 encodes, the rest is Python of this
+metadata; issue #37: a TV applies trims only to a video mastered brighter than its own target). And three for
+the trials of a way of sending a signal (CWinSystemGbm::RunDVTrial()): one card in Dolby Vision, in HDR10+, and in
+the Dolby Vision of the 3D films (profile 20: IPT-PQ-c2, as profile 5). And three of 3D (3.0; views_3d()): a picture
+of its own for each eye, side by side with every pixel of each, side by side at half the width, and top and bottom at
+half the height. Runs at build time on the build host: x265 encodes, the rest is Python of this
 directory and of the clips of "Check this setup" (hades-check: card.py, hevc.py, mkv.py, dovi.py), standard
 library only. Deterministic: the same bytes on every run.
 
@@ -74,6 +75,11 @@ FORMATS = [
     {"id": "3dtab", "label": "3D, top and bottom, half", "file": "hades-patterns-3d-tab.mkv", "width": 1920,
      "height": 1080, "bits": 8, "signal": "sdr", "matrix": 1, "transfer": 1, "primaries": 1,
      "eye": (1920, 540), "right": (0, 540), "stereo": 3},
+    # (the same card as profile 20 with compatibility 0 has it, IPT-PQ-c2 of full range: the trial of "3D films in 2D
+    # as Dolby Vision". One view: what a player that shows such a film in 2D decodes)
+    {"id": "dv20", "label": "Dolby Vision profile 20 trial", "file": "hades-trial-dv20.mkv",
+     "width": 3840, "height": 2160, "bits": 10, "signal": "ipt", "matrix": 15, "transfer": 16,
+     "primaries": 9, "dovi_profile": 20},
 ]
 
 # grid of 1920x1080 (as card.py): rectangles in grid pixels, multiples of 8, doubled at 3840x2160
@@ -126,6 +132,14 @@ def colour_pq(rgb_nits, what):
     return card.limited_codes(card.ycbcr(rgbp, "bt2020"), 10, what)
 
 
+def grey_ipt(nits):
+    return card.ipt_codes((nits, nits, nits), True, "%r cd/m2" % nits)
+
+
+def colour_ipt(rgb_nits, what):
+    return card.ipt_codes(rgb_nits, False, what)
+
+
 P3_TO_2020 = None
 
 
@@ -139,29 +153,36 @@ def fmt_nits(n):
 
 # ------------------------------------------------------------------------------------------- patterns
 
-def converter_card():
+def converter_card(grey=None, colour=None):
     """Leave the middle free for the confirmation dialog. Both sides carry the same references
-    in the video itself so the user can tell a swapped channel from a tinted overlay."""
-    ink = grey_pq(100)
+    in the video itself so the user can tell a swapped channel from a tinted overlay. Its codes come from
+    grey(cd/m2) and colour(BT.2020 light, what it is): those of PQ without them."""
+    grey, colour = grey or grey_pq, colour or colour_pq
+    ink = grey(100)
     rects = []
     for x in (104, 1560):
         for i, (name, rgb) in enumerate(card.COLOURS[:3]):
             y = 176 + i * 248
             light = card.apply3(card.BT709_TO_BT2020, tuple(100 * c for c in rgb))
-            rects.append(((x, y, x + 256, y + 144), colour_pq(light, name)))
+            rects.append(((x, y, x + 256, y + 144), colour(light, name)))
             dots = card.label_dots(name.upper())
             dx = x + r8((256 - (len(name) * card.ADVANCE - 1) * card.DOT) / 2) - card.LABEL_X
             dy = y + 160 - card.LABEL_Y
             rects.extend(((a + dx, b + dy, c + dx, d + dy), ink) for a, b, c, d in dots)
     for y in (80, 936):
-        rects.extend(bars([grey_pq(v) for v in (0, 1, 5, 15, 30, 50, 75, 100)], 128, y, y + 64))
+        rects.extend(bars([grey(v) for v in (0, 1, 5, 15, 30, 50, 75, 100)], 128, y, y + 64))
     for x in (64, 1840):
         for y in (64, 912):
             rects.append(((x, y, x + 16, y + 104), ink))
             a, b = (x, x + 104) if x == 64 else (x - 88, x + 16)
             edge = y if y == 64 else y + 88
             rects.append(((a, edge, b, edge + 16), ink))
-    return [("Red, green and blue on both sides", grey_pq(3), rects)]
+    return [("Red, green and blue on both sides", grey(3), rects)]
+
+
+def card_ipt():
+    """... in IPT-PQ-c2, of full range"""
+    return converter_card(grey_ipt, colour_ipt)
 
 
 # skin, in % of the BT.709 signal at gamma 2.4: five of our own, from the lightest to the darkest, that every display
@@ -540,6 +561,10 @@ def encode(x265, f, pats, path, log, master_display=None, cll=None):
             "--frames", str(len(pats))] + X265_COMMON
     if f["signal"] == "sdr":
         args += ["--range", "limited", "--colorprim", "bt709", "--transfer", "bt709", "--colormatrix", "bt709"]
+    elif f["signal"] == "ipt":
+        # (as x265 signals profile 5, and gen_video.py of hades-check: BT.2020, PQ, IPT-C2; no metadata of HDR10,
+        # which this picture is not)
+        args += ["--range", "full", "--colorprim", "bt2020", "--transfer", "smpte2084", "--colormatrix", "15"]
     else:
         args += ["--range", "limited", "--colorprim", "bt2020", "--transfer", "smpte2084",
                  "--colormatrix", "bt2020nc", "--master-display", master_display, "--max-cll", "%d,%d" % cll]
@@ -653,16 +678,19 @@ def master_display(mm):
 def make(f, pats, x265, out_dir, tmp):
     names = [n for n, _, _ in pats]
     entry = {"file": f["file"], "format": f["id"], "label": f["label"], "width": f["width"],
-             "height": f["height"], "bit_depth": f["bits"], "range": "limited", "fps": list(FPS), "hold_ms": HOLD_MS,
+             "height": f["height"], "bit_depth": f["bits"], "range": "full" if f["signal"] == "ipt" else "limited",
+             "fps": list(FPS), "hold_ms": HOLD_MS,
              "colour": {"matrix": f["matrix"], "transfer": f["transfer"], "primaries": f["primaries"]}}
     if "eye" in f:
         (ew, eh), (rx, ry) = f["eye"], f["right"]
         entry["views"] = {"left": [0, 0, ew, eh], "right": [rx, ry, rx + ew, ry + eh]}
     md = cll = mastering = None
     lights = []
-    if f["signal"] == "pq":
-        lights = [light(f, bg, rects) for _, bg, rects in pats]
+    if f["signal"] in ("pq", "ipt"):
+        # (of IPT, measured on the same picture coded as HDR10, as level1() of card.py)
+        lights = [light(f, bg, rects) for _, bg, rects in (pats if f["signal"] == "pq" else converter_card())]
         cll = (int(math.floor(max(l[0] for l in lights) + 0.5)), int(math.floor(max(l[1] for l in lights) + 0.5)))
+    if f["signal"] == "pq":
         mm = mastering_of(f)
         md = master_display(mm)
         mastering = (P3, card.D65, mm["max_nits"], mm["min_nits"])
@@ -670,7 +698,8 @@ def make(f, pats, x265, out_dir, tmp):
                               "max_nits": mm["max_nits"], "min_nits": mm["min_nits"]}
         entry["max_cll"], entry["max_fall"] = cll
     stream = os.path.join(tmp, f["id"] + ".hevc")
-    entry["x265"] = encode(x265, f, pats, stream, os.path.join(tmp, f["id"] + ".log"), md, cll)
+    static = cll if f["signal"] == "pq" else None
+    entry["x265"] = encode(x265, f, pats, stream, os.path.join(tmp, f["id"] + ".log"), md, static)
     with open(stream, "rb") as fh:
         nals = hevc.split_annexb(fh.read())
     aus = hevc.access_units(nals)
@@ -687,15 +716,20 @@ def make(f, pats, x265, out_dir, tmp):
     if f.get("dovi_profile"):
         mm = mastering_of(f)
         level = dovi.dv_level(f["width"], f["height"], FPS)
+        # (an RPU of compatibility 0 is that of profile 5, whichever of the two the container says)
+        ipt = f["signal"] == "ipt"
+        compatibility = 0 if ipt else 1
         for k, (peak, mean, l1) in enumerate(lights):
             # clamped as dovi_tool clamps a level 1 block for CM v2.9 (as card.level1())
             cmx = max(l1[1], 2081)
             cl1 = (min(l1[0], 12), cmx, min(max(l1[2], 819), cmx - 1))
-            nal = dovi.rpu_nal(dovi.metadata(8, cl1, mm, cll[0], cll[1], True))
+            nal = dovi.rpu_nal(dovi.metadata(5 if ipt else 8, cl1, mm, cll[0], cll[1], True))
             aus[k] = aus[k] + [nal]
             rpus.append({"l1_measured": list(l1), "l1": list(cl1), "bytes": len(nal)})
-        dv = (dovi.config_box_type(8), dovi.config_record(8, level, 1))
-        entry["dovi"] = {"profile": 8, "level": level, "compatibility": 1, "config_box": dv[0].decode(),
+        # ("dvvC" for profile 20 too: Matroska, and FFmpeg's reader of it, have no name for those above 10)
+        dv = (dovi.config_box_type(f["dovi_profile"]), dovi.config_record(f["dovi_profile"], level, compatibility))
+        entry["dovi"] = {"profile": f["dovi_profile"], "level": level, "compatibility": compatibility,
+                         "config_box": dv[0].decode(),
                          "l6": {"max_luminance": card.rnd(mm["max_nits"], "L6"),
                                 "min_luminance": card.rnd(mm["min_nits"] * 10000, "L6"),
                                 "max_cll": cll[0], "max_fall": cll[1]}}
@@ -706,7 +740,7 @@ def make(f, pats, x265, out_dir, tmp):
             aus[k] = aus[k][:first] + [hdr10plus_nal(m)] + aus[k][first:]
     path = os.path.join(out_dir, f["file"])
     write_mkv(path, f, hv, [hevc.length_prefixed(au) for au in aus], names,
-              (f["matrix"], 1, f["transfer"], f["primaries"]), mastering, cll, dv)
+              (f["matrix"], 2 if f["signal"] == "ipt" else 1, f["transfer"], f["primaries"]), mastering, static, dv)
     chapters = []
     for k, (name, bg, rects) in enumerate(pats):
         c = {"name": name, "start_ms": k * HOLD_MS, "background": list(bg),
@@ -739,7 +773,7 @@ def all_patterns(fid):
         if f["id"] == fid and "eye" in f:
             return patterns_3d(f)
     return {"sdr": patterns_sdr, "dv81black": patterns_black, "converter": converter_card,
-            "hdr10plus": converter_card}.get(fid, patterns_hdr)()
+            "hdr10plus": converter_card, "dv20": card_ipt}.get(fid, patterns_hdr)()
 
 
 def main():
