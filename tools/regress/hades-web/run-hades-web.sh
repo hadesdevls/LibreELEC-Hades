@@ -12,6 +12,9 @@
 #   trial     the values that are only tried in the film that plays, and how they are kept: Kodi's own functions, with
 #             the files and the player of ../kodi-host/profiles/filmfiles_test.cpp (tests/trial_test.inc)
 #   numbers   what the video analyser gives a phone: its graphs as numbers and the picture, small (tests/numbers_test.cpp)
+#   sound     the correction of the room, with the files that a phone brings, and the speakers: WebRoom.cpp and
+#             WebSpeakers.cpp over Kodi's own sound engine (tests/sound_test.cpp), also with texts and files made to do
+#             harm. It needs the FFmpeg of lib/regress.sh
 #   channel   Kodi's service on its local socket against phones of another reading of the protocol, written with
 #             python3-cryptography (tests/phone.py): letting one in and all that has to go wrong with it, orders, what
 #             is played back or changed, a phone taken off (tests/channel_test.py)
@@ -55,7 +58,8 @@ prepare() {
   # shellcheck disable=SC2046
   git -C "$REGRESS_KODI_GIT" archive "$REGRESS_KODI_REF" $H xbmc/guilib/WindowIDs.h system/settings/settings.xml \
     xbmc/settings/{Settings,HadesSafeSignal}.h xbmc/settings/DisplaySettings.cpp xbmc/windowing/gbm/WinSystemGbm.cpp \
-    xbmc/cores/AudioEngine/Utils/{AEPeqDesign,AEPeqText,AEChannelData}.h \
+    xbmc/cores/AudioEngine/Utils xbmc/platform/posix/utils/FileHandle.h xbmc/utils/ScopeGuard.h xbmc/utils/Variant.{h,cpp} \
+    xbmc/settings/Hades{Room,Speakers}.h \
     system/hades/HadesIncludes.xml addons/skin.estuary/language addons/resource.language.en_gb system/language-overlay \
     xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes{,Numbers}.h xbmc/utils/LimitedRange.h \
     $($RG_PY "$HERE/tests/guards_check.py" - files) $($RG_PY "$HERE/tests/trial_gen.py" files) | tar -x -C "$K" &&
@@ -74,6 +78,7 @@ build() {
   # (these two are not of the channel: they need nothing of it)
   [[ "$*" = trial_test || "$*" = numbers_test ]] && alone=1
   [ "$*" = trial_test ] && { $RG_PY "$HERE/tests/trial_gen.py" "$T" "$O/trial_test.cpp" || return 1; }
+  [ "$*" = sound_test ] && { build_sound "$T" "$O"; return; }
   # shellcheck disable=SC2086
   {
     [ $alone ] || for f in Noise Phones Channel Service; do echo "$T/$H/$f.cpp $O/$f.o"; done
@@ -86,6 +91,30 @@ build() {
   done
 }
 
+# The room and the speakers: the parts of the page over the sound engine, which is built once with the test (no mutant is
+# of them: those of the engine are in ../kodi-host, cefix-ae)
+build_sound() {
+  local T=$1 O=$2 E=$RG_W/sound-engine U=xbmc/cores/AudioEngine/Utils FF f
+  FF=$(rg_ff_bridge) || return 1
+  local F="-std=c++20 -g -O1 -Wall -Wextra -Wshadow -Wno-unused-parameter -DNDEBUG -DHAVE_SSE=1 -DTARGET_POSIX -DTARGET_LINUX
+           -fsanitize=address,undefined -fno-sanitize-recover=undefined -isystem $FF/include -I$RG_W/ssl"
+  if [ "$T" = "$K" ]; then
+    rg_fresh "$E"
+    # shellcheck disable=SC2086
+    for f in xbmc/utils/Variant $H/Noise $H/Phones \
+      $U/AE{RoomFile,RoomDesign,RoomConvolver,RoomProcessor,Speakers,PeqDesign,PeqImport,PeqProcessor,ChannelInfo,PcmFile}; do
+      echo "$T/$f.cpp $E/${f##*/}.o"
+    done | xargs -P "$RG_JOBS" -n 2 sh -c 'g++ '"$(echo $F -I"$T"/xbmc -I"$T"/xbmc/platform/posix)"' -c "$0" -o "$1"' &&
+      g++ $F -I"$HERE/tests/sound" -I"$T/$H" -I"$T/xbmc" -c "$HERE/tests/sound_test.cpp" -o "$E/sound_test.o" || return 1
+  fi
+  # shellcheck disable=SC2086
+  for f in WebRoom WebSpeakers; do
+    echo "$T/$H/$f.cpp $O/$f.o"
+  done | xargs -P "$RG_JOBS" -n 2 sh -c 'g++ '"$(echo $F -I"$HERE"/tests/sound -I"$T/$H" -I"$T"/xbmc)"' -c "$0" -o "$1"' || return 1
+  # shellcheck disable=SC2086
+  g++ $F "$O"/{WebRoom,WebSpeakers}.o "$E"/*.o "$FF"/lib/lib{swresample,avutil}.a "$RG_W/ssl/libcrypto.a" -lm -lpthread -o "$O/sound_test"
+}
+
 # one <test> <built folder> <tree>: runs it
 one() {
   case $1 in
@@ -93,7 +122,7 @@ one() {
       "$2/core_test" "$3/xbmc/guilib/WindowIDs.h" "$2/settings" ;;
     channel) rg_fresh "$2/run" && unshare -rn python3 -B "$HERE/tests/channel_test.py" "$2/phone_stand_in" "$2/run" ;;
     fuzz) "$2/fuzz_test" "$ROUNDS" ;;
-    trial | numbers) "$2/$1_test" ;;
+    trial | numbers | sound) "$2/$1_test" ;;
   esac
 }
 program() { case $1 in core) echo core_test ;; channel) echo phone_stand_in ;; fuzz) echo fuzz_test ;; *) echo "$1_test" ;; esac; }
@@ -390,6 +419,7 @@ stage_core() {
 stage_channel() { check channel; }
 stage_trial() { check trial; }
 stage_numbers() { check numbers; }
+stage_sound() { check sound; }
 stage_fuzz() { check fuzz; }
 
-rg_main "core trial numbers channel fuzz porter confine rescue page units" "$@"
+rg_main "core trial numbers sound channel fuzz porter confine rescue page units" "$@"
