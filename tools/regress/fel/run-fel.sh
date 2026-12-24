@@ -10,6 +10,8 @@
 #                   FEL test stream, its pictures paired as Kodi pairs them: whole, with start codes, an RPU taken out of
 #                   one access unit in seven, an RPU that FFmpeg refuses, a fixed pool of 12 surfaces, a seek, two later
 #                   starts, a switch to another display, the file with its layers swapped (whole and from packet 20);
+#   fel_order_test  the module on streams of one track whose layers do not have the same number of pictures (two clips
+#                   joined), made of the packets of one of the files: each picture paired with its own;
 #   mel_test        the rule of the MEL in the module (dvbridge_mel.h): five schedules of FEL and MEL, a seek, and the
 #                   two-track transport stream;
 #   fel_tracks_test the module on streams of two tracks joined as Kodi joins them (DVLayerMerge.cpp), and every start
@@ -20,7 +22,7 @@
 # Every picture, MEL and dump file of the runs is compared byte for byte with the reference (ref/outputs.sha256), and
 # each mutant of the module, of the join and of CDrainRestart (mutants/) must make its test fail as it is told.
 # Host test only: it builds and runs everything under $REGRESS_WORK/fel and reads the Kodi tree of $REGRESS_KODI_REF.
-# usage: run-fel.sh all | verdict [<log>] | <stage>...        stages: inputs build suite outputs mutants drain
+# usage: run-fel.sh all | verdict [<log>] | <stage>...        stages: inputs build suite order outputs mutants drain
 # Settings (environment), besides those of lib/regress.sh: REGRESS_FEL_PAR, how many runs at once (default 3; a run
 # takes about 1 GB with the sanitizers).
 set -uo pipefail
@@ -59,6 +61,9 @@ build() {
       rpu)
         gcc -std=gnu11 $SAN -Wall -Wextra -Wno-unused-function -I"$FF/include" -I"$S" -I"$TESTS" -I"$VA" \
           -c "$TESTS/fel_rpu_test.c" -o "$O/t.o" && g++ $SAN -o "$OUT" "$O/t.o" $LIBS ;;
+      order)
+        gcc -std=gnu11 $SAN -Wall -Wextra -Wno-unused-function -I"$FF/include" -I"$S" -I"$TESTS" -I"$VA" \
+          -c "$TESTS/fel_order_test.c" -o "$O/t.o" && g++ $SAN -o "$OUT" "$O/t.o" $LIBS ;;
       tracks|mel)
         local src=fel_tracks_test.c
         [ "$what" = mel ] && src=mel_test.c
@@ -129,12 +134,12 @@ stage_build() {
   echo "Kodi $REGRESS_KODI_REF $(rg_kodi_commit): $(sha256sum "$K/tools/dvbridge/dvbridge_fel.c" "$K/tools/dvbridge/dvbridge_mel.h" \
     "$K/$DVL/DVLayerMerge.cpp" "$K/$DRH/DrainRestart.h" "$K/$DRH/DVMetadataBuffer.h" | cut -c1-12 | tr '\n' ' ')"
   local t
-  for t in rpu tracks mel merge drain context buffer; do
+  for t in rpu tracks mel merge drain context buffer order; do
     while [ "$(jobs -r | wc -l)" -ge "$RG_JOBS" ]; do wait -n; done
     build $t "$K" "$B/$t" &
   done
   wait
-  built_item build "$B/rpu" "$B/tracks" "$B/mel" "$B/merge" "$B/drain" "$B/context" "$B/buffer"
+  built_item build "$B/rpu" "$B/tracks" "$B/mel" "$B/merge" "$B/drain" "$B/context" "$B/buffer" "$B/order"
   local v
   rg_log "$RG_W/logs/context.log" timeout 15 "$B/context"
   v=$(rg_exact_checks "$RG_W/logs/context.log" 37 0 "RPU CONTEXT PASSED (0 failed)")
@@ -142,7 +147,7 @@ stage_build() {
   rg_log "$RG_W/logs/buffer.log" timeout 15 "$B/buffer"
   v=$(rg_exact_checks "$RG_W/logs/buffer.log" 14 0 "RPU BUFFER PASSED (0 failed)")
   rg_item buffer "$(rg_say "$v")" "$(rg_rest "$v")"
-  [ -x "$B/buffer" ] && [ -x "$B/context" ] && [ -x "$B/rpu" ] && [ -x "$B/tracks" ] && [ -x "$B/mel" ] && [ -x "$B/merge" ] && [ -x "$B/drain" ]
+  [ -x "$B/buffer" ] && [ -x "$B/context" ] && [ -x "$B/rpu" ] && [ -x "$B/tracks" ] && [ -x "$B/mel" ] && [ -x "$B/merge" ] && [ -x "$B/drain" ] && [ -x "$B/order" ]
 }
 
 # ------------------------------------------------------------------------------------------------- runs
@@ -411,4 +416,34 @@ stage_drain() {
   done <<< "$DRAIN_MUTANTS"
 }
 
-rg_main "inputs build suite outputs mutants drain" "$@"
+# the cases of fel_order_test and their checks; its mutants, with the case that must fail and its failed checks
+ORDER_CASES="whole:3 join:8 resume:5 even:2 fewer:4 twice:3 not:3 config:2 places:6"
+ORDER_MUTANTS="order-repeat:join:5 order-sequence:whole:2 order-place:join:1 order-keys:fewer:3 order-even:even:1 order-common:twice:1 order-stuck:not:2 order-times:join:1"
+stage_order() {
+  local c m want v total built=""
+  mkdir -p "$R" "$M"
+  : > "$RG_W/logs/order-jobs.txt"
+  for c in $ORDER_CASES; do
+    echo "order-${c%%:*}|$B/order|-|$IN/samples/one_track_swap.mkv ${c%%:*}" >> "$RG_W/logs/order-jobs.txt"
+  done
+  for m in $ORDER_MUTANTS; do
+    IFS=: read -r m c want <<< "$m"
+    mutated "$m" order "$B/m-$m" || continue
+    built="$built $m"
+    echo "m-$m|$B/m-$m|ASAN_OPTIONS=detect_leaks=0|$IN/samples/one_track_swap.mkv $c" >> "$RG_W/logs/order-jobs.txt"
+  done
+  runs "$RG_W/logs/order-jobs.txt"
+  for c in $ORDER_CASES; do
+    v=$(rg_exact_checks "$R/order-${c%%:*}.log" "${c#*:}" 0 "FEL ORDER PASSED (0 failed)")
+    rg_item "order-${c%%:*}" "$(rg_say "$v")" "$(rg_rest "$v")"
+  done
+  for m in $ORDER_MUTANTS; do
+    IFS=: read -r m c want <<< "$m"
+    case " $built " in *" $m "*) ;; *) continue ;; esac
+    total=$(tr ' ' '\n' <<< "$ORDER_CASES" | sed -n "s/^$c://p")
+    v=$(rg_exact_checks "$R/m-$m.log" "$total" "$want" "FEL ORDER FAILED ($want failed)" "$HERE/ref/failures.expected" "m-$m")
+    rg_item "mutant-$m" "$(rg_say "$v")" "$(rg_rest "$v")"
+  done
+}
+
+rg_main "inputs build suite order outputs mutants drain" "$@"
