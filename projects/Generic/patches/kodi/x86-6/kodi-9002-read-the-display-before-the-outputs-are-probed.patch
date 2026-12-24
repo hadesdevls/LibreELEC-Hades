@@ -1,0 +1,323 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 06:10:10 +0000
+Subject: [PATCH] [Hades][GBM] Read the display before the outputs are probed
+
+A display that comes back after a change of mode sends a hot-plug, and
+Kodi looks whether its link has to be set up again. It probed every
+output of the graphics card first. nvidia-drm does that under the lock
+that the commit of a frame takes too, so with five connectors a film
+stood still for 224 to 300 ms about two seconds after it began, and the
+player information counted the pictures as lost.
+
+The display in use is now asked alone first, over its DDC bus, which
+holds up no frame. If it kept the link, that is all. A link that has
+nothing written to the display (2160p24, for one) is not looked at. The
+outputs are probed, and the display read again, only where it lost the
+link or does not say, as before: what is decided then does not change.
+
+What the probe also gave, the outputs as they are now for the next
+event, is taken once nothing plays and nobody has used the remote for
+five seconds.
+---
+ xbmc/windowing/gbm/HotplugRelink.h            |  52 ++++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 151 ++++++++++++++----
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   7 +
+ 3 files changed, 177 insertions(+), 33 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/HotplugRelink.h b/xbmc/windowing/gbm/HotplugRelink.h
+index 5e029600f30a5a2dcc16176339fbcc5fe225e5e3..b4befa53fca084c740a5d85b5b79a9a469a66a9d 100644
+--- a/xbmc/windowing/gbm/HotplugRelink.h
++++ b/xbmc/windowing/gbm/HotplugRelink.h
+@@ -65,6 +65,14 @@
+  *   display has native output left and entered again (Verdict::RELINK_NATIVE, CNativeRelink). A
+  *   display that kept the link, or whose SCDC cannot be read, has nothing done to it;
+  * - with video/hotplugrelink off in advancedsettings.xml.
++ *
++ * The SCDC of the display in use is read first, on its own (FirstLook()). A display that kept the
++ * link needs nothing else, and one whose link has nothing written to it needs no look at all. The
++ * outputs of the card are probed only for a display that lost the link or does not say:
++ * nvidia-drm asks every display again under the lock that the commit of a frame takes too, and with
++ * five connectors a film stood still for 224 to 300 ms about 2.3 s after its change of mode, when an
++ * LG C5 sends its hot-plug. What the probe also gave, the other outputs as they are now for the next
++ * event, is taken again once nothing plays (OutputsRefreshed()).
+  * Pure: a test builds it on the host (tools/regress/kodi-host/output/presfix/relink_test.cpp).
+  *
+  * Issue #24 (2026-11-13, the RTX 3050 and LG B7 of issue #11): the "No Signal" after the TV was
+@@ -440,6 +448,50 @@ inline bool ScdcWanted(Verdict v)
+   return v == Verdict::RELINK || v == Verdict::OTHER_OUTPUT || v == Verdict::NATIVE_DV;
+ }
+ 
++//! What the look after an event begins with (nvidia-drm)
++enum class First
++{
++  READ, //!< the SCDC of the display in use, and nothing else yet
++  PROBE, //!< every output of the card, which holds up the frames meanwhile
++  NOTHING, //!< nothing: whatever a probe finds, nothing is done for this event
++};
++
++/*!
++ * \brief The first step for an event, from what is known without a probe (Facts::connected and
++ *        otherOutputChanged are not)
++ *
++ * NOTHING where the verdict is one that does nothing with the display there, and it does nothing
++ * with the display gone either (NOT_CONNECTED). canRead: the DDC port of the connector and the EDID
++ * that says that the bus is its own are known.
++ */
++inline First FirstLook(Facts f, bool canRead)
++{
++  f.connected = true;
++  f.otherOutputChanged = false;
++  f.sink = Sink::UNKNOWN;
++  if (!ScdcWanted(Decide(f)))
++    return First::NOTHING;
++  return canRead ? First::READ : First::PROBE;
++}
++
++//! Whether that read ends the look: the display answered and kept the link. Any other answer has the
++//! outputs probed and the display read again as before, so that nothing is decided on it alone
++inline bool ReadIsEnough(Sink sink)
++{
++  return sink == Sink::KEPT;
++}
++
++/*!
++ * \brief Whether the outputs are probed now only to know them for the next event: a look since the
++ *        last probe went without one, nothing plays and nobody used the remote for IDLE_MS (the
++ *        probe holds up a frame of the interface)
++ */
++constexpr int64_t IDLE_MS = 5000;
++inline bool OutputsRefreshed(bool notProbed, bool playing, int64_t idleMs)
++{
++  return notProbed && !playing && idleMs >= IDLE_MS;
++}
++
+ /*!
+  * \brief Native Dolby Vision left and entered again for a display that lost the link
+  *
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index dc03c8947eecbcf11c4c6c5456644c4247dfa53e..ab1a4a80b3438afe4ed76aef45dc52f2a764c758 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -25,6 +25,7 @@
+ #include "application/Application.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
++#include "application/ApplicationPowerHandling.h"
+ #include "cores/AudioEngine/Interfaces/AE.h"
+ #include "cores/AudioEngine/Utils/AEAudioFormat.h"
+ #include "cores/AudioEngine/Utils/AEChannelInfo.h"
+@@ -2336,9 +2337,22 @@ void CWinSystemGbmGLESContext::LookForRelink()
+     const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - m_relinkReadAt)
+                           .count();
++    // (the first look of an event, made before anything is probed: the display kept the link, and
++    // that is all; or it did not say so, and the outputs are probed and it is read again)
++    const bool first = std::exchange(m_relinkReadFirst, false);
++    if (first && !HOTPLUG_RELINK::ReadIsEnough(read.sink))
++    {
++      RelinkProbe(m_relinkFacts, false);
++      return;
++    }
+     HOTPLUG_RELINK::Facts facts = m_relinkFacts;
+     int bpc = 8;
+     RelinkOutputFacts(facts, bpc);
++    if (first)
++    {
++      facts.connected = true; // (it answered)
++      m_relinkNotProbed = true;
++    }
+     facts.sink = read.sink;
+     facts.readInNative = m_relinkFacts.nativeDV;
+     facts.lossConfirmed = read.confirmed;
+@@ -2364,12 +2378,28 @@ void CWinSystemGbmGLESContext::LookForRelink()
+               "Hot-plug: the {} connectors of the graphics card were probed in {} ms, on a thread "
+               "of their own (a frame does not wait for it)",
+               outputs->size(), took);
+-    RelinkWithOutputs(m_relinkProbeFacts, &*outputs);
++    m_relinkNotProbed = false;
++    if (std::exchange(m_relinkProbeOnly, false))
++      m_relinkOutputs = std::move(*outputs); // (no event: what the next one is compared with)
++    else
++      RelinkWithOutputs(m_relinkProbeFacts, &*outputs);
+     return;
+   }
+   const unsigned int hotplugs = m_displayWatch->Hotplugs();
+-  if (hotplugs == m_relinkHotplugs ||
+-      m_displayWatch->SinceHotplugMs() < HOTPLUG_RELINK::SETTLE_MS)
++  if (hotplugs == m_relinkHotplugs)
++  {
++    if (m_relinkNotProbed)
++    {
++      auto& components = CServiceBroker::GetAppComponents();
++      const auto player = components.GetComponent<CApplicationPlayer>();
++      const auto power = components.GetComponent<CApplicationPowerHandling>();
++      if (HOTPLUG_RELINK::OutputsRefreshed(true, !player || player->IsPlaying(),
++                                           power ? power->GlobalIdleTime() * int64_t{1000} : 0))
++        RelinkProbe({}, true);
++    }
++    return;
++  }
++  if (m_displayWatch->SinceHotplugMs() < HOTPLUG_RELINK::SETTLE_MS)
+     return;
+   m_relinkHotplugs = hotplugs;
+ 
+@@ -2382,48 +2412,103 @@ void CWinSystemGbmGLESContext::LookForRelink()
+   facts.nvidia = nvidia;
+   facts.drivenAsHdmi = NVIDIA_DUAL_MODE::DrivenAsHdmi(
+       connector->GetType(), connector->ReadPropertyValue(NVIDIA_DUAL_MODE::PROPERTY));
+-  if (nvidia)
+-  {
+-    // The display in use as a probe finds it, and every other output of the device: an event
+-    // that another output explains is not taken as one of the display in use. The probe runs on a
+-    // thread of its own, with a descriptor of its own for the device (the same open file, so that
+-    // it probes as the DRM master; it stays valid if Kodi closes its own meanwhile): nvidia-drm asks
+-    // each display for its state and EDID again, which held the frame up for about 250 ms after
+-    // each change of mode with three displays connected (a picture skipped as late).
+-    const int probeFd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+-    if (probeFd >= 0)
+-    {
++  if (!nvidia)
++  {
++    RelinkWithOutputs(facts, nullptr);
++    return;
++  }
++  // The display in use is asked alone first, over its DDC bus, which holds up no frame; the outputs
++  // are probed only where what it says does not end the look (HotplugRelink.h: FirstLook())
++  int bpc = 8;
++  RelinkOutputFacts(facts, bpc);
++  const auto own = m_relinkOutputs.find(*connector->GetConnectorId());
++  const auto port = connector->SupportsProperty("NV_DDC_I2C_PORT")
++                        ? connector->ReadPropertyValue("NV_DDC_I2C_PORT")
++                        : std::optional<uint64_t>{};
++  const std::string device = PciDeviceOf(fd);
++  const bool canRead = port && *port < HOTPLUG_RELINK::NO_DDC_PORT && !device.empty() &&
++                       own != m_relinkOutputs.end() && !own->second.second.empty();
++  switch (HOTPLUG_RELINK::FirstLook(facts, canRead))
++  {
++    case HOTPLUG_RELINK::First::NOTHING:
++      facts.connected = true;
++      m_relinkNotProbed = true;
++      RelinkDecide(facts, bpc,
++                   "whether the display is there now was not asked: nothing is done either way");
++      return;
++    case HOTPLUG_RELINK::First::READ:
+       try
+       {
+-        m_relinkProbeFacts = facts;
+-        m_relinkProbe.Start(
+-            [probeFd]
+-            {
+-              RelinkOutputs outputs = OutputsOfDevice(probeFd, true);
+-              close(probeFd);
+-              return outputs;
+-            });
++        m_relinkFacts = facts;
++        m_relinkReadAt = std::chrono::steady_clock::now();
++        m_relinkRead =
++            std::async(std::launch::async, ReadScdcOf, device, static_cast<unsigned int>(*port),
++                       own->second.second, facts.link);
++        m_relinkReadFirst = true;
+         return;
+       }
+       catch (const std::system_error& error)
+       {
+-        close(probeFd);
+         CLog::Log(LOGWARNING,
+-                  "Hot-plug: no thread could be started to probe the outputs ({}): they are "
+-                  "probed by the thread that draws",
++                  "Hot-plug: no thread could be started to read the SCDC of the display ({}): the "
++                  "outputs are probed",
+                   error.what());
+       }
++      break;
++    case HOTPLUG_RELINK::First::PROBE:
++      break;
++  }
++  RelinkProbe(facts, false);
++}
++
++void CWinSystemGbmGLESContext::RelinkProbe(const HOTPLUG_RELINK::Facts& facts, bool only)
++{
++  const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++  if (!drm)
++    return;
++  const int fd = drm->GetFileDescriptor();
++  // The display in use as a probe finds it, and every other output of the device: an event
++  // that another output explains is not taken as one of the display in use. The probe runs on a
++  // thread of its own, with a descriptor of its own for the device (the same open file, so that
++  // it probes as the DRM master; it stays valid if Kodi closes its own meanwhile): nvidia-drm asks
++  // each display for its state and EDID again, which held the frame up for about 250 ms after
++  // each change of mode with three displays connected (a picture skipped as late).
++  const int probeFd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
++  if (probeFd >= 0)
++  {
++    try
++    {
++      m_relinkProbeFacts = facts;
++      m_relinkProbeOnly = only;
++      m_relinkProbe.Start(
++          [probeFd]
++          {
++            RelinkOutputs outputs = OutputsOfDevice(probeFd, true);
++            close(probeFd);
++            return outputs;
++          });
++      return;
+     }
+-    else
++    catch (const std::system_error& error)
++    {
++      close(probeFd);
+       CLog::Log(LOGWARNING,
+-                "Hot-plug: no descriptor of the device for a probe of the outputs on a thread of "
+-                "its own ({}): they are probed by the thread that draws",
+-                std::strerror(errno));
+-    auto outputs = OutputsOfDevice(fd, true);
+-    RelinkWithOutputs(facts, &outputs);
+-    return;
++                "Hot-plug: no thread could be started to probe the outputs ({}): they are "
++                "probed by the thread that draws",
++                error.what());
++    }
+   }
+-  RelinkWithOutputs(facts, nullptr);
++  else
++    CLog::Log(LOGWARNING,
++              "Hot-plug: no descriptor of the device for a probe of the outputs on a thread of "
++              "its own ({}): they are probed by the thread that draws",
++              std::strerror(errno));
++  auto outputs = OutputsOfDevice(fd, true);
++  m_relinkNotProbed = false;
++  if (only)
++    m_relinkOutputs = std::move(outputs);
++  else
++    RelinkWithOutputs(facts, &outputs);
+ }
+ 
+ void CWinSystemGbmGLESContext::RelinkWithOutputs(HOTPLUG_RELINK::Facts facts,
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 663bd353dd62ebfdf422d8a73693dc7e7c995469..520a6e641ccb06a444854a10fdad1a1966eb13aa 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -1010,6 +1010,11 @@ private:
+   HOTPLUG_RELINK::OffFrame<RelinkOutputs> m_relinkProbe;
+   HOTPLUG_RELINK::Facts m_relinkProbeFacts;
+   int64_t m_relinkProbeLongestMs{0};
++  //! ... starts that probe; only: for no event, just to have the outputs as they are now
++  void RelinkProbe(const HOTPLUG_RELINK::Facts& facts, bool only);
++  bool m_relinkProbeOnly{false};
++  //! ... a look after an event ended without a probe (HOTPLUG_RELINK::OutputsRefreshed())
++  bool m_relinkNotProbed{false};
+   //! ... the look after an event, from the outputs that the probe found (nvidia-drm) or without
+   //! them (nullptr): the facts of the output now, the read of the display's SCDC, the decision
+   void RelinkWithOutputs(HOTPLUG_RELINK::Facts facts, RelinkOutputs* probed);
+@@ -1025,6 +1030,8 @@ private:
+   //! ... the read of the display's SCDC, made on a thread of its own (a frame never waits for
+   //! it), the facts that it is for, and when it began
+   std::future<HOTPLUG_RELINK::ScdcRead> m_relinkRead;
++  //! ... it is the first look of an event, before anything is probed (HOTPLUG_RELINK::FirstLook())
++  bool m_relinkReadFirst{false};
+   HOTPLUG_RELINK::Facts m_relinkFacts;
+   //! ... and the verdict of the event before (HOTPLUG_RELINK::AtInfo()); none before the first
+   std::optional<HOTPLUG_RELINK::Verdict> m_relinkVerdict;
