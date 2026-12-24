@@ -425,17 +425,18 @@ namespace Hades.Installer
         // what became of them in the same result (DiagKeep.Boot).
         // A system partition that some program has open is left alone (PartitionInUseException), unless
         // take says to take it from that program (Native.OpenPartition): the user is asked first.
+        // twin: another connected drive that is a copy of this one (FindTwin), as the question before it said; null: none.
         public static DiagKeep Update(DiskInfo disk, ImagePlan plan, Place place, bool diagnostics, Report report, bool take = false,
-                                      SbJob secure = null)
+                                      SbJob secure = null, Twin twin = null)
         {
             try
             {
-                return UpdateCore(disk, plan, place, diagnostics, report, take, secure != null && secure.Enabled ? secure : null);
+                return UpdateCore(disk, plan, place, diagnostics, report, take, secure != null && secure.Enabled ? secure : null, twin);
             }
             finally { if (secure != null) secure.Dispose(); }
         }
 
-        static DiagKeep UpdateCore(DiskInfo disk, ImagePlan plan, Place place, bool diagnostics, Report report, bool take, SbJob secure)
+        static DiagKeep UpdateCore(DiskInfo disk, ImagePlan plan, Place place, bool diagnostics, Report report, bool take, SbJob secure, Twin twin)
         {
             report(0, L.T("Preparing the update..."));
             // (only the system partition of Hades is written, through a handle that cannot write outside it)
@@ -444,12 +445,71 @@ namespace Hades.Installer
             DiskInfo now = Current(disk, place, 0, keep, false);
             At("current");
             using (DiskPin pin = DiskPin.Take(now, true, ChangedBefore))
-                return UpdateOn(pin, plan, diagnostics, report, take, secure, keep);
+                return UpdateOn(pin, plan, diagnostics, report, take, secure, keep, twin);
+        }
+
+        // What names the LibreELEC Hades of a disk (Twin), read only
+        static Twin.Marks MarksOf(DiskInfo d, PartitionInfo system, PartitionInfo storage)
+        {
+            var m = new Twin.Marks();
+            m.Number = d.Number;
+            m.Name = d.ShownName;
+            m.Size = Words.Size(d.Size);
+            m.HasSerial = Disks.BootSerial(d.Number, system, out m.Serial);
+            m.StorageFs = Disks.StorageUuid(d.Number, storage);
+            Guid a = FirmwareBoot.PartitionGuid(d.Number, system.Offset), b = FirmwareBoot.PartitionGuid(d.Number, storage.Offset);
+            if (a != Guid.Empty && b != Guid.Empty) m.Partitions = a.ToString("D") + " " + b.ToString("D");
+            return m;
+        }
+
+        // Another connected drive that is a copy of this one, which is about to be updated, or null. Reads only, and only the disks
+        // that the installer would offer (FirmwareBoot.HadesDisks): never the disk of Windows nor a protected one. A copy inside
+        // the same PC that Windows keeps offline, because the two have one GUID, is looked at as well. Never throws: a drive that
+        // cannot be read is no reason not to update this one.
+        public static Twin FindTwin(DiskInfo disk)
+        {
+            try
+            {
+                PartitionInfo system, storage;
+                if (!Disks.FindHades(disk, out system, out storage)) return null;
+                Keep all = Disks.Keeping(null), windows = new Keep();
+                windows.Windows = all.Windows;
+                windows.WindowsDisks.AddRange(all.WindowsDisks);
+                List<string> guarded = Disks.Protected();
+                var others = new List<Twin.Marks>();
+                foreach (DiskInfo d in Disks.List())
+                {
+                    if (d.Number == disk.Number || d.PartitionStyle != 2) continue;
+                    bool offline = d.IsOffline;
+                    d.IsOffline = d.IsReadOnly = false; // (it is only read)
+                    string why = Disks.Classify(d, d.Removable ? Place.Usb : Place.Internal, 0, windows, guarded);
+                    PartitionInfo otherSystem, otherStorage;
+                    if (why != null || !Disks.FindHades(d, out otherSystem, out otherStorage)) continue;
+                    others.Add(MarksOf(d, otherSystem, otherStorage));
+                    Log.Line("copies: disk " + d.Number + " has Hades too" + (offline ? " (offline in Windows)" : ""));
+                }
+                if (others.Count == 0) return null;
+                Twin twin = Twin.Of(MarksOf(disk, system, storage), others);
+                if (twin == null) return null;
+                string no;
+                using (FileStream raw = Native.OpenDisk(disk.Number, false))
+                    twin.StorageCanChange = Identity.StorageCopies(DiagFolder.Reader(new DiskSlice(raw, storage.Offset, storage.Size), storage.Size),
+                                                                   storage.Size, out no) != null;
+                Log.Line("copies: disk " + disk.Number + " and another one share" + (twin.Serial ? " the serial number of the boot partition" : "") +
+                         (twin.StorageFs ? " the UUID of the storage" + (twin.StorageCanChange ? "" : " (not changed: " + no + ")") : "") +
+                         (twin.Partitions ? " the GUIDs of the partitions" : ""));
+                return twin;
+            }
+            catch (Exception e)
+            {
+                Log.Line("copies: could not be looked for: " + e.Message);
+                return null;
+            }
         }
 
         // (what is read of the disk before its system partition is taken is read while the pin says that it is that disk: what is
         // decided from it is about that disk)
-        static DiagKeep UpdateOn(DiskPin pin, ImagePlan plan, bool diagnostics, Report report, bool take, SbJob secure, Keep keep)
+        static DiagKeep UpdateOn(DiskPin pin, ImagePlan plan, bool diagnostics, Report report, bool take, SbJob secure, Keep keep, Twin twin)
         {
             DiskInfo now = pin.Disk;
             PartitionInfo system, storage;
@@ -467,10 +527,17 @@ namespace Hades.Installer
                     "The Hades storage on that disk cannot be read (the partition that keeps your settings does not have the " +
                     "expected format). Nothing was touched."));
             // the serial number of its boot partition, which the new one keeps (Identity): its boot menus name it, and it is never
-            // given that of the image or a new one
+            // given that of the image; a new one only where another connected drive is a copy of this one, as the question said (twin)
             uint serial;
             if (!Disks.BootSerial(now.Number, system, out serial)) throw new InvalidOperationException(NotFound);
-            Ids ids = Identity.Keep(serial);
+            Ids ids = Identity.Keep(twin != null && twin.Serial ? Identity.NewSerial(serial, plan.Id.ImageSerial) : serial);
+            // (and so the UUID of its storage, where that is only its superblocks: written once the system partition was taken)
+            string renewed = twin != null && twin.StorageFs && twin.StorageCanChange ? Identity.NewUuid() : null;
+            if (renewed != null)
+            {
+                Log.Line("update: the storage gets the UUID " + renewed + " (it has " + existing + ", as a copy of this drive)");
+                existing = renewed;
+            }
             // Secure Boot: which key signs, from the state of the disk (read only): the certificate on its system partition, the key slot of its
             // storage. A key that is made new goes into the slot only once the system partition has been taken, further down.
             SbBuild build = null;
@@ -488,6 +555,7 @@ namespace Hades.Installer
                      (take ? ", taking the partition if it is in use" : "") +
                      ": system #" + system.Number + " at " + system.Offset + "; the storage is " + existing +
                      " (the image names " + plan.StorageUuid + "); the boot partition is " + Identity.SerialText(serial) +
+                     (ids.Serial != serial ? ", and is now " + Identity.SerialText(ids.Serial) + ", as a copy of this drive has that one" : "") +
                      " (the image's is " + (plan.Id.SerialText ?? "?") + ")");
             var part = new Engine.Target();
             DiagKeep kept;
@@ -526,6 +594,11 @@ namespace Hades.Installer
                         SbSlot.WriteTo(slotStream, storage.Size, secure.Key.Pem());
                     Log.Line("secure boot: the key is in the key slot of the storage");
                 }
+                // (as the key: where it does not go in, nothing was written; and an update that fails later names, the next time, the
+                // UUID that the storage has then)
+                if (renewed != null)
+                    using (FileStream store = pin.OpenPartition(storage.Number, storage.Offset, storage.Size))
+                        Identity.RenewStorage(store, storage.Size, renewed);
                 Engine.Write(plan, new[] { part }, all, Bar(report), null);
                 if (part.Result.Verified) DiagFolder.Confirm(kept, DiagFolder.Reader(stream, system.Size), system.Size);
             }

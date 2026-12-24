@@ -2523,6 +2523,13 @@ namespace Hades.Installer
                     confirm.Show();
                     Save(confirm, Path.Combine(directory, "7-confirm-update.png"));
                 }
+                // another connected drive is a copy of this one
+                var twin = new Twin { Name = "Samsung T7 (931 GB)", OtherName = "SanDisk Extreme (931 GB)", Serial = true, StorageFs = true, Partitions = true };
+                using (ConfirmForm confirm = MainForm.AskUpdate(has, Path.GetFileName(image ?? "LibreELEC-Generic.x86_64-2.0.img.gz"), false, "", twin))
+                {
+                    confirm.Show();
+                    Save(confirm, Path.Combine(directory, "7b-confirm-update-copies.png"));
+                }
                 // its system partition is open in a program that does not let go of it: the question that is
                 // asked then, where WSL is running and where it is not
                 using (ConfirmForm take = MainForm.AskTake(has, 'H', true))

@@ -66,6 +66,9 @@ namespace Hades.Installer
         static readonly string[] SyslinuxEntries = { "run", "internal", "live" };
         static readonly string[] GrubEntries = { "Run", "Run (internal disks read-only)", "Live" };
         public const string OnceBegin = "# hades-once-begin", OnceEnd = "# hades-once-end";
+        // The lines of the menu of the systems of this computer, where it is turned on in the settings of LibreELEC Hades
+        // (usr/lib/libreelec/hades-systems-menu puts them there, and puts them again after an update)
+        public const string SystemsBegin = "# hades-systems-begin", SystemsEnd = "# hades-systems-end";
 
         // The end of the line of the BIOS text menu for a wait of so many seconds
         public static string Words(int seconds)
@@ -185,19 +188,20 @@ namespace Hades.Installer
         }
 
         // The lines of a menu, without their line ends, and without a block that an update put in for one start
-        // (usr/share/bootloader/update.sh; the system takes it out at its next start). Null where a block does not end.
+        // (usr/share/bootloader/update.sh; the system takes it out at its next start), nor the block of the menu of the
+        // systems of this computer, which waits as the menu does. Null where a block does not end.
         static List<string> Lines(string text)
         {
             var lines = new List<string>();
-            bool skip = false;
+            string end = null;
             foreach (string raw in text.Split('\n'))
             {
                 string l = raw.EndsWith("\r") ? raw.Substring(0, raw.Length - 1) : raw;
-                if (!skip && l == OnceBegin) { skip = true; continue; }
-                if (skip && l == OnceEnd) { skip = false; continue; }
-                if (!skip) lines.Add(l);
+                if (end == null && (l == OnceBegin || l == SystemsBegin)) { end = l == OnceBegin ? OnceEnd : SystemsEnd; continue; }
+                if (end != null && l == end) { end = null; continue; }
+                if (end == null) lines.Add(l);
             }
-            return skip ? null : lines;
+            return end != null ? null : lines;
         }
 
         // The number of a line that is the prefix and a number (leading zeros allowed), and only that; -1 otherwise

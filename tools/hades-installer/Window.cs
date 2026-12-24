@@ -1567,9 +1567,27 @@ namespace Hades.Installer
             ImagePlan chosen = plan;
             bool diagnose = diagnostics.Checked && chosen.SwitchOffset >= 0;
             if (!OriginAccepted(NewSecureJob(chosen) != null)) return;
-            using (ConfirmForm confirm = AskUpdate(disk, Path.GetFileName(imagePath), place == Place.Internal && chosen.HidesOtherDisks, SecureNote(true)))
+            // (another drive that is a copy of this one: said before the update, which gives this one identifiers of its own)
+            Twin twin = null;
+            bool namesAnother = false;
+            if (Test == null)
+            {
+                Cursor = Cursors.WaitCursor;
+                try
+                {
+                    twin = Operations.FindTwin(disk);
+                    // (a start menu that names the storage of another drive is no reason not to update: the update writes it again)
+                    PartitionInfo system, storage;
+                    string why = "";
+                    namesAnother = twin == null && Disks.FindHades(disk, out system, out storage) &&
+                                   !Disks.OneHades(disk.Number, system, storage, out why);
+                    if (namesAnother) Log.Line("update: disk " + disk.Number + ": " + why);
+                }
+                finally { Cursor = Cursors.Default; }
+            }
+            using (ConfirmForm confirm = AskUpdate(disk, Path.GetFileName(imagePath), place == Place.Internal && chosen.HidesOtherDisks, SecureNote(true), twin, namesAnother))
                 if (confirm.ShowDialog(this) != DialogResult.OK) return;
-            RunUpdate(disk, chosen, place, diagnose, imagePath, false, false);
+            RunUpdate(disk, chosen, place, diagnose, imagePath, false, false, twin);
         }
 
         // Whether the image may be written: one that LibreELEC Hades signed, at once; one that it did not sign (an image of an
@@ -1616,14 +1634,14 @@ namespace Hades.Installer
         // take: the system partition is taken from the programs that have it open. Never the first time: a
         // partition that is in use is left as it was, and the user is asked (AskTake). Either they close
         // what has it open and update again, or they have it taken, and the update is done once more.
-        void RunUpdate(DiskInfo disk, ImagePlan chosen, Place place, bool diagnose, string image, bool take, bool newKey)
+        void RunUpdate(DiskInfo disk, ImagePlan chosen, Place place, bool diagnose, string image, bool take, bool newKey, Twin twin)
         {
             SbJob secureJob = NewSecureJob(chosen);
             if (secureJob != null) secureJob.AllowNewKey = newKey;
             Log.Line("start update " + place + (take ? ", taking the partition" : "") + ": disk " + disk.Number + " " + disk.Name +
                      " <- " + image + (secureJob != null ? ", Secure Boot" + (newKey ? " with a new key" : "") : ""));
             showSteps = true;
-            Run(delegate(object s, DoWorkEventArgs e) { e.Result = Operations.Update(disk, chosen, place, diagnose, Report, take, secureJob); },
+            Run(delegate(object s, DoWorkEventArgs e) { e.Result = Operations.Update(disk, chosen, place, diagnose, Report, take, secureJob, twin); },
                 delegate(object result) { ShowDone(disk, place, true, result as DiagKeep, secureJob); },
                 delegate(Exception error)
                 {
@@ -1638,7 +1656,7 @@ namespace Hades.Installer
                                                                     null, L.T("Make a new key and update")))
                                 again = ask.ShowDialog(this) == DialogResult.OK;
                             Log.Line("secure boot: the key of the disk is not in its storage: the user " + (again ? "has a new one made" : "does not"));
-                            if (again) RunUpdate(disk, chosen, place, diagnose, image, take, true);
+                            if (again) RunUpdate(disk, chosen, place, diagnose, image, take, true, twin);
                             else LoadDisks();
                             return true;
                         }
@@ -1655,7 +1673,7 @@ namespace Hades.Installer
                         taken = ask.ShowDialog(this) == DialogResult.OK;
                     Log.Line("the partition is in use (WSL running: " + wsl + "): the user " +
                              (taken ? "has it taken" : "leaves it as it is"));
-                    if (taken) RunUpdate(disk, chosen, place, diagnose, image, true, newKey);
+                    if (taken) RunUpdate(disk, chosen, place, diagnose, image, true, newKey, twin);
                     else LoadDisks();
                     return true;
                 });
@@ -1860,12 +1878,15 @@ namespace Hades.Installer
 
         // hidesOthers: the disk is inside the PC and the image hides the other internal disks by itself (the
         // Hades that is replaced may be one that saw them)
-        public static ConfirmForm AskUpdate(DiskInfo disk, string imageName, bool hidesOthers = false, string secureNote = "")
+        // twin: another connected drive that is a copy of this one, or null; namesAnother: its start menu does not name its storage
+        public static ConfirmForm AskUpdate(DiskInfo disk, string imageName, bool hidesOthers = false, string secureNote = "", Twin twin = null, bool namesAnother = false)
         {
             string others = !hidesOthers ? "" : "\r\n\r\n" + L.T(
                 "With this version, Hades inside the PC does not see the other NVMe and SATA disks. An entry of its start menu shows " +
                 "them, read-only.");
             string details = disk.Title + "\r\n" + SerialLine(disk) + "\r\n\r\n" +
+                (twin != null ? twin.Text(disk.ShownName) + "\r\n\r\n" : "") +
+                (namesAnother ? L.T("The start menu of this drive names another drive. The update puts that right.") + "\r\n\r\n" : "") +
                 L.F("The Hades system on this drive is replaced by the one in the image ({0}).", imageName) + "\r\n\r\n" +
                 L.T("Your settings, your add-ons and whatever you have saved in Hades are not touched. No other disk is touched.") + "\r\n\r\n" +
                 L.T("The boot partition of Hades (Windows calls it LIBREELEC) is replaced whole: if you put anything there by hand, " +

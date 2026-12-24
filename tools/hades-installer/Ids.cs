@@ -18,7 +18,10 @@
 // Next to the data of a disk, Windows makes the two partitions and gives them GUIDs of its own; the serial number and the
 // UUID are new as for the whole disk. An update writes the system partition of the image over the one of the disk: the
 // serial number that the disk has already goes into it, and its menus name it and the storage that the disk has (never
-// those of the image, nor new ones). A part that this installer does not know in an image (menus that name the boot
+// those of the image, nor new ones), but where another drive that is connected is a copy of that disk (Twins): then its
+// boot partition gets a serial number of its own, and its storage a UUID of its own where that is only the superblocks
+// (StorageCopies), so that the two can be told apart. The GUIDs of the disk and of its partitions stay, as the entries of
+// the firmware and the secret of the drive name them. A part that this installer does not know in an image (menus that name the boot
 // partition in other places, a file system whose UUID cannot be changed without making its checksums again) is left as
 // the image has it, which is what was written before; an update then refuses, as it cannot keep what the disk has.
 // The system itself keeps them from then on: its updates copy files to the boot partition and leave its boot sector, and
@@ -63,6 +66,60 @@ namespace Hades.Installer
         public List<byte[]> Supers = new List<byte[]>();
         internal List<int> SuperHave = new List<int>();
         internal bool BackupsAdded;
+    }
+
+    // Another drive with the LibreELEC Hades of this one: a copy of it, whole (a clone made with another program), or both
+    // written from one image by a program that gives them the identifiers of the image. The PC that starts with the two
+    // connected can take the boot partition of one and the storage of the other.
+    sealed class Twin
+    {
+        public string Name = "", OtherName = ""; // this drive and the other one, as the texts name them
+        public bool Serial, StorageFs, Partitions; // what the two share
+        public bool StorageCanChange;              // the UUID of the storage of this drive can be changed (StorageCopies)
+
+        // What a drive has. (An identifier that could not be read is like no other.)
+        public sealed class Marks
+        {
+            public string Name = "", Size = "";
+            public int Number;
+            public bool HasSerial;
+            public uint Serial;
+            public string StorageFs, Partitions; // the UUID of the storage's file system; the GUIDs of the table
+
+            public string Shown(Marks other)
+            {
+                // (two drives of one model and size: by the number that Windows gives them)
+                bool alike = other.Name == Name && other.Size == Size;
+                return Name + " (" + Size + (alike ? ", " + L.F("disk {0}", Number) : "") + ")";
+            }
+        }
+
+        // The first of the others that shares something with this drive, or null
+        public static Twin Of(Marks mine, IEnumerable<Marks> others)
+        {
+            foreach (Marks o in others)
+            {
+                if (o.Number == mine.Number) continue;
+                var t = new Twin();
+                t.Serial = mine.HasSerial && o.HasSerial && mine.Serial == o.Serial;
+                t.StorageFs = mine.StorageFs != null && mine.StorageFs == o.StorageFs;
+                t.Partitions = mine.Partitions != null && mine.Partitions == o.Partitions;
+                if (!t.Serial && !t.StorageFs && !t.Partitions) continue;
+                t.Name = mine.Shown(o);
+                t.OtherName = o.Shown(mine);
+                return t;
+            }
+            return null;
+        }
+
+        // What the question before an update says of it
+        public string Text(string model)
+        {
+            string text = L.F("Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.", Name, OtherName);
+            if (Serial || (StorageFs && StorageCanChange))
+                text += "\r\n" + L.F("This update gives the {0} a new identifier. Your settings and add-ons stay.", model);
+            return text + "\r\n" + L.T("Unplug the other drive before you restart.");
+        }
     }
 
     static class Identity
@@ -250,7 +307,7 @@ namespace Hades.Installer
 
         static uint U32(byte[] b, int at) { return BitConverter.ToUInt32(b, at); }
 
-        const uint IncompatCsumSeed = 0x2000, Incompat64Bit = 0x80, RoCompatMetadataCsum = 0x400, RoCompatSparse = 0x1, CompatSparse2 = 0x200;
+        const uint IncompatCsumSeed = 0x2000, IncompatRecover = 0x4, Incompat64Bit = 0x80, RoCompatMetadataCsum = 0x400, RoCompatSparse = 0x1, CompatSparse2 = 0x200;
 
         // Whether a superblock is one whose UUID can be changed by itself: its checksum covers it, and nothing else does
         // (metadata_csum with metadata_csum_seed: the checksums of everything else start from a seed of their own, which
@@ -348,10 +405,8 @@ namespace Hades.Installer
             }
             if (KnowsSerial(plan))
             {
-                uint serial;
-                do serial = BitConverter.ToUInt32(Random(4), 0); while (serial == 0 || serial == plan.Id.ImageSerial);
                 ids.HasSerial = true;
-                ids.Serial = serial;
+                ids.Serial = NewSerial(plan.Id.ImageSerial);
             }
             if (KnowsStorage(plan))
             {
@@ -360,6 +415,14 @@ namespace Hades.Installer
                 ids.StorageFs = uuid;
             }
             return ids;
+        }
+
+        // A serial number for a boot partition: none of those
+        public static uint NewSerial(params uint[] not)
+        {
+            uint serial;
+            do serial = BitConverter.ToUInt32(Random(4), 0); while (serial == 0 || Array.IndexOf(not, serial) >= 0);
+            return serial;
         }
 
         // An update: the serial number of the boot partition that the disk has already
@@ -392,6 +455,76 @@ namespace Hades.Installer
             foreach (long at in plan.Id.BootNames) patches.Add(Make(at, text));
             foreach (long at in plan.Id.Searches) patches.Add(Make(at, text));
             return patches;
+        }
+
+        // Where the superblocks of a storage that is in use are (from the start of the partition), when its UUID can be changed in
+        // them and nowhere else: the file system was shut down cleanly, with no error and nothing in its journal (which would
+        // put the old superblock back), its copies are where they have to be, and every one is as SuperOk says, with one UUID.
+        // null, and why, otherwise. (Reads only.)
+        public static List<long> StorageCopies(Func<long, int, byte[]> read, long size, out string why)
+        {
+            why = "";
+            try
+            {
+                byte[] first = read(1024, Super);
+                if (!SuperOk(first)) { why = "its superblock is not one that is changed by itself"; return null; }
+                if ((first[0x3A] & 1) == 0 || (first[0x3A] & 2) != 0) { why = "its file system was not shut down cleanly, or has errors"; return null; }
+                if ((U32(first, 0x60) & IncompatRecover) != 0) { why = "its journal has to be replayed"; return null; }
+                var at = new List<long> { 1024 };
+                at.AddRange(Backups(first, size));
+                foreach (long a in at)
+                {
+                    byte[] sb = read(a, Super);
+                    if (!SuperOk(sb)) { why = "the copy of its superblock at " + a + " is not one that is changed by itself"; return null; }
+                    for (int k = 0; k < 16; ++k)
+                        if (sb[0x68 + k] != first[0x68 + k]) { why = "the copy of its superblock at " + a + " has another UUID"; return null; }
+                }
+                return at;
+            }
+            catch (Exception e) { why = "its superblocks could not be read: " + e.Message; return null; }
+        }
+
+        // The UUID of a storage that is in use, in every superblock (StorageCopies looks at it again): the copies first and the
+        // first superblock last, in whole pieces of 4096 bytes, and read back. Where something fails, the old bytes are put
+        // back, and it throws: the storage is as it was.
+        public static void RenewStorage(Stream partition, long size, string uuid)
+        {
+            Func<long, int, byte[]> read = DiagFolder.Reader(partition, size);
+            string why;
+            List<long> at = StorageCopies(read, size, out why);
+            if (at == null) throw new InvalidOperationException("the UUID of that storage is not changed: " + why);
+            byte[] u = UuidBytes(uuid);
+            var olds = new List<KeyValuePair<long, byte[]>>();
+            try
+            {
+                for (int i = at.Count - 1; i >= 0; --i)
+                {
+                    long piece = at[i] / 4096 * 4096;
+                    byte[] bytes = read(piece, 4096);
+                    olds.Add(new KeyValuePair<long, byte[]>(piece, (byte[])bytes.Clone()));
+                    int o = (int)(at[i] - piece);
+                    Buffer.BlockCopy(u, 0, bytes, o + 0x68, 16);
+                    Buffer.BlockCopy(BitConverter.GetBytes(Crc32c(0xFFFFFFFFu, bytes, o, 0x3FC)), 0, bytes, o + 0x3FC, 4);
+                    partition.Seek(piece, SeekOrigin.Begin);
+                    partition.Write(bytes, 0, bytes.Length);
+                }
+                partition.Flush();
+                // (from the disk, not from what the reader remembers)
+                Func<long, int, byte[]> fresh = DiagFolder.Reader(partition, size);
+                List<long> after = StorageCopies(fresh, size, out why);
+                if (after == null || after.Count != at.Count || Engine.Ext4Uuid(fresh(0, 2048)) != uuid)
+                    throw new IOException("the superblocks do not read back as what was written " + why);
+            }
+            catch (Exception)
+            {
+                for (int i = olds.Count - 1; i >= 0; --i)
+                {
+                    partition.Seek(olds[i].Key, SeekOrigin.Begin);
+                    partition.Write(olds[i].Value, 0, olds[i].Value.Length);
+                }
+                partition.Flush();
+                throw;
+            }
         }
 
         // The UUID of the storage's file system in each of its superblocks, each with its checksum made again

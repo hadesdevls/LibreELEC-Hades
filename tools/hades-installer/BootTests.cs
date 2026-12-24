@@ -152,6 +152,15 @@ namespace Hades.Installer
             one("with the block of one start after an update", Syslinux("TIMEOUT 030\n" + BootMenus.OnceBegin + "\nMENU SHIFTKEY\nTIMEOUT 1\n" + BootMenus.OnceEnd + "\n", say3),
                 Grub("set timeout=\"03\"\n" + BootMenus.OnceBegin + "\nset timeout_style=\"hidden\"\nset timeout=\"1\"\n" + BootMenus.OnceEnd + "\n"), "read/3/");
             one("with that block cut short", Syslinux("TIMEOUT 030\n" + BootMenus.OnceBegin + "\nTIMEOUT 1\n", say3), Grub("set timeout=\"03\"\n"), "unread/0/");
+            string systems = BootMenus.SystemsBegin + "\nif [ \"${hades_menu}\" = \"run\" ]; then\n\tset timeout=0\n" +
+                             "elif [ \"${hades_menu}\" = \"all\" ]; then\n\tunset timeout\nset timeout=\"09\"\nfi\n";
+            one("with the menu of the systems of this computer turned on", Syslinux("TIMEOUT 030\n", say3),
+                Grub("set timeout=\"03\"\n" + systems + BootMenus.SystemsEnd + "\n"), "read/3/");
+            one("with that menu, and the block of one start before it", Syslinux("TIMEOUT 030\n", say3),
+                Grub("set timeout=\"03\"\n" + BootMenus.OnceBegin + "\nset timeout=\"1\"\n" + BootMenus.OnceEnd + "\n" + systems +
+                     BootMenus.SystemsEnd + "\n"), "read/3/");
+            one("with the lines of that menu cut short, or ended as the other block ends", Syslinux("TIMEOUT 030\n", say3),
+                Grub("set timeout=\"03\"\n" + systems + BootMenus.OnceEnd + "\n"), "unread/0/");
             one("with Windows line ends", Syslinux("TIMEOUT 030\n", say3, "1", "0", true), Grub("set timeout=\"03\"\n", "1", "0").Replace("\n", "\r\n"),
                 "read/3/i915.hdmi_hdr_gmp");
             one("of BIOS only", Syslinux("TIMEOUT 010\n", BootMenus.Words(1), "0", "1"), null, "read/1/amdgpu.dvbridge_dce");

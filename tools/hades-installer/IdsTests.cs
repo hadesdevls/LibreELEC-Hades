@@ -109,6 +109,105 @@ namespace Hades.Installer
             return outside;
         }
 
+        // A drive that is a copy of another connected one: what is said, and the identifiers that its update gives it
+        static void TwinChecks(ImagePlan plan, byte[] img, Func<uint, byte[]> update, uint has)
+        {
+            Func<int, string, uint, string, string, Twin.Marks> marks = delegate(int number, string name, uint serial, string fs, string parts)
+            {
+                return new Twin.Marks { Number = number, Name = name, Size = "931 GB", HasSerial = serial != 0, Serial = serial, StorageFs = fs, Partitions = parts };
+            };
+            const string fsA = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0", fsB = "1f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+            Twin.Marks one = marks(1, "Samsung T7", has, fsA, "p1 p2"), copy = marks(2, "SanDisk Extreme", has, fsA, "p1 p2"),
+                       other = marks(3, "Kingston", 0x11112222, fsB, "p3 p4"), done = marks(2, "SanDisk Extreme", 0x33334444, fsB, "p1 p2"),
+                       same = marks(2, "Samsung T7", has, fsA, "p1 p2"), unread = marks(4, "Unread", 0, null, null);
+            Twin a = Twin.Of(one, new[] { other, copy }), b = Twin.Of(copy, new[] { one, other });
+            Check("two drives that are copies are found in either order, and each is named", a != null && b != null && a.Serial && a.StorageFs &&
+                  a.Partitions && a.Name == "Samsung T7 (931 GB)" && a.OtherName == "SanDisk Extreme (931 GB)" && b.Name == a.OtherName && b.OtherName == a.Name);
+            Check("... none with the copy unplugged, with drives that have nothing in common, nor with one that cannot be read",
+                  Twin.Of(one, new Twin.Marks[0]) == null && Twin.Of(one, new[] { other, unread, one }) == null && Twin.Of(unread, new[] { unread, marks(5, "x", 0, null, null) }) == null);
+            Twin renewed = Twin.Of(one, new[] { done }), alike = Twin.Of(one, new[] { same });
+            Check("... a copy that has identifiers of its own already is still said (its partitions have the same GUIDs), without a new identifier",
+                  renewed != null && !renewed.Serial && !renewed.StorageFs && renewed.Partitions && renewed.Text("Samsung T7").Contains("SanDisk Extreme") &&
+                      !renewed.Text("Samsung T7").Contains(L.F("This update gives the {0} a new identifier. Your settings and add-ons stay.", "Samsung T7")) &&
+                      a.Text("Samsung T7").Contains(L.F("This update gives the {0} a new identifier. Your settings and add-ons stay.", "Samsung T7")));
+            Check("... two of one model and size are told apart by their number", alike != null && alike.Name != alike.OtherName);
+
+            uint read, fresh = Identity.NewSerial(has, TestSerial);
+            byte[] sys = update(fresh);
+            Check("update of a copy: its boot partition gets a serial number that is neither the one of the two nor the image's, and all its menus name it",
+                  fresh != has && fresh != TestSerial && fresh != 0 && Identity.SerialOf(sys, out read) && read == fresh &&
+                      Count(sys, Identity.SerialText(fresh)) == 12 && Count(sys, Identity.SerialText(has)) == 0);
+
+            // its storage: a UUID of its own, in the superblock and its copy, and not one byte more
+            var store = new byte[P2Size * S];
+            for (int i = 0; i < store.Length; ++i) store[i] = (byte)(i * 7 + (i >> 12));
+            Action<int, Action<byte[]>> put = delegate(int group, Action<byte[]> change)
+            {
+                byte[] sb = Superblock(fsA, group);
+                sb[0x3A] = 1;
+                if (change != null) change(sb);
+                Put32(sb, 0x3FC, Identity.Crc32c(0xFFFFFFFFu, sb, 0, 0x3FC));
+                Buffer.BlockCopy(sb, 0, store, group == 0 ? 1024 : 8193 * 1024, 1024);
+            };
+            put(0, null);
+            put(1, null);
+            string why;
+            Func<ProbeStream> open = delegate { var m = new MemoryStream(); m.Write(store, 0, store.Length); return new ProbeStream(m); };
+            Func<ProbeStream, byte[]> all = delegate(ProbeStream s) { var x = new byte[store.Length]; s.Position = 0; s.Read(x, 0, x.Length); return x; };
+            ProbeStream target = open();
+            Identity.RenewStorage(target, store.Length, fsB);
+            byte[] after = all(target);
+            long wrong = 0, changed = 0;
+            for (int i = 0; i < store.Length; ++i)
+            {
+                bool place = false;
+                foreach (int at in new[] { 1024, 8193 * 1024 }) place |= (i >= at + 0x68 && i < at + 0x78) || (i >= at + 0x3FC && i < at + 0x400);
+                if (store[i] != after[i]) { if (place) ++changed; else ++wrong; }
+            }
+            List<long> copies = Identity.StorageCopies(DiagFolder.Reader(after), after.Length, out why);
+            Check("... and its storage a UUID of its own, in its superblock and the copy of it, the copy first, and nothing else changes",
+                  wrong == 0 && changed > 2 && copies != null && copies.Count == 2 && Engine.Ext4Uuid(after) == fsB && target.Writes.Count == 2 &&
+                      target.Writes[0] == 8192 * 1024 && target.Writes[1] == 0);
+            ProbeStream flips = open();
+            flips.FlipAt = 8193 * 1024 + 0x70;
+            bool refused = Throws(delegate { Identity.RenewStorage(flips, store.Length, fsB); });
+            flips.FlipAt = -1;
+            Check("... a storage whose superblocks do not all have one UUID and right checksums is left as it is", refused && flips.Writes.Count == 0 && Sha(all(flips), 0, store.Length) == Sha(store, 0, store.Length));
+            var late = new LateFlip(open(), 8193 * 1024 + 0x70);
+            Check("... and where what was written does not read back, the old bytes are put back",
+                  Throws(delegate { Identity.RenewStorage(late, store.Length, fsB); }) && late.Ends() && Sha(all(late.Under), 0, store.Length) == Sha(store, 0, store.Length));
+            bool left = true;
+            foreach (Action<byte[]> change in new Action<byte[]>[] { delegate(byte[] sb) { sb[0x3A] = 0; }, delegate(byte[] sb) { sb[0x3A] = 3; },
+                                                                     delegate(byte[] sb) { sb[0x60] |= 4; }, delegate(byte[] sb) { sb[0x61] &= 0xDF; } })
+            {
+                put(0, change);
+                ProbeStream not = open();
+                left &= Identity.StorageCopies(DiagFolder.Reader(store), store.Length, out why) == null && why.Length > 0 &&
+                        Throws(delegate { Identity.RenewStorage(not, store.Length, fsB); }) && not.Writes.Count == 0;
+            }
+            Check("... nor is one that was not shut down cleanly, that has errors, whose journal has to be replayed or whose other checksums come from its UUID", left);
+        }
+
+        // A stream that gives a byte back wrong once something was written to it
+        sealed class LateFlip : Stream
+        {
+            public readonly ProbeStream Under;
+            readonly long at;
+            // (whether it did, and from now on it does not)
+            public bool Ends() { bool did = Under.FlipAt >= 0; Under.FlipAt = -1; return did; }
+            public LateFlip(ProbeStream under, long at) { Under = under; this.at = at; }
+            public override bool CanRead { get { return true; } }
+            public override bool CanSeek { get { return true; } }
+            public override bool CanWrite { get { return true; } }
+            public override long Length { get { return Under.Length; } }
+            public override long Position { get { return Under.Position; } set { Under.Position = value; } }
+            public override void Flush() { Under.Flush(); }
+            public override long Seek(long offset, SeekOrigin origin) { return Under.Seek(offset, origin); }
+            public override void SetLength(long value) { Under.SetLength(value); }
+            public override int Read(byte[] buffer, int offset, int count) { return Under.Read(buffer, offset, count); }
+            public override void Write(byte[] buffer, int offset, int count) { Under.Write(buffer, offset, count); if (Under.Writes.Count == 2) Under.FlipAt = at; }
+        }
+
         static void IdentityChecks(string directory)
         {
             string file = Path.Combine(directory, "ids.img"), back = Path.Combine(directory, "ids-written.img");
@@ -195,6 +294,8 @@ namespace Hades.Installer
                 Check("... a disk written before (the serial number of its image) keeps it: only the storage is named otherwise",
                       Identity.SerialOf(old, out read) && read == TestSerial && Count(old, "1234-5678") == 12 && different > 0 &&
                           different <= 4 * Engine.UuidLength);
+
+                TwinChecks(plan, img, update, has);
 
                 // what this installer does not know is left as the image has it, and an update refuses it
                 File.WriteAllBytes(file, IdImage(7));

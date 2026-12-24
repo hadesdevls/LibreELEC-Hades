@@ -89,6 +89,10 @@ Updating to a new version
   the Linux of Windows, keeps open the disk drives that were connected when it started, without showing
   it anywhere: close WSL first, or finish what you are doing there and let the installer take the
   partition. Do not let it take the partition while you are copying something from it.
+  If another connected drive is a copy of the one that you update (made with a program that clones
+  drives, for example), the installer names both before it starts: the PC can mix them up when it
+  starts. The drive that is updated gets a new identifier of its own; unplug the other one before you
+  restart.
 
 If something does not work: diagnostics
   Hades can keep what is needed to find out why: which graphics cards and displays the PC has, the logs

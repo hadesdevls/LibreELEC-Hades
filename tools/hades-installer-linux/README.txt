@@ -70,6 +70,11 @@ LibreELEC Hades installs it by itself; otherwise it asks on its screen first, an
 it. An older release is not installed this way: go back from LibreELEC Hades (Settings > LibreELEC > Updates >
 Available Versions), or write the image of that release.
 
+If another connected drive is a copy of the one that you update (made with a program that clones drives, for example),
+the program names both before it asks: the PC can mix them up when it starts. The drive that is updated gets a new
+identifier of its own, in its boot partition and, where that is safe, in its storage; unplug the other one before you
+restart.
+
 
 What it never does
 ------------------

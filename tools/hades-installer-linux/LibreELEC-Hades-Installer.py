@@ -5658,6 +5658,217 @@ def hades_partuuids(read, found):
     return gpt_partuuid(read, found[0][2]), gpt_partuuid(read, found[1][2])
 
 
+# Two drives that are copies of each other. A clone made with another program, or two drives written from one image by one
+# that leaves them the identifiers of the image, have the same serial number in their boot partition and the same UUID in
+# their storage: the PC that starts with the two connected can take the boot partition of one and the storage of the
+# other. An update of one of them gives it identifiers of its own, as the installer for Windows does (Twin): the serial
+# number, in the boot sector and wherever the boot menus name it, and the UUID of the storage, where that is only its
+# superblocks. The GUIDs of the disk and of its partitions stay: the entries of the firmware and the secret of the drive
+# name them.
+
+SYSTEMS_MENU = 'hades-systems'  # (the folder of the menu of the systems of this computer, in EFI/BOOT: hades-systems-menu)
+
+
+class Renewal:
+    '''What an update writes to give the drive new identifiers, or to put right menus that name others: system and
+    storage, each [(first byte in the partition, the bytes there, the new ones)].'''
+
+    def __init__(self):
+        self.system, self.storage = [], []
+        self.why = self.why_storage = ''   # why it cannot be (in English, for the log)
+        self.serial = self.fs = None       # what the drive has after it, as text
+
+
+def _menu_file(fat, entries, name):
+    '''[(first byte in the partition, bytes)] of the pieces of a file, in order; None where there is none.'''
+    e = dir_find(entries, name)
+    if e is None or e.folder or not e.size:
+        return None
+    if e.size > 256 * 1024:
+        raise ValueError(f'{name} is too large to be a boot menu')
+    chain = fat.chain(e.first, (e.size + fat.cluster_bytes - 1) // fat.cluster_bytes)
+    if chain is None or len(chain) * fat.cluster_bytes < e.size:
+        raise ValueError(f'{name}: its chain of clusters is broken')
+    left, out = e.size, []
+    for c in chain:
+        out.append((fat.cluster_at(c), fat.cluster(c)[:min(left, fat.cluster_bytes)]))
+        left -= len(out[-1][1])
+    return out
+
+
+def _names_in(pieces, before, length):
+    '''[(first byte in the file, value)] of what follows each before in a file (its pieces), length bytes long.'''
+    data = b''.join(x for _, x in pieces)
+    out, at = [], data.find(before)
+    while at >= 0:
+        value = data[at + len(before):at + len(before) + length]
+        if len(value) == length:
+            out.append((at + len(before), value))
+        at = data.find(before, at + 1)
+    return out
+
+
+def _put_in(pieces, changes):
+    '''[(first byte in the partition, the bytes there, the new ones)] for changes [(first byte in the file, bytes)] of a
+    file, one for each cluster that changes, whole.'''
+    data = bytearray(b''.join(x for _, x in pieces))
+    for at, value in changes:
+        data[at:at + len(value)] = value
+    out, done = [], 0
+    for where, old in pieces:
+        new = bytes(data[done:done + len(old)])
+        done += len(old)
+        if new != old:
+            out.append((where, old, new))
+    return out
+
+
+def storage_copies(read, size):
+    '''([where the superblocks of a storage that is in use are], ''), when its UUID can be changed in them and nowhere
+    else: the file system was shut down cleanly, with no error and nothing in its journal (which would put the old
+    superblock back), and every copy is as super_ok() says, with one UUID; (None, why) otherwise.'''
+    first = read(1024, SUPER)
+    if not super_ok(first):
+        return None, 'its superblock is not one that is changed by itself'
+    if first[0x3A] & 3 != 1:
+        return None, 'its file system was not shut down cleanly, or has errors'
+    if _u32(first, 0x60) & 4:
+        return None, 'its journal has to be replayed'
+    places = [1024] + super_backups(first, size)
+    for at in places:
+        sb = read(at, SUPER)
+        if not super_ok(sb) or sb[0x68:0x78] != first[0x68:0x78]:
+            return None, f'the copy of its superblock at {at} is not one that is changed with it'
+    return places, ''
+
+
+def renewal(read, system, storage, serial=None, fs=None):
+    '''The Renewal of the LibreELEC Hades at system and storage (find_hades) of the disk that read(offset, length) reads:
+    with the serial number serial and the UUID fs (None: those that it has; its menus are then put right where they name
+    others). fs is left out where the storage cannot be given one (why_storage). Reads only.'''
+    out = Renewal()
+
+    def of_system(o, n):
+        return read(system[0] + o, n)
+
+    def of_storage(o, n):
+        return read(storage[0] + o, n)
+
+    try:
+        fat = Fat16(of_system, system[1])
+        boot = of_system(0, SECTOR)
+        at, _ = serial_offset(boot)
+        if at != 39:
+            raise ValueError('its boot sector has no serial number')
+        sb = of_storage(1024, SUPER)
+        if len(sb) != SUPER or sb[0x38:0x3A] != b'\x53\xef':
+            raise ValueError('its storage has no ext4 file system')
+        if fs:
+            places, out.why_storage = storage_copies(of_storage, storage[1])
+            if places is None:
+                fs = None
+        now_fs = str(uuid.UUID(bytes=bytes(sb[0x68:0x78])))
+        out.serial, out.fs = serial_text(_u32(boot, at) if serial is None else serial), fs or now_fs
+        root = dir_list(fat.root)
+
+        def folder(entries, name):
+            e = dir_find(entries, name)
+            chain = fat.chain(e.first, 256) if e and e.folder else None
+            return dir_list(b''.join(fat.cluster(c) for c in chain)) if chain else []
+
+        efi_boot = folder(folder(root, 'EFI'), 'BOOT')
+        files = [f for f in (_menu_file(fat, root, 'syslinux.cfg'), _menu_file(fat, efi_boot, 'grub.cfg')) if f]
+        boots = [_names_in(f, b'boot=UUID=', 9) for f in files]
+        searches = [_names_in(f, GRUB_SEARCH, 9) for f in files]
+        disks = [[x for x in _names_in(f, b'disk=UUID=', 36) if UUID_RE.fullmatch(x[1].decode('latin-1'))] for f in files]
+        if len(files) != 2 or [len(x) for x in boots] != [4, 4] or sum(len(x) for x in searches) not in (0, 4) or \
+                sum(len(x) for x in disks) != 4:
+            raise ValueError(f'its boot menus are not the ones this program knows ({len(files)} files, '
+                             f'{sum(map(len, boots))} entries, {sum(map(len, searches))} searches, {sum(map(len, disks))} of the storage)')
+        for f, b, g, k in zip(files, boots, searches, disks):
+            # (a name in the other case is the same one)
+            changes = [(o, out.serial.encode()) for o, v in b + g if v.decode('latin-1').upper() != out.serial]
+            out.system += _put_in(f, changes + [(o, out.fs.encode()) for o, v in k if v.decode('latin-1') != out.fs])
+        # (the menu of the systems of this computer, where it is turned on, looks for the storage too)
+        menu = _menu_file(fat, folder(efi_boot, SYSTEMS_MENU), 'menu.cfg')
+        if menu:
+            out.system += _put_in(menu, [(o, out.fs.encode()) for o, v in _names_in(menu, b'--set=hades_storage ', 36)
+                                         if v.decode('latin-1') == now_fs])
+        if serial is not None:
+            new = bytearray(boot)
+            struct.pack_into('<I', new, at, serial)
+            out.system.append((0, bytes(boot), bytes(new)))
+        if fs:
+            for place in reversed(places):
+                old = of_storage(place, SUPER)
+                new = bytearray(old)
+                new[0x68:0x78] = uuid.UUID(fs).bytes
+                struct.pack_into('<I', new, 0x3FC, crc32c(new[:0x3FC]))
+                out.storage.append((place, old, bytes(new)))
+    except (ValueError, OSError, struct.error) as e:
+        out.why, out.system, out.storage = str(e), [], []
+    return out
+
+
+def renew(plan, system_fd, storage_fd, write=os.pwrite, sync=os.fsync):
+    '''Writes a Renewal: the storage, the boot menus and the boot sector, read back. Where something fails, or what is
+    there is not what was read, what was written is put back, and it raises OSError.'''
+    todo = [(storage_fd, *c) for c in plan.storage] + [(system_fd, *c) for c in plan.system]
+    for fd, at, old, _ in todo:
+        if os.pread(fd, len(old), at) != old:
+            raise OSError(errno.EIO, 'what is there is not what was read before')
+    done = []
+    try:
+        for fd, at, old, new in todo:
+            done.append((fd, at, old))
+            if write(fd, new, at) != len(new):
+                raise OSError(errno.EIO, 'a write was cut short')
+        for fd in {t[0] for t in todo}:
+            sync(fd)
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        for fd, at, _, new in todo:
+            if os.pread(fd, len(new), at) != new:
+                raise OSError(errno.EIO, 'what is read back is not what was written')
+    except OSError:
+        for fd, at, old in reversed(done):
+            try:
+                os.pwrite(fd, old, at)
+            except OSError as e:
+                log(f'update: the old bytes at {at} could not be put back: {e}')
+        for fd in {t[0] for t in done}:
+            try:
+                os.fsync(fd)
+            except OSError:
+                pass
+        raise
+
+
+def hades_marks(read, found):
+    '''What names the LibreELEC Hades at found of a disk: (the serial number of its boot partition, the UUID of its
+    storage, its two PARTUUIDs), each None where it cannot be read.'''
+    boot, sb = read(found[0][0], SECTOR), read(found[1][0] + 1024, SUPER)
+    at = serial_offset(boot)[0]
+    ids = hades_partuuids(read, found)
+    return (_u32(boot, at) if at >= 0 else None,
+            str(uuid.UUID(bytes=bytes(sb[0x68:0x78]))) if len(sb) == SUPER and sb[0x38:0x3A] == b'\x53\xef' else None,
+            ids if all(ids) else None)
+
+
+def twin_of(name, marks):
+    '''(the name of another drive that is a copy of the drive name, which of their three marks are the same) from marks,
+    {name: hades_marks()}; None where there is none.'''
+    for other in sorted(marks):
+        same = tuple(a is not None and a == b for a, b in zip(marks[name], marks[other]))
+        if other != name and any(same):
+            return other, same
+    return None
+
+
+def drive_name(d):
+    '''A drive in a sentence: its model, its size and its path.'''
+    return f'{d.model or d.path} ({human(d.size)}, {d.path})'
+
+
 def update_drive_check(d, found, partuuids, keep, lister=None):
     '''Raises Stop unless the drive is still the disk d that the person confirmed, with LibreELEC Hades where it was:
     listed again (lister(keep), else list_disks) the same disk (same_disk) and one that may be updated, open the same
@@ -5743,6 +5954,54 @@ def storage_check(d, part, mountinfo='/proc/self/mountinfo'):
     return check
 
 
+def free_part(d, part):
+    '''Unmounts what the desktop mounted of the partition part of the drive d; a Stop where something else has it
+    mounted, or it cannot be.'''
+    for point, source in sorted(d.mounts, key=lambda m: -len(m[0])):
+        if source != part.path:
+            continue
+        if not point.startswith(REMOVABLE_MOUNTS):
+            raise Stop(F('{0} is mounted from it: unmount it first.', point))
+        r = subprocess.run(['umount', point], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        if r.returncode != 0:
+            raise Stop(F('{0} cannot be unmounted: {1}', point, r.stdout.strip()))
+        say(F('Unmounted {0}.', point))
+
+
+def renew_drive(d, system, storage, sys_part, store_part, serial, fs, still):
+    '''The new identifiers of the drive d (renewal, renew), once the person said yes: its two partitions are opened for
+    this program alone. still(part): the still of storage_still for each. Returns whether it was done; where it could
+    not be, nothing of it was, and the update goes on.'''
+    fds = []
+    try:
+        for part in (sys_part, store_part):
+            free_part(d, part)
+            fd = open_alone(part.path)
+            fds.append(fd)
+            if not same_device(fd, d):
+                raise Stop(T('The drive changed while it was being prepared. Nothing was written: start again.'))
+            still(part)(fd)
+
+        # (read again now that they are of this program alone, as the partitions that they are)
+        def read(o, n):
+            return os.pread(fds[0], n, o) if o < system[1] else os.pread(fds[1], n, o - system[1])
+
+        plan = renewal(read, (0, system[1], system[2]), (system[1], storage[1], storage[2]), serial, fs)
+        if plan.why or not (plan.system or plan.storage):
+            log(f'update: the identifiers of the drive are left as they are: {plan.why or "nothing to change"}')
+            return not plan.why
+        renew(plan, fds[0], fds[1])
+        log(f'update: the boot partition is now {plan.serial} and the storage {plan.fs}'
+            + (f' (its UUID is left: {plan.why_storage})' if plan.why_storage else ''))
+        return True
+    except OSError as e:
+        log(f'update: the identifiers of the drive could not be changed: {e}')
+        return False
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
 def command_update(args):
     tar_arg, to, secure = args.get('file'), args.get('to'), bool(args.get('secure_boot'))
     need_root()
@@ -5771,7 +6030,7 @@ def command_update(args):
                      'with it). SHA256SUMS is not enough: LibreELEC Hades with Secure Boot does not read it, and installs '
                      'nothing else by itself. Nothing was copied.'))
     disks = list_disks((tar, os.path.abspath(__file__)))
-    hades = {}
+    hades, marks = {}, {}
     for d in disks:
         if update_problem(d):
             continue
@@ -5781,6 +6040,7 @@ def command_update(args):
                 found = find_hades(read)
                 if found:
                     hades[d.name] = found, hades_partuuids(read, found)
+                    marks[d.name] = hades_marks(read, found)
             finally:
                 os.close(fd)
         except OSError:
@@ -5800,15 +6060,7 @@ def command_update(args):
     sb_key = None
     if secure:
         # (the storage is read and written as a partition: nothing may have it mounted)
-        for point, source in sorted(d.mounts, key=lambda m: -len(m[0])):
-            if source != store_part.path:
-                continue
-            if not point.startswith(REMOVABLE_MOUNTS):
-                raise Stop(F('{0} is mounted from it: unmount it first.', point))
-            r = subprocess.run(['umount', point], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-            if r.returncode != 0:
-                raise Stop(F('{0} cannot be unmounted: {1}', point, r.stdout.strip()))
-            say(F('Unmounted {0}.', point))
+        free_part(d, store_part)
         fd, read = disk_reader(d.path)
         try:
             sb_key = sb_check_update(read, system, storage, store_part.path)
@@ -5849,6 +6101,37 @@ def command_update(args):
     else:
         say(T('Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen '
               'before it installs it, and with Secure Boot it does not install it.'))
+    # another connected drive that is a copy of this one, and menus that name another drive: said before the question
+    twin, new_serial, new_fs, put_right = twin_of(d.name, marks), None, None, False
+    if d.name in marks and marks[d.name][0] is not None:
+        if twin and twin[1][0]:
+            new_serial = marks[d.name][0]
+            while new_serial in (0, *(m[0] for m in marks.values())):
+                new_serial = struct.unpack('<I', os.urandom(4))[0]
+        if twin and twin[1][1]:
+            new_fs = str(uuid.uuid4())
+        fd, read = disk_reader(d.path)
+        try:
+            look = renewal(read, system, storage, new_serial, new_fs)
+            put_right = not look.why and not twin and bool(look.system)
+        finally:
+            os.close(fd)
+        if twin or put_right:
+            log(f'update: {"a copy of " + twin[0] + " " + str(twin[1]) if twin else "its menus name another drive"}'
+                + (f'; not changed: {look.why or look.why_storage}' if look.why or look.why_storage else ''))
+        if look.why or (not look.system and not look.storage):
+            new_serial = new_fs = None
+    if twin:
+        other = next(x for x in disks if x.name == twin[0])
+        say()
+        # Translators: {0} and {1} are drives: Samsung T7 (931 GB, /dev/sdb)
+        say(F('Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.',
+              drive_name(d), drive_name(other)))
+        if new_serial or new_fs:
+            say(F('This update gives the {0} a new identifier. Your settings and add-ons stay.', d.model or d.path))
+        say(T('Unplug the other drive before you restart.'))
+    elif put_right:
+        say(T('The start menu of this drive names another drive. The update puts that right.'))
     # Translators: what the person types to confirm: a word, or two, in capitals where the language has them; at most 20 characters
     word = T('UPDATE')
     log(f'update: {tar} ({v.size} bytes; ' + (f'{new["version"]}, vouched for by {proof.how}' if proof else
@@ -5885,6 +6168,13 @@ def command_update(args):
         say(T('Copying...'))
         dest = place_update(store.point, tar, v, remove)
         log(f'update: placed as {os.path.relpath(dest, store.point)} in the storage of {d.path}, written and read back')
+    if new_serial or new_fs or put_right:
+        # (last, once the update is in its place: a drive whose update was refused stays as it was)
+        if not renew_drive(d, system, storage, sys_part, store_part, new_serial, new_fs,
+                           lambda part: storage_still(d, part, (system, storage), partuuids, tar)):
+            say(T('The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two '
+                  'drives connected.') if twin else
+                T('The start menu of the drive could not be put right: it still names another drive.'))
     say(F('Done: {0} is in the folder of updates of the drive, written and read back. Start '
           'LibreELEC Hades from it: it installs the update and starts again.', os.path.basename(dest)))
     return 0
@@ -7784,6 +8074,177 @@ def selftest_ids(t):
     t.check('a FAT32 keeps its serial number at 67, and in the copy of its boot sector; one without the signature of the '
             'extended record has none', serial_offset(fat32) == (67, 6) and serial_offset(fat16)[0] == -1)
     shutil.rmtree(d)
+
+
+def _copies_disk():
+    '''A drive as one that has started: a GPT, a system partition in a FAT16 with its boot menus, one of them in clusters
+    that are not in order, and a storage (_superblock) that was shut down cleanly. (its bytes, system, storage)'''
+    menu = ''.join(f'LABEL e{k}\nAPPEND boot=UUID=1234-5678 {"disk=UUID=" + IMAGE_FS if k < 2 else "live"} quiet {"x" * 90 * k}\n'
+                   for k in range(4)).encode()
+    grub = b''.join(b'menuentry "e%d" {\n\t%s1234-5678\n\tlinux /KERNEL boot=UUID=1234-5678 %s quiet\n}\n%s' %
+                    (k, GRUB_SEARCH, b'disk=UUID=' + IMAGE_FS.encode() if k < 2 else b'live', b'# ' + b'y' * 200 + b'\n') for k in range(4))
+    systems = b'search --no-floppy --fs-uuid --set=hades_storage ' + IMAGE_FS.encode() + b'\n'
+    size, fat_sectors, spc = 8 * 1024 * 1024, 64, 1
+    data_at = (1 + 2 * fat_sectors) * SECTOR + 512 * 32
+    table = [0] * ((size - data_at) // SECTOR + 2)
+    table[0], table[1] = 0xFFF8, 0xFFFF
+    b = bytearray(size)
+    struct.pack_into('<HBHBHHBH', b, 11, SECTOR, spc, 1, 2, 512, size // SECTOR, 0xF8, fat_sectors)
+    b[38] = 0x29
+    struct.pack_into('<I', b, 39, 0x12345678)
+    b[43:54] = HADES_LABEL.ljust(11).encode()
+    b[510:512] = b'\x55\xaa'
+    free = list(range(2, 200))
+    free = free[::2] + free[1::2]
+
+    def put(data):
+        chain = [free.pop(0) for _ in range(max(1, (len(data) + SECTOR - 1) // SECTOR))]
+        for i, c in enumerate(chain):
+            table[c] = chain[i + 1] if i + 1 < len(chain) else 0xFFFF
+            piece = data[i * SECTOR:(i + 1) * SECTOR]
+            b[data_at + (c - 2) * SECTOR:data_at + (c - 2) * SECTOR + len(piece)] = piece
+        return chain[0]
+
+    def entry(name, data, attr=0x20):
+        e = bytearray(_entry(name, attr))
+        struct.pack_into('<HI', e, 26, put(data), 0 if attr == 0x10 else len(data))
+        return bytes(e)
+
+    deep = entry(b'MENU    CFG', systems)
+    boot = entry(b'GRUB    CFG', grub) + b''.join(_long_entries(SYSTEMS_MENU, b'HADES-~1   ')) + entry(b'HADES-~1   ', deep, 0x10)
+    root = _entry(b'LIBREELEC  ', 0x08) + entry(b'EFI        ', entry(b'BOOT       ', boot, 0x10), 0x10) + entry(b'SYSLINUXCFG', menu)
+    b[(1 + 2 * fat_sectors) * SECTOR:(1 + 2 * fat_sectors) * SECTOR + len(root)] = root
+    for copy in range(2):
+        at = (1 + copy * fat_sectors) * SECTOR
+        b[at:at + 2 * len(table)] = struct.pack(f'<{len(table)}H', *table)
+    store = bytearray(bytes(range(251)) * (8 * 1024 * 1024 // 251 + 1))[:8 * 1024 * 1024]
+    for group, at in ((0, 1024), (1, 2049 * 1024), (3, 6145 * 1024)):
+        sb = _superblock(IMAGE_FS, group)
+        sb[0x3A] = 1
+        struct.pack_into('<I', sb, 0x3FC, crc32c(sb[:0x3FC]))
+        store[at:at + SUPER] = sb
+    raw = _gpt_image(HEAD + size + len(store) + HEAD, [(ESP_TYPE_TEST, HEAD, size), (LINUX_TYPE, HEAD + size, len(store))])
+    raw[HEAD:HEAD + size] = b
+    raw[HEAD + size:HEAD + size + len(store)] = store
+    return bytearray(raw), (HEAD, size, 1), (HEAD + size, len(store), 2)
+
+
+def selftest_copies(t):
+    '''Two drives that are copies of each other: how they are told, and the identifiers that an update gives one.'''
+    d = t.fresh('copies')
+    raw, system, storage = _copies_disk()
+
+    def reader(b):
+        return lambda o, n: bytes(b[o:o + n])
+
+    ids = hades_marks(reader(raw), (system, storage))
+    marks = {'sdb': ids, 'sdc': ids, 'sdd': (0x11112222, str(uuid.uuid4()), ('a', 'b')), 'sde': (None, None, None),
+             'sdf': (None, None, None)}
+    t.check('copies: the serial number, the UUID of the storage and the PARTUUIDs are read',
+            ids[0] == 0x12345678 and ids[1] == IMAGE_FS and len(ids[2]) == 2)
+    t.check('copies: each of the two finds the other, in either order; another drive, one that cannot be read and one alone find none',
+            twin_of('sdb', marks) == ('sdc', (True, True, True)) and twin_of('sdc', marks) == ('sdb', (True, True, True)) and
+            twin_of('sdd', marks) is None and twin_of('sde', marks) is None and twin_of('sdb', {'sdb': ids}) is None)
+    t.check('copies: one that has its own identifiers already is still a copy (its PARTUUIDs)',
+            twin_of('sdb', {'sdb': ids, 'sdc': (1, 'x', ids[2])}) == ('sdc', (False, False, True)))
+    same = renewal(reader(raw), system, storage)
+    t.check(f'copies: a drive whose menus name it needs nothing ({same.why})', not same.why and not same.system and not same.storage)
+    fs, serial = '0f1e2d3c-4b5a-4978-8796-a5b4c3d2e1f0', 0xCAFEF00D
+    plan = renewal(reader(raw), system, storage, serial, fs)
+
+    def apply(plan, **how):
+        path = os.path.join(d, 'disk')
+        _write(path, bytes(raw))
+        fd = os.open(path, os.O_RDWR)
+        s, u = Renewal(), Renewal()
+        s.system = [(system[0] + a, o, n) for a, o, n in plan.system]
+        s.storage = [(storage[0] + a, o, n) for a, o, n in plan.storage]
+        try:
+            renew(s, fd, fd, **how)
+            said = 'done'
+        except OSError as e:
+            said = e.strerror or str(e)
+        finally:
+            os.close(fd)
+        with open(path, 'rb') as f:
+            return said, f.read()
+
+    said, got = apply(plan)
+    f = Fat16(lambda o, n: got[system[0] + o:system[0] + o + n], system[1])
+    files = _sb_files(got, system)
+    text = files['syslinux.cfg'] + files['efi/boot/grub.cfg']
+    before = _sb_files(raw, system)
+    t.check('copies: the new serial number is in the boot sector, the 8 entries and the 4 searches, the new UUID in the 4 entries '
+            'that name the storage and in the menu of the systems, and nothing names the old ones',
+            said == 'done' and _u32(f.read(0, SECTOR), 39) == serial and text.count(b'CAFE-F00D') == 12 and text.count(fs.encode()) == 4 and
+            files['efi/boot/hades-systems/menu.cfg'].count(fs.encode()) == 1 and b'1234-5678' not in got and IMAGE_FS.encode() not in got)
+    t.check('copies: the files are otherwise as they were, byte for byte',
+            {k: v.replace(b'CAFE-F00D', b'1234-5678').replace(fs.encode(), IMAGE_FS.encode()) for k, v in files.items()} == before)
+    supers = [got[storage[0] + at:storage[0] + at + SUPER] for at in (1024, 2049 * 1024, 6145 * 1024)]
+    covered = set()
+    for a, o, n in plan.system:
+        covered.update(range(system[0] + a, system[0] + a + len(o)))
+    for a, o, n in plan.storage:
+        covered.update(range(storage[0] + a + 0x68, storage[0] + a + 0x78))
+        covered.update(range(storage[0] + a + 0x3FC, storage[0] + a + 0x400))
+    t.check('copies: the superblock of the storage and its 2 copies have the new UUID and right checksums, the main one is written '
+            'last, and nothing else of the drive changes',
+            all(super_ok(x) and x[0x68:0x78] == uuid.UUID(fs).bytes for x in supers) and plan.storage[-1][0] == 1024 and
+            all(i in covered for i in range(len(raw)) if raw[i] != got[i]) and len(got) == len(raw))
+    count = len(plan.storage) + len(plan.system)
+    left = []
+    for n in range(count + 2):
+        calls = [n]
+
+        def short(fd, data, at):
+            calls[0] -= 1
+            if calls[0] == -1:
+                os.pwrite(fd, data[:len(data) // 2], at)
+                raise OSError(errno.EIO, 'Input/output error')
+            return os.pwrite(fd, data, at)
+
+        def no_sync(fd):
+            if n == count:
+                raise OSError(errno.EIO, 'Input/output error')
+            os.fsync(fd)
+            if n == count + 1:
+                os.pwrite(fd, b'!', system[0] + plan.system[0][0])
+
+        said, now = apply(plan, write=short, sync=no_sync)
+        left.append(said != 'done' and now == bytes(raw))
+    t.check(f'copies: a failure at each of the {count} writes, of the flush, and of what is read back: the old bytes are put back', all(left))
+    changed = bytearray(raw)
+    keep, raw[system[0] + plan.system[0][0]] = raw[system[0] + plan.system[0][0]], 0x21
+    moved = bytes(raw)
+    said, now = apply(plan)
+    raw[system[0] + plan.system[0][0]] = keep
+    t.check('copies: a drive that is not as it was read is left as it is', said != 'done' and now == moved and changed == raw)
+
+    # what a storage must be to get a UUID of its own; the serial number is changed all the same
+    refused = []
+    for at, value in ((0x3A, 0), (0x3A, 3), (0x60, 0x04), (0x61, 0x00)):
+        b = bytearray(raw)
+        sb = b[storage[0] + 1024:storage[0] + 1024 + SUPER]
+        sb[at] = value
+        struct.pack_into('<I', sb, 0x3FC, crc32c(sb[:0x3FC]))
+        b[storage[0] + 1024:storage[0] + 1024 + SUPER] = sb
+        p = renewal(reader(b), system, storage, serial, fs)
+        refused.append(bool(p.why_storage) and not p.why and not p.storage and p.fs == IMAGE_FS and len(p.system) > 2)
+    b = bytearray(raw)
+    b[storage[0] + 2049 * 1024 + 0x70] ^= 1
+    p = renewal(reader(b), system, storage, serial, fs)
+    refused.append(bool(p.why_storage) and not p.storage)
+    t.check('copies: a storage not shut down cleanly, with errors, with a journal to replay, whose other checksums come from its UUID, or '
+            'with a copy that is not like it keeps its UUID', all(refused))
+    b = bytearray(raw)
+    where = bytes(b).index(b'boot=UUID=1234-5678')
+    b[where + 10:where + 19] = b'9999-0000'
+    p = renewal(reader(b), system, storage)
+    t.check('copies: a menu that names another drive is put right, with the identifiers that the drive has',
+            not p.why and len(p.system) == 1 and p.system[0][2].count(b'1234-5678') > p.system[0][1].count(b'1234-5678') and not p.storage)
+    b[where:where + 4] = b'root'
+    p = renewal(reader(b), system, storage, serial, fs)
+    t.check('copies: menus that this program does not know are left as they are, and so is the drive', p.why and not p.system and not p.storage)
 
 
 def selftest_log(t):
@@ -9764,7 +10225,7 @@ def selftest(folder):
     os.makedirs(folder, exist_ok=True)
     t = SelfTest(os.path.abspath(folder))
     for part in (selftest_ed25519, selftest_sums, selftest_channel, selftest_proofs, selftest_drives, selftest_write,
-                 selftest_source, selftest_download, selftest_diag, selftest_ids, selftest_log, selftest_language,
+                 selftest_source, selftest_download, selftest_diag, selftest_ids, selftest_copies, selftest_log, selftest_language,
                  selftest_reasons, selftest_secure_boot, selftest_drive_secret, selftest_sb_write, selftest_inside,
                  selftest_same_drive, selftest_inside_write, selftest_forget, selftest_boot_next):
         try:
@@ -10019,6 +10480,7 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': 'El firmware de este PC no tiene el certificado de Microsoft que usan los programas de arranque de Linux («Microsoft 3rd Party UEFI CA»), así que Hades no arrancará con Secure Boot activado. En la BIOS busca «Allow Microsoft 3rd Party UEFI CA» o parecido, y actívalo.',
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'La primera vez que arranque Hades sale una pantalla azul (es normal). Elige «Enroll MOK», «Continue», «Yes», escribe el código de 4 cifras que te mostrará este instalador al terminar, y elige «Reboot». Se hace una vez; después Hades arranca sin preguntas.',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'La primera vez que arranque Hades sale una pantalla azul. Elige «Enroll MOK», «Continue», «Yes», escribe este código y elige «Reboot». Solo se pide una vez. Guarda el código hasta entonces.',
+        'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': 'No se pudieron cambiar los identificadores de la unidad y se quedan como estaban: no arranques este PC con las dos unidades conectadas.',
         'The image does not fit on the drive.': 'La imagen no cabe en la unidad.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'La imagen terminó a los {0} bytes, no a los {1}: no está entera.',
         'The image file changed after it was checked. Nothing was written: run this again.': 'El archivo de imagen cambió después de comprobarlo. No se escribió nada: vuelve a ejecutar la orden.',
@@ -10044,6 +10506,8 @@ TEXTS = {
         'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'La política de las claves raíz de LibreELEC Hades está publicada solo en parte ahora mismo (falta su archivo o su firma). No se descargó nada: vuelve a intentarlo dentro de unos minutos.',
         'The signed SHA256SUMS next to this file does not list it.': 'El SHA256SUMS firmado que hay junto a este archivo no lo incluye.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'El SHA256SUMS firmado que hay junto a este archivo le da otra huella: se cambió. Vuelve a descargarlo.',
+        'The start menu of the drive could not be put right: it still names another drive.': 'No se pudo corregir el menú de arranque de la unidad: sigue nombrando otra unidad.',
+        'The start menu of this drive names another drive. The update puts that right.': 'El menú de arranque de esta unidad nombra otra unidad. La actualización lo corrige.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'El almacenamiento de LibreELEC Hades de la unidad tiene {0} libres, y la actualización necesita {1} (el archivo y sitio para que el sistema lo desempaquete). Arranca LibreELEC Hades una vez desde esta unidad si nunca ha arrancado (su primer arranque hace el almacenamiento tan grande como la unidad), o libera espacio en él.',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'El almacenamiento de este Hades todavía no tiene su hueco para la clave. Arranca Hades una vez con esta versión, apágalo y vuelve a actualizar con Secure Boot. No se ha cambiado nada.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'El almacenamiento de este Hades no se apagó limpiamente: arranca Hades, apágalo y vuelve a actualizar. No se ha cambiado nada.',
@@ -10077,8 +10541,11 @@ TEXTS = {
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': 'Este sistema no arrancó por UEFI, o no muestra las variables del firmware (efivarfs): no se pueden leer ni cambiar desde aquí.',
         'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': 'Este sistema no deja escribir en {0}: lo impide algo suyo que protege los discos, no este programa. No se escribió nada.',
         'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': 'Este sistema es LibreELEC Hades y su sellado lo impide: arranca el PC desde otro sistema Linux para escribir este disco.',
+        'This update gives the {0} a new identifier. Your settings and add-ons stay.': 'Esta actualización da a {0} un identificador nuevo. Tus ajustes y tus complementos se quedan.',
+        'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': 'Dos unidades conectadas son copias una de la otra: {0} y {1}. Tu PC puede confundirlas al arrancar.',
         'Unmounted {0}.': 'Desmontado {0}.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Desconecta la unidad y arranca el PC desde ella (el menú de arranque del PC: F8, F11, F12 o Esc, según el fabricante). El primer arranque hace el almacenamiento tan grande como la unidad.',
+        'Unplug the other drive before you restart.': 'Desconecta la otra unidad antes de reiniciar.',
         'UPDATE': 'ACTUALIZAR',
         'Updates LibreELEC Hades on a drive, keeping its settings.': 'Actualiza LibreELEC Hades en una unidad, conservando sus ajustes.',
         'Use {0}? (yes/no)': '¿Usar {0}? (sí/no)',
@@ -10261,6 +10728,7 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': 'Der Firmware dieses PCs fehlt das Microsoft-Zertifikat, das Linux-Bootprogramme verwenden („Microsoft 3rd Party UEFI CA“), daher startet Hades mit eingeschaltetem Secure Boot nicht. Suchen Sie im BIOS nach „Allow Microsoft 3rd Party UEFI CA“ oder Ähnlichem und schalten Sie es ein.',
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'Beim ersten Start von Hades erscheint ein blauer Bildschirm (das ist normal). Wählen Sie „Enroll MOK“, „Continue“, „Yes“, geben Sie den 4-stelligen Code ein, den Ihnen dieses Installationsprogramm nach Abschluss anzeigt, und wählen Sie „Reboot“. Das geschieht nur einmal; danach startet Hades ohne Rückfragen.',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Beim ersten Start von Hades erscheint ein blauer Bildschirm. Wählen Sie „Enroll MOK“, „Continue“, „Yes“, geben Sie diesen Code ein und wählen Sie „Reboot“. Das wird nur einmal verlangt. Bewahren Sie den Code bis dahin auf.',
+        'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': 'Die Kennungen des Laufwerks konnten nicht geändert werden und bleiben, wie sie waren: Starten Sie diesen PC nicht mit beiden Laufwerken.',
         'The image does not fit on the drive.': 'Das Abbild passt nicht auf das Laufwerk.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'Das Abbild endete nach {0} Bytes statt {1}: Es ist nicht vollständig.',
         'The image file changed after it was checked. Nothing was written: run this again.': 'Die Abbilddatei hat sich nach der Prüfung geändert. Es wurde nichts geschrieben: Führen Sie den Befehl erneut aus.',
@@ -10286,6 +10754,8 @@ TEXTS = {
         'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'Die Richtlinie der Stammschlüssel von LibreELEC Hades ist gerade nur zum Teil veröffentlicht (ihre Datei oder ihre Signatur fehlt). Es wurde nichts heruntergeladen: Versuchen Sie es in ein paar Minuten noch einmal.',
         'The signed SHA256SUMS next to this file does not list it.': 'Die signierte SHA256SUMS neben dieser Datei führt sie nicht auf.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'Die signierte SHA256SUMS neben dieser Datei nennt für sie eine andere Prüfsumme: Die Datei wurde verändert. Laden Sie sie erneut herunter.',
+        'The start menu of the drive could not be put right: it still names another drive.': 'Das Startmenü des Laufwerks konnte nicht berichtigt werden: Es nennt weiterhin ein anderes Laufwerk.',
+        'The start menu of this drive names another drive. The update puts that right.': 'Das Startmenü dieses Laufwerks nennt ein anderes Laufwerk. Das Update berichtigt das.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'Der Speicher von LibreELEC Hades auf dem Laufwerk hat {0} frei, und das Update benötigt {1} (die Datei und Platz, damit das System sie entpacken kann). Starten Sie LibreELEC Hades einmal auf diesem Laufwerk, falls es noch nie gestartet wurde (beim ersten Start wird der Speicher so groß wie das Laufwerk), oder geben Sie darin etwas Platz frei.',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'Der Speicher dieses Hades hat noch keinen Schlüsselplatz. Starten Sie Hades einmal mit dieser Version, fahren Sie es herunter und kommen Sie zurück, um mit Secure Boot zu aktualisieren. Es wurde nichts geändert.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'Der Speicher dieses Hades wurde nicht sauber heruntergefahren: Starten Sie Hades, fahren Sie es herunter und aktualisieren Sie erneut. Es wurde nichts geändert.',
@@ -10319,8 +10789,11 @@ TEXTS = {
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': 'Dieses System wurde nicht per UEFI gestartet oder zeigt die Variablen der Firmware nicht (efivarfs): Sie lassen sich von hier aus weder lesen noch ändern.',
         'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': 'Dieses System lässt nicht zu, dass auf {0} geschrieben wird: Etwas darin, das die Datenträger schützt, verweigert es, nicht dieses Programm. Es wurde nichts geschrieben.',
         'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': 'Dieses System ist LibreELEC Hades, und seine Versiegelung verweigert es: Starten Sie den PC von einem anderen Linux-System, um diesen Datenträger zu beschreiben.',
+        'This update gives the {0} a new identifier. Your settings and add-ons stay.': 'Dieses Update gibt {0} eine neue Kennung. Ihre Einstellungen und Add-ons bleiben erhalten.',
+        'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': 'Zwei angeschlossene Laufwerke sind Kopien voneinander: {0} und {1}. Ihr PC kann sie beim Start verwechseln.',
         'Unmounted {0}.': '{0} ausgehängt.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Ziehen Sie das Laufwerk ab und starten Sie den PC davon (das Bootmenü des PCs: F8, F11, F12 oder Esc, je nach Hersteller). Beim ersten Start wird der Speicher so groß wie das Laufwerk.',
+        'Unplug the other drive before you restart.': 'Trennen Sie das andere Laufwerk, bevor Sie neu starten.',
         'UPDATE': 'AKTUALISIEREN',
         'Updates LibreELEC Hades on a drive, keeping its settings.': 'Aktualisiert LibreELEC Hades auf einem Laufwerk und behält dessen Einstellungen.',
         'Use {0}? (yes/no)': '{0} verwenden? (ja/nein)',
@@ -10503,6 +10976,7 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': "Le microprogramme de ce PC n'a pas le certificat Microsoft qu'utilisent les programmes de démarrage de Linux («\xa0Microsoft 3rd Party UEFI CA\xa0»), donc Hades ne démarrera pas avec Secure Boot activé. Dans le BIOS, cherchez «\xa0Allow Microsoft 3rd Party UEFI CA\xa0» ou similaire, et activez-le.",
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': "La première fois que Hades démarre, un écran bleu apparaît (c'est normal). Choisissez «\xa0Enroll MOK\xa0», «\xa0Continue\xa0», «\xa0Yes\xa0», saisissez le code à 4 chiffres que ce programme d'installation vous montre à la fin, puis choisissez «\xa0Reboot\xa0». Cela ne se fait qu'une fois\xa0; ensuite Hades démarre sans aucune question.",
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': "La première fois que Hades démarre, un écran bleu apparaît. Choisissez «\xa0Enroll MOK\xa0», «\xa0Continue\xa0», «\xa0Yes\xa0», saisissez ce code puis choisissez «\xa0Reboot\xa0». Il n'est demandé qu'une seule fois. Conservez le code jusque-là.",
+        'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': "Les identifiants du disque n'ont pas pu être changés et restent tels quels : ne démarrez pas ce PC avec les deux disques connectés.",
         'The image does not fit on the drive.': "L'image ne tient pas sur le lecteur.",
         'The image ended after {0} bytes, not {1}: it is not whole.': "L'image s'est arrêtée après {0} octets, et non {1}\xa0: elle n'est pas entière.",
         'The image file changed after it was checked. Nothing was written: run this again.': "Le fichier image a changé après sa vérification. Rien n'a été écrit : relancez la commande.",
@@ -10528,6 +11002,8 @@ TEXTS = {
         'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': "La politique des clés racines de LibreELEC Hades n'est publiée qu'en partie pour le moment (son fichier ou sa signature manque). Rien n'a été téléchargé : réessayez dans quelques minutes.",
         'The signed SHA256SUMS next to this file does not list it.': 'Le SHA256SUMS signé à côté de ce fichier ne le contient pas.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'Le SHA256SUMS signé à côté de ce fichier lui donne une autre somme de contrôle\xa0: il a été modifié. Téléchargez-le de nouveau.',
+        'The start menu of the drive could not be put right: it still names another drive.': "Le menu de démarrage du disque n'a pas pu être corrigé : il désigne toujours un autre disque.",
+        'The start menu of this drive names another drive. The update puts that right.': 'Le menu de démarrage de ce disque désigne un autre disque. La mise à jour corrige cela.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': "Le stockage de LibreELEC Hades sur le lecteur a {0} de libre, et la mise à jour en demande {1} (le fichier, et de la place pour que le système le décompresse). Démarrez une fois LibreELEC Hades sur ce lecteur s'il n'a jamais démarré (son premier démarrage agrandit le stockage à la taille du lecteur), ou libérez de l'espace dedans.",
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': "Le stockage de ce Hades n'a pas encore son emplacement de clé. Démarrez Hades une fois avec cette version, éteignez-le, puis revenez mettre à jour avec Secure Boot. Rien n'a été modifié.",
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': "Le stockage de ce Hades n'a pas été arrêté proprement\xa0: démarrez Hades, éteignez-le, puis mettez à jour de nouveau. Rien n'a été modifié.",
@@ -10561,8 +11037,11 @@ TEXTS = {
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': "Ce système n'a pas démarré en UEFI, ou il ne montre pas les variables du microprogramme (efivarfs)\xa0: on ne peut ni les lire ni les modifier d'ici.",
         'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': "Ce système ne laisse pas écrire sur {0}\xa0: quelque chose en lui qui protège les disques le refuse, pas ce programme. Rien n'a été écrit.",
         'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': 'Ce système est LibreELEC Hades, et son scellement le refuse\xa0: démarrez le PC depuis un autre système Linux pour écrire sur ce disque.',
+        'This update gives the {0} a new identifier. Your settings and add-ons stay.': 'Cette mise à jour donne un nouvel identifiant à {0}. Vos réglages et vos extensions restent.',
+        'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': "Deux disques connectés sont des copies l'un de l'autre : {0} et {1}. Votre PC peut les confondre au démarrage.",
         'Unmounted {0}.': '{0} démonté.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Débranchez le lecteur et démarrez le PC dessus (le menu de démarrage du PC\xa0: F8, F11, F12 ou Échap, selon le fabricant). Au premier démarrage, le stockage prend la taille du lecteur.',
+        'Unplug the other drive before you restart.': "Débranchez l'autre disque avant de redémarrer.",
         'UPDATE': 'METTRE À JOUR',
         'Updates LibreELEC Hades on a drive, keeping its settings.': 'Met à jour LibreELEC Hades sur un lecteur, en conservant ses réglages.',
         'Use {0}? (yes/no)': 'Utiliser {0}\xa0? (oui/non)',
@@ -10745,6 +11224,7 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': 'Il firmware di questo PC non ha il certificato Microsoft che usano i programmi di avvio di Linux («Microsoft 3rd Party UEFI CA»), quindi Hades non partirà con Secure Boot attivo. Nel BIOS cerca «Allow Microsoft 3rd Party UEFI CA» o simile e attivalo.',
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'La prima volta che Hades parte compare una schermata blu (è normale). Scegli «Enroll MOK», «Continue», «Yes», digita il codice di 4 cifre che questo programma di installazione ti mostra a lavoro finito e scegli «Reboot». Si fa una volta sola; poi Hades parte senza domande.',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'La prima volta che Hades parte compare una schermata blu. Scegli «Enroll MOK», «Continue», «Yes», digita questo codice e scegli «Reboot». Viene chiesto una volta sola. Conserva il codice fino ad allora.',
+        'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': "Non è stato possibile cambiare gli identificatori dell'unità, che restano com'erano: non avviare questo PC con le due unità collegate.",
         'The image does not fit on the drive.': "L'immagine non entra nell'unità.",
         'The image ended after {0} bytes, not {1}: it is not whole.': "L'immagine è terminata dopo {0} byte, non {1}: non è integra.",
         'The image file changed after it was checked. Nothing was written: run this again.': 'Il file immagine è cambiato dopo il controllo. Non è stato scritto nulla: ripeti il comando.',
@@ -10770,6 +11250,8 @@ TEXTS = {
         'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'La politica delle chiavi radice di LibreELEC Hades al momento è pubblicata solo in parte (manca il suo file o la sua firma). Non è stato scaricato nulla: riprova tra qualche minuto.',
         'The signed SHA256SUMS next to this file does not list it.': 'Il SHA256SUMS firmato accanto a questo file non lo elenca.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'Il SHA256SUMS firmato accanto a questo file gli dà un altro checksum: è stato modificato. Scaricalo di nuovo.',
+        'The start menu of the drive could not be put right: it still names another drive.': "Non è stato possibile correggere il menu di avvio dell'unità: indica ancora un'altra unità.",
+        'The start menu of this drive names another drive. The update puts that right.': "Il menu di avvio di questa unità indica un'altra unità. L'aggiornamento lo corregge.",
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': "L'archivio di LibreELEC Hades sull'unità ha {0} liberi e l'aggiornamento ne richiede {1} (il file, e lo spazio perché il sistema lo decomprima). Avvia LibreELEC Hades una volta su questa unità se non è mai partito (il primo avvio rende l'archivio grande quanto l'unità), oppure libera dello spazio al suo interno.",
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': "L'archivio di questo Hades non ha ancora il suo slot della chiave. Avvia Hades una volta con questa versione, spegnilo e torna ad aggiornare con Secure Boot. Non è stato modificato nulla.",
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': "L'archivio di questo Hades non è stato chiuso correttamente: avvia Hades, spegnilo e aggiorna di nuovo. Non è stato modificato nulla.",
@@ -10803,8 +11285,11 @@ TEXTS = {
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': 'Questo sistema non si è avviato tramite UEFI, oppure non mostra le variabili del firmware (efivarfs): da qui non si possono né leggere né modificare.',
         'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': 'Questo sistema non consente di scrivere su {0}: lo rifiuta qualcosa al suo interno che protegge i dischi, non questo programma. Non è stato scritto nulla.',
         'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': 'Questo sistema è LibreELEC Hades e il suo sigillo lo rifiuta: avvia il PC da un altro sistema Linux per scrivere su questo disco.',
+        'This update gives the {0} a new identifier. Your settings and add-ons stay.': 'Questo aggiornamento assegna un nuovo identificatore a {0}. Le impostazioni e gli add-on restano.',
+        'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': "Due unità collegate sono copie l'una dell'altra: {0} e {1}. Il PC può confonderle all'avvio.",
         'Unmounted {0}.': '{0} smontato.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': "Scollega l'unità e avvia il PC da essa (il menu di avvio del PC: F8, F11, F12 o Esc, a seconda del produttore). Il primo avvio rende l'archivio grande quanto l'unità.",
+        'Unplug the other drive before you restart.': "Scollega l'altra unità prima di riavviare.",
         'UPDATE': 'AGGIORNA',
         'Updates LibreELEC Hades on a drive, keeping its settings.': "Aggiorna LibreELEC Hades su un'unità, conservandone le impostazioni.",
         'Use {0}? (yes/no)': 'Usare {0}? (sì/no)',
@@ -10987,6 +11472,7 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': 'O firmware deste PC não tem o certificado da Microsoft que os programas de inicialização do Linux usam ("Microsoft 3rd Party UEFI CA"), então o Hades não vai iniciar com o Secure Boot ativado. Na BIOS, procure "Allow Microsoft 3rd Party UEFI CA" ou algo parecido e ative.',
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'Na primeira vez que o Hades inicia, aparece uma tela azul (é normal). Escolha "Enroll MOK", "Continue", "Yes", digite o código de 4 dígitos que este instalador mostra ao terminar e escolha "Reboot". Isso é feito uma vez; depois o Hades inicia sem perguntas.',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Na primeira vez que o Hades inicia, aparece uma tela azul. Escolha "Enroll MOK", "Continue", "Yes", digite este código e escolha "Reboot". Isso só é pedido uma vez. Guarde o código até lá.',
+        'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': 'Não foi possível mudar os identificadores da unidade, e eles ficam como estavam: não inicie este PC com as duas unidades conectadas.',
         'The image does not fit on the drive.': 'A imagem não cabe na unidade.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'A imagem terminou após {0} bytes, não {1}: não está inteira.',
         'The image file changed after it was checked. Nothing was written: run this again.': 'O arquivo de imagem mudou depois de ser verificado. Nada foi gravado: execute o comando de novo.',
@@ -11012,6 +11498,8 @@ TEXTS = {
         'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'A política das chaves raiz do LibreELEC Hades está publicada só em parte no momento (falta o arquivo ou a assinatura dela). Nada foi baixado: tente de novo daqui a alguns minutos.',
         'The signed SHA256SUMS next to this file does not list it.': 'O SHA256SUMS assinado ao lado deste arquivo não o inclui.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'O SHA256SUMS assinado ao lado deste arquivo informa outra soma de verificação para ele: ele foi alterado. Baixe-o de novo.',
+        'The start menu of the drive could not be put right: it still names another drive.': 'Não foi possível corrigir o menu de inicialização da unidade: ele ainda indica outra unidade.',
+        'The start menu of this drive names another drive. The update puts that right.': 'O menu de inicialização desta unidade indica outra unidade. A atualização corrige isso.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'O armazenamento do LibreELEC Hades na unidade tem {0} livres, e a atualização precisa de {1} (o arquivo e espaço para o sistema descompactá-lo). Inicie o LibreELEC Hades uma vez nesta unidade se ele nunca iniciou (a primeira inicialização deixa o armazenamento do tamanho da unidade), ou libere espaço nele.',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'O armazenamento deste Hades ainda não tem o espaço da chave. Inicie o Hades uma vez com esta versão, desligue-o e volte para atualizar com o Secure Boot. Nada foi alterado.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'O armazenamento deste Hades não foi desligado corretamente: inicie o Hades, desligue-o e atualize de novo. Nada foi alterado.',
@@ -11045,8 +11533,11 @@ TEXTS = {
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': 'Este sistema não iniciou por UEFI, ou não mostra as variáveis do firmware (efivarfs): não é possível lê-las nem alterá-las daqui.',
         'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': 'Este sistema não deixa gravar em {0}: algo nele que protege os discos recusa isso, não este programa. Nada foi gravado.',
         'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': 'Este sistema é o LibreELEC Hades, e o selo dele recusa isso: inicie o PC por outro sistema Linux para gravar este disco.',
+        'This update gives the {0} a new identifier. Your settings and add-ons stay.': 'Esta atualização dá um novo identificador a {0}. Suas configurações e seus complementos ficam.',
+        'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': 'Duas unidades conectadas são cópias uma da outra: {0} e {1}. O PC pode confundi-las ao iniciar.',
         'Unmounted {0}.': '{0} desmontado.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Desconecte a unidade e inicie o PC por ela (o menu de inicialização do PC: F8, F11, F12 ou Esc, conforme o fabricante). A primeira inicialização deixa o armazenamento do tamanho da unidade.',
+        'Unplug the other drive before you restart.': 'Desconecte a outra unidade antes de reiniciar.',
         'UPDATE': 'ATUALIZAR',
         'Updates LibreELEC Hades on a drive, keeping its settings.': 'Atualiza o LibreELEC Hades em uma unidade, mantendo as configurações dele.',
         'Use {0}? (yes/no)': 'Usar {0}? (sim/não)',
@@ -11229,6 +11720,7 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': 'O firmware deste PC não tem o certificado da Microsoft que os programas de arranque do Linux usam ("Microsoft 3rd Party UEFI CA"), pelo que o Hades não arranca com o Secure Boot ativado. Na BIOS, procure "Allow Microsoft 3rd Party UEFI CA" ou algo semelhante e ative-o.',
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'Na primeira vez que o Hades arranca, aparece um ecrã azul (é normal). Escolha "Enroll MOK", "Continue", "Yes", escreva o código de 4 dígitos que este instalador mostra quando acabar e escolha "Reboot". Faz-se uma vez; depois disso o Hades arranca sem perguntas.',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Na primeira vez que o Hades arranca, aparece um ecrã azul. Escolha "Enroll MOK", "Continue", "Yes", escreva este código e escolha "Reboot". Só é pedido uma vez. Guarde o código até lá.',
+        'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': 'Não foi possível mudar os identificadores da unidade, que ficam como estavam: não arranque este PC com as duas unidades ligadas.',
         'The image does not fit on the drive.': 'A imagem não cabe na unidade.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'A imagem terminou após {0} bytes, e não {1}: não está inteira.',
         'The image file changed after it was checked. Nothing was written: run this again.': 'O ficheiro de imagem mudou depois de ser verificado. Não foi gravado nada: execute o comando de novo.',
@@ -11254,6 +11746,8 @@ TEXTS = {
         'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'A política das chaves de raiz do LibreELEC Hades está, neste momento, publicada só em parte (falta o ficheiro ou a assinatura dela). Não foi transferido nada: tente novamente daqui a alguns minutos.',
         'The signed SHA256SUMS next to this file does not list it.': 'O SHA256SUMS assinado junto deste ficheiro não o inclui.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'O SHA256SUMS assinado junto deste ficheiro dá-lhe outra soma de verificação: foi alterado. Transfira-o de novo.',
+        'The start menu of the drive could not be put right: it still names another drive.': 'Não foi possível corrigir o menu de arranque da unidade: ainda indica outra unidade.',
+        'The start menu of this drive names another drive. The update puts that right.': 'O menu de arranque desta unidade indica outra unidade. A atualização corrige isso.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'O armazenamento do LibreELEC Hades na unidade tem {0} livres, e a atualização precisa de {1} (o ficheiro e espaço para o sistema o descomprimir). Inicie o LibreELEC Hades uma vez nesta unidade, se nunca arrancou (o primeiro arranque dá ao armazenamento o tamanho da unidade), ou liberte espaço nele.',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'O armazenamento deste Hades ainda não tem a ranhura da chave. Inicie o Hades uma vez com esta versão, desligue-o e volte para atualizar com o Secure Boot. Não foi alterado nada.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'O armazenamento deste Hades não foi encerrado corretamente: inicie o Hades, desligue-o e atualize de novo. Não foi alterado nada.',
@@ -11287,8 +11781,11 @@ TEXTS = {
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': 'Este sistema não arrancou por UEFI, ou não mostra as variáveis do firmware (efivarfs): não é possível lê-las nem alterá-las a partir daqui.',
         'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': 'Este sistema não deixa gravar em {0}: algo nele que protege os discos recusa-o, não este programa. Não foi gravado nada.',
         'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': 'Este sistema é o LibreELEC Hades, e o selo dele recusa-o: inicie o PC a partir de outro sistema Linux para gravar este disco.',
+        'This update gives the {0} a new identifier. Your settings and add-ons stay.': 'Esta atualização dá um novo identificador a {0}. As suas definições e os seus extras ficam.',
+        'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': 'Duas unidades ligadas são cópias uma da outra: {0} e {1}. O PC pode confundi-las ao arrancar.',
         'Unmounted {0}.': '{0} desmontado.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Retire a unidade e arranque o PC a partir dela (o menu de arranque do PC: F8, F11, F12 ou Esc, consoante o fabricante). O primeiro arranque dá ao armazenamento o tamanho da unidade.',
+        'Unplug the other drive before you restart.': 'Desligue a outra unidade antes de reiniciar.',
         'UPDATE': 'ATUALIZAR',
         'Updates LibreELEC Hades on a drive, keeping its settings.': 'Atualiza o LibreELEC Hades numa unidade, mantendo as respetivas definições.',
         'Use {0}? (yes/no)': 'Usar {0}? (sim/não)',
@@ -11471,6 +11968,7 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': "De firmware van deze pc heeft het Microsoft-certificaat niet dat Linux-opstartprogramma's gebruiken (“Microsoft 3rd Party UEFI CA”), dus Hades start niet met Secure Boot aan. Zoek in het BIOS naar “Allow Microsoft 3rd Party UEFI CA” of iets dergelijks en schakel het in.",
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'De eerste keer dat Hades start, verschijnt er een blauw scherm (dat is normaal). Kies “Enroll MOK”, “Continue”, “Yes”, typ de code van 4 cijfers die dit installatieprogramma u toont als het klaar is, en kies “Reboot”. Dit gebeurt één keer; daarna start Hades zonder vragen.',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'De eerste keer dat Hades start, verschijnt er een blauw scherm. Kies “Enroll MOK”, “Continue”, “Yes”, typ deze code en kies “Reboot”. Het wordt maar één keer gevraagd. Bewaar de code tot dan.',
+        'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': 'De identificaties van de schijf konden niet worden gewijzigd en blijven zoals ze waren: start deze pc niet met beide schijven aangesloten.',
         'The image does not fit on the drive.': 'Het image past niet op het station.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'Het image eindigde na {0} bytes, niet {1}: het is niet compleet.',
         'The image file changed after it was checked. Nothing was written: run this again.': 'Het imagebestand is veranderd nadat het werd gecontroleerd. Er is niets geschreven: voer de opdracht opnieuw uit.',
@@ -11496,6 +11994,8 @@ TEXTS = {
         'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'Het beleid voor de rootsleutels van LibreELEC Hades is op dit moment maar gedeeltelijk gepubliceerd (het bestand of de handtekening ervan ontbreekt). Er is niets gedownload: probeer het over een paar minuten opnieuw.',
         'The signed SHA256SUMS next to this file does not list it.': 'De ondertekende SHA256SUMS naast dit bestand vermeldt het niet.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'De ondertekende SHA256SUMS naast dit bestand geeft het een andere controlesom: het is gewijzigd. Download het opnieuw.',
+        'The start menu of the drive could not be put right: it still names another drive.': 'Het opstartmenu van de schijf kon niet worden rechtgezet: het noemt nog steeds een andere schijf.',
+        'The start menu of this drive names another drive. The update puts that right.': 'Het opstartmenu van deze schijf noemt een andere schijf. De update zet dat recht.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'De opslag van LibreELEC Hades op het station heeft {0} vrij, en de update heeft {1} nodig (het bestand, en ruimte voor het systeem om het uit te pakken). Start LibreELEC Hades één keer op dit station als het nog nooit is gestart (bij de eerste start wordt de opslag zo groot als het station), of maak er wat ruimte in vrij.',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'De opslag van deze Hades heeft zijn sleutelsleuf nog niet. Start Hades één keer met deze versie, sluit het af en kom terug om bij te werken met Secure Boot. Er is niets gewijzigd.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'De opslag van deze Hades is niet netjes afgesloten: start Hades, sluit het af en werk opnieuw bij. Er is niets gewijzigd.',
@@ -11529,8 +12029,11 @@ TEXTS = {
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': 'Dit systeem is niet via UEFI gestart, of toont de variabelen van de firmware niet (efivarfs): ze zijn van hieruit niet te lezen of te wijzigen.',
         'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': 'Dit systeem laat niet toe dat naar {0} wordt geschreven: iets erin dat de schijven beschermt weigert het, niet dit programma. Er is niets geschreven.',
         'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': 'Dit systeem is LibreELEC Hades en zijn verzegeling weigert het: start de pc vanaf een ander Linux-systeem om naar deze schijf te schrijven.',
+        'This update gives the {0} a new identifier. Your settings and add-ons stay.': 'Deze update geeft {0} een nieuwe identificatie. Je instellingen en add-ons blijven.',
+        'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': 'Twee aangesloten schijven zijn kopieën van elkaar: {0} en {1}. Je pc kan ze bij het opstarten verwisselen.',
         'Unmounted {0}.': '{0} ontkoppeld.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Koppel het station los en start de pc ervan (het opstartmenu van de pc: F8, F11, F12 of Esc, afhankelijk van de fabrikant). Bij de eerste start wordt de opslag zo groot als het station.',
+        'Unplug the other drive before you restart.': 'Koppel de andere schijf los voordat je opnieuw opstart.',
         'UPDATE': 'BIJWERKEN',
         'Updates LibreELEC Hades on a drive, keeping its settings.': 'Werkt LibreELEC Hades op een station bij, met behoud van de instellingen.',
         'Use {0}? (yes/no)': '{0} gebruiken? (ja/nee)',
@@ -11713,6 +12216,7 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': 'Oprogramowanie układowe tego komputera nie ma certyfikatu Microsoftu, którego używają programy rozruchowe Linuksa („Microsoft 3rd Party UEFI CA”), więc Hades nie wystartuje z włączonym Secure Boot. W BIOS poszukaj „Allow Microsoft 3rd Party UEFI CA” lub podobnej pozycji i ją włącz.',
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'Przy pierwszym uruchomieniu Hades pojawia się niebieski ekran (to normalne). Wybierz „Enroll MOK”, „Continue”, „Yes”, wpisz 4-cyfrowy kod, który ten instalator pokaże po zakończeniu, i wybierz „Reboot”. Robi się to raz; potem Hades startuje bez pytań.',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Przy pierwszym uruchomieniu Hades pojawia się niebieski ekran. Wybierz „Enroll MOK”, „Continue”, „Yes”, wpisz ten kod i wybierz „Reboot”. Jest to wymagane tylko raz. Zachowaj kod do tego czasu.',
+        'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': 'Nie udało się zmienić identyfikatorów dysku i pozostają bez zmian: nie uruchamiaj tego komputera z podłączonymi oboma dyskami.',
         'The image does not fit on the drive.': 'Obraz nie mieści się na napędzie.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'Obraz skończył się po {0} bajtach, a nie {1}: nie jest kompletny.',
         'The image file changed after it was checked. Nothing was written: run this again.': 'Plik obrazu zmienił się po sprawdzeniu. Nic nie zostało zapisane: uruchom polecenie ponownie.',
@@ -11738,6 +12242,8 @@ TEXTS = {
         'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'Zasady kluczy głównych LibreELEC Hades są w tej chwili opublikowane tylko częściowo (brakuje ich pliku lub podpisu). Nic nie zostało pobrane: spróbuj ponownie za kilka minut.',
         'The signed SHA256SUMS next to this file does not list it.': 'Podpisany SHA256SUMS obok tego pliku go nie zawiera.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'Podpisany SHA256SUMS obok tego pliku podaje dla niego inną sumę kontrolną: został zmieniony. Pobierz go ponownie.',
+        'The start menu of the drive could not be put right: it still names another drive.': 'Nie udało się poprawić menu startowego dysku: nadal wskazuje inny dysk.',
+        'The start menu of this drive names another drive. The update puts that right.': 'Menu startowe tego dysku wskazuje inny dysk. Aktualizacja to poprawi.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'Magazyn LibreELEC Hades na napędzie ma {0} wolnego miejsca, a aktualizacja potrzebuje {1} (plik i miejsce, aby system mógł go rozpakować). Uruchom LibreELEC Hades raz na tym napędzie, jeśli nigdy nie był uruchamiany (jego pierwszy start powiększa magazyn do rozmiaru napędu), albo zwolnij w nim trochę miejsca.',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'Magazyn tego Hades nie ma jeszcze swojego gniazda klucza. Uruchom Hades raz w tej wersji, wyłącz go i wróć, aby zaktualizować z Secure Boot. Nic nie zostało zmienione.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'Magazyn tego Hades nie został poprawnie wyłączony: uruchom Hades, wyłącz go i zaktualizuj ponownie. Nic nie zostało zmienione.',
@@ -11771,8 +12277,11 @@ TEXTS = {
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': 'Ten system nie uruchomił się przez UEFI albo nie pokazuje zmiennych oprogramowania układowego (efivarfs): nie da się ich stąd odczytać ani zmienić.',
         'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': 'Ten system nie pozwala zapisać {0}: odmawia tego coś w nim, co chroni dyski, a nie ten program. Nic nie zostało zapisane.',
         'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': 'Ten system to LibreELEC Hades i jego pieczęć na to nie pozwala: uruchom komputer z innego systemu Linux, aby zapisać ten dysk.',
+        'This update gives the {0} a new identifier. Your settings and add-ons stay.': 'Ta aktualizacja nadaje {0} nowy identyfikator. Twoje ustawienia i dodatki pozostają.',
+        'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': 'Dwa podłączone dyski są swoimi kopiami: {0} i {1}. Komputer może je pomylić podczas uruchamiania.',
         'Unmounted {0}.': 'Odmontowano {0}.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Odłącz napęd i uruchom z niego komputer (menu rozruchowe komputera: F8, F11, F12 lub Esc, zależnie od producenta). Pierwszy start powiększa magazyn do rozmiaru napędu.',
+        'Unplug the other drive before you restart.': 'Odłącz drugi dysk przed ponownym uruchomieniem.',
         'UPDATE': 'AKTUALIZUJ',
         'Updates LibreELEC Hades on a drive, keeping its settings.': 'Aktualizuje LibreELEC Hades na napędzie, zachowując jego ustawienia.',
         'Use {0}? (yes/no)': 'Użyć {0}? (tak/nie)',
@@ -11955,6 +12464,7 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': 'В микропрограмме этого компьютера нет сертификата Microsoft, который используют загрузчики Linux («Microsoft 3rd Party UEFI CA»), поэтому Hades не запустится при включённом Secure Boot. В BIOS найдите «Allow Microsoft 3rd Party UEFI CA» или подобный пункт и включите его.',
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'При первом запуске Hades появляется синий экран (это нормально). Выберите «Enroll MOK», «Continue», «Yes», введите 4-значный код, который этот установщик покажет по завершении, и выберите «Reboot». Это делается один раз; после этого Hades запускается без вопросов.',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'При первом запуске Hades появляется синий экран. Выберите «Enroll MOK», «Continue», «Yes», введите этот код и выберите «Reboot». Это спрашивается только один раз. Сохраните код до тех пор.',
+        'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': 'Не удалось изменить идентификаторы накопителя, они остались прежними: не запускайте этот компьютер с двумя подключёнными накопителями.',
         'The image does not fit on the drive.': 'Образ не помещается на накопитель.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'Образ закончился после {0} байт, а не {1}: он неполный.',
         'The image file changed after it was checked. Nothing was written: run this again.': 'Файл образа изменился после проверки. Ничего не записано: запустите команду снова.',
@@ -11980,6 +12490,8 @@ TEXTS = {
         'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'Политика корневых ключей LibreELEC Hades сейчас опубликована только частично (нет её файла или подписи). Ничего не загружено: попробуйте снова через несколько минут.',
         'The signed SHA256SUMS next to this file does not list it.': 'Подписанный SHA256SUMS рядом с этим файлом не содержит его.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'Подписанный SHA256SUMS рядом с этим файлом указывает для него другую контрольную сумму: он изменён. Скачайте его снова.',
+        'The start menu of the drive could not be put right: it still names another drive.': 'Не удалось исправить меню запуска накопителя: оно по-прежнему указывает на другой накопитель.',
+        'The start menu of this drive names another drive. The update puts that right.': 'Меню запуска этого накопителя указывает на другой накопитель. Обновление это исправит.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'В хранилище LibreELEC Hades на накопителе свободно {0}, а обновлению нужно {1} (файл и место, чтобы система могла его распаковать). Запустите LibreELEC Hades на этом накопителе один раз, если он ни разу не запускался (при первом запуске хранилище становится размером с накопитель), или освободите в нём немного места.',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'В хранилище этого Hades ещё нет слота для ключа. Запустите Hades один раз с этой версией, выключите его и вернитесь, чтобы обновить с Secure Boot. Ничего не изменено.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'Хранилище этого Hades было выключено некорректно: запустите Hades, выключите его и обновите снова. Ничего не изменено.',
@@ -12013,8 +12525,11 @@ TEXTS = {
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': 'Эта система запущена не через UEFI или не показывает переменные микропрограммы (efivarfs): отсюда их нельзя ни прочитать, ни изменить.',
         'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': 'Эта система не даёт записать {0}: это запрещает её защита дисков, а не эта программа. Ничего не записано.',
         'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': 'Эта система — LibreELEC Hades, и её печать это запрещает: запустите компьютер с другой системы Linux, чтобы записать этот диск.',
+        'This update gives the {0} a new identifier. Your settings and add-ons stay.': 'Это обновление даёт {0} новый идентификатор. Ваши настройки и дополнения остаются.',
+        'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': 'Два подключённых накопителя — копии друг друга: {0} и {1}. Компьютер может перепутать их при запуске.',
         'Unmounted {0}.': 'Размонтировано {0}.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Отключите накопитель и запустите с него компьютер (меню загрузки компьютера: F8, F11, F12 или Esc, в зависимости от производителя). При первом запуске хранилище становится размером с накопитель.',
+        'Unplug the other drive before you restart.': 'Отключите другой накопитель перед перезагрузкой.',
         'UPDATE': 'ОБНОВИТЬ',
         'Updates LibreELEC Hades on a drive, keeping its settings.': 'Обновляет LibreELEC Hades на накопителе, сохраняя его настройки.',
         'Use {0}? (yes/no)': 'Использовать {0}? (да/нет)',
@@ -12197,6 +12712,7 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': "Bu bilgisayarın bellenimi, Linux önyükleme programlarının kullandığı Microsoft sertifikasına (“Microsoft 3rd Party UEFI CA”) sahip değil, bu yüzden Hades Secure Boot açıkken başlamaz. BIOS'ta “Allow Microsoft 3rd Party UEFI CA” veya benzerini bulun ve açın.",
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'Hades ilk kez başladığında mavi bir ekran görünür (normaldir). “Enroll MOK”, “Continue”, “Yes” seçin, bu yükleyicinin bitince size gösterdiği 4 haneli kodu yazın ve “Reboot” seçin. Bir kez yapılır; bundan sonra Hades soru sormadan başlar.',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Hades ilk kez başladığında mavi bir ekran görünür. “Enroll MOK”, “Continue”, “Yes” seçin, bu kodu yazın ve “Reboot” seçin. Yalnızca bir kez sorulur. Kodu o zamana kadar saklayın.',
+        'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': 'Sürücünün kimlikleri değiştirilemedi ve olduğu gibi kaldı: bu bilgisayarı iki sürücü de bağlıyken başlatmayın.',
         'The image does not fit on the drive.': 'Görüntü sürücüye sığmıyor.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'Görüntü {1} değil, {0} bayttan sonra bitti: tam değil.',
         'The image file changed after it was checked. Nothing was written: run this again.': 'Görüntü dosyası denetlendikten sonra değişti. Hiçbir şey yazılmadı: komutu yeniden çalıştırın.',
@@ -12222,6 +12738,8 @@ TEXTS = {
         'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'LibreELEC Hades kök anahtarlarının ilkesi şu anda yalnızca kısmen yayımlanmış (dosyası ya da imzası eksik). Hiçbir şey indirilmedi: birkaç dakika sonra yeniden deneyin.',
         'The signed SHA256SUMS next to this file does not list it.': 'Bu dosyanın yanındaki imzalı SHA256SUMS onu listelemiyor.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'Bu dosyanın yanındaki imzalı SHA256SUMS onun için başka bir sağlama toplamı veriyor: değiştirilmiş. Yeniden indirin.',
+        'The start menu of the drive could not be put right: it still names another drive.': 'Sürücünün başlangıç menüsü düzeltilemedi: hâlâ başka bir sürücüyü gösteriyor.',
+        'The start menu of this drive names another drive. The update puts that right.': 'Bu sürücünün başlangıç menüsü başka bir sürücüyü gösteriyor. Güncelleme bunu düzeltir.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'Sürücüdeki LibreELEC Hades deposunda {0} boş yer var ve güncelleme {1} gerektiriyor (dosya ve sistemin açması için yer). LibreELEC Hades hiç başlatılmadıysa bu sürücüde bir kez başlatın (ilk başlatma depoyu sürücü kadar büyük yapar) veya içinde biraz yer açın.',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': "Bu Hades'in deposunda henüz anahtar yuvası yok. Hades'i bu sürümle bir kez başlatın, kapatın ve Secure Boot ile güncellemek için geri gelin. Hiçbir şey değiştirilmedi.",
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': "Bu Hades'in deposu düzgün kapatılmamış: Hades'i başlatın, kapatın ve yeniden güncelleyin. Hiçbir şey değiştirilmedi.",
@@ -12255,8 +12773,11 @@ TEXTS = {
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': 'Bu sistem UEFI ile başlamadı ya da bellenimin değişkenlerini göstermiyor (efivarfs): buradan okunamaz ve değiştirilemezler.',
         'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': 'Bu sistem {0} üzerine yazılmasına izin vermiyor: bunu bu program değil, sistemde diskleri koruyan bir şey reddediyor. Hiçbir şey yazılmadı.',
         'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': 'Bu sistem LibreELEC Hades ve mührü bunu reddediyor: bu diske yazmak için bilgisayarı başka bir Linux sisteminden başlatın.',
+        'This update gives the {0} a new identifier. Your settings and add-ons stay.': 'Bu güncelleme {0} sürücüsüne yeni bir kimlik verir. Ayarlarınız ve eklentileriniz kalır.',
+        'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': 'Bağlı iki sürücü birbirinin kopyası: {0} ve {1}. Bilgisayarınız açılırken bunları karıştırabilir.',
         'Unmounted {0}.': '{0} bağlantısı kesildi.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Sürücüyü çıkarın ve bilgisayarı ondan başlatın (bilgisayarın önyükleme menüsü: üreticiye göre F8, F11, F12 veya Esc). İlk başlatma depoyu sürücü kadar büyük yapar.',
+        'Unplug the other drive before you restart.': 'Yeniden başlatmadan önce diğer sürücüyü çıkarın.',
         'UPDATE': 'GÜNCELLE',
         'Updates LibreELEC Hades on a drive, keeping its settings.': "Bir sürücüdeki LibreELEC Hades'i ayarlarını koruyarak günceller.",
         'Use {0}? (yes/no)': '{0} kullanılsın mı? (evet/hayır)',
@@ -12439,6 +12960,7 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': '这台电脑的固件没有 Linux 引导程序所使用的 Microsoft 证书（“Microsoft 3rd Party UEFI CA”），因此开启 Secure Boot 时 Hades 无法启动。请在 BIOS 中查找“Allow Microsoft 3rd Party UEFI CA”或类似选项，并将其开启。',
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'Hades 首次启动时会出现一个蓝色屏幕（这是正常的）。请选择“Enroll MOK”、“Continue”、“Yes”，输入安装程序完成时向你显示的 4 位数字代码，然后选择“Reboot”。这只需做一次；此后 Hades 启动时不再有任何提问。',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Hades 首次启动时会出现一个蓝色屏幕。请选择“Enroll MOK”、“Continue”、“Yes”，输入此代码，然后选择“Reboot”。只会询问一次。在此之前请保管好该代码。',
+        'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': '无法更改驱动器的标识符，它们保持原样：请不要在两个驱动器都连接时启动这台电脑。',
         'The image does not fit on the drive.': '镜像无法放入该驱动器。',
         'The image ended after {0} bytes, not {1}: it is not whole.': '镜像在 {0} 字节后就结束了，而不是 {1} 字节：它不完整。',
         'The image file changed after it was checked. Nothing was written: run this again.': '镜像文件在检查后发生了变化。未写入任何内容：请重新运行该命令。',
@@ -12464,6 +12986,8 @@ TEXTS = {
         'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'LibreELEC Hades 根密钥的策略目前只发布了一部分（缺少其文件或签名）。未下载任何内容：请过几分钟再试。',
         'The signed SHA256SUMS next to this file does not list it.': '此文件旁边的已签名 SHA256SUMS 中没有列出它。',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': '此文件旁边的已签名 SHA256SUMS 给出的此文件校验和不同：它被更改过。请重新下载。',
+        'The start menu of the drive could not be put right: it still names another drive.': '无法纠正驱动器的启动菜单：它仍指向另一个驱动器。',
+        'The start menu of this drive names another drive. The update puts that right.': '此驱动器的启动菜单指向另一个驱动器。更新会纠正这一点。',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': '驱动器上 LibreELEC Hades 的存储只有 {0} 可用，而更新需要 {1}（文件本身，以及供系统解压的空间）。如果 LibreELEC Hades 从未在此驱动器上启动过，请先启动一次（首次启动会把存储扩大到驱动器的大小），或者释放其中的一些空间。',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': '此 Hades 的存储中还没有密钥槽。请用此版本启动一次 Hades，将其关机，然后再回来以 Secure Boot 方式更新。未做任何更改。',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': '此 Hades 的存储没有被正常关闭：请启动 Hades，将其关机，然后再次更新。未做任何更改。',
@@ -12497,8 +13021,11 @@ TEXTS = {
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': '此系统不是通过 UEFI 启动的，或者没有显示固件变量（efivarfs）：无法从这里读取或更改它们。',
         'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': '此系统不允许写入 {0}：拒绝的是系统中保护磁盘的机制，而不是本程序。未写入任何内容。',
         'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': '此系统是 LibreELEC Hades，它的封印拒绝了此操作：请从另一个 Linux 系统启动电脑来写入此磁盘。',
+        'This update gives the {0} a new identifier. Your settings and add-ons stay.': '此更新会为 {0} 设置新的标识符。您的设置和插件会保留。',
+        'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': '两个已连接的驱动器互为副本：{0} 和 {1}。电脑启动时可能会把它们弄混。',
         'Unmounted {0}.': '已卸载 {0}。',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': '拔出驱动器，并从它启动电脑（电脑的引导菜单：F8、F11、F12 或 Esc，视厂商而定）。首次启动会把存储扩大到驱动器的大小。',
+        'Unplug the other drive before you restart.': '重新启动前，请拔下另一个驱动器。',
         'UPDATE': '更新',
         'Updates LibreELEC Hades on a drive, keeping its settings.': '更新驱动器上的 LibreELEC Hades，并保留其设置。',
         'Use {0}? (yes/no)': '使用 {0}？（是/否）',
@@ -12681,6 +13208,7 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': '這台電腦的韌體沒有 Linux 開機程式所使用的 Microsoft 憑證（「Microsoft 3rd Party UEFI CA」），因此開啟 Secure Boot 時 Hades 無法啟動。請在 BIOS 中尋找「Allow Microsoft 3rd Party UEFI CA」或類似的選項，並將其開啟。',
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'Hades 第一次啟動時會出現藍色畫面（這是正常的）。請選擇「Enroll MOK」、「Continue」、「Yes」，輸入安裝程式完成時向您顯示的 4 位數代碼，然後選擇「Reboot」。這只需要做一次；之後 Hades 啟動時不會再有任何詢問。',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Hades 第一次啟動時會出現藍色畫面。請選擇「Enroll MOK」、「Continue」、「Yes」，輸入此代碼，然後選擇「Reboot」。只會詢問一次。在此之前請保管好該代碼。',
+        'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': '無法變更磁碟機的識別碼，它們維持原樣：請勿在兩個磁碟機都連接時啟動這部電腦。',
         'The image does not fit on the drive.': '映像檔放不進該磁碟機。',
         'The image ended after {0} bytes, not {1}: it is not whole.': '映像檔在 {0} 位元組後就結束了，而不是 {1} 位元組：它不完整。',
         'The image file changed after it was checked. Nothing was written: run this again.': '映像檔在檢查後發生了變動。未寫入任何內容：請重新執行該命令。',
@@ -12706,6 +13234,8 @@ TEXTS = {
         'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'LibreELEC Hades 根金鑰的原則目前只發布了一部分（缺少其檔案或簽章）。未下載任何內容：請過幾分鐘再試。',
         'The signed SHA256SUMS next to this file does not list it.': '此檔案旁邊的已簽署 SHA256SUMS 中沒有列出它。',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': '此檔案旁邊的已簽署 SHA256SUMS 給出的此檔案總和檢查碼不同：它被變更過。請重新下載。',
+        'The start menu of the drive could not be put right: it still names another drive.': '無法修正磁碟機的開機選單：它仍指向另一個磁碟機。',
+        'The start menu of this drive names another drive. The update puts that right.': '此磁碟機的開機選單指向另一個磁碟機。更新會修正這一點。',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': '磁碟機上 LibreELEC Hades 的儲存空間只剩 {0} 可用，而更新需要 {1}（檔案本身，以及供系統解壓縮的空間）。如果 LibreELEC Hades 從未在此磁碟機上啟動過，請先啟動一次（第一次啟動會把儲存空間擴大到磁碟機的大小），或釋出其中的一些空間。',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': '此 Hades 的儲存空間中還沒有金鑰槽。請用此版本啟動一次 Hades，將其關機，然後再回來以 Secure Boot 方式更新。未做任何變更。',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': '此 Hades 的儲存空間沒有被正常關閉：請啟動 Hades，將其關機，然後再更新一次。未做任何變更。',
@@ -12739,8 +13269,11 @@ TEXTS = {
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': '此系統不是透過 UEFI 啟動的，或沒有顯示韌體變數（efivarfs）：無法從這裡讀取或變更它們。',
         'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': '此系統不允許寫入 {0}：拒絕的是系統中保護磁碟的機制，而不是本程式。未寫入任何內容。',
         'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': '此系統是 LibreELEC Hades，它的封印拒絕了此操作：請從另一個 Linux 系統啟動電腦來寫入此磁碟。',
+        'This update gives the {0} a new identifier. Your settings and add-ons stay.': '此更新會為 {0} 設定新的識別碼。您的設定和附加元件會保留。',
+        'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': '兩個已連接的磁碟機互為副本：{0} 與 {1}。電腦啟動時可能會將它們搞混。',
         'Unmounted {0}.': '已卸載 {0}。',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': '拔除磁碟機，並從它啟動電腦（電腦的開機選單：F8、F11、F12 或 Esc，視廠商而定）。第一次啟動會把儲存空間擴大到磁碟機的大小。',
+        'Unplug the other drive before you restart.': '重新啟動前，請拔除另一個磁碟機。',
         'UPDATE': '更新',
         'Updates LibreELEC Hades on a drive, keeping its settings.': '更新磁碟機上的 LibreELEC Hades，並保留其設定。',
         'Use {0}? (yes/no)': '使用 {0}？（是/否）',
@@ -12923,6 +13456,7 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': 'この PC のファームウェアには、Linux のブートプログラムが使う Microsoft の証明書（「Microsoft 3rd Party UEFI CA」）がないため、Secure Boot をオンにした状態では Hades は起動しません。BIOS で「Allow Microsoft 3rd Party UEFI CA」またはそれに類する項目を探し、オンにしてください。',
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'Hades の初回起動時に青い画面が表示されます（正常です）。「Enroll MOK」、「Continue」、「Yes」を選択し、完了時にこのインストーラーが表示する 4 桁のコードを入力して、「Reboot」を選択してください。操作は 1 回だけです。以降、Hades は何も尋ねずに起動します。',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Hades の初回起動時に青い画面が表示されます。「Enroll MOK」、「Continue」、「Yes」を選択し、このコードを入力して、「Reboot」を選択してください。求められるのは 1 回だけです。それまでコードを保管しておいてください。',
+        'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': 'ドライブの識別子を変更できず、元のままです。2 台のドライブを接続したままこの PC を起動しないでください。',
         'The image does not fit on the drive.': 'イメージがドライブに収まりません。',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'イメージは {1} バイトではなく {0} バイトで終わっています。完全ではありません。',
         'The image file changed after it was checked. Nothing was written: run this again.': '確認後にイメージファイルが変更されました。何も書き込まれていません。コマンドをもう一度実行してください。',
@@ -12948,6 +13482,8 @@ TEXTS = {
         'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'LibreELEC Hades のルートキーのポリシーは、現在一部しか公開されていません（そのファイルまたは署名がありません）。何もダウンロードされていません。数分後にもう一度お試しください。',
         'The signed SHA256SUMS next to this file does not list it.': 'このファイルの隣にある署名済みの SHA256SUMS に、このファイルが記載されていません。',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'このファイルの隣にある署名済みの SHA256SUMS が示すこのファイルのチェックサムが異なります。変更されています。ダウンロードし直してください。',
+        'The start menu of the drive could not be put right: it still names another drive.': 'ドライブの起動メニューを直せませんでした。まだ別のドライブを指しています。',
+        'The start menu of this drive names another drive. The update puts that right.': 'このドライブの起動メニューは別のドライブを指しています。更新で正しく直されます。',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'ドライブ上の LibreELEC Hades のストレージの空きは {0} で、更新には {1} が必要です（ファイルと、システムが展開するための領域）。一度も起動していない場合は、このドライブで LibreELEC Hades を一度起動するか（初回起動でストレージがドライブいっぱいに拡張されます）、ストレージの空きを増やしてください。',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'この Hades のストレージには、まだキースロットがありません。このバージョンで Hades を一度起動してシャットダウンし、戻ってきて Secure Boot 付きで更新してください。何も変更されていません。',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'この Hades のストレージは正常にシャットダウンされていません。Hades を起動してシャットダウンし、もう一度更新してください。何も変更されていません。',
@@ -12981,8 +13517,11 @@ TEXTS = {
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': 'このシステムは UEFI で起動していないか、ファームウェアの変数（efivarfs）を表示していません。ここからは読み取りも変更もできません。',
         'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': 'このシステムは {0} への書き込みを許可していません: 拒否しているのはディスクを保護するシステム内の仕組みで、このプログラムではありません。何も書き込まれていません。',
         'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': 'このシステムは LibreELEC Hades で、そのシールが拒否しています: このディスクに書き込むには、別の Linux システムから PC を起動してください。',
+        'This update gives the {0} a new identifier. Your settings and add-ons stay.': 'この更新で {0} に新しい識別子が付きます。設定とアドオンはそのまま残ります。',
+        'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': '接続されている 2 台のドライブは互いのコピーです: {0} と {1}。PC の起動時に取り違えられることがあります。',
         'Unmounted {0}.': '{0} をアンマウントしました。',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'ドライブを取り外し、そこから PC を起動してください（PC のブートメニュー: メーカーにより F8、F11、F12、Esc）。初回起動でストレージがドライブいっぱいに拡張されます。',
+        'Unplug the other drive before you restart.': '再起動する前に、もう一方のドライブを取り外してください。',
         'UPDATE': '更新',
         'Updates LibreELEC Hades on a drive, keeping its settings.': 'ドライブ上の LibreELEC Hades を、設定を保持したまま更新します。',
         'Use {0}? (yes/no)': '{0} を使用しますか?（はい/いいえ）',
@@ -13165,6 +13704,7 @@ TEXTS = {
         'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': '이 PC의 펌웨어에는 Linux 부팅 프로그램이 사용하는 Microsoft 인증서(“Microsoft 3rd Party UEFI CA”)가 없으므로, Secure Boot가 켜져 있으면 Hades가 시작되지 않습니다. BIOS에서 “Allow Microsoft 3rd Party UEFI CA” 또는 비슷한 항목을 찾아 켜세요.',
         'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'Hades를 처음 시작하면 파란 화면이 나타납니다(정상입니다). “Enroll MOK”, “Continue”, “Yes”를 선택하고, 설치 프로그램이 완료 후 보여 주는 4자리 코드를 입력한 다음 “Reboot”를 선택하세요. 한 번만 하면 되며, 이후에는 Hades가 아무것도 묻지 않고 시작합니다.',
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Hades를 처음 시작하면 파란 화면이 나타납니다. “Enroll MOK”, “Continue”, “Yes”를 선택하고, 이 코드를 입력한 다음 “Reboot”를 선택하세요. 한 번만 묻습니다. 그때까지 코드를 보관하세요.',
+        'The identifiers of the drive could not be changed, and stay as they were: do not start this PC with the two drives connected.': '드라이브의 식별자를 바꿀 수 없어 그대로 두었습니다. 두 드라이브를 모두 연결한 채 이 PC를 시작하지 마세요.',
         'The image does not fit on the drive.': '이미지가 드라이브에 들어가지 않습니다.',
         'The image ended after {0} bytes, not {1}: it is not whole.': '이미지가 {1}바이트가 아니라 {0}바이트 뒤에 끝났습니다. 완전하지 않습니다.',
         'The image file changed after it was checked. Nothing was written: run this again.': '확인한 뒤에 이미지 파일이 변경되었습니다. 아무것도 쓰지 않았습니다. 명령을 다시 실행하세요.',
@@ -13190,6 +13730,8 @@ TEXTS = {
         'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'LibreELEC Hades 루트 키의 정책이 지금은 일부만 게시되어 있습니다(그 파일이나 서명이 없습니다). 아무것도 다운로드하지 않았습니다. 몇 분 뒤에 다시 시도하세요.',
         'The signed SHA256SUMS next to this file does not list it.': '이 파일 옆에 있는 서명된 SHA256SUMS에 이 파일이 없습니다.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': '이 파일 옆에 있는 서명된 SHA256SUMS가 이 파일에 다른 체크섬을 지정합니다. 변경되었습니다. 다시 다운로드하세요.',
+        'The start menu of the drive could not be put right: it still names another drive.': '드라이브의 시작 메뉴를 바로잡지 못했습니다. 여전히 다른 드라이브를 가리킵니다.',
+        'The start menu of this drive names another drive. The update puts that right.': '이 드라이브의 시작 메뉴가 다른 드라이브를 가리킵니다. 업데이트가 이를 바로잡습니다.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': '드라이브에 있는 LibreELEC Hades의 저장소에는 {0}이(가) 남아 있고, 업데이트에는 {1}이(가) 필요합니다(파일과 시스템이 압축을 풀 공간). 한 번도 시작한 적이 없다면 이 드라이브에서 LibreELEC Hades를 한 번 시작하거나(처음 시작하면 저장소가 드라이브 크기만큼 커집니다), 저장소의 공간을 확보하세요.',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': '이 Hades의 저장소에는 아직 키 슬롯이 없습니다. 이 버전으로 Hades를 한 번 시작해 종료한 다음, 돌아와서 Secure Boot로 업데이트하세요. 아무것도 변경하지 않았습니다.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': '이 Hades의 저장소가 정상적으로 종료되지 않았습니다. Hades를 시작해 종료한 다음 다시 업데이트하세요. 아무것도 변경하지 않았습니다.',
@@ -13223,8 +13765,11 @@ TEXTS = {
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': '이 시스템은 UEFI로 시작되지 않았거나 펌웨어 변수(efivarfs)를 보여 주지 않습니다. 여기서는 읽거나 변경할 수 없습니다.',
         'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': '이 시스템은 {0}에 쓰는 것을 허용하지 않습니다: 거부하는 것은 이 프로그램이 아니라 디스크를 보호하는 시스템 안의 무언가입니다. 아무것도 쓰지 않았습니다.',
         'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': '이 시스템은 LibreELEC Hades이며 그 봉인이 이를 거부합니다: 이 디스크에 쓰려면 다른 Linux 시스템으로 PC를 시작하세요.',
+        'This update gives the {0} a new identifier. Your settings and add-ons stay.': '이 업데이트는 {0}에 새 식별자를 부여합니다. 설정과 애드온은 그대로 유지됩니다.',
+        'Two connected drives are copies of each other: {0} and {1}. Your PC can mix them up when it starts.': '연결된 두 드라이브가 서로의 복사본입니다: {0}, {1}. PC가 시작할 때 둘을 혼동할 수 있습니다.',
         'Unmounted {0}.': '{0}을(를) 마운트 해제했습니다.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': '드라이브를 빼고 그 드라이브로 PC를 시작하세요(PC의 부팅 메뉴: 제조사에 따라 F8, F11, F12 또는 Esc). 처음 시작하면 저장소가 드라이브 크기만큼 커집니다.',
+        'Unplug the other drive before you restart.': '다시 시작하기 전에 다른 드라이브를 분리하세요.',
         'UPDATE': '업데이트',
         'Updates LibreELEC Hades on a drive, keeping its settings.': '드라이브의 LibreELEC Hades를 설정을 유지한 채 업데이트합니다.',
         'Use {0}? (yes/no)': '{0}을(를) 사용할까요? (예/아니요)',
