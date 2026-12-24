@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 07:07:02 +0000
+Subject: [PATCH] [AE] Return a sync pause when another stream owns the mix
+
+Only the first replacement buffer can be submitted to the sink.
+Return any later pause to its pool instead of leaving a reference
+behind on each pass. With two streams this could exhaust the pool
+and stall a stream waiting for its start.
+
+This path dates to 337907d462fd ("move audio sync to AE").
+---
+ xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index b1244b6140e54b61c018d8e5fbef07d76b126e0f..9763b548e9f37668aa33ad36d85f127c3349dcd2 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -3793,6 +3793,8 @@ bool CActiveAE::RunStages()
+           {
+             if (!out)
+               out = tmp;
++            else
++              tmp->Return(); // The mix already has a buffer. This pause will not reach the sink.
+             continue;
+           }
+           // Hades: a PCM stream placed at its start waits for the output to start or for a pause
