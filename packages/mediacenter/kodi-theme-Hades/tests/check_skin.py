@@ -771,9 +771,11 @@ def check_partial_rows(roots):
     check(len(lists) >= 4 and all(c.findtext("fadepartial") == "true" for c in lists), "a list of settings that cuts a row")
 
 
-def check_sliders(roots, media):
+def check_sliders(roots, media, system):
     """Kodi draws the knob of a slider as much higher than the slider as its picture is than the one of the line."""
-    height = lambda name: int.from_bytes((media / name).read_bytes()[20:24], "big")
+    shared = "special://xbmc/system/"  # the pictures of the windows of Hades, which are the same in every skin
+    picture = lambda name: system / name[len(shared):] if name.startswith(shared) else media / name
+    height = lambda name: int.from_bytes(picture(name).read_bytes()[20:24], "big")
     defaults = {d.get("type"): d for root in roots for d in root.findall("default")}
     found = 0
     for root in roots:
@@ -971,13 +973,13 @@ def exercise(tmp, estuary, system, before):
     marks = next(i for root in cut for i in root.iter("include") if i.get("name") == "HadesCardMarks")
     marks.find(".//control[@type='group']").set("type", "button")
     rejected(lambda: check_layouts(cut))
-    check_sliders(roots, skin / "media")
+    check_sliders(roots, skin / "media", system)
     for kind in ("slider", "sliderex"):
         cut = copy.deepcopy(roots)
         for root in cut:
             for node in root.findall(f"default[@type='{kind}']/textureslidernib"):
                 node.text = "hades/dot.png"
-        rejected(lambda: check_sliders(cut, skin / "media"))
+        rejected(lambda: check_sliders(cut, skin / "media", system))
     check_partial_rows(roots)
     cut = copy.deepcopy(roots)
     next(e for root in cut for e in root.iter("fadepartial")).text = "false"
