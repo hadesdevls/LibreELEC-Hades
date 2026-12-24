@@ -686,7 +686,9 @@ void Unplugged()
     World w;
     w.gone = at;
     w.goneIn = step;
-    w.says["again"] = {"absent", "wrong", "another"};
+    // (each for some tens of milliseconds, so that a busy PC sees them all go by)
+    for (const char* word : {"absent", "wrong", "another"})
+      w.says["again"].insert(w.says["again"].end(), 60, word);
     Person p(w);
     const bool there = p.To(Step::UNPLUGGED);
     std::set<std::string> said;
@@ -722,7 +724,7 @@ void Unplugged()
     World w;
     w.must = true;
     w.gone = 30;
-    w.says["again"] = {"absent"};
+    w.says["again"] = std::deque<std::string>(100, "absent");
     Person p(w);
     Say(p.To(Step::UNPLUGGED) && p.Until(Step::COVER), "one that reads its dark first is covered again");
     p.Do(Press::NEXT);
