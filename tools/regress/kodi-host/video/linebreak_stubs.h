@@ -17,7 +17,7 @@
 
 #define XBMC_FORCE_INLINE
 
-typedef uint32_t character_t;
+typedef uint64_t character_t;
 typedef std::vector<character_t> vecText;
 
 class CGUIString
@@ -32,7 +32,7 @@ public:
 class CGUIFont
 {
 public:
-  static float Width(character_t letter) { return (letter & 0xffff) >= 0x1100 ? 2.0f : 1.0f; }
+  static float Width(character_t letter) { return (letter & 0xffffffff) >= 0x1100 ? 2.0f : 1.0f; }
   float GetTextWidth(std::span<const character_t> text)
   {
     float width = 0;

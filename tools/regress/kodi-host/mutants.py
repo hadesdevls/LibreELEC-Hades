@@ -59,6 +59,7 @@ KEPT = 'xbmc/cores/VideoPlayer/VideoRenderers/SubtitleKeptPosition.h'
 SAH = 'xbmc/cores/VideoPlayer/VideoRenderers/SceneAhead.h'
 MMGR = 'xbmc/storage/MediaManager.cpp'
 FIMG = 'xbmc/guilib/FFmpegImage.cpp'
+FTTF = 'xbmc/guilib/GUIFontTTF.cpp'
 FPO, OWN = G + 'FramePackedOwn.h', G + 'OwnScanout.cpp'
 EGLC, ATOM = G + 'WinSystemGbmEGLContext.cpp', G + 'drm/DRMAtomic.cpp'
 LS, WSG, EGLES = G + 'drm/LinkStatus.h', G + 'WinSystemGbm.cpp', G + 'WinSystemGbmGLESContext.cpp'
@@ -140,12 +141,15 @@ MUTANTS = [
     # ---- (2.0) a batch of the GUI's text drawn by the OpenGL ES font renderer (CGUIFontTTFGLES::LastEnd()): its own
     # shader, texture and blending, and no attribute call with an input that the shader has not (-1)
     m('fontbatch-shader-not-set', FT,
-      [('  renderSystem->EnableGUIShader(m_scissorClip ? ShaderMethodGLES::SM_FONTS\n',
-        '  if (false)\n    renderSystem->EnableGUIShader(m_scissorClip ? ShaderMethodGLES::SM_FONTS\n')],
+      [('  else\n    renderSystem->EnableGUIShader(m_scissorClip ? ShaderMethodGLES::SM_FONTS\n',
+        '  else if (false)\n    renderSystem->EnableGUIShader(m_scissorClip ? ShaderMethodGLES::SM_FONTS\n')],
       {'fontbatch_gl': 2}),  # (B; in A the locations of -1 are then skipped: no error there)
+    # (2.1: a font whose texture holds emoji drawn as one of letters alone: white pictures)
+    m('fontbatch-emoji-as-letters', FT, [('  if (m_colorTexture)\n    renderSystem->', '  if (false)\n    renderSystem->')],
+      {'fontbatch_gl': 2}),
     m('fontbatch-texture-not-bound', FT, [('  glBindTexture(GL_TEXTURE_2D, m_nTexture);\n\n  GLint posLoc',
-                                           '\n  GLint posLoc')], {'fontbatch_gl': 3}),
-    m('fontbatch-blend-not-set', FT, [('  glEnable(GL_BLEND);\n', '')], {'fontbatch_gl': 3}),
+                                           '\n  GLint posLoc')], {'fontbatch_gl': 5}),
+    m('fontbatch-blend-not-set', FT, [('  glEnable(GL_BLEND);\n', '')], {'fontbatch_gl': 5}),
     m('fontbatch-enabled-unchecked', FT, [('    if (location >= 0)\n      glEnableVertexAttribArray(location);',
                                            '    glEnableVertexAttribArray(location);')], {'fontbatch_gl': 1}),
     m('fontbatch-pointer-unchecked', FT, [('        if (colLoc >= 0)\n          glVertexAttribPointer(',
@@ -5153,13 +5157,13 @@ MUTANTS = [
       [('const bool hasSpace = (wordEnd != line.m_text.end() && CanWrapAtLetter(*wordEnd));',
         'const bool hasSpace = (wordEnd != line.m_text.end());')], {'linebreak': 4}),
     m('cjk-closing-begins-line', LBRK,
-      [('  return ((a | b) & kCjk) && !(b & kNoBreakBefore) && !(a & kNoBreakAfter);\n', '  return ((a | b) & kCjk) && !(a & kNoBreakAfter);\n')], {'linebreak': 17}),
+      [('  return ((a | b) & kCjk) && !(b & kNoBreakBefore) && !(a & kNoBreakAfter);\n', '  return ((a | b) & kCjk) && !(a & kNoBreakAfter);\n')], {'linebreak': 18}),
     m('cjk-opening-ends-line', LBRK,
       [('  return ((a | b) & kCjk) && !(b & kNoBreakBefore) && !(a & kNoBreakAfter);\n', '  return ((a | b) & kCjk) && !(b & kNoBreakBefore);\n')], {'linebreak': 6}),
     m('cjk-korean-broken', LBRK,
-      [('  return ((a | b) & kCjk) && !(b & kNoBreakBefore) && !(a & kNoBreakAfter);\n', '  return !(b & kNoBreakBefore) && !(a & kNoBreakAfter);\n')], {'linebreak': 2}),
+      [('  return ((a | b) & kCjk) && !(b & kNoBreakBefore) && !(a & kNoBreakAfter);\n', '  return !(b & kNoBreakBefore) && !(a & kNoBreakAfter);\n')], {'linebreak': 3}),
     m('cjk-table-row', LBRK,
-      [('    {0x3000, 0x3002, kCjk | kNoBreakBefore},\n', '    {0x3000, 0x3002, kCjk},\n')], {'linebreak': 5}),
+      [('    {0x3000, 0x3002, kCjk | kNoBreakBefore},\n', '    {0x3000, 0x3002, kCjk},\n')], {'linebreak': 6}),
     # ---- a line written from right to left is measured as it is drawn, through VisualText() (GUITextLayout.cpp)
     # (every line measured through it; none; a word too long for a line cut one letter short of what fits)
     m('rtl-measured-always', GTL,
@@ -9544,4 +9548,16 @@ MUTANTS += [
     m('photoicc-tiles-without-profile-before', FIMG, [('  if (profile)\n    std::memcpy(profile->data, tileProfile->data, tileProfile->size);', '  av_frame_remove_side_data(canvas, AV_FRAME_DATA_ICC_PROFILE);')], {'photoicc': 1}),
     m('photoicc-lcms-in-the-video', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp', [('#include "LinuxRendererGLES.h"\n', '#include "LinuxRendererGLES.h"\n#include "ColorManager.h"\n')], {'photoicc_src': 1}),
     m('photoicc-colour-management-with-gles', 'system/settings/settings.xml', [('<setting id="videoscreen.cmsenabled" type="boolean" label="36560" help="36561">\n          <requirement>\n            <or>\n', '<setting id="videoscreen.cmsenabled" type="boolean" label="36560" help="36561">\n          <requirement>\n            <or>\n              <condition>HAS_GLES</condition>\n')], {'photoicc_src': 1}),
+    # (2.1) emoji and symbols in the texts, emojifont/
+    m('emoji-text-symbols-as-pictures', FTTF, [('  return codepoint >= 0x1F000 || HasEmojiPresentation(codepoint);', '  return codepoint >= 0x2600 || HasEmojiPresentation(codepoint);')], {'emojifont': 5}),
+    m('emoji-shadow-in-colour', FTTF, [('emoji && !shadow && !m_stroker;', 'emoji;')], {'emojifont': 3}),
+    m('emoji-in-the-colour-of-the-text', FTTF, [('  if (ch->m_glyphAndStyle & COLOR_GLYPH)\n    color |= 0x00ffffff;\n', '')], {'emojifont': 9}),
+    m('emoji-shadow-of-the-cache', 'xbmc/guilib/GUIFontCache.h', [('           a.m_shadow == b.m_shadow &&\n', '')], {'emojifont': 1}),
+    m('emoji-letters-lost-in-the-colour-texture', FTTF, [('      dst[4 * x + 3] = src[x];', '      ;')], {'emojifont': 2}),
+    m('emoji-lost-when-the-texture-grows', FTTF, [('      memcpy(dst, src, std::min(m_texture->GetPitch(), newTexture.GetPitch()));', '      ;')], {'emojifont': 2}),
+    m('emoji-after-a-joiner-as-a-letter', FTTF, [('(before && FT_Get_Char_Index(before->m_face, letter))', '(false && before)')], {'emojifont': 6}),
+    m('emoji-without-letters-before', FTTF, [('script == HB_SCRIPT_INHERITED ? HB_SCRIPT_COMMON : script', 'script')], {'emojifont': 3}),
+    m('emoji-hidden-mark-as-a-space-before', FTTF, [('  if (glyph.m_glyphPosition.x_advance == 0 && c.m_left == c.m_right)\n    return 0.0f;\n', '')], {'emojifont': 1}),
+    m('emoji-no-font-of-symbols', FTTF, [('    if (XFILE::CFile::Exists(SYMBOLS_FONT))\n      m_files.emplace_back(SYMBOLS_FONT);\n', '')], {'emojifont': 5}),
+    m('emoji-border-of-the-size-of-the-picture', FTTF, [('  if (emoji && m_stroker && !isEmptyGlyph)', '  if (false)')], {'emojifont': 1}),
 ]

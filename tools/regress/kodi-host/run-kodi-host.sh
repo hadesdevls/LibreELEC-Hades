@@ -4434,5 +4434,46 @@ stage_photoicc() {
 }
 STAGES="$STAGES photoicc"
 
+# (2.1) emoji and symbols in the texts of the GUI: the real GUIFontTTF.cpp and GUIFontCache.cpp with FreeType, HarfBuzz and
+# the font files of the tree, with them and without the files of the emoji and of the symbols, and their mutants
+# (emojifont/emojifont_test.cpp; its dump and cost modes compare what two trees draw and what a list costs)
+eval "build_before_emojifont() $(declare -f build | tail -n +2)"
+build() {
+  case $1 in
+    emojifont)
+      mkdir -p "$3" && FTINC=$FTINC FTLIB=$FTLIB HBINC=$HBINC HBLIB=$HBLIB \
+        bash "$H/emojifont/emojifont_build.sh" "$2" "$3" $CXX $SAN > "$3/build.log" 2>&1 < /dev/null ;;
+    *) build_before_emojifont "$@" ;;
+  esac
+}
+eval "run_before_emojifont() $(declare -f run | tail -n +2)"
+run() {
+  case $1 in
+    emojifont)
+      # (the font files of the tree under test: that of a mutant has the sources alone)
+      local font=$KT/addons/skin.estuary/fonts/NotoSans-Regular.ttf
+      timeout 120 "$3/t" "$KT" "$font" && timeout 120 "$3/t" "$KT" "$font" no-emoji ;;
+    *) run_before_emojifont "$@" ;;
+  esac
+}
+eval "pass_re_before_emojifont() $(declare -f pass_re | tail -n +2)"
+pass_re() { case $1 in emojifont) echo '^EMOJIFONT no-emoji PASSED$' ;; *) pass_re_before_emojifont "$@" ;; esac; }
+eval "fail_re_before_emojifont() $(declare -f fail_re | tail -n +2)"
+fail_re() { case $1 in emojifont) echo '^FAIL: ' ;; *) fail_re_before_emojifont "$@" ;; esac; }
+stage_emojifont() {
+  FTINC=$(ls -d "$REGRESS_LE_BUILD"/build/freetype-*/include 2> /dev/null | sort | tail -n 1)
+  FTLIB=/usr/lib/x86_64-linux-gnu/libfreetype.so.6
+  HBINC=$(ls -d "$REGRESS_LE_BUILD"/build/harfbuzz-*/src 2> /dev/null | sort | tail -n 1)
+  HBLIB=/usr/lib/x86_64-linux-gnu/libharfbuzz.so.0
+  if [ ! -d "$FTINC" ] || [ ! -d "$HBINC" ] || [ ! -f "$FTLIB" ] || [ ! -f "$HBLIB" ]; then
+    rg_item emojifont FAILED "no FreeType or HarfBuzz: headers '${FTINC:-none}' '${HBINC:-none}'"
+    return
+  fi
+  check emojifont
+  mutants emojifont
+  mutants_clean
+}
+STAGES="$STAGES emojifont"
+
 . "$RG_LIB/run_parts.sh"
 rg_parts_main audio mode48 "$STAGES" "$@"

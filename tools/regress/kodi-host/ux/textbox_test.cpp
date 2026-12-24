@@ -48,7 +48,7 @@ std::string Utf8(const vecText& text)
   std::string s;
   for (character_t c : text)
   {
-    c &= 0xffff;
+    c &= 0xffffffff;
     if (c < 0x80)
       s += static_cast<char>(c);
     else

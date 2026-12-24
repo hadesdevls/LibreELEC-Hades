@@ -42,16 +42,23 @@ void Check(bool ok, const std::string& what)
   }
 }
 
-std::string Utf8(const std::u16string& text)
+std::string Utf8(const std::u32string& text)
 {
   std::string out;
-  for (char16_t c : text)
+  for (char32_t c : text)
   {
     if (c < 0x80)
       out += static_cast<char>(c);
     else if (c < 0x800)
     {
       out += static_cast<char>(0xC0 | (c >> 6));
+      out += static_cast<char>(0x80 | (c & 0x3F));
+    }
+    else if (c >= 0x10000)
+    {
+      out += static_cast<char>(0xF0 | (c >> 18));
+      out += static_cast<char>(0x80 | ((c >> 12) & 0x3F));
+      out += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
       out += static_cast<char>(0x80 | (c & 0x3F));
     }
     else
@@ -64,32 +71,32 @@ std::string Utf8(const std::u16string& text)
   return out;
 }
 
-// the letters with a colour, as the GUI keeps them (bits 16 and above)
-vecText Text(const std::u16string& text)
+// the letters with a colour, as the GUI keeps them (bits 32 and above)
+vecText Text(const std::u32string& text)
 {
   vecText out;
-  for (char16_t c : text)
-    out.push_back(static_cast<character_t>(c) | (3u << 16));
+  for (char32_t c : text)
+    out.push_back(static_cast<character_t>(c) | (character_t{3} << 32));
   return out;
 }
 
-std::vector<std::u16string> Wrap(const std::u16string& text, float width)
+std::vector<std::u32string> Wrap(const std::u32string& text, float width)
 {
   CGUIFont font;
   CGUITextLayout layout(&font);
   layout.WrapText(Text(text), width);
-  std::vector<std::u16string> lines;
+  std::vector<std::u32string> lines;
   for (const CGUIString& line : layout.m_lines)
   {
-    std::u16string letters;
+    std::u32string letters;
     for (character_t c : line.m_text)
-      letters += static_cast<char16_t>(c & 0xffff);
+      letters += static_cast<char32_t>(c & 0xffffffff);
     lines.push_back(letters);
   }
   return lines;
 }
 
-std::string Shown(const std::vector<std::u16string>& lines)
+std::string Shown(const std::vector<std::u32string>& lines)
 {
   std::string out;
   for (const auto& line : lines)
@@ -97,13 +104,13 @@ std::string Shown(const std::vector<std::u16string>& lines)
   return out;
 }
 
-void Expect(const char* what, const std::u16string& text, float width, const std::vector<std::u16string>& want)
+void Expect(const char* what, const std::u32string& text, float width, const std::vector<std::u32string>& want)
 {
   const auto got = Wrap(text, width);
   Check(got == want, std::string(what) + ": " + Shown(got) + ", wanted " + Shown(want));
 }
 
-void Pair(char16_t before, char16_t after, bool want)
+void Pair(char32_t before, char32_t after, bool want)
 {
   char name[64];
   std::snprintf(name, sizeof(name), "U+%04X U+%04X: %s", unsigned(before), unsigned(after),
@@ -143,18 +150,18 @@ int main(int argc, char** argv)
     while (ref >> std::hex >> cp >> std::dec >> flags)
     {
       covered.insert(cp);
-      if (FlagsOf(static_cast<char16_t>(cp)) != flags && ++differ <= 5)
+      if (FlagsOf(static_cast<char32_t>(cp)) != flags && ++differ <= 5)
         std::printf("U+%04X: %u in the header, %u in the Unicode database\n", cp,
-                    unsigned(FlagsOf(static_cast<char16_t>(cp))), flags);
+                    unsigned(FlagsOf(static_cast<char32_t>(cp))), flags);
     }
-    Check(covered.size() > 30000 && differ == 0,
+    Check(covered.size() > 160000 && differ == 0,
           "the table is the Unicode database's for " + std::to_string(covered.size()) + " code points (" +
               std::to_string(differ) + " differ)");
     size_t outside = 0;
     size_t cjkLow = 0;
-    for (unsigned c = 0; c <= 0xFFFF; ++c)
+    for (unsigned c = 0; c <= 0x10FFFF; ++c)
     {
-      const uint8_t f{FlagsOf(static_cast<char16_t>(c))};
+      const uint8_t f{FlagsOf(static_cast<char32_t>(c))};
       outside += !covered.count(c) && f;
       cjkLow += c < 0x2E80 && (f & kCjk);
     }
@@ -164,58 +171,62 @@ int main(int argc, char** argv)
   }
 
   // pairs
-  Pair(u'あ', u'い', true);
-  Pair(u'う', u'。', false); // U+3002 ideographic full stop: CL
-  Pair(u'。', u'え', true);
-  Pair(u'字', u'、', false);
-  Pair(u'い', u'「', true);
-  Pair(u'「', u'う', false); // OP
-  Pair(u'え', u'」', false);
-  Pair(u'」', u'お', true);
-  Pair(u'コ', u'ー', false); // U+30FC prolonged sound mark: CJ, strict as UAX #14 resolves it
-  Pair(u'あ', u'っ', false); // small tsu: CJ
-  Pair(u'字', u'々', false); // NS
-  Pair(u'字', u'！', false); // U+FF01: EX
-  Pair(u'（', u'字', false); // U+FF08: OP
-  Pair(u'字', u'）', false);
-  Pair(u'用', u'K', true);
-  Pair(u'i', u'看', true);
-  Pair(u'(', u'字', false);
-  Pair(u'字', u')', false);
-  Pair(u'字', u',', false);
-  Pair(u'字', u'%', false);
-  Pair(u'$', u'字', false);
-  Pair(u'"', u'字', false);
-  Pair(u'字', u'"', false);
-  Pair(u'字', u'゙', false); // combining voiced sound mark
-  Pair(u'字', u'　', false); // ideographic space: BA
-  Pair(u'　', u'字', true);
-  Pair(u'字', u'️', false); // variation selector
-  Pair(u'한', u'국', false);     // Hangul syllables: Korean wraps at its spaces
-  Pair(u'한', u'國', true);
-  Pair(u'國', u'한', true);
-  Pair(u'a', u'b', false);
-  Pair(u'é', u'è', false);
-  Pair(u'a', u'-', false);
-  Pair(u'☺', u'a', false); // a smiley of the BMP, as before
+  Pair(U'あ', U'い', true);
+  Pair(U'う', U'。', false); // U+3002 ideographic full stop: CL
+  Pair(U'。', U'え', true);
+  Pair(U'字', U'、', false);
+  Pair(U'い', U'「', true);
+  Pair(U'「', U'う', false); // OP
+  Pair(U'え', U'」', false);
+  Pair(U'」', U'お', true);
+  Pair(U'コ', U'ー', false); // U+30FC prolonged sound mark: CJ, strict as UAX #14 resolves it
+  Pair(U'あ', U'っ', false); // small tsu: CJ
+  Pair(U'字', U'々', false); // NS
+  Pair(U'字', U'！', false); // U+FF01: EX
+  Pair(U'（', U'字', false); // U+FF08: OP
+  Pair(U'字', U'）', false);
+  Pair(U'用', U'K', true);
+  Pair(U'i', U'看', true);
+  Pair(U'(', U'字', false);
+  Pair(U'字', U')', false);
+  Pair(U'字', U',', false);
+  Pair(U'字', U'%', false);
+  Pair(U'$', U'字', false);
+  Pair(U'"', U'字', false);
+  Pair(U'字', U'"', false);
+  Pair(U'字', U'゙', false); // combining voiced sound mark
+  Pair(U'字', U'　', false); // ideographic space: BA
+  Pair(U'　', U'字', true);
+  Pair(U'字', U'️', false); // variation selector
+  Pair(U'한', U'국', false);     // Hangul syllables: Korean wraps at its spaces
+  Pair(U'한', U'國', true);
+  Pair(U'國', U'한', true);
+  Pair(U'a', U'b', false);
+  Pair(U'é', U'è', false);
+  Pair(U'a', U'-', false);
+  Pair(U'☺', U'a', false); // a smiley of the BMP, as before
+  Pair(U'\U00020BB7', U'野', true); // a letter of CJK beyond the BMP
+  Pair(U'\U00020BB7', U'。', false);
+  Pair(U'\U0001F600', U'a', false); // an emoji, as the smiley
 
   // WrapText (letters at U+1100 and above are two wide, the others one)
-  Expect("Japanese, a full stop kept on its line", u"あいう。えお", 6, {u"あい", u"う。え", u"お"});
-  Expect("an opening mark goes with the letter after it", u"あい「うえ」お", 6, {u"あい", u"「う", u"え」お"});
-  Expect("Chinese with a word of Latin inside", u"我用Kodi看电影", 8, {u"我用Kodi", u"看电影"});
-  Expect("the prolonged sound mark never begins a line", u"コーヒーを飲む", 4, {u"コー", u"ヒー", u"を飲", u"む"});
-  Expect("a space at the end of a line is dropped, as before", u"日本 語です", 6, {u"日本", u"語です"});
-  Expect("a run without a break is still cut by its width", u"。。。。。。", 6, {u"。。。", u"。。。"});
-  Expect("Latin, at its spaces", u"hello world", 7, {u"hello", u"world"});
-  Expect("Korean, at its spaces", u"한국어 텍스트", 8, {u"한국어", u"텍스트"});
-  Expect("Japanese that fits stays on one line", u"今日は良い天気です。", 20, {u"今日は良い天気です。"});
-  Expect("Japanese, five letters a line", u"今日は良い天気です。", 10, {u"今日は良い", u"天気です。"});
+  Expect("Japanese, a full stop kept on its line", U"あいう。えお", 6, {U"あい", U"う。え", U"お"});
+  Expect("an opening mark goes with the letter after it", U"あい「うえ」お", 6, {U"あい", U"「う", U"え」お"});
+  Expect("Chinese with a word of Latin inside", U"我用Kodi看电影", 8, {U"我用Kodi", U"看电影"});
+  Expect("the prolonged sound mark never begins a line", U"コーヒーを飲む", 4, {U"コー", U"ヒー", U"を飲", U"む"});
+  Expect("a space at the end of a line is dropped, as before", U"日本 語です", 6, {U"日本", U"語です"});
+  Expect("a run without a break is still cut by its width", U"。。。。。。", 6, {U"。。。", U"。。。"});
+  Expect("a name with a letter beyond the BMP", U"\U00020BB7野家へ行く", 6, {U"\U00020BB7野家", U"へ行く"});
+  Expect("Latin, at its spaces", U"hello world", 7, {U"hello", U"world"});
+  Expect("Korean, at its spaces", U"한국어 텍스트", 8, {U"한국어", U"텍스트"});
+  Expect("Japanese that fits stays on one line", U"今日は良い天気です。", 20, {U"今日は良い天気です。"});
+  Expect("Japanese, five letters a line", U"今日は良い天気です。", 10, {U"今日は良い", U"天気です。"});
 
   // a text with no letter of CJK wraps where it did before
   std::mt19937 random(20261215);
   {
-    const std::u16string latin = u"abc ,.-()\"' é́А—«»가각힣ᄀ"
-                                 u"ᅡก☺1";
+    const std::u32string latin = U"abc ,.-()\"' é́А—«»가각힣ᄀ"
+                                 U"ᅡก☺1";
     size_t differ = 0;
     for (int n = 0; n < 20000; ++n)
     {
@@ -236,30 +247,30 @@ int main(int argc, char** argv)
     Check(differ == 0, "a text without CJK wraps at its spaces only (" + std::to_string(differ) + " places differ)");
   }
   {
-    const std::u16string mixed = u"あいう。、「」ーっ字用ab ,()한1　";
+    const std::u32string mixed = U"あいう。、「」ーっ字用ab ,()한1　";
     size_t lost = 0;
     size_t wide = 0;
     for (int n = 0; n < 20000; ++n)
     {
-      std::u16string text;
+      std::u32string text;
       const int length = static_cast<int>(random() % 30);
       for (int i = 0; i < length; ++i)
         text += mixed[random() % mixed.size()];
       const float width = static_cast<float>(2 + random() % 11);
-      std::u16string letters;
+      std::u32string letters;
       for (const auto& line : Wrap(text, width))
       {
         float w = 0;
-        for (char16_t c : line)
+        for (char32_t c : line)
           w += CGUIFont::Width(c);
         wide += w > width && line.size() > 1;
-        for (char16_t c : line)
-          if (c != u' ')
+        for (char32_t c : line)
+          if (c != U' ')
             letters += c;
       }
-      std::u16string want;
-      for (char16_t c : text)
-        if (c != u' ')
+      std::u32string want;
+      for (char32_t c : text)
+        if (c != U' ')
           want += c;
       lost += letters != want;
     }
@@ -269,18 +280,18 @@ int main(int argc, char** argv)
   Check(g_visualCalls == 0, "a line with no letter written from right to left is measured as stored (" +
                                 std::to_string(g_visualCalls) + " calls of VisualText)");
   {
-    const std::u16string hebrew = u"\u05D0\u05D1\u05D2 abc,()1";
+    const std::u32string hebrew = U"\u05D0\u05D1\u05D2 abc,()1";
     size_t differ = 0;
     for (int n = 0; n < 5000; ++n)
     {
-      std::u16string text;
-      std::u16string latin;
+      std::u32string text;
+      std::u32string latin;
       const int length = static_cast<int>(1 + random() % 30);
       for (int i = 0; i < length; ++i)
       {
-        const char16_t c = hebrew[random() % hebrew.size()];
+        const char32_t c = hebrew[random() % hebrew.size()];
         text += c;
-        latin += (c >= 0x05D0 && c <= 0x05D2) ? static_cast<char16_t>(u'x' + (c - 0x05D0)) : c;
+        latin += (c >= 0x05D0 && c <= 0x05D2) ? static_cast<char32_t>(U'x' + (c - 0x05D0)) : c;
       }
       const float width = static_cast<float>(1 + random() % 11);
       std::vector<size_t> drawn;

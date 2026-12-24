@@ -3,7 +3,7 @@
 # Copyright (C) 2026 LibreELEC Hades
 #
 # linebreak_table.pl table|ref: the line break classes of UAX #14 that xbmc/guilib/TextLineBreak.h keeps for the
-# letters of one code unit, from the Unicode database of Perl (Line_Break and East_Asian_Width).
+# letters, from the Unicode database of Perl (Line_Break and East_Asian_Width).
 #   table: the ranges of the header (first, last, flags), for writing it again after a new Unicode version
 #   ref:   "<code point in hex> <flags>" for every code point of the blocks the header covers, which the test
 #          compares with the header one by one
@@ -15,7 +15,7 @@ use strict;
 use warnings;
 
 my @blocks = ([0x0000, 0x00FF], [0x0300, 0x036F], [0x2000, 0x206F], [0x2E80, 0xA4CF], [0xF900, 0xFAFF],
-              [0xFE00, 0xFE1F], [0xFE30, 0xFE6F], [0xFF00, 0xFFEF]);
+              [0xFE00, 0xFE1F], [0xFE30, 0xFE6F], [0xFF00, 0xFFEF], [0x20000, 0x2FFFD], [0x30000, 0x3FFFD]);
 my @classes = qw(BK CR LF CM NL WJ ZW GL SP ZWJ B2 BA BB HY CB CL CP EX IN NS OP QU IS NU PO PR SY AI AL CJ EB EM
                  H2 H3 HL ID JL JV JT RI SA XX);
 my %nbb = map { $_ => 1 } qw(CL CP EX IS NS CJ CM ZWJ WJ GL IN BA HY QU PO SY ZW);

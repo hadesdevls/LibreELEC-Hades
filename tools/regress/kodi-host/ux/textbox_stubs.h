@@ -105,7 +105,7 @@ public:
 };
 } // namespace KODI::GUILIB::GUIINFO
 
-using character_t = uint32_t;
+using character_t = uint64_t;
 using vecText = std::vector<character_t>;
 constexpr int XBFONT_CENTER_X = 1 << 1;
 constexpr int XBFONT_CENTER_Y = 1 << 2;

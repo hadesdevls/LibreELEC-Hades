@@ -19,7 +19,8 @@
 //  B. a batch whose shader, texture and blending other draws changed after its FirstBegin(): no error, and its text
 //     drawn with its own texture, colour and blending;
 //  C. a batch drawn right after its FirstBegin(), clipped by scissors and by the clip shader: the same;
-//  D. an input that the shader's compiler left out (-1, as a driver may): no error.
+//  D. an input that the shader's compiler left out (-1, as a driver may): no error;
+//  E. (2.1) a batch of a font whose glyph texture holds emoji (RGBA): its own colours, through the shaders for them.
 // Built with -DOLD_RULE, LastEnd() as it was (its calls, in its order), which must fail.
 // Prints "ok:"/"FAIL:" lines and "<n> failed".
 #include <EGL/egl.h>
@@ -166,6 +167,8 @@ enum class ShaderMethodGLES
   SM_TEXTURE,
   SM_FONTS,
   SM_FONTS_SHADER_CLIP,
+  SM_FONTS_RGBA,
+  SM_FONTS_RGBA_SHADER_CLIP,
   SM_MAX
 };
 
@@ -187,12 +190,15 @@ public:
     static const char* const FILES[][2] = {{"gles_shader.vert", "gles_shader_default.frag"},
                                            {"gles_shader.vert", "gles_shader_texture.frag"},
                                            {"gles_shader_simple.vert", "gles_shader_fonts.frag"},
+                                           {"gles_shader_clip.vert", "gles_shader_fonts.frag"},
+                                           {"gles_shader_simple.vert", "gles_shader_fonts.frag"},
                                            {"gles_shader_clip.vert", "gles_shader_fonts.frag"}};
     for (int i = 0; i < static_cast<int>(ShaderMethodGLES::SM_MAX); ++i)
     {
       m_frag[i] = Read(std::string("system/shaders/GLES/2.0/") + FILES[i][1]);
       const GLuint v = Compile(GL_VERTEX_SHADER, FILES[i][0]);
-      const GLuint f = Compile(GL_FRAGMENT_SHADER, FILES[i][1]);
+      const bool rgba = i >= static_cast<int>(ShaderMethodGLES::SM_FONTS_RGBA);
+      const GLuint f = Compile(GL_FRAGMENT_SHADER, FILES[i][1], rgba ? "#define KODI_FONTS_RGBA 1\n" : "");
       if (!v || !f)
         return false;
       m_program[i] = glCreateProgram();
@@ -249,9 +255,13 @@ private:
   {
     return Reads(m_method, varying) ? glGetAttribLocation(Current(), name) : -1;
   }
-  static GLuint Compile(GLenum type, const char* file)
+  // (the defines go after the #version, as CGLESShader puts them)
+  static GLuint Compile(GLenum type, const char* file, const char* defines = "")
   {
-    const std::string text = Read(std::string("system/shaders/GLES/2.0/") + file);
+    std::string text = Read(std::string("system/shaders/GLES/2.0/") + file);
+    const size_t version = text.find("#version");
+    if (version != std::string::npos)
+      text.insert(text.find('\n', version) + 1, defines);
     if (text.empty())
     {
       std::printf("FAIL: no system/shaders/GLES/2.0/%s in the tree\n", file);
@@ -329,6 +339,7 @@ public:
   std::vector<CTranslatedVertices> m_vertexTrans;
   std::vector<SVertex> m_vertex;
   bool m_scissorClip{false};
+  bool m_colorTexture{false};
   GLuint m_nTexture = 0;
   unsigned int m_textureWidth{4};
   unsigned int m_textureHeight{4};
@@ -416,7 +427,7 @@ static std::string Errors()
   return s;
 }
 
-static GLuint g_glyphs = 0, g_other = 0;
+static GLuint g_glyphs = 0, g_pictures = 0, g_other = 0;
 
 // what other draws leave: the default method current and no program (DisableGUIShader()), another texture bound
 // (transparent), blending off and another blend function
@@ -434,9 +445,10 @@ static void OtherDraws()
 // and its texture bound, which LastEnd() now sets up itself)
 static void FirstBegin(const CGUIFontTTFGLES& font)
 {
-  g_renderSystem.EnableGUIShader(ShaderMethodGLES::SM_FONTS);
+  using M = ShaderMethodGLES;
+  g_renderSystem.EnableGUIShader(font.m_colorTexture ? M::SM_FONTS_RGBA : M::SM_FONTS);
   if (!font.m_scissorClip)
-    g_renderSystem.EnableGUIShader(ShaderMethodGLES::SM_FONTS_SHADER_CLIP);
+    g_renderSystem.EnableGUIShader(font.m_colorTexture ? M::SM_FONTS_RGBA_SHADER_CLIP : M::SM_FONTS_SHADER_CLIP);
 #ifdef OLD_RULE
   glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE_MINUS_DST_ALPHA, GL_ONE);
   glEnable(GL_BLEND);
@@ -445,16 +457,18 @@ static void FirstBegin(const CGUIFontTTFGLES& font)
 #endif
 }
 
-// a batch of one glyph over the middle of the pbuffer, red, its texture at 128 of 255
-static CVertexBuffer g_quad;
-static void Batch(CGUIFontTTFGLES& font)
+// a batch of one glyph over the middle of the pbuffer, red (white for an emoji), its texture at 128 of 255
+static void Batch(CGUIFontTTFGLES& font, bool white = false)
 {
+  static CVertexBuffer quads[2];
+  CVertexBuffer& g_quad = quads[white];
   if (!g_quad.bufferHandle)
   {
     const float c[4][4] = {{-0.5f, -0.5f, 0, 0}, {0.5f, -0.5f, 1, 0}, {0.5f, 0.5f, 1, 1}, {-0.5f, 0.5f, 0, 1}};
     SVertex v[4];
     for (int i = 0; i < 4; ++i)
-      v[i] = SVertex{c[i][0], c[i][1], 0.0f, 255, 0, 0, 255, c[i][2], c[i][3]};
+      v[i] = SVertex{c[i][0], c[i][1], 0.0f, 255, static_cast<unsigned char>(white ? 255 : 0),
+                     static_cast<unsigned char>(white ? 255 : 0), 255, c[i][2], c[i][3]};
     glGenBuffers(1, &g_quad.bufferHandle);
     glBindBuffer(GL_ARRAY_BUFFER, g_quad.bufferHandle);
     glBufferData(GL_ARRAY_BUFFER, sizeof(v), v, GL_STATIC_DRAW);
@@ -478,11 +492,10 @@ static void Clear()
 }
 
 // the middle pixel against red at 128/255 blended by the font's factors over blue at alpha 0: 128, 0, 127, 128
-static void Pixel(const std::string& what)
+static void Pixel(const std::string& what, const std::array<int, 4>& want = {128, 0, 127, 128})
 {
   unsigned char p[4] = {};
   glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p);
-  const int want[4] = {128, 0, 127, 128};
   bool ok = true;
   for (int i = 0; i < 4; ++i)
     ok = ok && std::abs(p[i] - want[i]) <= 2;
@@ -533,6 +546,15 @@ int main()
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, 4, 4, 0, GL_ALPHA, GL_UNSIGNED_BYTE, a.data());
+    // (a glyph of an emoji: yellow, at 128)
+    std::vector<unsigned char> picture;
+    for (int i = 0; i < 16; ++i)
+      picture.insert(picture.end(), {255, 200, 0, 128});
+    glGenTextures(1, &g_pictures);
+    glBindTexture(GL_TEXTURE_2D, g_pictures);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, picture.data());
     const unsigned char none[4] = {0, 0, 0, 0};
     glGenTextures(1, &g_other);
     glBindTexture(GL_TEXTURE_2D, g_other);
@@ -601,6 +623,22 @@ int main()
     g_renderSystem.m_dropColour = false;
     const std::string e = Errors();
     check(e.empty(), "D. a batch whose shader has no colour input (-1): no OpenGL error", e);
+  }
+  // E. a batch of a font whose texture holds emoji: yellow (255 200 0) at 128/255 blended over blue, through white vertices
+  for (const bool scissor : {true, false})
+  {
+    Clear();
+    CGUIFontTTFGLES font;
+    font.m_scissorClip = scissor;
+    font.m_colorTexture = true;
+    font.m_nTexture = g_pictures;
+    Batch(font, true);
+    FirstBegin(font);
+    font.LastEnd();
+    const std::string how = scissor ? "E. a batch with emoji clipped by scissors" : "E. a batch with emoji clipped by the clip shader";
+    const std::string e = Errors();
+    check(e.empty(), how + ": no OpenGL error", e);
+    Pixel(how + ": in their own colours", {128, 100, 127, 128});
   }
   std::printf("%d failed\n", failures);
   eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
