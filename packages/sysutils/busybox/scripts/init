@@ -2587,6 +2587,72 @@ hades_first_start() {
   return 0
 }
 
+# Hades: a key for one phone, made on another computer and put at the top of the boot partition as hades-key.txt, for a TV
+# that shows nothing and no phone that was let in before (docs/diagnostics.md). It is taken from there here, before the
+# seal, and before anything of the storage runs: once sealed, nobody could take it away, and a key that stays there could
+# be read, or used again. Here it only goes from one partition to the other: what it opens, how long it lasts and how it is
+# spent is of hades-key.service (packages/mediacenter/hades-web). Whoever has the drive in his hands gives this order, as
+# with the switch of the diagnostics. Nothing is asked at the computer, since nobody would see the question on a TV that
+# shows nothing, and so what it opens is what a stranger may know and do. A start of the installer leaves it where it is,
+# and so does the first start of an installation, whose storage is made again: it is taken in the next one.
+HADES_KEY=/storage/.hades-key
+HADES_KEY_LASTS=86400
+hades_key_say() {
+  echo "hades-key: $1" >/dev/kmsg 2>/dev/null
+}
+
+# The code in the file $1, or nothing: a line "key=" with 22 letters, as in the code on the TV. What the editors of text
+# put around it is left out (a mark at its start, two bytes for each letter, the ends of line of Windows). One of fewer than
+# 10 letters that are not the same was not made at random, and somebody else could think of it: it is none
+hades_key_code() {
+  dd if="$1" bs=4096 count=1 2>/dev/null | tr -d '\000\r' |
+    sed -n 's/^[^A-Za-z0-9#;]*[Kk][Ee][Yy][ 	]*=[ 	]*\([A-Za-z0-9_-]\{22\}\)[ 	]*$/\1/p' | head -n 1 |
+    awk '{ n = 0; for (i = 1; i <= length($0); i++) if (!seen[substr($0, i, 1)]++) n++; if (n >= 10) print }'
+}
+
+# With the boot partition writable (hades_flash_open). First it is in the storage, and then it goes: a power cut between
+# the two leaves it in both, and the next start does it again. Where it does not go, it is not used
+hades_key_from() {
+  local f=$1 d=$HADES_KEY code
+  code=$(hades_key_code "$f")
+  if [ -z "$code" ]; then
+    mv -f "$f" "${f%/*}/hades-key-not-read.txt"
+    hades_key_say "${f##*/} on the boot partition has no key that can be used: nobody gets in with it, and it is called hades-key-not-read.txt now"
+    return 0
+  fi
+  rm -rf "$d"
+  if ! (umask 077 && mkdir "$d" && echo "$HADES_KEY_LASTS" >"$d/left" && printf 'hades-key 1\nkey %s\n' "$code" >"$d/lock"); then
+    rm -rf "$d"
+    hades_key_say "the key for a phone could not be written in the storage: it stays on the boot partition, and is not used"
+    return 0
+  fi
+  sync
+  # (written over before it goes: a file that is deleted is still there to read)
+  dd if=/dev/zero bs=4096 count=1 1<>"$f" 2>/dev/null
+  sync
+  rm -f "$f"
+  sync
+  if [ -e "$f" ]; then
+    rm -rf "$d"
+    hades_key_say "the key for a phone could not be taken away from the boot partition: it is not used"
+  else
+    hades_key_say "a key for one phone, from the boot partition: it opens the page for a TV that shows nothing, for $((HADES_KEY_LASTS / 3600)) hours with the PC on"
+  fi
+}
+
+hades_key_take() {
+  local f
+  [ "$HADES_INSTALLER" = yes ] && return 0
+  [ "$HADES_FIRST_START" = yes ] && return 0
+  # (Windows shows hades-key.txt.txt as hades-key.txt)
+  for f in /flash/hades-key.txt /flash/hades-key.txt.txt; do
+    [ -f "$f" ] || continue
+    hades_flash_open hades_key_from "$f" ||
+      hades_key_say "a key for a phone is on the boot partition, which cannot be written: it is not used"
+  done
+  return 0
+}
+
 # Hades: the hard reset ("Reset to factory defaults" in the settings of LibreELEC: /storage/.cache/reset_hard), made here
 # before the seal: once sealed, /storage is never opened for writing (linux-9828), and the factory-reset of the system
 # could not make its file system again (it said "done!" all the same). Only the mark is looked at: nothing of the
@@ -7268,6 +7334,7 @@ for BOOT_STEP in \
     hades_system_keep \
     hades_first_start \
     hades_hard_reset \
+    hades_key_take \
     hades_diag_early_log \
     hades_secureboot_start \
     hide_other_disks \
