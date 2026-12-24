@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 17:26:45 +0000
+Subject: [PATCH] settings: the check of the picture and the sound from the
+ skin
+
+RunScript(service.libreelec.settings,check) starts "Check this setup"
+without the window of these settings before it or after it, so that the
+settings of the skin can have it in their first page. Where that window
+is locked with a code, or there is nothing to check with, it opens the
+window instead, and one check goes on at a time, whoever asks for it.
+---
+ default.py                      |  7 ++++++-
+ resources/lib/modules/system.py | 16 +++++++++++++---
+ service.py                      | 15 +++++++++++++++
+ 3 files changed, 34 insertions(+), 4 deletions(-)
+
+diff --git a/default.py b/default.py
+index 6be1c6e..d6fca73 100644
+--- a/default.py
++++ b/default.py
+@@ -4,6 +4,7 @@
+ # Copyright (C) 2019-present Team LibreELEC (https://libreelec.tv)
+ 
+ import socket
++import sys
+ 
+ import xbmc
+ import xbmcaddon
+@@ -15,10 +16,14 @@ __cwd__ = __addon__.getAddonInfo('path')
+ __media__ = f'{__cwd__}/resources/skins/Default/media'
+ _ = __addon__.getLocalizedString
+ 
++# Hades: RunScript(service.libreelec.settings,check), the check of the picture and the sound by itself, from the
++# settings of the skin
++MESSAGE = 'hades-check' if sys.argv[1:] == ['check'] else 'openConfigurationWindow'
++
+ try:
+     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+     sock.connect('/var/run/service.libreelec.settings.sock')
+-    sock.send(bytes('openConfigurationWindow', 'utf-8'))
++    sock.send(bytes(MESSAGE, 'utf-8'))
+     sock.close()
+ except Exception as e:
+     xbmc.executebuiltin(f'Notification("LibreELEC", "{_(32390)}", 5000, "{__media__}/icon.png"')
+diff --git a/resources/lib/modules/system.py b/resources/lib/modules/system.py
+index 019d145..439d889 100644
+--- a/resources/lib/modules/system.py
++++ b/resources/lib/modules/system.py
+@@ -2408,14 +2408,22 @@ class system(modules.Module):
+         else:
+             last['hidden'] = 'true'
+ 
++    def can_check(self):
++        return bool(self.CHECK_CLIPS) and os.path.isdir(self.CHECK_CLIPS)
++
+     @log.log_function()
+     def do_check_setup(self, listItem=None):
+-        if not self.CHECK_CLIPS or not os.path.isdir(self.CHECK_CLIPS):
++        if not self.can_check():
+             return
+         oe.winOeMain.close()
+         threading.Thread(target=self.run_check, daemon=True).start()
+ 
+-    def run_check(self):
++    # (one at a time: it is asked for from here and from the settings of the skin)
++    CHECKING = threading.Lock()
++
++    def run_check(self, back=True):
++        if not self.CHECKING.acquire(blocking=False):
++            return
+         try:
+             # (the window's own thread lets it go once it has closed: oe.openConfigurationWindow())
+             waited = 0
+@@ -2427,7 +2435,9 @@ class system(modules.Module):
+             hades_check_ui.CheckSetup(self.CHECK_CLIPS, self.CHECK_STATE).run()
+         except Exception as e:
+             log.log(f'check: {e!r}', log.ERROR)
+-        if not oe.xbmcm.abortRequested() and getattr(oe, 'winOeMain', None) is None:
++        finally:
++            self.CHECKING.release()
++        if back and not oe.xbmcm.abortRequested() and getattr(oe, 'winOeMain', None) is None:
+             oe.openConfigurationWindow()
+ 
+     @log.log_function()
+diff --git a/service.py b/service.py
+index 6b66093..2397eaf 100644
+--- a/service.py
++++ b/service.py
+@@ -57,9 +57,24 @@ class Service_Thread(threading.Thread):
+             # Hades: from the page that a phone controls this system with (updates.py, HADES_PHONE)
+             if message in ('hades-update-look', 'hades-update-install'):
+                 threading.Thread(target=self.hades_update, args=(message == 'hades-update-install',), daemon=True).start()
++            # Hades: from the settings of the skin (default.py)
++            if message == 'hades-check':
++                threading.Thread(target=self.hades_check, daemon=True).start()
+             if message == 'exit':
+                 self.stopped = True
+ 
++    @log.log_function()
++    def hades_check(self):
++        # (the check of the window of the settings, without that window: behind its code where it has one, and where
++        # there is nothing to check with, the window itself, which says what there is)
++        if getattr(oe, 'winOeMain', None) is not None:
++            return
++        system = oe.dictModules.get('system')
++        if oe.PIN.isEnabled() or system is None or not system.can_check():
++            oe.openConfigurationWindow()
++        else:
++            system.run_check(back=False)
++
+     # Hades: one at a time; another one meanwhile is for the same
+     HADES_UPDATE = threading.Lock()
+ 
