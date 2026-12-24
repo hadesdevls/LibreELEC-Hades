@@ -11,6 +11,10 @@
 #           HBackgroundDevice give the configuration that matches a template
 #           best, the first on a tie, and PREFERRED and PREFERRED_NOT count (libbluray-9107). And the other way: the
 #           jar without the patch that does it (found by its content, not by its number) must fail the test.
+#   pip     PipTest.java, with the natives of pip_natives.c: what an application asks of the picture-in-picture
+#           (which streams, their switches, the size, a part of the picture, how loud) gets to the register PSR14 and
+#           to the player, each without a change of the others (libbluray-9121, -9122). And the other way: the jar
+#           without those patches (found by their content) must fail it.
 # The C side, built for the host with the sanitizers:
 #   imagecache  imagecache_test.c: the cache of an image that the application reads (BLURAY_PLAYER_SETTING_IMAGE_CACHE)
 #           and its read ahead of a clip read in order, udf_fs.c of the tree against udf_fs.c of the tree without the
@@ -147,6 +151,51 @@ stage_havi() {
   n=$(grep -a -c '^FAIL' "$L")
   havi_rejection "$L" && rg_item havi.without PASSED "without $the the test fails, as it must: $n checks" ||
     rg_item havi.without FAILED "without $the: $n failed checks, not 9"
+  rg_rm "$B"
+  rg_rm "$JRE"
+}
+
+# pip_run <tree> <log>: PipTest against the jar of <tree>
+pip_run() {
+  local jar C
+  jar=$(ls "$1.build"/libbluray-j2se-*.jar | head -n 1)
+  C=$1.classes
+  rg_fresh "$C"
+  "$K/bin/javac" -nowarn -source 8 -target 8 -Xlint:-options -bootclasspath "$CP" -cp "$jar" -d "$C" \
+    "$HERE/PipTest.java" || return 1
+  gcc -shared -fPIC -O1 -Wall -Wextra -Werror -I "$K/include" -I "$K/include/linux" "$HERE/pip_natives.c" \
+    -o "$C/pip_natives.so" || return 1
+  rg_log "$2" timeout 120 "$JRE/bin/java" -Djava.awt.headless=true -cp "$C:$jar" \
+    org.videolan.media.content.playlist.PipTest "$C/pip_natives.so"
+}
+stage_pip() {
+  local L v skip n
+  L=$RG_W/logs/pip-tree.log
+  if ! rg_log "$L" jartree "$B/pip" '^$'; then rg_item pip FAILED "no jar with the patches: $(rg_last "$L")"; return 1; fi
+  grep -a '^PKGTREE' "$L"
+  L=$RG_W/logs/pip.log
+  if pip_run "$B/pip" "$L" > "$RG_W/logs/pip.build.log" 2>&1; then
+    v=$(rg_pass "$L" '^ALL PASSED$' '^FAIL')
+    rg_item pip "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -m1 '^PIP ' "$L")"
+  else
+    rg_item pip FAILED "$(grep -a -m1 -E 'error|^FAIL' "$RG_W/logs/pip.build.log" "$L" 2> /dev/null | cut -c1-180)"
+  fi
+  # the other way: without the patches that write the size and the switch, and that tell the player
+  rg_le_tree "$RG_W/le-list" $P/patches
+  skip=$(grep -l -E 'the size of the secondary video: 0xf|native void setPiPClipN' "$RG_W/le-list/$P/patches"/*.patch |
+    xargs -r -n 1 basename | sed 's/[.]/[.]/g' | paste -sd'|')
+  rg_rm "$RG_W/le-list"
+  if [ -z "$skip" ]; then rg_item pip.without FAILED "no patch of $P is of the picture-in-picture"; return 1; fi
+  L=$RG_W/logs/pip-tree-without.log
+  if ! rg_log "$L" jartree "$B/pip-without" "^($skip)\$"; then
+    rg_item pip.without FAILED "no jar without $skip: $(rg_last "$L")"; return 1
+  fi
+  L=$RG_W/logs/pip-without.log
+  pip_run "$B/pip-without" "$L" > "$RG_W/logs/pip-without.build.log" 2>&1
+  n=$(grep -a -c '^FAIL' "$L")
+  [ "$(rg_exit "$L")" = 1 ] && [ "$n" -gt 15 ] && grep -aEq "^PIP [0-9]+ checks, $n failed\$" "$L" &&
+    rg_item pip.without PASSED "without the patches the test fails, as it must: $n checks" ||
+    rg_item pip.without FAILED "without the patches: $n failed checks, exit $(rg_exit "$L")"
   rg_rm "$B"
   rg_rm "$JRE"
 }
@@ -290,4 +339,4 @@ stage_bdlivenet() {
   rg_rm "$BN" "$BN.build" "$BN.sources" "$BN.javac.log" "$BN.classes" "$BN.out" "$BN.mut" "$BN.unit" "$JRE"
 }
 
-rg_main "havi imagecache bdlivenet" "$@"
+rg_main "havi pip imagecache bdlivenet" "$@"

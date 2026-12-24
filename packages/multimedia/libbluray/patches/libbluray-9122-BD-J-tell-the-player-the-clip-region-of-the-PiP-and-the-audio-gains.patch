@@ -1,0 +1,296 @@
+From b6afafe0b3d4f961f6a3a73ac550a47f0e3d80c4 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:29:23 +0000
+Subject: [PATCH] BD-J: tell the player the clip region of the PiP and the
+ audio gains
+
+The clip region of the secondary video, and the gains of the primary, the
+secondary and the overall audio, ended in Logger.unimplemented(). They are
+events now, for a player that shows a picture-in-picture commentary:
+BD_EVENT_SECONDARY_VIDEO_CLIP_POSITION, BD_EVENT_SECONDARY_VIDEO_CLIP_SIZE
+and BD_EVENT_AUDIO_GAIN. Only the player of a playlist gives them: the
+gain of a sound of the disc's interface is of that sound. They go back to
+none when the applications of the title end.
+
+They pass from the isolated host as the other events do.
+---
+ .../bdj/java/org/videolan/Libbluray.java      | 16 ++++++++++++
+ .../media/content/playlist/Handler.java       |  8 ++++++
+ .../content/playlist/PiPControlImpl.java      |  5 ++++
+ .../media/content/playlist/VideoControl.java  | 16 +++++++-----
+ .../bdj/native/org_videolan_Libbluray.c       | 26 +++++++++++++++++++
+ src/libbluray/bluray.c                        | 25 ++++++++++++++++++
+ src/libbluray/bluray.h                        | 15 ++++++++++-
+ src/libbluray/bluray_internal.h               |  2 ++
+ src/libbluray/remote/bdr_client.c             |  2 +-
+ 9 files changed, 107 insertions(+), 8 deletions(-)
+
+diff --git a/src/libbluray/bdj/java/org/videolan/Libbluray.java b/src/libbluray/bdj/java/org/videolan/Libbluray.java
+index b26dc27..57ccb41 100644
+--- a/src/libbluray/bdj/java/org/videolan/Libbluray.java
++++ b/src/libbluray/bdj/java/org/videolan/Libbluray.java
+@@ -22,6 +22,7 @@ package org.videolan;
+ 
+ import java.awt.BDFontMetrics;
+ import java.awt.BDToolkit;
++import java.awt.Rectangle;
+ import java.awt.event.KeyEvent;
+ import java.awt.event.MouseEvent;
+ import java.io.File;
+@@ -510,6 +511,19 @@ public class Libbluray {
+         setKeyInterestN(nativePointer, mask);
+     }
+ 
++    /** The part of the secondary video that is shown, in its pixels; null: all of it */
++    public static void setPiPClip(Rectangle clip) {
++        if (clip == null)
++            setPiPClipN(nativePointer, 0, 0, 0, 0);
++        else
++            setPiPClipN(nativePointer, clip.x, clip.y, clip.width, clip.height);
++    }
++
++    /** @param gain BDHandler.GAIN_* @param attenuation in 1/100 dB, 0xffff: mute */
++    public static void setAudioGain(int gain, int attenuation) {
++        setAudioGainN(nativePointer, gain, attenuation);
++    }
++
+     protected static int setVirtualPackage(String vpPath, boolean initBackupRegs) {
+         return setVirtualPackageN(nativePointer, vpPath, initBackupRegs);
+     }
+@@ -929,6 +943,8 @@ public class Libbluray {
+     private static native long getUOMaskN(long np);
+     private static native void setUOMaskN(long np, boolean menuCallMask, boolean titleSearchMask);
+     private static native void setKeyInterestN(long np, int mask);
++    private static native void setPiPClipN(long np, int x, int y, int width, int height);
++    private static native void setAudioGainN(long np, int gain, int attenuation);
+     private static native long tellTimeN(long np);
+     private static native int selectRateN(long np, float rate, int reason);
+     private static native int writeRegN(long np, int is_psr, int num, int value, int psr_value_mask);
+diff --git a/src/libbluray/bdj/java/org/videolan/media/content/playlist/Handler.java b/src/libbluray/bdj/java/org/videolan/media/content/playlist/Handler.java
+index 7d00997..14910d1 100644
+--- a/src/libbluray/bdj/java/org/videolan/media/content/playlist/Handler.java
++++ b/src/libbluray/bdj/java/org/videolan/media/content/playlist/Handler.java
+@@ -349,6 +349,14 @@ public class Handler extends BDHandler {
+         }
+     }
+ 
++    /* the audio of the playlist: the primary, the secondary and both */
++    public void setGain(int mixer, boolean mute, float level) {
++        int attenuation = 0xffff;
++        if (!mute && level > 0.0f)
++            attenuation = Math.max(0, Math.min(0xfffe, (int)Math.round(-1000.0 * Math.log(level) / Math.log(10.0))));
++        Libbluray.setAudioGain(mixer, attenuation);
++    }
++
+     private void doSecondaryVideoChanged(int stream, boolean enable) {
+         if (currentLocator != null) {
+             currentLocator.setSecondaryVideoStreamNumber(stream);
+diff --git a/src/libbluray/bdj/java/org/videolan/media/content/playlist/PiPControlImpl.java b/src/libbluray/bdj/java/org/videolan/media/content/playlist/PiPControlImpl.java
+index aeebce4..f69f30c 100644
+--- a/src/libbluray/bdj/java/org/videolan/media/content/playlist/PiPControlImpl.java
++++ b/src/libbluray/bdj/java/org/videolan/media/content/playlist/PiPControlImpl.java
+@@ -21,6 +21,7 @@
+ package org.videolan.media.content.playlist;
+ 
+ import java.awt.Dimension;
++import java.awt.Rectangle;
+ 
+ import javax.media.Time;
+ 
+@@ -82,6 +83,10 @@ public class PiPControlImpl extends VideoControl implements PiPControl, Asynchro
+         return (RegisterAccess.getInstance().getPSR(RegisterAccess.PSR_SECONDARY_AUDIO_STN) & 0x0f000000) == 0x0f000000;
+     }
+ 
++    protected void setVideoClip(Rectangle clip) {
++        Libbluray.setPiPClip(clip);
++    }
++
+     public boolean getIsSyncedDuringTrickPlay() {
+         org.videolan.Logger.unimplemented("PiPControlImpl", "getIsSyncedDuringTrickPlay");
+         return false;
+diff --git a/src/libbluray/bdj/java/org/videolan/media/content/playlist/VideoControl.java b/src/libbluray/bdj/java/org/videolan/media/content/playlist/VideoControl.java
+index 3f3ef80..e3e71b1 100644
+--- a/src/libbluray/bdj/java/org/videolan/media/content/playlist/VideoControl.java
++++ b/src/libbluray/bdj/java/org/videolan/media/content/playlist/VideoControl.java
+@@ -121,15 +121,19 @@ public abstract class VideoControl extends StreamControl implements VideoPresent
+         Dimension vd = getInputVideoSize();
+         if ((vd.width == 0) || (vd.height == 0))
+             return new Rectangle(0, 0);
++        Rectangle clip = new Rectangle(vd);
+         if (clipRect != null)
+-            srcArea = getRectangleOnScreen(getNormalizedRectangle(vd, clipRect));
+-        else
+-            srcArea = new HScreenRectangle(0.0f, 0.0f, 1.0f, 1.0f);
++            clip = clip.intersection(clipRect);
++        if (clip.isEmpty())
++            return getRectangle(vd, srcArea);
++        srcArea = getNormalizedRectangle(vd, clip);
++        setVideoClip(clip.width == vd.width && clip.height == vd.height ? null : clip);
++        return clip;
++    }
+ 
+-        //TODO
++    /** The part of the video that is shown, in its pixels; null: all of it */
++    protected void setVideoClip(Rectangle clip) {
+         org.videolan.Logger.unimplemented("VideoControl", "setClipRegion");
+-
+-        return getRectangle(vd, srcArea);
+     }
+ 
+     public float[] supportsArbitraryHorizontalScaling() {
+diff --git a/src/libbluray/bdj/native/org_videolan_Libbluray.c b/src/libbluray/bdj/native/org_videolan_Libbluray.c
+index 0771c23..575a1b3 100644
+--- a/src/libbluray/bdj/native/org_videolan_Libbluray.c
++++ b/src/libbluray/bdj/native/org_videolan_Libbluray.c
+@@ -267,6 +267,22 @@ JNIEXPORT void JNICALL Java_org_videolan_Libbluray_setKeyInterestN(JNIEnv * env,
+     bdpriv_set_bdj_kit(bd, mask);
+ }
+ 
++JNIEXPORT void JNICALL Java_org_videolan_Libbluray_setPiPClipN(JNIEnv * env,
++        jclass cls, jlong np, jint x, jint y, jint width, jint height) {
++    BLURAY* bd = (BLURAY*)(intptr_t)np;
++
++    BD_DEBUG(DBG_JNI, "setPiPClipN(%d,%d %dx%d)\n", (int)x, (int)y, (int)width, (int)height);
++    bdpriv_set_pip_clip(bd, x, y, width, height);
++}
++
++JNIEXPORT void JNICALL Java_org_videolan_Libbluray_setAudioGainN(JNIEnv * env,
++        jclass cls, jlong np, jint gain, jint attenuation) {
++    BLURAY* bd = (BLURAY*)(intptr_t)np;
++
++    BD_DEBUG(DBG_JNI, "setAudioGainN(%d,%d)\n", (int)gain, (int)attenuation);
++    bdpriv_set_audio_gain(bd, gain, attenuation);
++}
++
+ JNIEXPORT jint JNICALL Java_org_videolan_Libbluray_setVirtualPackageN(JNIEnv * env,
+         jclass cls, jlong np, jstring vpPath, jboolean psr_init_backup) {
+     BLURAY* bd = (BLURAY*)(intptr_t)np;
+@@ -694,6 +710,16 @@ Java_org_videolan_Libbluray_methods[] =
+         CC("(JI)V"),
+         VC(Java_org_videolan_Libbluray_setKeyInterestN),
+     },
++    {
++        CC("setPiPClipN"),
++        CC("(JIIII)V"),
++        VC(Java_org_videolan_Libbluray_setPiPClipN),
++    },
++    {
++        CC("setAudioGainN"),
++        CC("(JII)V"),
++        VC(Java_org_videolan_Libbluray_setAudioGainN),
++    },
+     {
+         CC("getTitleInfosN"),
+         CC("(J)[Lorg/videolan/TitleInfo;"),
+diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
+index 4937e1a..d8fbe9a 100644
+--- a/src/libbluray/bluray.c
++++ b/src/libbluray/bluray.c
+@@ -296,6 +296,9 @@ const char *bd_event_name(uint32_t event)
+         EVENT_ENTRY(BD_EVENT_SECONDARY_AUDIO);
+         EVENT_ENTRY(BD_EVENT_SECONDARY_VIDEO);
+         EVENT_ENTRY(BD_EVENT_SECONDARY_VIDEO_SIZE);
++        EVENT_ENTRY(BD_EVENT_SECONDARY_VIDEO_CLIP_POSITION);
++        EVENT_ENTRY(BD_EVENT_SECONDARY_VIDEO_CLIP_SIZE);
++        EVENT_ENTRY(BD_EVENT_AUDIO_GAIN);
+         EVENT_ENTRY(BD_EVENT_PLAYLIST_STOP);
+         EVENT_ENTRY(BD_EVENT_DISCONTINUITY);
+         EVENT_ENTRY(BD_EVENT_SEEK);
+@@ -1619,6 +1622,23 @@ static int _is_uo_masked(BLURAY *bd, bd_uo_mask_index_e mask_index)
+     return (bd->title_type != title_undef) && !!(bdpriv_get_uo_mask(bd) & (1ull << mask_index));
+ }
+ 
++void bdpriv_set_pip_clip(BLURAY *bd, int x, int y, int width, int height)
++{
++    if (((x | y | width | height) & ~0xffff) || !width || !height) {
++        x = y = width = height = 0;
++    }
++    _queue_event(bd, BD_EVENT_SECONDARY_VIDEO_CLIP_POSITION, (uint32_t)x << 16 | (uint32_t)y);
++    _queue_event(bd, BD_EVENT_SECONDARY_VIDEO_CLIP_SIZE, (uint32_t)width << 16 | (uint32_t)height);
++}
++
++void bdpriv_set_audio_gain(BLURAY *bd, int gain, int attenuation)
++{
++    if (gain < BLURAY_GAIN_OVERALL || gain > BLURAY_GAIN_SECONDARY || (attenuation & ~0xffff)) {
++        return;
++    }
++    _queue_event(bd, BD_EVENT_AUDIO_GAIN, (uint32_t)gain << 16 | (uint32_t)attenuation);
++}
++
+ void bdpriv_set_bdj_kit(BLURAY *bd, int mask)
+ {
+     _queue_event(bd, BD_EVENT_KEY_INTEREST_TABLE, mask);
+@@ -2081,6 +2101,11 @@ static void _stop_bdj(BLURAY *bd)
+         bdj_process_event(bd->bdjava, BDJ_EVENT_STOP, 0);
+         _queue_event(bd, BD_EVENT_STILL, 0);
+         _queue_event(bd, BD_EVENT_KEY_INTEREST_TABLE, 0);
++        /* what the applications of the title set of the secondary video and of the audio ends with them */
++        bdpriv_set_pip_clip(bd, 0, 0, 0, 0);
++        bdpriv_set_audio_gain(bd, BLURAY_GAIN_OVERALL, 0);
++        bdpriv_set_audio_gain(bd, BLURAY_GAIN_PRIMARY, 0);
++        bdpriv_set_audio_gain(bd, BLURAY_GAIN_SECONDARY, 0);
+     }
+ }
+ 
+diff --git a/src/libbluray/bluray.h b/src/libbluray/bluray.h
+index eb473c6..7745811 100644
+--- a/src/libbluray/bluray.h
++++ b/src/libbluray/bluray.h
+@@ -930,7 +930,15 @@ typedef enum {
+     /** UO mask changed */
+     BD_EVENT_UO_MASK_CHANGED        = 33,  /**< bitmask, BLURAY_UO_* */
+ 
+-    /*BD_EVENT_LAST = 33, */
++    /** The part of the secondary video that a BD-J application shows, in its pixels: the position,
++     *  then the size, with which it takes effect (size 0: all of it) */
++    BD_EVENT_SECONDARY_VIDEO_CLIP_POSITION = 34, /**< x << 16 | y */
++    BD_EVENT_SECONDARY_VIDEO_CLIP_SIZE     = 35, /**< width << 16 | height */
++
++    /** How loud a BD-J application wants the audio */
++    BD_EVENT_AUDIO_GAIN             = 36,  /**< BLURAY_GAIN_* << 16 | attenuation in 1/100 dB, 0xffff = mute */
++
++    /*BD_EVENT_LAST = 36, */
+ 
+ } bd_event_e;
+ 
+@@ -965,6 +973,11 @@ typedef struct {
+ #define BLURAY_KIT_SEC_VIDEO     0x200    /**< BD-J requests to handle "Sec. Video" UO    */
+ #define BLURAY_KIT_PG_TEXTST     0x400    /**< BD-J requests to handle "Subtitle" UO      */
+ 
++/* BD_EVENT_AUDIO_GAIN: of what */
++#define BLURAY_GAIN_OVERALL      1        /**< all of the audio */
++#define BLURAY_GAIN_PRIMARY      2        /**< the primary audio, while the secondary audio is mixed with it */
++#define BLURAY_GAIN_SECONDARY    3        /**< the secondary audio */
++
+ /* BD_EVENT_UO_MASK_CHANGED flags */
+ #define BLURAY_UO_MENU_CALL                           0x1        /**< "Menu Call" masked (not allowed)                            */
+ #define BLURAY_UO_TITLE_SEARCH                        0x2        /**< "Title Search" masked (not allowed)                         */
+diff --git a/src/libbluray/bluray_internal.h b/src/libbluray/bluray_internal.h
+index 44827e3..8e8d435 100644
+--- a/src/libbluray/bluray_internal.h
++++ b/src/libbluray/bluray_internal.h
+@@ -44,6 +44,8 @@ BD_PRIVATE int      bdpriv_set_virtual_package(struct bluray *bd, const char *vp
+ 
+ BD_PRIVATE uint64_t bdpriv_get_uo_mask(struct bluray *bd);
+ BD_PRIVATE void     bdpriv_set_bdj_uo_mask(struct bluray *bd, unsigned mask);
++BD_PRIVATE void     bdpriv_set_pip_clip(struct bluray *bd, int x, int y, int width, int height);
++BD_PRIVATE void     bdpriv_set_audio_gain(struct bluray *bd, int gain, int attenuation);
+ BD_PRIVATE void     bdpriv_set_bdj_kit(struct bluray *bd, int mask);
+ 
+ /*
+diff --git a/src/libbluray/remote/bdr_client.c b/src/libbluray/remote/bdr_client.c
+index 1a1b668..9968717 100644
+--- a/src/libbluray/remote/bdr_client.c
++++ b/src/libbluray/remote/bdr_client.c
+@@ -104,7 +104,7 @@
+ #define BDR_SOCKET_DEFAULT  "/run/hades-bdj/bdj.sock"
+ 
+ /* the last event of bluray.h a host may report */
+-#define BDR_EVENT_MAX       BD_EVENT_UO_MASK_CHANGED
++#define BDR_EVENT_MAX       BD_EVENT_AUDIO_GAIN
+ 
+ #define START_TIMEOUT_MS    120000  /* opening a disc can read many files over a network */
+ #define CALL_TIMEOUT_MS      60000  /* a call: nothing at all from the host for that long */
+-- 
+2.53.0
+

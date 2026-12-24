@@ -1,0 +1,73 @@
+From 9165c44caecec039b2f7a2da53b063535f51cd7b Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:01:59 +0000
+Subject: [PATCH] BD-J: the size of the PiP and the switch of its audio in
+ PSR14
+
+PiPControl.setFullScreen() only set the rectangle that the control gives
+back. The size of the secondary video is in PSR14 (0xf: the whole
+screen, 0: what the metadata of the playlist says), where the player is
+told it (BD_EVENT_SECONDARY_VIDEO_SIZE); getFullScreen() reads it.
+
+A secondary audio stream that an application selects, or that the locator
+of the playlist names, was written without the bit that turns it on.
+There is no other call for it, so it was never heard.
+---
+ .../java/org/videolan/media/content/playlist/Handler.java    | 2 +-
+ .../org/videolan/media/content/playlist/PiPControlImpl.java  | 5 +++--
+ .../media/content/playlist/SecondaryAudioControlImpl.java    | 3 ++-
+ 3 files changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/src/libbluray/bdj/java/org/videolan/media/content/playlist/Handler.java b/src/libbluray/bdj/java/org/videolan/media/content/playlist/Handler.java
+index a8ee1f8..7d00997 100644
+--- a/src/libbluray/bdj/java/org/videolan/media/content/playlist/Handler.java
++++ b/src/libbluray/bdj/java/org/videolan/media/content/playlist/Handler.java
+@@ -150,7 +150,7 @@ public class Handler extends BDHandler {
+                 }
+                 stream = sourceLocator.getSecondaryAudioStreamNumber();
+                 if (stream > 0) {
+-                    Libbluray.writePSR(RegisterAccess.PSR_SECONDARY_AUDIO_STN, stream, 0x000000ff);
++                    Libbluray.writePSR(RegisterAccess.PSR_SECONDARY_AUDIO_STN, 0x40000000 | stream, 0x400000ff);
+                 }
+ 
+                 int plId = sourceLocator.getPlayListId();
+diff --git a/src/libbluray/bdj/java/org/videolan/media/content/playlist/PiPControlImpl.java b/src/libbluray/bdj/java/org/videolan/media/content/playlist/PiPControlImpl.java
+index 5aeca74..aeebce4 100644
+--- a/src/libbluray/bdj/java/org/videolan/media/content/playlist/PiPControlImpl.java
++++ b/src/libbluray/bdj/java/org/videolan/media/content/playlist/PiPControlImpl.java
+@@ -67,6 +67,8 @@ public class PiPControlImpl extends VideoControl implements PiPControl, Asynchro
+     }
+ 
+     public void setFullScreen(boolean value) {
++        /* the size of the secondary video: 0xf is the whole screen, 0 what the playlist says */
++        Libbluray.writePSR(RegisterAccess.PSR_SECONDARY_AUDIO_STN, value ? 0x0f000000 : 0, 0x0f000000);
+         if (value) {
+             setVideoArea(new HScreenRectangle(0.0f, 0.0f, 1.0f, 1.0f));
+         } else {
+@@ -77,8 +79,7 @@ public class PiPControlImpl extends VideoControl implements PiPControl, Asynchro
+     }
+ 
+     public boolean getFullScreen() {
+-        HScreenRectangle dr = getActiveVideoArea();
+-        return ((dr.x == 0.0f) && (dr.y == 0.0f) && (dr.width == 1.0f) && (dr.height == 1.0f));
++        return (RegisterAccess.getInstance().getPSR(RegisterAccess.PSR_SECONDARY_AUDIO_STN) & 0x0f000000) == 0x0f000000;
+     }
+ 
+     public boolean getIsSyncedDuringTrickPlay() {
+diff --git a/src/libbluray/bdj/java/org/videolan/media/content/playlist/SecondaryAudioControlImpl.java b/src/libbluray/bdj/java/org/videolan/media/content/playlist/SecondaryAudioControlImpl.java
+index 3c017cf..fccee08 100644
+--- a/src/libbluray/bdj/java/org/videolan/media/content/playlist/SecondaryAudioControlImpl.java
++++ b/src/libbluray/bdj/java/org/videolan/media/content/playlist/SecondaryAudioControlImpl.java
+@@ -64,7 +64,8 @@ public class SecondaryAudioControlImpl extends StreamControl implements Secondar
+     }
+ 
+     protected void setStreamNumber(int num) {
+-        Libbluray.writePSR(RegisterAccess.PSR_SECONDARY_AUDIO_STN, num, 0x000000ff);
++        /* there is no other call that turns it on, as PiPControl.setDisplay() does for the video */
++        Libbluray.writePSR(RegisterAccess.PSR_SECONDARY_AUDIO_STN, 0x40000000 | num, 0x400000ff);
+     }
+ 
+     private Handler player;
+-- 
+2.53.0
+
