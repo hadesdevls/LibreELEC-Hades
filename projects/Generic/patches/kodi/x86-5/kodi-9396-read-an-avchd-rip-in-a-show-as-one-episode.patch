@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 14 Nov 2026 17:02:54 +0000
+Subject: [PATCH] [Video][Scanner] Read an AVCHD rip in a show as one episode.
+
+A show's folder is listed file by file, and a disc rip in it was
+collapsed to its index by searching each path for INDEX.BDMV. An
+AVCHD rip's index is INDEX.BDM, and its index, movie object, playlists
+and streams all have video extensions, so nothing collapsed it. In
+Show/Show.S01E01, BDMV/INDEX.BDM and BDMV/MOVIEOBJ.BDM were each
+episode 1 of season 1, named by the disc's folder, and the playlist
+BDMV/PLAYLIST/00000.MPL and the stream BDMV/STREAM/00001.MTS were
+specials 0 and 1: five episodes, three of them false.
+
+A disc now collapses on a file named INDEX.BDMV or INDEX.BDM, compared
+by its name rather than searched for in the path, and its backup copy
+in BDMV/BACKUP is passed over under either name and with either
+separator. An AVCHD rip in a show is one episode on its INDEX.BDM, as
+a movie's already is, and the false specials are gone. Choosing the
+playlist an episode plays has not been tried on AVCHD. Episodes stored
+from such a rip before stay until its show is refreshed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 4191f03b7068fbbf9737b60bff86b4663917ee2e)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ xbmc/video/VideoInfoScanner.cpp          | 21 ++++++----
+ xbmc/video/test/TestVideoInfoScanner.cpp | 53 ++++++++++++++++++++++++
+ 2 files changed, 65 insertions(+), 9 deletions(-)
+
+diff --git a/xbmc/video/VideoInfoScanner.cpp b/xbmc/video/VideoInfoScanner.cpp
+index 913851a2bbfd206cc77220fde30ab830a673f11d..7f2bf21f7326d4e64d77e97991caba913bf1f854 100644
+--- a/xbmc/video/VideoInfoScanner.cpp
++++ b/xbmc/video/VideoInfoScanner.cpp
+@@ -2046,16 +2046,20 @@ CVideoInfoScanner::~CVideoInfoScanner()
+     // since we're doing this now anyway, should other items be stacked?
+     items.Sort(SortBy::PATH, SortOrder::ASCENDING);
+ 
+-    // If found VIDEO_TS.IFO or INDEX.BDMV then we are dealing with Blu-ray or DVD files on disc
+-    // somewhere in the directory tree. Assume that all other files/folders in the same folder
+-    // with VIDEO_TS or BDMV can be ignored.
++    // If found VIDEO_TS.IFO, INDEX.BDMV or INDEX.BDM then we are dealing with DVD, Blu-ray or
++    // AVCHD files on disc somewhere in the directory tree. Assume that all other files/folders in
++    // the same folder with VIDEO_TS or BDMV can be ignored.
+     // THere can be a BACKUP/INDEX.BDMV which needs to be ignored (and broke the old while loop here)
+ 
+-    // A local Windows path is separated by backslashes
++    // A Blu-ray's index is INDEX.BDMV, and an AVCHD disc's INDEX.BDM
++    const auto isIndex = [](const std::string& upperFile)
++    { return upperFile == "INDEX.BDMV" || upperFile == "INDEX.BDM"; };
++
++    // A local Windows path is separated by backslashes. INDEX.BDM is a prefix of both indexes.
+     const auto isBackupIndex = [](const std::string& upperPath)
+     {
+-      return upperPath.find("BACKUP/INDEX.BDMV") != std::string::npos ||
+-             upperPath.find("BACKUP\\INDEX.BDMV") != std::string::npos;
++      return upperPath.find("BACKUP/INDEX.BDM") != std::string::npos ||
++             upperPath.find("BACKUP\\INDEX.BDM") != std::string::npos;
+     };
+ 
+     // Get folders to remove
+@@ -2065,7 +2069,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       const std::string file = StringUtils::ToUpper(item->GetPath());
+       if (file.find("VIDEO_TS.IFO") != std::string::npos)
+         foldersToRemove.emplace_back(StringUtils::ToUpper(URIUtils::GetDirectory(file)));
+-      if (file.find("INDEX.BDMV") != std::string::npos && !isBackupIndex(file))
++      if (isIndex(URIUtils::GetFileName(file)) && !isBackupIndex(file))
+         foldersToRemove.emplace_back(
+             StringUtils::ToUpper(URIUtils::GetParentPath(URIUtils::GetDirectory(file))));
+     }
+@@ -2081,8 +2085,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+                return (std::count_if(foldersToRemove.begin(), foldersToRemove.end(),
+                                      [&](const std::string& removePath)
+                                      { return path.rfind(removePath, 0) == 0; }) > 0) &&
+-                      file != "VIDEO_TS.IFO" &&
+-                      (file != "INDEX.BDMV" || isBackupIndex(fileAndPath));
++                      file != "VIDEO_TS.IFO" && (!isIndex(file) || isBackupIndex(fileAndPath));
+              });
+ 
+     bool hasEpisodeCandidates = false;
+diff --git a/xbmc/video/test/TestVideoInfoScanner.cpp b/xbmc/video/test/TestVideoInfoScanner.cpp
+index e670456bfee0887c26e080206c6e4aac81cd48d9..4f95a079a50163a851334af7d640ef108c04a5fb 100644
+--- a/xbmc/video/test/TestVideoInfoScanner.cpp
++++ b/xbmc/video/test/TestVideoInfoScanner.cpp
+@@ -413,6 +413,23 @@ protected:
+   }
+ 
+   //! Moves a folder's modified time on, as adding or removing a file does, a second or more later
++  //! An AVCHD folder rip, with the backup copies that its BDMV folder holds. Its index, movie
++  //! object, playlists and streams all have video extensions.
++  //! \return the rip's INDEX.BDM
++  static std::string AvchdRip(const std::string& folder)
++  {
++    const std::string bdmv{Folder(folder, "BDMV")};
++    const std::string index{File(bdmv, "INDEX.BDM")};
++    File(bdmv, "MOVIEOBJ.BDM");
++    File(Folder(bdmv, "PLAYLIST"), "00000.MPL");
++    File(Folder(bdmv, "STREAM"), "00001.MTS");
++    const std::string backup{Folder(bdmv, "BACKUP")};
++    File(backup, "INDEX.BDM");
++    File(backup, "MOVIEOBJ.BDM");
++    File(Folder(backup, "PLAYLIST"), "00000.MPL");
++    return index;
++  }
++
+   static void Touch(const std::string& folder)
+   {
+     const std::filesystem::path path{
+@@ -662,6 +679,23 @@ TEST_F(TestVideoInfoScanner, ABlurayRipOfADatedEpisodeIsOneEpisode)
+   EXPECT_EQ(1U, episodes.size());
+ }
+ 
++// The backup copy of the index is matched too by the date in its path, so it is passed over as a
++// Blu-ray's is
++TEST_F(TestVideoInfoScanner, AnAvchdRipOfADatedEpisodeIsOneEpisode)
++{
++  const std::string show{Folder(m_root, "Show")};
++  AvchdRip(Folder(show, "Show.2023-11-05"));
++
++  TestScanner scanner{m_settings};
++  CFileItem item{show, true};
++  EPISODELIST episodes;
++  EXPECT_EQ(TestScanner::EpisodeResult::FOUND_EPISODES,
++            scanner.EnumerateSeriesFolder(&item, episodes));
++
++  ASSERT_EQ(1U, episodes.size());
++  EXPECT_EQ("2023-11-05", episodes[0].cDate.GetAsDBDate());
++}
++
+ TEST_F(TestVideoInfoScanner, AddingASetLeavesTheDatabaseAsItWas)
+ {
+   TestScanner scanner{m_settings};
+@@ -1623,6 +1657,25 @@ TEST_F(TestVideoInfoScannerTvShows, ABlurayRipInAShowIsOneEpisode)
+   EXPECT_EQ(1, episodes[0].iEpisode);
+ }
+ 
++// Read file by file, the rip's index and movie object were each the episode, and its playlists and
++// stream were specials
++TEST_F(TestVideoInfoScannerTvShows, AnAvchdRipOfAnEpisodeIsOneEpisode)
++{
++  const std::string show{Show("Show")};
++  const std::string index{AvchdRip(Folder(show, "Show.S01E01"))};
++
++  TestScanner scanner{m_settings};
++  CFileItem item{show, true};
++  EPISODELIST episodes;
++  EXPECT_EQ(TestScanner::EpisodeResult::FOUND_EPISODES,
++            scanner.EnumerateSeriesFolder(&item, episodes));
++
++  ASSERT_EQ(1U, episodes.size());
++  EXPECT_EQ(1, episodes[0].iSeason);
++  EXPECT_EQ(1, episodes[0].iEpisode);
++  EXPECT_EQ(index, episodes[0].strPath);
++}
++
+ TEST_F(TestVideoInfoScannerTvShows, AShowsCastHaveTheThumbsInItsActorsFolder)
+ {
+   UseTextureCache();
