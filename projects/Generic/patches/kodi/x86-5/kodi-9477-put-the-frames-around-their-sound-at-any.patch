@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 01:00:41 +0000
+Subject: [PATCH] [Hades][GBM] Put the frames around their sound at any refresh
+ rate
+
+"Picture in step with its sound" measures how long after its choice a
+frame reaches the screen. It did so only where the refresh rate is a whole
+multiple of the frame rate. With 24 frames a second on a display that
+stays at 60 Hz, Kodi's latency was taken as it is, a period too long: each
+frame started up to 17 ms before its sound, 8 ms on average (at 30 Hz, up
+to 33 ms, 17 on average).
+
+The time from the choice to the flip is the same with and without the
+clock sync, so measure it in both cases, from the choice itself where the
+sound is not moved to it. Without the clock sync a frame is chosen at the
+first refresh on or after its time, half a period late on average: choose
+it half a period sooner. The frames then start around their sound, half a
+period from it at most. Which frames are shown, and for how many
+refreshes, does not change, and nothing moves until there is a
+measurement.
+---
+ .../VideoRenderers/RenderManager.cpp          | 16 ++++++----
+ xbmc/windowing/gbm/MeasuredLatency.h          | 17 ++++++++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 32 ++++++++-----------
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  | 12 ++++---
+ 4 files changed, 48 insertions(+), 29 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 05bd4a4b61ffabc7ca3472b31f10c7124be94527..5f2331672da5e13ab9e332d2cfdd6b4f51277299 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -2105,7 +2105,8 @@ void CRenderManager::PrepareNextRender()
+ 
+   // Hades: with the clock sync on, the frames are chosen as many whole refresh periods later than
+   // the display latency says as the window system measured them to reach the screen sooner
+-  // (CMeasuredLatency): what is seen against what is heard is then what that latency means
++  // (CMeasuredLatency): what is seen against what is heard is then what that latency means. With it
++  // off, half a period sooner than that, so that they start around their sound
+   double measuredMs = 0.0;
+ #ifdef HAVE_DVBRIDGE
+   auto* const gbmWindow =
+@@ -2204,10 +2205,11 @@ void CRenderManager::PrepareNextRender()
+       return;
+     if (auto* dvWindow = gbmWindow)
+     {
+-      const int64_t dueNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
++      const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+-                                .count() +
+-                            static_cast<int64_t>((pts - frameOnScreen) / DVD_TIME_BASE * 1e9);
++                                .count();
++      const int64_t dueNs =
++          nowNs + static_cast<int64_t>((pts - frameOnScreen) / DVD_TIME_BASE * 1e9);
+       // (Hades: the audio engine is to play the sound of pts when the clock with its adjustment to
+       // the refreshes reaches it, CAudioSinkAE::GetClock(): that much sooner than dueNs; it plays
+       // it sooner still by as much as it measured the sound ahead of that clock, which it leaves
+@@ -2221,13 +2223,15 @@ void CRenderManager::PrepareNextRender()
+                                   : 0;
+       // (Hades: ... and, with the clock sync on, when it is played by the display latency alone:
+       // without what the latency tweak, the audio offset and the measured correction move, which
+-      // is what CMeasuredLatency measures)
++      // is what CMeasuredLatency measures. The clock sync moves the sound so that this is the time
++      // of the choice and that latency after it: which is what it is without the sync, where the
++      // sound stays, and each frame is chosen at another part of a refresh period from its own)
+       const int64_t modelNs =
+           m_clockSync.m_enabled
+               ? clockSoundNs -
+                     static_cast<int64_t>(
+                         (m_latencyTweak - static_cast<double>(m_videoDelay) - measuredMs) * 1e6)
+-              : 0;
++              : nowNs + static_cast<int64_t>(dvWindow->LagLatencyMs() * 1e6);
+       // (Hades: ... with the settings of the user that the A/V offset has in it, the model not)
+       dvWindow->VideoFrameChosen(dueNs, soundNs, modelNs,
+                                  {static_cast<double>(m_videoDelay), m_latencyTweak});
+diff --git a/xbmc/windowing/gbm/MeasuredLatency.h b/xbmc/windowing/gbm/MeasuredLatency.h
+index 31a4d8a0a8c70bca37967feed6db75376395a488..891b79a18d58383156f361ddbe13a715cb5756f3 100644
+--- a/xbmc/windowing/gbm/MeasuredLatency.h
++++ b/xbmc/windowing/gbm/MeasuredLatency.h
+@@ -56,6 +56,13 @@ namespace GBM
+  * Correcting changes nothing that is measured (a frame is chosen and flipped when it is; only which
+  * frame moves), so the verdict cannot feed on itself.
+  *
++ * Without the clock sync (24 frames a second on a display that stays at 60 Hz) the time from the choice of
++ * a frame to its flip is the same one, and what is measured with it on or off holds for both. But a frame
++ * keeps no offset from the refreshes there: it is chosen at the first of them that comes at its time less
++ * the latency or after it, anywhere in a period, and so half a period late on average. Later() has it
++ * chosen half a period sooner: the frames start around their sound, half a period from it at most, instead
++ * of up to one before it. Which frames are shown and the pattern of their refreshes stay as they are.
++ *
+  * This class only counts; a test builds it on the host.
+  */
+ class CMeasuredLatency
+@@ -115,6 +122,16 @@ public:
+   //! Frames added since Reset(), for the ones kept
+   unsigned long long Added(Way way) const { return m_ways[static_cast<size_t>(way)].added; }
+ 
++  /*!
++   * \brief How many refresh periods later than Kodi's latency says the frames are chosen
++   * \param clockSync the clock sync of the render manager is on
++   * \param periods what was measured (Verdict::periods)
++   */
++  static constexpr double Later(bool clockSync, int periods)
++  {
++    return clockSync ? periods : periods - 0.5;
++  }
++
+   Verdict Judge(Way way) const
+   {
+     Verdict v;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 315d96d6bb8c791468b4e28cd2114881c65309f0..e9d68acdcbd82c05db793d54835ef5404a244336 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -15805,23 +15805,6 @@ const std::string& CWinSystemGbmGLESContext::LatencyMemory()
+ double CWinSystemGbmGLESContext::MeasuredLatencyMs(bool clockSync)
+ {
+   const auto way = MeasuredWay();
+-  if (!clockSync)
+-  {
+-    // (a frame rate whose multiple is not the refresh rate: Kodi chooses each frame for the
+-    // refresh nearest its time, without the clock sync, and nothing is measured)
+-    const std::string name = MeasuredName(way) + " unsynced";
+-    if (name != m_latencyAppliedName)
+-    {
+-      m_latencyAppliedName = name;
+-      m_latencyApplied = 0;
+-      CLog::Log(LOGINFO,
+-                "Video: Kodi's display latency of {:.1f} ms is taken as it is at {}: the refresh "
+-                "rate is no whole multiple of the frame rate, so the render manager's clock sync "
+-                "is off, and nothing is measured or corrected",
+-                LagLatencyMs(), MeasuredWhere(way));
+-    }
+-    return 0.0;
+-  }
+   const double period = DVRefreshPeriodMs();
+   const std::string name = MeasuredName(way);
+   int periods = 0;
+@@ -15837,6 +15820,18 @@ double CWinSystemGbmGLESContext::MeasuredLatencyMs(bool clockSync)
+   const int applied = known ? CLatencyMemory::Taken(LatencyOn(), LatencyMemory(), name)
+                       : from != CLatencyMemory::From::NOTHING && LatencyOn() ? provisional
+                                                                              : 0;
++  // (a refresh rate that is no whole multiple of the frame rate: the render manager's clock sync is off,
++  // and the frames are put around their sound, CMeasuredLatency::Later(), where there is a measurement)
++  const bool around =
++      !clockSync && LatencyOn() && (known || from != CLatencyMemory::From::NOTHING);
++  if (around != m_latencyAround)
++  {
++    m_latencyAround = around;
++    if (around)
++      CLog::Log(LOGINFO, "Video: the refresh rate is no whole multiple of the frame rate: the frames are "
++                         "chosen half a refresh period sooner than what follows says, so that they start "
++                         "around their sound and not all after it");
++  }
+   // (told when it changes: with each video, a mode, a way of presenting, or a seek that takes a
+   // new measurement)
+   if (!name.empty() && (name != m_latencyAppliedName || applied != m_latencyApplied))
+@@ -15889,7 +15884,7 @@ double CWinSystemGbmGLESContext::MeasuredLatencyMs(bool clockSync)
+                     : std::string("nothing is measured with this GPU, driver and build yet (the "
+                                   "frames of this video are)"));
+   }
+-  return applied * period;
++  return clockSync || around ? CMeasuredLatency::Later(clockSync, applied) * period : 0.0;
+ }
+ 
+ void CWinSystemGbmGLESContext::MeasuredAdd(CMeasuredLatency::Way way,
+@@ -16033,6 +16028,7 @@ void CWinSystemGbmGLESContext::VideoLatencyCommit(bool newVideo)
+   m_measuredName = {};
+   m_latencyTold.clear();
+   m_latencyAppliedName.clear();
++  m_latencyAround = false;
+ }
+ 
+ double CWinSystemGbmGLESContext::LagLatencyMs()
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 53d2edefba918fd19c5ee740af616c2d9d2ad21e..a9b6aa37eb9298be21116a1f8e9c8a2b3059bcf6 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -672,8 +672,8 @@ public:
+   //! sound; 0: not known): the A/V offset of the frame (m_dvAv, m_videoAv)
+   //! Hades: ... and modelNs, when it is played by Kodi's display latency alone, as the window
+   //! system tells it (GetFrameLatencyAdjustment()): without the sound's own offset, the latency
+-  //! tweak, the audio offset and the measured correction; 0 without the clock sync of the render
+-  //! manager (CMeasuredLatency)
++  //! tweak, the audio offset and the measured correction (without the clock sync of the render
++  //! manager, the time of the choice and that latency after it: CMeasuredLatency)
+   //! Hades: ... and settings, the audio offset and the video latency of advancedsettings.xml in
+   //! effect for the frame (CPresentLag::AvSettings), told with the A/V offset
+   void VideoFrameChosen(int64_t dueNs,
+@@ -692,8 +692,11 @@ public:
+   //! the render manager chooses the frames, in ms: with its clock sync on, as many whole refresh
+   //! periods as were measured with this GPU, driver and build, display mode and way of presenting
+   //! (CMeasuredLatency, CLatencyMemory), unless "Picture in step with its sound" is off; without
+-  //! it, nothing. Told in the log once a video, and when it changes. Main thread.
++  //! the clock sync, half a period less (CMeasuredLatency::Later()). Nothing where nothing was
++  //! measured. Told in the log once a video, and when it changes. Main thread.
+   double MeasuredLatencyMs(bool clockSync);
++  //! The display latency that Kodi takes now, in ms (as CRenderManager::PrepareNextRender())
++  double LagLatencyMs();
+   //! Hades: the render manager configured a stream (newVideo) or flushed for a seek: what was
+   //! measured of the display latency until now is kept, and taken from here on, as the setting
+   //! "Picture in step with its sound" is then (never in the middle of what plays). Main thread.
+@@ -2121,6 +2124,7 @@ private:
+   bool LatencyOn();
+   std::string m_latencyAppliedName; //!< what the correction taken last was for ...
+   int m_latencyApplied = 0; //!< ... and how many periods
++  bool m_latencyAround = false; //!< ... without the clock sync: half a period less (told)
+   //! ... and, for the render manager's call at every frame, the mode and way it last asked for and
+   //! their name
+   struct LatencyCache
+@@ -2150,8 +2154,6 @@ private:
+   CPresentLag m_videoLag; //!< ... of the ordinary output while a video plays, a line a minute
+   int64_t m_videoLagPendingNs = 0; //!< ... of the frame of its last commit, whose flip is to come
+   std::chrono::steady_clock::time_point m_videoLagSince;
+-  //! The display latency that Kodi takes now, in ms (as CRenderManager::PrepareNextRender())
+-  double LagLatencyMs();
+   //! ... and the line of the ordinary output, once a minute while there is something to tell
+   void VideoLagReport();
+   //! Hades: the fidelity step-down level of the next native Dolby Vision frame (see
