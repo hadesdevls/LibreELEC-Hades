@@ -1,0 +1,586 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:22:31 +0000
+Subject: [PATCH] [Hades][GBM] Talk to the program that reads a colour meter
+
+hades-meter is a program of the image with a user of its own, because
+what it reads comes from a USB device that may be anything. This is the
+player's end of its socket: open the meter, say what kind of display it
+looks at, give it a file of corrections, and read.
+
+What it says is not trusted either. A line that is too long, a word that
+is not one of those that there are or a number that cannot be ends the
+connection, and is an error like any other. One that says nothing is
+given up after a time, and a reading can be ended from another thread.
+A meter that was unplugged is opened again with the kind of display and
+the file that it had, and another model is not taken for it.
+
+Nothing uses it yet.
+---
+ xbmc/windowing/gbm/measure/CMakeLists.txt |   6 +-
+ xbmc/windowing/gbm/measure/MeterLink.cpp  | 412 ++++++++++++++++++++++
+ xbmc/windowing/gbm/measure/MeterLink.h    | 117 ++++++
+ 3 files changed, 533 insertions(+), 2 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/measure/MeterLink.cpp
+ create mode 100644 xbmc/windowing/gbm/measure/MeterLink.h
+
+diff --git a/xbmc/windowing/gbm/measure/CMakeLists.txt b/xbmc/windowing/gbm/measure/CMakeLists.txt
+index 157ac12d84d4893c51eaee3e3b8a4839bb34b0a2..350149607a0a31af28a78c6a33efef53821a7a36 100644
+--- a/xbmc/windowing/gbm/measure/CMakeLists.txt
++++ b/xbmc/windowing/gbm/measure/CMakeLists.txt
+@@ -1,10 +1,12 @@
+ set(SOURCES Calibration.cpp
+-            DisplayModel.cpp)
++            DisplayModel.cpp
++            MeterLink.cpp)
+ 
+ set(HEADERS Calibration.h
+             Colour.h
+             Correction.h
+             Curve.h
+-            DisplayModel.h)
++            DisplayModel.h
++            MeterLink.h)
+ 
+ core_add_library(windowing_gbm_measure)
+diff --git a/xbmc/windowing/gbm/measure/MeterLink.cpp b/xbmc/windowing/gbm/measure/MeterLink.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e35b38c4c69e782973b554326695e918334fd619
+--- /dev/null
++++ b/xbmc/windowing/gbm/measure/MeterLink.cpp
+@@ -0,0 +1,412 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "MeterLink.h"
++
++#include <algorithm>
++#include <array>
++#include <cerrno>
++#include <charconv>
++#include <chrono>
++#include <cmath>
++#include <cstring>
++#include <iterator>
++#include <utility>
++
++#include <poll.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++namespace KODI::WINDOWING::GBM::MEASURE
++{
++namespace
++{
++
++constexpr size_t MOST_LINE = 400;
++constexpr size_t MOST_TYPES = 40;
++
++//! Up to the next space, which goes too
++std::string_view Word(std::string_view& of)
++{
++  const size_t end = std::min(of.find(' '), of.size());
++  const std::string_view word = of.substr(0, end);
++  of.remove_prefix(std::min(end + 1, of.size()));
++  return word;
++}
++
++//! What is after "KEY=", if the next word is that
++bool Value(std::string_view& of, std::string_view key, std::string_view& value)
++{
++  std::string_view word = Word(of);
++  if (word.size() <= key.size() || word.substr(0, key.size()) != key || word[key.size()] != '=')
++    return false;
++  value = word.substr(key.size() + 1);
++  return true;
++}
++
++bool IsWord(std::string_view word)
++{
++  const auto good = [](char c)
++  { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'; };
++  return !word.empty() && word.size() <= 24 && std::ranges::all_of(word, good);
++}
++
++template<typename NUMBER>
++bool Number(std::string_view word, NUMBER least, NUMBER most, NUMBER& out)
++{
++  NUMBER value{};
++  const auto [end, wrong] = std::from_chars(word.data(), word.data() + word.size(), value);
++  if (word.empty() || wrong != std::errc{} || end != word.data() + word.size() ||
++      !(value >= least && value <= most))
++    return false;
++  out = value;
++  return true;
++}
++
++//! The kinds that are taken for one that a meter does not have, the nearest first
++std::string_view Alike(std::string_view kind)
++{
++  static constexpr std::array<std::pair<std::string_view, std::string_view>, 11> like{{
++      {"qd-oled", "oled lcd-wide"},
++      {"oled", "lcd-wide lcd"},
++      {"lcd-qd", "lcd-wide lcd-bright lcd"},
++      {"lcd-gb", "lcd-wide lcd"},
++      {"lcd-wide", "lcd-gb lcd-bright lcd"},
++      {"mini-led", "lcd-wide lcd-bright lcd"},
++      {"lcd-bright", "lcd-wide lcd"},
++      {"lcd-ccfl", "lcd"},
++      {"laser", "lcd-wide lcd"},
++      {"laser-phosphor", "lamp lcd-wide lcd"},
++      {"lamp", "lcd"},
++  }};
++  const auto found =
++      std::ranges::find(like, kind, &std::pair<std::string_view, std::string_view>::first);
++  return found == like.end() ? std::string_view{} : found->second;
++}
++
++} // namespace
++
++CMeterLink::CMeterLink(std::string socket, double seconds)
++  : m_socket(std::move(socket)), m_seconds(seconds)
++{
++}
++
++CMeterLink::~CMeterLink()
++{
++  Close();
++}
++
++void CMeterLink::Close()
++{
++  if (m_fd >= 0)
++    close(m_fd);
++  m_fd = -1;
++  m_heard.clear();
++}
++
++std::string CMeterLink::Nonsense()
++{
++  Close();
++  return "nonsense";
++}
++
++std::string CMeterLink::Say(std::string_view line, std::string_view data)
++{
++  if (m_fd < 0)
++    return "gone";
++  std::string all(line);
++  all.append("\n").append(data);
++  const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(m_seconds);
++  for (size_t sent = 0; sent < all.size();)
++  {
++    if (m_cancelled)
++    {
++      // (half of a line may be sent)
++      Close();
++      return "stopped";
++    }
++    const ssize_t now =
++        send(m_fd, all.data() + sent, all.size() - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
++    if (now > 0)
++      sent += static_cast<size_t>(now);
++    else if (now < 0 && errno != EAGAIN && errno != EINTR)
++    {
++      Close();
++      return "gone";
++    }
++    else
++    {
++      pollfd wait{m_fd, POLLOUT, 0};
++      poll(&wait, 1, 100);
++      if (std::chrono::steady_clock::now() > until)
++      {
++        Close();
++        return "silent";
++      }
++    }
++  }
++  return {};
++}
++
++std::string CMeterLink::Hear(std::string& line)
++{
++  const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(m_seconds);
++  while (true)
++  {
++    if (const size_t end = m_heard.find('\n'); end != std::string::npos)
++    {
++      line = m_heard.substr(0, end);
++      m_heard.erase(0, end + 1);
++      if (line.size() > MOST_LINE ||
++          !std::ranges::all_of(line, [](char c) { return c >= 0x20 && c < 0x7f; }))
++        return Nonsense();
++      return {};
++    }
++    if (m_heard.size() > MOST_LINE)
++      return Nonsense();
++    if (m_fd < 0)
++      return "gone";
++    if (m_cancelled)
++    {
++      // (the answer that comes later is not of what is asked next)
++      Close();
++      return "stopped";
++    }
++    pollfd wait{m_fd, POLLIN, 0};
++    if (poll(&wait, 1, 100) > 0)
++    {
++      std::array<char, 1024> part;
++      const ssize_t now = recv(m_fd, part.data(), part.size(), MSG_DONTWAIT);
++      if (now > 0)
++        m_heard.append(part.data(), static_cast<size_t>(now));
++      else if (now == 0 || (errno != EAGAIN && errno != EINTR))
++      {
++        Close();
++        return "gone";
++      }
++    }
++    if (std::chrono::steady_clock::now() > until)
++    {
++      Close();
++      return "silent";
++    }
++  }
++}
++
++std::string CMeterLink::Ask(std::string_view line, std::string_view first, std::string& rest,
++                            std::string_view data)
++{
++  if (std::string wrong = Say(line, data); !wrong.empty())
++    return wrong;
++  if (std::string wrong = Hear(rest); !wrong.empty())
++    return wrong;
++  std::string_view left = rest;
++  const std::string_view word = Word(left);
++  if (word == "error")
++  {
++    static constexpr std::array<std::string_view, 15> ERRORS{
++        "none",     "busy",   "wrong",   "locked",     "gone",        "silent", "black",   "light",
++        "position", "bright", "misread", "impossible", "unsupported", "file",   "internal"};
++    const std::string error(Word(left));
++    if (std::ranges::find(ERRORS, error) == ERRORS.end())
++      return Nonsense();
++    rest = std::string(left);
++    return error;
++  }
++  if (word != first)
++    return Nonsense();
++  rest = std::string(left);
++  return {};
++}
++
++std::string CMeterLink::Open()
++{
++  m_chosen.clear();
++  m_file.clear();
++  return Connect();
++}
++
++std::string CMeterLink::Connect()
++{
++  Close();
++  m_types.clear();
++  m_meter = {};
++  sockaddr_un to{};
++  to.sun_family = AF_UNIX;
++  if (m_socket.size() >= sizeof to.sun_path)
++    return "absent";
++  std::memcpy(to.sun_path, m_socket.c_str(), m_socket.size());
++  m_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++  if (m_fd < 0)
++    return "absent";
++  if (connect(m_fd, reinterpret_cast<const sockaddr*>(&to), sizeof to) != 0)
++  {
++    Close();
++    return "absent";
++  }
++  std::string line;
++  if (std::string wrong = Hear(line); !wrong.empty())
++    return wrong == "gone" ? "busy" : wrong; // (another has it: systemd closes this one)
++  if (line != "hades-meter 1")
++    return Nonsense();
++
++  if (std::string wrong = Ask("open", "ok", line); !wrong.empty())
++  {
++    Close();
++    return wrong;
++  }
++  std::string_view rest = line, model, black, ambient, lights, version;
++  if (!Value(rest, "model", model) || !IsWord(model) || !Value(rest, "black", black) ||
++      !Value(rest, "ambient", ambient) || !Value(rest, "lights", lights) ||
++      (ambient != "0" && ambient != "1") || (lights != "0" && lights != "1") ||
++      rest.substr(0, 8) != "version=")
++    return Nonsense();
++  // (these two are texts, and the last has spaces)
++  rest.remove_prefix(8);
++  const size_t name = rest.find("name=");
++  if (name == std::string_view::npos || name > 40)
++    return Nonsense();
++  version = rest.substr(0, name);
++  while (!version.empty() && version.back() == ' ')
++    version.remove_suffix(1);
++  rest.remove_prefix(name + 5);
++  if (rest.empty() || rest.size() > 100)
++    return Nonsense();
++  m_meter.model = model;
++  m_meter.name = rest;
++  m_meter.version = version;
++  m_meter.ambient = ambient == "1";
++  m_meter.lights = lights == "1";
++  if (black == "no")
++    m_meter.black = Meter::Black::NO;
++  else if (black == "may")
++    m_meter.black = Meter::Black::MAY;
++  else if (black == "must")
++    m_meter.black = Meter::Black::MUST;
++  else
++    return Nonsense();
++
++  if (std::string wrong = Say("types"); !wrong.empty())
++    return wrong;
++  while (true)
++  {
++    if (std::string wrong = Hear(line); !wrong.empty())
++      return wrong;
++    rest = line;
++    const std::string_view first = Word(rest);
++    size_t number = 0;
++    if (!Number<size_t>(Word(rest), 0, MOST_TYPES, number))
++      return Nonsense();
++    if (first == "ok" && number < m_types.size() && rest.empty())
++    {
++      if (m_chosen.empty())
++        m_chosen = m_types[number].word;
++      return {};
++    }
++    const std::string_view word = Word(rest);
++    if (first != "type" || number != m_types.size() || !IsWord(word) || rest.empty() ||
++        rest.size() > 100)
++      return Nonsense();
++    m_types.push_back({std::string(word), std::string(rest)});
++  }
++}
++
++std::string CMeterLink::Choose(std::string_view kind)
++{
++  const auto has = [this](std::string_view word)
++  { return std::ranges::find(m_types, word, &Type::word); };
++  auto one = has(kind);
++  for (std::string_view alike = Alike(kind); one == m_types.end() && !alike.empty();)
++    one = has(Word(alike));
++  if (one == m_types.end())
++    one = has("any");
++  if (one == m_types.end())
++    return "unsupported";
++  std::string rest;
++  std::string wrong =
++      Ask("type " + std::to_string(std::distance(m_types.begin(), one)), "ok", rest);
++  if (wrong.empty())
++  {
++    m_chosen = one->word;
++    m_file.clear();
++  }
++  return wrong;
++}
++
++std::string CMeterLink::Correct(std::string_view file, std::string& what)
++{
++  if (file.empty() || file.size() > MOST_FILE)
++  {
++    what = "size";
++    return "file";
++  }
++  std::string wrong = Ask("correction " + std::to_string(file.size()), "ok", what, file);
++  if (wrong.empty())
++    m_file = file;
++  return wrong;
++}
++
++std::string CMeterLink::Black()
++{
++  std::string rest;
++  return Ask("black", "ok", rest);
++}
++
++std::string CMeterLink::Ambient(double& lux)
++{
++  std::string rest;
++  if (std::string wrong = Ask("ambient", "lux", rest); !wrong.empty())
++    return wrong;
++  std::string_view left = rest;
++  return Number(Word(left), 0.0, 1e6, lux) ? std::string{} : Nonsense();
++}
++
++Reading CMeterLink::Read(double* seconds)
++{
++  std::string rest;
++  Reading reading;
++  reading.error = Ask("read", "xyz", rest);
++  if (!reading.error.empty())
++    return reading;
++  std::string_view left = rest;
++  for (double& one : reading.xyz)
++    if (!Number(Word(left), -5.0, 100000.0, one))
++      return {Nonsense(), {}};
++  int took = 0;
++  if (!Number(Word(left), 0, 600000, took) || !left.empty())
++    return {Nonsense(), {}};
++  if (seconds)
++    *seconds = took / 1000.0;
++  return reading;
++}
++
++std::string CMeterLink::Again()
++{
++  const Meter meter = m_meter;
++  const std::string kind = m_chosen, file = m_file;
++  std::string wrong = Connect();
++  // (another one: what was read with the first is of no use with it)
++  if (wrong.empty() && m_meter.model != meter.model)
++    wrong = "wrong";
++  if (wrong.empty() && !kind.empty())
++    wrong = Choose(kind);
++  if (std::string what; wrong.empty() && !file.empty())
++    wrong = Correct(file, what);
++  if (!wrong.empty())
++  {
++    // (for the next time that it is asked)
++    Close();
++    m_meter = meter;
++    m_chosen = kind;
++    m_file = file;
++  }
++  return wrong;
++}
++
++} // namespace KODI::WINDOWING::GBM::MEASURE
+diff --git a/xbmc/windowing/gbm/measure/MeterLink.h b/xbmc/windowing/gbm/measure/MeterLink.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9ef87457c5b2ab5385122c4bf465672da4ec9db0
+--- /dev/null
++++ b/xbmc/windowing/gbm/measure/MeterLink.h
+@@ -0,0 +1,117 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "Calibration.h"
++
++#include <array>
++#include <atomic>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace KODI::WINDOWING::GBM::MEASURE
++{
++
++/*!
++ * \brief Hades: the player's side of hades-meter, the program that reads a colour meter (LibreELEC
++ *        Hades: packages/mediacenter/hades-meter, whose source has the words of both).
++ *
++ * That program runs with a user of its own and shut in, because what it reads comes from a USB
++ * device that may be anything. So what it says is not trusted here either: a line that is too long,
++ * that has a word that is not one of those that there are, or a number that cannot be, ends the
++ * connection, and is an error like any other.
++ *
++ * One thread uses it, and any other may Cancel().
++ */
++class CMeterLink
++{
++public:
++  struct Meter
++  {
++    std::string model; //!< "i1d3"
++    std::string name; //!< for people
++    std::string version; //!< of its own program; may be empty
++    enum class Black
++    {
++      NO,
++      MAY, //!< its dark is better read with it covered
++      MUST, //!< it does not read without that
++    } black = Black::NO;
++    bool ambient = false; //!< it reads the light of the room
++    //! it can be told the light of a display (a .ccss), not only a matrix for one (a .ccmx)
++    bool lights = false;
++  };
++  struct Type
++  {
++    std::string word; //!< "oled"
++    std::string name; //!< as the program calls it
++  };
++
++  explicit CMeterLink(std::string socket = "/run/hades-meter/meter.sock", double seconds = 75.0);
++  ~CMeterLink();
++  CMeterLink(const CMeterLink&) = delete;
++  CMeterLink& operator=(const CMeterLink&) = delete;
++
++  // Each of these returns an empty string, or the word of what happened: one of hades-meter's
++  // ("none", "gone", "misread"...), "absent" (there is no such program), "stopped" (Cancel()) or
++  // "nonsense" (it said what it should not)
++  std::string Open(); //!< nothing of what had been chosen before is of this one
++  /*!
++   * \brief The kind of display that it looks at: a word of KINDS, or "any"
++   *
++   * A meter that does not have it takes the most like it of those that it has: Chosen() says which.
++   */
++  std::string Choose(std::string_view kind);
++  //! what: "spectra NAME", or why not
++  std::string Correct(std::string_view file, std::string& what);
++  std::string Black(); //!< with the meter covered, or on its cap
++  std::string Ambient(double& lux);
++  Reading Read(double* seconds = nullptr);
++  /*!
++   * \brief The meter was unplugged: another connection, with what had been chosen on this one
++   *
++   * It may be asked again and again until the meter is there ("none", or "busy" while the program
++   * of the connection before is still ending): what had been chosen is kept until then.
++   */
++  std::string Again();
++
++  const Meter& What() const { return m_meter; }
++  const std::vector<Type>& Types() const { return m_types; }
++  const std::string& Chosen() const { return m_chosen; }
++  bool IsOpen() const { return m_fd >= 0; }
++  void Close();
++  void Cancel() { m_cancelled = true; }
++  bool Cancelled() const { return m_cancelled; }
++
++  static constexpr std::array<std::string_view, 11> KINDS{
++      "lcd",  "lcd-wide", "lcd-qd", "lcd-gb",         "lcd-ccfl", "mini-led",
++      "oled", "qd-oled",  "laser",  "laser-phosphor", "lamp"};
++  static constexpr size_t MOST_FILE = 256 * 1024; //!< of a correction (hades-meter's own)
++
++private:
++  std::string Connect();
++  std::string Say(std::string_view line, std::string_view data = {});
++  std::string Hear(std::string& line);
++  std::string Ask(std::string_view line, std::string_view first, std::string& rest,
++                  std::string_view data = {});
++  std::string Nonsense();
++
++  std::string m_socket;
++  double m_seconds;
++  int m_fd = -1;
++  std::string m_heard;
++  Meter m_meter;
++  std::vector<Type> m_types;
++  std::string m_chosen;
++  std::string m_file;
++  std::atomic<bool> m_cancelled{false};
++};
++
++} // namespace KODI::WINDOWING::GBM::MEASURE
