@@ -4,8 +4,8 @@
 # Only a source for hades-web (its noble.py): nothing of it is built, and no script of it runs.
 
 PKG_NAME="noble-curves"
-PKG_VERSION="2.5.1"
-PKG_SHA256="ae2b960f4409ee5d47ea4c3a6168204647f634e294f52f2e586917c31ce0cf72"
+PKG_VERSION="2.5.2"
+PKG_SHA256="3ff0c93cd8d47161526abf152a3fbdb6abb1aa1ae93b7dd81823c7748fbaf8e1"
 PKG_LICENSE="MIT"
 PKG_SITE="https://github.com/paulmillr/noble-curves"
 PKG_URL="https://registry.npmjs.org/@noble/curves/-/curves-${PKG_VERSION}.tgz"
