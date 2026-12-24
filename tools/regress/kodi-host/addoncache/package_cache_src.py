@@ -88,6 +88,14 @@ check('digest-path-as-kodi',
         }
       }''') in fwork and fwork.count('db.AddPackage(addon->ID(), package, hash.value);') == 1,
       'the package of a repository that gives a digest is no longer fetched again and checked as Kodi does it')
+wrong = flat(body(work, '    if (hash != actualHash)\n'))
+check('digest-of-the-package',
+      in_order(fwork, '!DownloadPackage(addon, path, packagePath))',
+               'TypedDigest actualHash{hash.type, CUtil::GetFileDigest(package, hash.type)}; if (hash != actualHash) {',
+               'db.AddPackage(addon->ID(), package, hash.value);', 'LoadAddonDescription(archivedFiles[0]->GetPath(), temp))') and
+      in_order(wrong, 'CFile::Delete(package);', 'ReportPackageError(addon, URIUtils::GetFileName(package));',
+               'return false;'),
+      'a package that is not the one its repository gives the digest of is kept, or opened')
 
 # ---- what the package is fetched for
 check('source-of-the-package',

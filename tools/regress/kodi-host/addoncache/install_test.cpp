@@ -142,7 +142,8 @@ public:
   JobMap m_downloadJobs;
   struct
   {
-    void Set() {}
+    void Set() { ++set; }
+    int set{0};
   } m_idle;
 };
 class CReservation;
@@ -160,6 +161,7 @@ public:
 
   std::string noPackage; // this one can't be fetched
   std::string error; // what the user is told
+  std::map<std::string, std::string> recorded; // the repository that its first record gives each one
   std::function<void()> onFetch;
   int cancelAt{0};
   int asked{0};
@@ -189,7 +191,10 @@ private:
     after.push_back(std::format("{} {} {}{}", addon->ID(), addon->Version().asString(),
                                 update ? "updated" : "new",
                                 dependency == DependencyJob::CHOICE_YES ? " dependency" : ""));
-    CServiceBroker::GetAddonMgr().SetAddonOrigin(addon->ID(), repo ? repo->ID() : "", update);
+    CAddonMgr& manager = CServiceBroker::GetAddonMgr();
+    recorded[addon->ID()] = manager.m_database->rows[addon->ID()].origin;
+    manager.SetAddonOrigin(addon->ID(), addon->m.id.starts_with("repository.") ? addon->ID() : repo ? repo->ID() : "",
+                           update);
   }
   bool ShouldCancel(unsigned int, unsigned int) { return cancelAt && ++asked >= cancelAt; }
   void ReportInstallError(const std::string&, const std::string& file, const std::string& message = "")
@@ -461,6 +466,9 @@ void complete()
             at("ReInstalled module.new") < at("ReInstalled module.third") &&
             at("ReInstalled module.third") < at("ReInstalled " + X) &&
             at("ReInstalled module.old") == std::ssize(m.events));
+  check("each one is told to stop before it is unloaded",
+        std::ranges::all_of(std::vector<std::string>{"module.old", X}, [&](const std::string& id)
+                            { return at("PreInstall " + id) < at("Unload " + id) && at("Unload " + id) < std::ssize(m.events); }));
   const auto live = w.All();
   w.Start();
   check("and it is all there at the next start", w.All() == live && w.Temp().empty(), w.All());
@@ -743,16 +751,15 @@ void repositories()
     if (!job.DoWork())
       return job.error;
     std::string text;
-    for (const auto& [id, info] : w.manager->m_installedAddons)
-      if (id == "repository.new" || id == "module.new")
-        text += id + " ";
+    for (const auto& [id, origin] : job.recorded)
+      text += id + (origin == id ? " of its own " : " ");
     return text;
   };
-  check("a repository is installed", install({{"xbmc.addon", 12}}) == "repository.new ");
-  check("one that needs nothing too", install({}) == "repository.new ");
+  check("a repository is installed, and gives its own updates", install({{"xbmc.addon", 12}}) == "repository.new of its own ");
+  check("one that needs nothing too", install({}) == "repository.new of its own ");
   check("one that needs only other add-ons isn't", install({{"module.new", 1}}) == "#24088");
   check("one that also needs other add-ons is, as always",
-        install({{"xbmc.addon", 12}, {"module.new", 1}}) == "module.new repository.new ");
+        install({{"xbmc.addon", 12}, {"module.new", 1}}) == "module.new repository.new of its own ");
 }
 
 void shapes()
@@ -946,6 +953,15 @@ void rings()
     installer.ReleaseDependencies({"b", "x"});
     check("until that one ends", installer.ReserveDependencies("a", {"b"}) == DONE && !jobs.contains("x"));
     jobs.clear();
+    jobs.emplace("a", 1);
+    installer.ReserveDependencies("a", {"x"});
+    installer.m_idle.set = 0;
+    installer.ReleaseDependencies({"x"});
+    const bool busy = !installer.m_idle.set;
+    installer.ReserveDependencies("a", {"x"});
+    installer.RemoveJob(jobs.find("a"));
+    installer.ReleaseDependencies({"x"});
+    check("who waits for all installations goes on after the last one", busy && installer.m_idle.set == 1 && jobs.empty());
     for (const char* id : {"a", "b", "c"})
       jobs.emplace(id, 1);
     installer.ReserveDependencies("a", {"b"});
