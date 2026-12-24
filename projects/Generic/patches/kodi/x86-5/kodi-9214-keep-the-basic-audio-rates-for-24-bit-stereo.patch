@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:53:24 +0000
+Subject: [PATCH] [Hades][ActiveAE] Keep the basic audio rates for 24-bit
+ stereo
+
+A display can list 24-bit PCM at 48 kHz alone. Its 24-bit profile then
+had no 44.1 kHz, and music from CD was resampled to 48 kHz although every
+display with basic audio takes 44.1 kHz stereo.
+
+Add the basic rates offered by the codec to 24-bit mono and stereo when
+the display lists 24 bits for them. Other layouts keep what they declare.
+
+Fixes: 8357f622ffac ("[Hades][ActiveAE] Select PCM rates and precision for the resolved layout")
+---
+ xbmc/cores/AudioEngine/Utils/AEPcmChannels.h    | 10 ++++++++--
+ .../Utils/test/TestAEPcmChannels.cpp            | 17 ++++++++++++++++-
+ 2 files changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPcmChannels.h b/xbmc/cores/AudioEngine/Utils/AEPcmChannels.h
+index cbc065cb53a5d7593d68831b78b5bc7eeda41315..03b546e30faa06a5646af96b433420ff8c5206c9 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPcmChannels.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPcmChannels.h
+@@ -351,8 +351,14 @@ constexpr PcmProfiles PcmProfilesOfEld(const uint8_t* eld,
+     return {};
+   // Basic audio guarantees 16-bit stereo only. The other layouts have to be
+   // listed by a descriptor, even at 48 kHz.
+-  profiles.narrow[0] |= BASIC_AUDIO_RATES & offered;
+-  profiles.narrow[1] |= BASIC_AUDIO_RATES & offered;
++  for (unsigned int ch = 0; ch < 2; ++ch)
++  {
++    profiles.narrow[ch] |= BASIC_AUDIO_RATES & offered;
++    // A display that lists 24-bit stereo at 48 kHz alone still takes 44.1 kHz, and the
++    // codec offers it. Music on CD keeps its rate there instead of being resampled.
++    if (profiles.wide[ch])
++      profiles.wide[ch] |= BASIC_AUDIO_RATES & offered;
++  }
+   return profiles;
+ }
+ 
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPcmChannels.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPcmChannels.cpp
+index 177d554c408cb23ab76de09cbd18ae2bf41ef737..7064b6a8f40eed86b2a5955256e130c1280f3969 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEPcmChannels.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPcmChannels.cpp
+@@ -505,7 +505,7 @@ TEST(TestAEPcmChannels, ProfilesKeepTheThreeFieldsOfEachDescriptorTogether)
+         for (unsigned int ch = 1; ch <= 8; ++ch)
+         {
+           const unsigned int wide =
+-              ((ch <= 2 ? 0x78 : 0) | (ch <= limit && (sizes & 4) ? mask : 0)) & linkMask;
++              ((ch <= 2 ? 0x7f : 0) | (ch <= limit && (sizes & 4) ? mask : 0)) & linkMask;
+           const unsigned int narrow =
+               ((ch <= 2 ? 0x7f : 4) | (ch <= limit && (sizes & 1) ? mask : 0)) & linkMask;
+           const auto choice = modes.ForChannels(ch, fallback);
+@@ -518,6 +518,21 @@ TEST(TestAEPcmChannels, ProfilesKeepTheThreeFieldsOfEachDescriptorTogether)
+   }
+ }
+ 
++TEST(TestAEPcmChannels, StereoKeepsTheRatesOfBasicAudio)
++{
++  // LPCM of 24 bits at 48 kHz alone, for eight channels
++  const auto eld = Eld("TV", {0x0f, 0x04, 0x07});
++  const auto modes = PcmProfilesOfEld(eld.data(), eld.size(), {});
++  const auto stereo = modes.ForChannels(2, {});
++  EXPECT_FALSE(stereo.in16Bits);
++  EXPECT_EQ(44100u, PcmRateForDisplay(44100, stereo.rates));
++  EXPECT_EQ(48000u, PcmRateForDisplay(96000, stereo.rates));
++  // Basic audio promises nothing for more channels.
++  const auto surround = modes.ForChannels(6, {});
++  EXPECT_FALSE(surround.in16Bits);
++  EXPECT_EQ(48000u, PcmRateForDisplay(44100, surround.rates));
++}
++
+ TEST(TestAEPcmChannels, ProfilesKeepOnlyValidDeviceData)
+ {
+   constexpr PcmOutput previous{0x17, false};
