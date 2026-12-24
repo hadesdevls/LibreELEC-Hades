@@ -1,0 +1,103 @@
+From 4851b3909eda4c14dbeff1f766eb9db7a204e0ff Mon Sep 17 00:00:00 2001
+From: Kyrylo Tkachov <ktkachov@nvidia.com>
+Date: Thu, 12 Nov 2026 01:48:32 -0800
+Subject: [PATCH] tree-optimization/128580 - Fix chrec multiplication across
+ nested loops
+
+chrec_fold_multiply_poly_poly multiplies two chrecs of different, nested
+loops.  The chrec of the outer loop is invariant in the inner loop, so
+both the base and the step of the inner chrec need to be scaled by it:
+
+  {a, +, b}_1 * {c, +, d}_2  ->  {c*{a, +, b}_1, +, d*{a, +, b}_1}_2
+
+The step was left unscaled, giving {c*{a, +, b}_1, +, d}_2.  For i * k
+in a nest over i, k, j with i = {0, +, 1}_1 and k = {0, +, 1}_2 this
+produced {0, +, 1}_2 instead of {0, +, {0, +, 1}_1}_2.  The access
+function of a[i * k + j] then appeared independent of i and loop
+interchange swapped the loops over i and k, giving wrong code.
+
+Scale the step in both nested-loop cases.
+
+Bootstrapped and tested on aarch64-none-linux-gnu.
+
+gcc/ChangeLog:
+
+	PR tree-optimization/128580
+	* tree-chrec.cc (chrec_fold_multiply_poly_poly): Multiply
+	CHREC_RIGHT by the invariant chrec in the nested-loop cases.
+
+gcc/testsuite/ChangeLog:
+
+	PR tree-optimization/128580
+	* gcc.dg/torture/pr128580.c: New test.
+
+Signed-off-by: Kyrylo Tkachov <ktkachov@nvidia.com>
+(cherry picked from commit d438c4df9c804a865bc3353146d96b44417177a7)
+(cherry picked from commit 4851b3909eda4c14dbeff1f766eb9db7a204e0ff)
+---
+ gcc/testsuite/gcc.dg/torture/pr128580.c | 26 +++++++++++++++++++++++++
+ gcc/tree-chrec.cc                       |  8 ++++----
+ 2 files changed, 30 insertions(+), 4 deletions(-)
+ create mode 100644 gcc/testsuite/gcc.dg/torture/pr128580.c
+
+diff --git a/gcc/testsuite/gcc.dg/torture/pr128580.c b/gcc/testsuite/gcc.dg/torture/pr128580.c
+new file mode 100644
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/torture/pr128580.c
+@@ -0,0 +1,26 @@
++/* { dg-do run } */
++/* { dg-options "-O3 -fno-tree-loop-im -fno-tree-pre" } */
++
++#define N 4
++
++int a[N * N];
++
++__attribute__((noipa)) void
++f (int n)
++{
++  for (int i = 0; i < n; i++)
++    for (int k = 0; k < n; k++)
++      for (int j = 0; j < n; j++)
++	a[i * k + j] = i;
++}
++
++int
++main (void)
++{
++  f (N);
++  /* For i == N - 1, i * k + j covers 0 ... (N - 1) * N.  */
++  for (int x = 0; x < N * N; x++)
++    if (a[x] != (x <= (N - 1) * N ? N - 1 : 0))
++      __builtin_abort ();
++  return 0;
++}
+diff --git a/gcc/tree-chrec.cc b/gcc/tree-chrec.cc
+--- a/gcc/tree-chrec.cc
++++ b/gcc/tree-chrec.cc
+@@ -163,22 +163,22 @@ chrec_fold_multiply_poly_poly (tree type,
+   gcc_checking_assert (useless_type_conversion_p (type, chrec_type (poly0))
+ 		       && useless_type_conversion_p (type, chrec_type (poly1)));
+ 
+-  /* {a, +, b}_1 * {c, +, d}_2  ->  {c*{a, +, b}_1, +, d}_2,
+-     {a, +, b}_2 * {c, +, d}_1  ->  {a*{c, +, d}_1, +, b}_2,
++  /* {a, +, b}_1 * {c, +, d}_2  ->  {c*{a, +, b}_1, +, d*{a, +, b}_1}_2,
++     {a, +, b}_2 * {c, +, d}_1  ->  {a*{c, +, d}_1, +, b*{c, +, d}_1}_2,
+      {a, +, b}_x * {c, +, d}_x  ->  {a*c, +, a*d + b*c + b*d, +, 2*b*d}_x.  */
+   if (flow_loop_nested_p (loop0, loop1))
+     /* poly0 is a constant wrt. poly1.  */
+     return build_polynomial_chrec
+       (CHREC_VARIABLE (poly1),
+        chrec_fold_multiply (type, CHREC_LEFT (poly1), poly0),
+-       CHREC_RIGHT (poly1));
++       chrec_fold_multiply (type, CHREC_RIGHT (poly1), poly0));
+ 
+   if (flow_loop_nested_p (loop1, loop0))
+     /* poly1 is a constant wrt. poly0.  */
+     return build_polynomial_chrec
+       (CHREC_VARIABLE (poly0),
+        chrec_fold_multiply (type, CHREC_LEFT (poly0), poly1),
+-       CHREC_RIGHT (poly0));
++       chrec_fold_multiply (type, CHREC_RIGHT (poly0), poly1));
+ 
+   if (loop0 != loop1)
+     {
