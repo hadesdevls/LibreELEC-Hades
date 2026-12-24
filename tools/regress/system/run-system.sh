@@ -35,6 +35,9 @@
 #              short or longer than its section, what pastekodi uploads, and the names that nothing in their form
 #              tells (a computer, a user, a share, a title); those of REGRESS_SYSTEM_BEFORE must fail exactly those 11
 #              checks, and three mutants of the filter exactly theirs
+#   diagstate  what the diagnostics say of how LibreELEC Hades is set up (diag_state_test.sh: state.sh): the seal, the
+#              menu of systems, the phones by level, the settings that were changed; and no name, key, password or
+#              address of anybody. Four mutants must fail exactly their checks
 #   savedstarts the folders of the starts that the diagnostics saved, as the report of the settings and the copy to a
 #              USB drive read them (saved_starts_test.sh): the filter of this version is set in folder.sh only, a start
 #              saved with it is in the report and is something to copy, one of an earlier filter is left out; and four
@@ -386,7 +389,7 @@ stage_diagfilter() {
   v=$(rg_fails "$L" 11 '^  FAIL ' '^  FAIL (1a|1b|2a|2b|3b|3c|4a|4b|4d|5a|5b) ')
   rg_item diagfilter.before "$(rg_say "$v")" "$(rg_rest "$v") (the filter and pastekodi of $BEFORE)"
   # the filter without its look for the names of 5, and with one that takes a title for what it is not
-  while IFS='|' read -r m old new n ids; do
+  while IFS=@ read -r m old new n ids; do
     rm -rf -- "${P:?}"; cp -r "$T" "$P"
     python3 -I - "$P/$SD/redact-ids.awk" "$old" "$new" <<'PY' || { rg_item "diagfilter.$m" FAILED "its line is not in the filter"; continue; }
 import sys
@@ -400,11 +403,43 @@ PY
     v=$(rg_fails "$L" "$n" '^  FAIL ' "^  FAIL ($ids) ")
     rg_item "diagfilter.$m" "$(rg_say "$v")" "$(rg_rest "$v")"
   done <<'MUT'
-nonames|	if (some) s = named(s)|	;|2|5a|5b
-emptytitle|		if (v == "" || ismarker(v)) continue|		if (ismarker(v)) continue|1|5c
-twice|		if (v ~ /^ *$/ || ismarker(v) || tolower(v) == "localhost") continue|		if (v ~ /^ *$/) continue|1|5d
+nonames@	if (some) s = named(s)@	;@2@5a|5b
+emptytitle@		if (v == "" || ismarker(v)) continue@		if (ismarker(v)) continue@1@5c
+twice@		if (v ~ /^ *$/ || ismarker(v) || tolower(v) == "localhost") continue@		if (v ~ /^ *$/) continue@1@5d
 MUT
   rg_rm "$RG_W/diagfilter"
+}
+
+stage_diagstate() {
+  local T=$RG_W/diagstate/tree M=$RG_W/diagstate/mut L v m old new ids SD=packages/sysutils/hades-diag/scripts
+  [ -x "$SYS/usr/bin/busybox" ] || { rg_item diagstate FAILED "no busybox in the system tree $SYS"; return 1; }
+  rg_le_tree "$T" $SD
+  L=$RG_W/logs/diagstate.log
+  rg_log "$L" bash "$HERE/diag_state_test.sh" "$SYS/usr/bin/busybox" "$T/$SD/state.sh"
+  v=$(rg_pass "$L" '^DIAGSTATE: 4 checks passed, 0 failed$' '^  FAIL ')
+  rg_item diagstate "$(rg_say "$v")" "$(rg_rest "$v")"
+  # the mutants, <name>@<what is in it once>@<what takes its place>@<how many checks fail>@<which, and they only>: a phone
+  # with its name, a password of digits said as a number, any text said, and a setting as it came that is listed
+  while IFS=@ read -r m old new n ids; do
+    rg_fresh "$M"
+    python3 -I - "$T/$SD/state.sh" "$M/state.sh" "$old" "$new" <<'PY' || { rg_item "diagstate.mut.$m" FAILED "its text is not in state.sh once"; continue; }
+import sys
+a, b, old, new = sys.argv[1:]
+s = open(a, encoding='utf-8').read()
+if s.count(old) != 1: sys.exit(1)
+open(b, 'w', encoding='utf-8').write(s.replace(old, new))
+PY
+    L=$RG_W/logs/diagstate.mut.$m.log
+    rg_log "$L" bash "$HERE/diag_state_test.sh" "$SYS/usr/bin/busybox" "$M/state.sh"
+    v=$(rg_fails "$L" "$n" '^  FAIL ' "^  FAIL $ids ")
+    rg_item "diagstate.mut.$m" "$(rg_say "$v")" "$(rg_rest "$v")"
+  done <<'MUT'
+names@n[$3]++; t++@n[$3]++; t++; print $NF@1@1
+digits@ && id !~ /(pin|password|token|name|user|address|server|workgroup|uuid|confirmed|folder|path)$/@@2@[13]
+texts@(id in text && v != "\001")@(v != "\001")@2@[13]
+asitcame@ && !/default="true"/@@1@3
+MUT
+  rg_rm "$RG_W/diagstate"
 }
 
 stage_savedstarts() {
@@ -543,4 +578,4 @@ stage_systemd() {
   [ "$(rg_say "$v")" = PASSED ]
 }
 
-rg_main "harness mkimage serial firewall autoshare sambaguest diagfilter savedstarts autorun nfsdiscovery avahi mountpoints systemd" "$@"
+rg_main "harness mkimage serial firewall autoshare sambaguest diagfilter diagstate savedstarts autorun nfsdiscovery avahi mountpoints systemd" "$@"
