@@ -86,7 +86,10 @@ def main(root):
     first = [line for line in header.splitlines() if 'm_isFirstEntry' in line or 'm_skipParentItem' in line]
     if len(first) != 2:
         raise ValueError("Check the first entry of a folder in GUIMediaWindow.h")
-    Path(sys.argv[2], 'generation.h').write_text(members + '\n'.join(first) + '\n', encoding='utf-8')
+    hidden = [line for line in header.splitlines() if 'm_hideParentOf' in line]
+    if len(hidden) != 1:
+        raise ValueError("Check the lists without a row for the folder above in GUIMediaWindow.h")
+    Path(sys.argv[2], 'generation.h').write_text(members + '\n'.join(first + hidden) + '\n', encoding='utf-8')
     out = ['#include "api.h"\nconstexpr int WINDOW_VIDEO_NAV=10025;\n']
     for source in SOURCES:
         emit(root / source, out)

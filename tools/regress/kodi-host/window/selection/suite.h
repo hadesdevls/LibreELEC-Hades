@@ -139,6 +139,26 @@ int main()
     r.expect(t.show() && t.at(12) && gui.row == 2, "removed-middle-fallback", t);
   }
   {
+    // A skin that draws no row for the folder above (<views hideparent="movies">)
+    Library t;
+    t.nav.m_hideParentOf = {"tvshows", "movies"};
+    t.select(2);
+    r.expect(t.show() && t.at(41) && t.nav.first.Get(0)->IsParentFolder(), "folder-above-of-other-lists",
+             t);
+    const auto listed = t.nav.listing;
+    t.nav.listing = [listed](const string& query, CFileItemList& out)
+    {
+      const bool good = listed(query, out);
+      out.content = "movies";
+      return good;
+    };
+    r.expect(t.show() && t.at(41) && gui.row == 1 && !t.nav.first.Get(0)->IsParentFolder() &&
+                 t.nav.first.Size() == 4,
+             "no-folder-above-in-a-list-with-covers", t);
+    t.order = {83, 41, 12, 53};
+    r.expect(t.show() && t.at(41) && gui.row == 1, "moved-title-without-the-folder-above", t);
+  }
+  {
     Library t;
     t.select(3);
     t.fail = true;
@@ -479,7 +499,7 @@ int main()
     };
     r.expect(t.show() && gui.row == 3 && t.at(83), "selection-changed-during-query", t);
   }
-  if (r.labels.size() != 52)
+  if (r.labels.size() != 55)
     throw std::logic_error("unexpected number of selection checks");
   std::cout << "LIBRARY SELECTION " << (r.bad ? "FAILED" : "PASSED") << " (" << r.bad
             << " failed)\n";

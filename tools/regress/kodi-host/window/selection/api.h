@@ -105,9 +105,11 @@ struct CFileItem
 using CFileItemPtr = std::shared_ptr<CFileItem>;
 struct CFileItemList
 {
-  string path;
+  string path, content;
   vector<CFileItemPtr> items;
   const string& GetPath() const { return path; }
+  const string& GetContent() const { return content; }
+  void Remove(int idx) { items.erase(items.begin() + idx); }
   int Size() const { return static_cast<int>(items.size()); }
   int GetObjectCount() const { return Size() - (Size() > 0 && items.front()->IsParentFolder() ? 1 : 0); }
   bool IsEmpty() const { return items.empty(); }

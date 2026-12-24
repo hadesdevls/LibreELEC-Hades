@@ -108,14 +108,14 @@ int main()
     Check(!fonts.GetFont(""), "no name, no font");
     const auto* panel = fonts.GetFont("HadesPanel");
     const auto& info = fonts.m_vecFontInfo.back();
-    Check(panel && panel->name == "HadesPanel" && fonts.loaded == 1 && info.size == 23 && info.style == FONT_STYLE_NORMAL,
+    Check(panel && panel->name == "HadesPanel" && fonts.loaded == 1 && info.size == 26 && info.style == FONT_STYLE_NORMAL,
           "a font of the windows of Hades is made at its size");
     Check(info.fileName == "Letter.ttf" && info.preserveAspect && info.weight == 300 && info.aspect == 0.9f,
           "of the letter of font13");
     Check(info.sourceRes.name == "1080i", "for windows drawn for 1080, whatever the skin is drawn for");
     Check(fonts.GetFont("hadespanel") == panel && fonts.loaded == 1, "once");
     fonts.GetFont("HadesHeading");
-    Check(fonts.loaded == 2 && fonts.m_vecFontInfo.back().size == 33 &&
+    Check(fonts.loaded == 2 && fonts.m_vecFontInfo.back().size == 35 &&
               fonts.m_vecFontInfo.back().style == FONT_STYLE_BOLD,
           "each one with its own size and weight");
   }

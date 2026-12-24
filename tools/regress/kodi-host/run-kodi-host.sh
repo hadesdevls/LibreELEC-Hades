@@ -2248,7 +2248,7 @@ check_built() {
   elif [ "$t" = filmfiles ]; then
     v=$(rg_exact_checks "$L" 154 0 "FILM CHOICES PASSED (0 failed)")
   elif [ "$t" = libraryselection ]; then
-    v=$(rg_exact_checks "$L" 52 0 "LIBRARY SELECTION PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 55 0 "LIBRARY SELECTION PASSED (0 failed)")
   elif [ "$t" = picturelayers ]; then
     v=$(rg_exact_checks "$L" 67 0 "PICTURE LAYERS PASSED (0 failed)")
   elif [ "$t" = steporder ]; then
@@ -2443,7 +2443,7 @@ mutant_item() { # <mutant> <test> <expected>
         v=$(rg_exact_checks "$D/run.log" 154 "$want" "FILM CHOICES FAILED ($want failed)" \
               "$H/profiles/filmfiles.tsv" "$name")
       elif [ "$t" = libraryselection ]; then
-        v=$(rg_exact_checks "$D/run.log" 52 "$want" "LIBRARY SELECTION FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 55 "$want" "LIBRARY SELECTION FAILED ($want failed)" \
               "$H/window/selection/expected.tsv" "$name")
       elif [ "$t" = picturelayers ]; then
         v=$(rg_exact_checks "$D/run.log" 67 "$want" "PICTURE LAYERS FAILED ($want failed)" \
