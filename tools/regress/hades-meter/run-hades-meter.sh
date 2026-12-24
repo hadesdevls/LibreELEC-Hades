@@ -24,15 +24,19 @@
 #   calibration  the player's calibration (Kodi: xbmc/windowing/gbm/measure) on displays that are not there, judged by
 #                what they show and not by what their meter says: its numbers, what goes wrong, and a hundred displays at
 #                random, none of which may be worse for it (calibration_test.cpp, displays.h)
+#   guide        what a person goes through (Kodi: Guide.h), with people who do anything, cuts of every kind, and what they
+#                read in each step; and what is kept of a calibration, and put back (Kept.h), stopped at each of its writes
+#                (guide_test.cpp, kept_test.cpp)
 #   player       the player's side, the program and a meter, all three at once (player_test.cpp, player_test.py)
 #   vm           the program built as in the image, with the image's kernel, systemd and udev, its units and its rule, in
 #                a virtual machine without a network; the meters are plugged into its USB (vm_test.py, usbredir.py).
 #                What its unit alone would let it reach. It needs KVM, and an image made in the build folder
 # and each with the mutants of mutants.py, which must fail.
-# link, calibration and player take Kodi's sources from REGRESS_KODI_GIT, and the headers they need from REGRESS_LE_BUILD.
+# link, calibration, guide and player take Kodi's sources from REGRESS_KODI_GIT, and the headers they need from REGRESS_LE_BUILD.
 # usage: run-hades-meter.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
 #   REGRESS_METER_ROUNDS   how many meters broken at random (default 300)
 #   REGRESS_METER_DISPLAYS how many displays at random (default 100)
+#   REGRESS_METER_PEOPLE   how many people who press anything (default 100)
 # Nothing of it opens a device or listens in a network. Writes only under $REGRESS_WORK/hades-meter.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -42,6 +46,7 @@ export PYTHONDONTWRITEBYTECODE=1
 ROUNDS=${REGRESS_METER_ROUNDS:-300}
 PACKAGE=packages/mediacenter/hades-meter
 DISPLAYS=${REGRESS_METER_DISPLAYS:-100}
+PEOPLE=${REGRESS_METER_PEOPLE:-100}
 T=$RG_W/tree # package/ and argyll/, patched, and kodi/ (measure/, dvbridge/)
 
 prepare() {
@@ -58,7 +63,8 @@ prepare() {
   if [ -n "${REGRESS_KODI_GIT:-}" ]; then
     local k
     k=$(rg_kodi) || return 1
-    mkdir "$T/kodi" && cp -r "$k/xbmc/windowing/gbm/measure" "$k/tools/dvbridge" "$T/kodi/" || return 1
+    mkdir "$T/kodi" && cp -r "$k/xbmc/windowing/gbm/measure" "$k/tools/dvbridge" "$T/kodi/" &&
+      cp "$k/addons/resource.language.en_gb/resources/strings.po" "$T/kodi/" || return 1
   fi
   for p in "$RG_W"/le/packages/graphics/argyll/patches/*.patch; do
     patch -d "$T/argyll" -p1 --fuzz=0 -s < "$p" || { echo "$(basename "$p") does not apply"; return 1; }
@@ -126,6 +132,7 @@ one() {
     link) "$3/link_test" "$3" 1500 ;;
     calibration)
       "$3/calibration_test" maths && "$3/calibration_test" faults && "$3/fast/calibration_test" random "${FEW:-$DISPLAYS}" ;;
+    guide) "$3/kept_test" && "$3/guide_test" "$2/kodi/strings.po" && "$3/fast/guide_test" "$2/kodi/strings.po" "${FEW:-$PEOPLE}" ;;
     player) python3 "$HERE/player_test.py" "$3/hades-meter" "$3/player_test" "$3" ${VM_SHORT:-} ;;
     vm)
       mkdir -p "$3/vm"
@@ -133,6 +140,13 @@ one() {
       local e=$?
       cat "$3/vm/console.log"
       return $e ;;
+  esac
+}
+parts() { # <test>: the files of measure/ that it needs
+  case $1 in
+    kept_test) echo Kept ;;
+    guide_test) echo Guide GuideWords Calibration DisplayModel MeterLink ;;
+    *) echo DisplayModel Calibration MeterLink ;;
   esac
 }
 # build_kodi <tree> <out> <test> [fast]: the player's side, with one of the tests in C++; fast: without the sanitizers
@@ -143,7 +157,7 @@ build_kodi() {
   c+=" -I$t/measure -I$t/dvbridge -isystem $REGRESS_LE_BUILD/toolchain/x86_64-libreelec-linux-gnu/sysroot/usr/include"
   mkdir -p "$o/kodi"
   {
-    for f in DisplayModel Calibration MeterLink; do echo "g++ -std=c++20 $c -c $t/measure/$f.cpp -o $o/kodi/$f.o"; done
+    for f in $(parts "$3"); do echo "g++ -std=c++20 $c -c $t/measure/$f.cpp -o $o/kodi/$f.o"; done
     echo "g++ -std=c++20 $c -c $HERE/$3.cpp -o $o/kodi/$3.o"
     # (what reads the .cube when a video is played; what of it draws is not used, and nor is libplacebo)
     [ "$3" != calibration_test ] || echo "gcc $c -c $t/dvbridge/dvbridge_lut.c -o $o/kodi/dvbridge_lut.o"
@@ -159,6 +173,9 @@ make_one() { # <test> <tree> <out>
     link) rg_fresh "$3" && build_kodi "$2" "$3" link_test ;;
     calibration)
       rg_fresh "$3" && build_kodi "$2" "$3" calibration_test && build_kodi "$2" "$3/fast" calibration_test fast ;;
+    guide)
+      rg_fresh "$3" && build_kodi "$2" "$3/kept" kept_test && mv "$3/kept/kept_test" "$3/" &&
+        build_kodi "$2" "$3" guide_test && build_kodi "$2" "$3/fast" guide_test fast ;;
     player) build "$2" "$3" asan && build_kodi "$2" "$3" player_test ;;
     vm) build "$2" "$3" image ;;
     fuzz) build "$2" "$3" asan && build_fuzz "$2" "$3" ;;
@@ -242,6 +259,7 @@ stage_fuzz() { check fuzz; }
 stage_filter() { check filter; }
 stage_link() { check link; }
 stage_calibration() { check calibration; }
+stage_guide() { check guide; }
 stage_player() { check player; }
 stage_vm() {
   : "${REGRESS_LE_BUILD:?set REGRESS_LE_BUILD}"
@@ -252,4 +270,4 @@ stage_vm() {
   check vm
 }
 
-rg_main "lists codes meters faults corrections lights fuzz filter link calibration player vm" "$@"
+rg_main "lists codes meters faults corrections lights fuzz filter link calibration guide player vm" "$@"
