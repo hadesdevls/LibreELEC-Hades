@@ -6,8 +6,12 @@
 // last.
 #include "cores/VideoPlayer/DVDDemuxers/DoviL1Seen.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
+#include <vector>
 
 using namespace KODI::DOVI;
 
@@ -21,6 +25,17 @@ static void is(long got, long wanted, const char* what)
   }
 }
 
+// a height of the graph, in rows: of a PQ code, and as near as the row that it ends in
+static long Rows(double pq, int height)
+{
+  return std::lround(pq / 4095.0 * height);
+}
+static void high(long got, long wanted, const char* what, long within = 1)
+{
+  if (std::abs(got - wanted) > within)
+    is(got, wanted, what);
+}
+
 // half a second of film: 12 pictures, then the look that finds the film at `film`
 static void Half(CL1Seen& seen, double film, int max, int avg, unsigned int seeks = 0, bool steady = true)
 {
@@ -28,6 +43,34 @@ static void Half(CL1Seen& seen, double film, int max, int avg, unsigned int seek
     seen.Picture(max, avg);
   seen.Look(7, seeks, film, steady);
 }
+
+// What DoviL1GraphDraw.cpp draws, looked at
+struct CGraph
+{
+  CGraph(const L1Series& series, double duration, int width, int height)
+    : W(width), H(height), px(CL1Graph::Draw(series, duration, width, height))
+  {
+  }
+  long At(int x, int y, int channel) const { return px[static_cast<size_t>((y * W + x) * 4 + channel)]; }
+  long Alpha(int x, int y) const { return At(x, y, 3); }
+  // how many rows the light of a column is high (the lines behind it are a fifth as strong), and those of its average
+  long Light(int x) const
+  {
+    int rows = 0;
+    while (rows < H && Alpha(x, H - 1 - rows) > 100)
+      ++rows;
+    return rows;
+  }
+  long Average(int x) const
+  {
+    int rows = 0;
+    while (rows < H && At(x, H - 1 - rows, 2) - At(x, H - 1 - rows, 0) > 40)
+      ++rows;
+    return rows;
+  }
+  int W, H;
+  std::vector<uint8_t> px;
+};
 
 int main()
 {
@@ -83,17 +126,52 @@ int main()
   Half(seen, 1.0e6, 3000, 3000, 2);
   is(static_cast<long>(seen.Series().buckets.size()), 3001, "a clock that is not a film's");
 
-  // the image: dark where nothing has played, the line of the brightest and the light under it where it has
+  // the image: clear where nothing has played, the light of the film and the average below it where it has
   L1Series drawn = seen.Series();
   CL1Graph::Finish(drawn);
   is(drawn.peakPq, 4095, "the peak");
   const int W = 1200, H = 240;
-  const auto px = CL1Graph::Draw(drawn, 6000.0, W, H);
-  const auto red = [&px](int x, int y) { return static_cast<long>(px[(y * W + x) * 4 + 2]); };
-  is(red(0, 0), 255, "the brightest picture at the top");
-  is(red(1, H - 1), 142, "the average light, filled");
-  is(red(300, H - 1), 0, "a part not played yet");
-  is(red(600, H - 1), 142, "the part after the jump, at half of the film");
+  CGraph graph(drawn, 6000.0, W, H);
+  is(graph.Light(0), H, "the brightest picture at the top");
+  is(graph.Average(0) > 0, true, "the average light, filled");
+  is(graph.Light(300), 0, "a part not played yet");
+  is(graph.Alpha(300, 5), 0, "with no ground of its own");
+  high(graph.Light(600), Rows(3000.0, H), "the part after the jump, at half of the film");
+  is(graph.Light(602), 0, "and nothing after it");
+
+  // a flash of one second in a dark film is as high as it is, and no column falls off a step
+  L1Series flash;
+  for (int i = 0; i < 6000; ++i)
+    CL1Graph::Add(flash, i, i == 3000 ? 3500 : 1500, i < 3000 ? 700 : 1100);
+  CGraph lit(flash, 6000.0, 2048, 264);
+  high(lit.Light(1024), Rows(3500.0, 264), "a flash of a second is as high as it is");
+  high(lit.Light(900), Rows(1500.0, 264), "and the film beside it as dark as it is");
+  high(lit.Average(500), Rows(700.0, 264), "the average of the first half");
+  high(lit.Average(1500), Rows(1100.0, 264), "and of the second");
+  long step = 0;
+  for (int x = 1; x < 2048; ++x)
+    step = std::max(step, std::abs(lit.Light(x) - lit.Light(x - 1)));
+  is(step < 30, true, "soft on both sides of the flash");
+
+  // the pictures that never came stay out, up to the column where they begin
+  L1Series part;
+  for (int i = 0; i < 6000; ++i)
+    if (i < 2000 || i >= 4000)
+      CL1Graph::Add(part, i, 3000, 1500);
+  CGraph gap(part, 6000.0, 600, 264);
+  high(gap.Light(199), Rows(3000.0, 264), "whole up to where nothing came");
+  is(gap.Light(200), 0, "nothing where nothing came");
+  is(gap.Light(399), 0, "nor at its end");
+  high(gap.Light(400), Rows(3000.0, 264), "and whole from there on");
+
+  // a short film: the middle of each second is what that second was, and one goes into the next
+  L1Series brief;
+  for (int i = 0; i < 10; ++i)
+    CL1Graph::Add(brief, i, i < 5 ? 1500 : 3500, 700);
+  CGraph smooth(brief, 10.0, 1200, 264);
+  high(smooth.Light(4 * 120 + 60), Rows(1500.0, 264), "the middle of a second");
+  high(smooth.Light(5 * 120 + 60), Rows(3500.0, 264), "the middle of the next");
+  high(smooth.Light(600), Rows(2500.0, 264), "and half way between them", 3);
 
   // another video, and none
   seen.Look(8, 2, 0.0, true);

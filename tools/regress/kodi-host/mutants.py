@@ -20,6 +20,7 @@ AAB, AAF = 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp', 'xbmc/c
 PD = 'xbmc/settings/PictureDefaults.h'
 SNDC = 'xbmc/settings/SoundChanges.h'
 L1SEEN = 'xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Seen.h'
+L1DRAW = 'xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1GraphDraw.cpp'
 IR = 'xbmc/dialogs/PlayerInfoRefresh.h'
 SB = 'xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h'
 SG = 'xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.cpp'
@@ -2144,12 +2145,22 @@ MUTANTS = [
     m('sound-changes-line-every-word', SNDC, [('constexpr size_t LINE_WORDS = 3;', 'constexpr size_t LINE_WORDS = 9;')],
       {'sound_changes': 2}),
     # ---- the light of a film as it plays (DoviL1Seen.h, 3.0)
-    m('light-seen-over-a-jump', L1SEEN, [('video == m_video && seeks == m_seeks', 'video == m_video')], {'light_seen': 5}),
+    m('light-seen-over-a-jump', L1SEEN, [('video == m_video && seeks == m_seeks', 'video == m_video')], {'light_seen': 6}),
     m('light-seen-paused', L1SEEN, [('same && steady && m_count != 0', 'same && m_count != 0')], {'light_seen': 4}),
     m('light-seen-counted-twice', L1SEEN, [('second != m_second && bucket.count != 0', 'false && bucket.count != 0')],
       {'light_seen': 4}),
-    m('light-seen-any-clock', L1SEEN, [(' && film < LONGEST)', ')')], {'light_seen': 4}),
+    m('light-seen-any-clock', L1SEEN, [(' && film < LONGEST)', ')')], {'light_seen': 3}),
     m('light-seen-kept-for-another-film', L1SEEN, [('      m_series = {};\n', '')], {'light_seen': 3}),
+    # ---- and its graph (DoviL1GraphDraw.cpp): true at its peaks, soft beside them, clear where nothing came
+    m('light-graph-peak-lowered', L1DRAW, [('return *std::max_element(first, last);', 'return *(first + (last - first) / 2);')],
+      {'light_seen': 3}),
+    m('light-graph-over-the-gap', L1DRAW, [('      if (of[static_cast<size_t>(x)] < 0.0)\n        continue;\n', '')],
+      {'light_seen': 4}),
+    m('light-graph-steps', L1DRAW,
+      [('return std::accumulate(first, last, 0.0) / static_cast<double>(last - first);',
+        'return *(first + (last - first) / 2);')], {'light_seen': 2}),
+    m('light-graph-from-the-edge-of-a-second', L1DRAW, [('static_cast<double>(here) - 0.5;', 'static_cast<double>(here);')],
+      {'light_seen': 3}),
     m('panel-light-order', 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp',
       [('      m_lightSeen.Picture(l1[2], l1[1]);', '      m_lightSeen.Picture(l1[1], l1[2]);')], {'panel_facts_src': 1}),
     m('panel-sound-setting-not-told', 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp',
