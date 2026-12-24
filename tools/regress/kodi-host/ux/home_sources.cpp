@@ -678,8 +678,11 @@ struct CDirectoryProvider
 struct CGUIControl
 {
   int id{};
-  bool focusable{};
+  bool focusable{}, shown{true};
+  CGUIControl* parent{};
   virtual ~CGUIControl() = default;
+  bool IsVisible() const { return shown; }
+  CGUIControl* GetParentControl() const { return parent; }
   int GetID() const { return id; }
   virtual bool CanFocus() const { return focusable; }
 };
@@ -771,7 +774,7 @@ struct CGUIWindow
   int focused{9000};
   int m_defaultControl{9000};
   bool m_active{true}, clearQueued{};
-  CGUIControl previous;
+  CGUIControl previous, group;
   CGUIControl* GetFocusedControl()
   {
     if (!focused)
@@ -782,6 +785,7 @@ struct CGUIWindow
       return &row;
     }
     previous.id = focused;
+    previous.parent = &group;
     previous.focusable = focused == m_defaultControl || visible.contains(focused);
     return &previous;
   }
@@ -2210,8 +2214,24 @@ void SearchPage()
   p.FrameMove();
   page("failed", p.Get("3.State") == "failed" && p.Get("3.Message") == "66010" &&
        p.Get("3.Action") == "66015" && p.Get("6.State") == "waiting");
+  p.focused = 28223;
   p.Click(28223);
+  p.visible = {28200, 28221, 28222, 28203};
+  p.previous.shown = false; // The skin has no button for a row that is asked.
   p.FrameMove();
+  page("the focus goes to the list of its row", p.focused == 28203);
+  p.visible = {28200, 28221, 28222, 28223};
+  p.FrameMove();
+  page("the focus goes to the button of its row", p.focused == 28223);
+  p.previous.shown = true;
+  p.group.shown = false; // The same button, in the other shape of the row
+  trace.focusEvents = 0;
+  p.FrameMove();
+  page("the focus stays on the same button", p.focused == 28223 && trace.focusEvents == 1);
+  p.visible = {28200, 28221, 28222};
+  p.FrameMove();
+  page("the focus goes to the words", p.focused == 28200);
+  p.group.shown = true;
   page("retry", p.Get("3.State") == "loading" && trace.asked == 4);
   p.lists[28203].Fail();
   p.FrameMove();

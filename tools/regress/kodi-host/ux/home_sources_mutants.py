@@ -87,6 +87,9 @@ HOME = (
      '         typeid(event) == typeid(ADDON::AddonEvents::UnInstalled)))'),
     ('an updated add-on that is not asked again', PAGE, 'result.gone = it == sources.end();', 'result.gone = true;'),
     ('an add-on that never comes back', PAGE, '      if (m_results[i].gone)\n        Renew(i);\n', '      ;\n'),
+    ('focus on what is hidden', PAGE, '    KeepFocus();\n', ''),
+    ('focus in a hidden group', PAGE, '  while (control && control->IsVisible())\n    control = control->GetParentControl();\n  if (!control)\n',
+     '  if (!control || control->IsVisible())\n'),
     ('results left behind', PAGE, '  if (!stays)\n', '  if (false)\n'),
     ('results of a locked profile', PAGE,
      'void CGUIWindowHadesSearch::FrameMove()\n{\n'
