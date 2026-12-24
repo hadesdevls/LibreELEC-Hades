@@ -20,6 +20,10 @@ export const t = (key, more = {}) => (computer() && texts[`${key}.pc`] || (texts
 export const has = key => key in texts;
 /** As the dates and the reading of screens want its name: es-ES */
 export const locale = () => language.code.split('@')[0].replace(/_(\w+)/, (all, region) => '-' + region.toUpperCase());
+/** A mode as the player writes it, 3840x2160 @ 60.000 Hz, in the figures of the language: half of them would read sixty
+ *  thousand there */
+export const mode = text => (text || '').replace(/(\d)x(\d)/g, '$1 × $2').replace(/ @ (\d+(?:\.\d+)?)/, (all, rate) =>
+  `, ${new Intl.NumberFormat(locale(), {maximumFractionDigits: 3, useGrouping: false}).format(rate)}`);
 
 const get = async path => (await fetch(path, {credentials: 'omit'})).json();
 

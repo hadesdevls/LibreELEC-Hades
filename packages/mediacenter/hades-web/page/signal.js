@@ -7,11 +7,10 @@ import {el, fill, button, sheet, shut} from './dom.js';
 import {pull} from './link.js';
 import {seg, note, every, copy, keepFile, some} from './kit.js';
 import {settingsList} from './settings.js';
-import {t, has} from './text.js';
+import {t, has, mode as nice} from './text.js';
 
 /** A code of the player in words: f.<fact>.<code>, the same words that the TV has for it (signal_words.py) */
 const code = (fact, value) => value ? [value, 'else'].map(one => `f.${fact}.${one}`).filter(has).map(key => t(key))[0] || value : '';
-const nice = text => (text || '').replace(/(\d)x(\d)/g, '$1 × $2').replace(' @ ', ', ');
 
 // Whose doing it is that something is less than the film has: said apart, for one is not mended as the other
 const SCREEN = ['display', 'unread', 'nodv', 'edid', 'edidpart', 'invalid', 'legacy', 'lltarget', 'range', 'rate', 'noedid', 'nostatic', 'noeotf',

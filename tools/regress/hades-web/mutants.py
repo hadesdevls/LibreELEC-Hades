@@ -163,6 +163,7 @@ MUTANTS = {
     'reach': ('confine', C, 'SCMP_SYS(exit), SCMP_SYS(exit_group),',
               'SCMP_SYS(exit), SCMP_SYS(exit_group), SCMP_SYS(socket), SCMP_SYS(connect),', '^FAIL: (tcp|udp|unix|connect): '),
     'no-filter': ('confine', C, 'good = good && seccomp_load(filter) == 0;', '', '^FAIL: '),
+    'mode-as-it-comes': ('page', 'now.js', 'written(out.mode)', "(out.mode || '')", '^FAIL: figures: '),
     'text-gone': ('page', 'lang/es_ar.json', ' "stop": "Detener",\n', '', '^FAIL: texts: es_ar has not the texts of English'),
     'mark-gone': ('page', 'lang/es_es.json', '"Volumen {level}"', '"Volumen"', '^FAIL: texts: es_es: volume.at has not the marks'),
     'text-unknown': ('page', 'act.js', "t('no.level')", "t('no.such')", '^FAIL: texts: (the page asks for no.such|nobody asks for no.level)'),

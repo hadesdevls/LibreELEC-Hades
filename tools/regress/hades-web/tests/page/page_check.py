@@ -102,6 +102,11 @@ for file in re.findall(r'(?:src|href)="/([^"]+)"', html) + re.findall(r'url\(/([
 for name in files:
     check(name == 'lang' or re.fullmatch(r'[a-z0-9_@.-]+\.(html|css|js|svg|json|ttf|md|txt)', name), 'files: the porter does not give %s' % name)
 
+# ---- a mode is written in the figures of the language: 60.000 Hz is sixty thousand in half of them (mode() of text.js)
+modes = [re.search(r"\b(?:written|nice)\((?:f\[')?$", code[:m.start()]) for m in re.finditer(r'\bout\.mode\b', code)]
+check(len(modes) > 1 and all(modes) and len(re.findall(r"mode as (?:written|nice)\} from '\./text\.js'", code)) == 2,
+      'figures: a mode as the player writes it')
+
 # ---- left and right belong to the start and the end of a line, but in what does not turn with it
 css = re.sub(r'/\*.*?\*/', '', read('page.css'), flags=re.S)
 TURNS_NOT = r'\.(ecl|huge|track|bead|tip|trans|hub|sun|volk|vols|ring|bar|disc|tag|cut|room|spk|log)\b|\.dark \.btn|\.bare|#say|\.lost|\.hero:after|@|:root'

@@ -309,6 +309,10 @@ const SCENARIOS = {
       'now: what the TV gets when it is something else');
     await press(page, 'Show the figures');
     check((await page.text('#facts'))?.includes('3840 × 2160, 23.976 Hz'), 'now: the figures');
+    const figures = await page.run(`import('/text.js').then(async m => { await m.choose('es_es');
+      const own = ['3840x2160 @ 23.976 Hz', '1920x1080 @ 60.000 Hz', '3840x2160 @ 119.880 Hz'].map(m.mode).join('; ');
+      await m.choose('en_gb'); return own; })`);
+    check(figures === '3840 × 2160, 23,976 Hz; 1920 × 1080, 60 Hz; 3840 × 2160, 119,88 Hz', `now: the figures of a language: ${figures}`);
     far.tell('vol', 1, {form: 'theirs', muted: false});
     check(await page.until(`document.querySelector('.volume .small:not([hidden])')?.textContent.startsWith('The sound leaves untouched')`) &&
       await page.run(`document.querySelector('#volume').offsetParent === null`), 'now: a volume that is not the player\'s');

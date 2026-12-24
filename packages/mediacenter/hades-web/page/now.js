@@ -5,7 +5,7 @@
 import {el, set, draw, hide, button, icon} from './dom.js';
 import {state, level, picture, position, order} from './link.js';
 import {act} from './act.js';
-import {t, locale} from './text.js';
+import {t, locale, mode as written} from './text.js';
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 /** 1:18:00, 4:05 */
@@ -164,7 +164,7 @@ function story() {
       return;
     shown = key;
     const has = out.video || '', gets = FORMATS[out.signal], same = kindOf(has) === out.signal;
-    const mode = (out.mode || '').replace(/(\d)x(\d)/, '$1 × $2').replace(' @ ', ', ');
+    const mode = written(out.mode);
     const sound = out.path === 'bitstream' ? t('tv.sound.whole') : out.path === 'pcm' ? t('tv.sound.decoded') : '';
     say.textContent = same ? t('tv.same', {format: gets}) : t('tv.other', {from: has.split(',')[0], format: gets});
     path.replaceChildren(

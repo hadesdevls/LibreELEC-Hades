@@ -58,7 +58,7 @@ function response(groups, picked, band, moved) {
     }
     for (const v of [-10, 0, 10]) {
       line(x, [[0, Y(h, v)], [w, Y(h, v)]], v ? INK.grid : INK.quiet, 1);
-      x.fillText(db(v), 6, Y(h, v) - 5);
+      x.fillText(t('db', {n: signed(v)}), 6, Y(h, v) - 5);
     }
     groups().forEach((g, i) => i !== picked() && g.curve.length && line(x, g.curve.map((v, k) => [k / (g.curve.length - 1) * w, Y(h, v)]), INK.quiet,
       1.5));
