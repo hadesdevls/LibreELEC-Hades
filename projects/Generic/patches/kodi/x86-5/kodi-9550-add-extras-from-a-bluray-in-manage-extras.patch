@@ -1,0 +1,273 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Tue, 6 Oct 2026 17:46:14 +0100
+Subject: [PATCH] [Video][Bluray] Add extras from a bluray in Manage extras.
+
+Manage extras could only add a disc as a whole, which then plays with
+its menu or main title. Offer, as Manage versions does, to:
+- choose a playlist for an extra that plays a whole disc;
+- add another extra from the disc of the extra selected;
+- add an extra from the movie's own disc, unless that is the same disc;
+- choose a playlist from a disc picked in the file browser.
+
+The playlists offered are the disc's named extras, with all its titles
+below them. One the disc names is offered under that name, and a disc
+added as a whole is named after its folder rather than its index file.
+A playlist that is already one of the movie's versions or extras is
+refused. Taking one from another movie's extra is asked about as such
+rather than as a version, and that extra is removed, rather than left
+playing the whole disc under the playlist's name.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 5edf1d2b9c19d73940a1a70b9d59ffea4c5f325c)
+
+Hades: the stream details of a file added are still read without
+blocking the interface.
+---
+ .../resources/strings.po                      | 41 +++++++++++++++-
+ xbmc/dialogs/GUIDialogSimpleMenu.cpp          | 42 ++++++++++++-----
+ xbmc/video/dialogs/GUIDialogVideoManager.cpp  |  9 +++-
+ .../dialogs/GUIDialogVideoManagerExtras.cpp   | 47 ++++++++++++++++++-
+ 4 files changed, 124 insertions(+), 15 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 2cae27d09a1bf63c72692341d12cacec0027b48b..4969ac42d49e202a9505491322bb032583fd5a83 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -25776,7 +25776,46 @@ msgctxt "#40051"
+ msgid "This playlist is still in use by another movie version and could not be reassigned."
+ msgstr ""
+ 
+-#empty strings with id 40052 to 40201
++#. Asked before choosing one of a disc's playlists for an extra that plays the whole disc
++#: xbmc/video/dialogs/GUIDialogVideoManagerExtras.cpp
++msgctxt "#40052"
++msgid "Assign a playlist to this extra?"
++msgstr ""
++
++#. Asked before choosing an extra from the playlists of the movie's own disc
++#: xbmc/video/dialogs/GUIDialogVideoManagerExtras.cpp
++msgctxt "#40053"
++msgid "Add an extra from this disc?"
++msgstr ""
++
++#. Asked when a disc is picked as an extra, to add one of its playlists rather than the whole disc
++#: xbmc/video/dialogs/GUIDialogVideoManagerExtras.cpp
++msgctxt "#40054"
++msgid "Choose a playlist from this disc?"
++msgstr ""
++
++#. Shown when a playlist chosen for an extra already belongs to the same movie, or one chosen for a version is already its extra
++#: xbmc/video/dialogs/GUIDialogVideoManager.cpp
++#: xbmc/dialogs/GUIDialogSimpleMenu.cpp
++msgctxt "#40055"
++msgid "This playlist already belongs to this movie."
++msgstr ""
++
++#. Asked before taking a playlist away from another movie's extra that uses it
++#: xbmc/dialogs/GUIDialogSimpleMenu.cpp
++msgctxt "#40056"
++msgid "The selected playlist is already assigned to another extra. Reassign it?"
++msgstr ""
++
++#empty string with id 40057
++
++#. Asked when adding an extra while an extra on a disc is selected
++#: xbmc/video/dialogs/GUIDialogVideoManagerExtras.cpp
++msgctxt "#40058"
++msgid "Add another extra from this disc?"
++msgstr ""
++
++#empty strings with id 40059 to 40201
+ 
+ #. Ignore different video versions settting
+ #: system/settings/settings.xml
+diff --git a/xbmc/dialogs/GUIDialogSimpleMenu.cpp b/xbmc/dialogs/GUIDialogSimpleMenu.cpp
+index 00c7a1304b871b5a434c634274f4c328fb88b137..b866ae32a1cea018ac2fc75d4bfdfbed78d387d5 100644
+--- a/xbmc/dialogs/GUIDialogSimpleMenu.cpp
++++ b/xbmc/dialogs/GUIDialogSimpleMenu.cpp
+@@ -66,22 +66,25 @@ bool ReassignPlaylist(const CFileItem& item,
+     else if (tag->m_type == MediaTypeVideoVersion) // From versions manager
+       assignedMovie = db.GetVideoVersionInfo(item.GetDynPath()).m_idMedia;
+   }
+-  if (assignedMovie >= 0 &&
+-      std::ranges::any_of(
+-          matchingPlaylists, [assignedMovie](const CVideoDatabase::PlaylistInfo& p)
+-          { return p.mediaType == VideoDbContentType::MOVIES && p.idMedia == assignedMovie; }))
++  const auto own{std::ranges::find_if(
++      matchingPlaylists, [assignedMovie](const CVideoDatabase::PlaylistInfo& p)
++      { return p.mediaType == VideoDbContentType::MOVIES && p.idMedia == assignedMovie; })};
++  if (assignedMovie >= 0 && own != matchingPlaylists.end())
+   {
+-    CGUIDialogOK::ShowAndGetInput(
+-        CVariant{257}, CVariant{40047}); // This playlist belongs to another version of this movie
++    // This playlist belongs to (another version of) this movie
++    const bool isExtra{item.GetVideoInfoTag()->GetAssetInfo().GetType() == VideoAssetType::EXTRA ||
++                       own->itemType == VideoAssetType::EXTRA};
++    CGUIDialogOK::ShowAndGetInput(CVariant{257}, CVariant{isExtra ? 40055 : 40047});
+     return false;
+   }
+ 
+   // Show warning dialog if the new playlist will displace an existing item in the library
+-  const bool displacesMovie{
+-      std::ranges::any_of(matchingPlaylists, [](const CVideoDatabase::PlaylistInfo& p)
+-                          { return p.mediaType == VideoDbContentType::MOVIES; })};
+-  if (!CGUIDialogYesNo::ShowAndGetInput(
+-          CVariant{559}, CVariant{displacesMovie ? 40049 : 40048})) // Movie or episode
++  const auto displacedMovie{std::ranges::find(matchingPlaylists, VideoDbContentType::MOVIES,
++                                              &CVideoDatabase::PlaylistInfo::mediaType)};
++  const int question{displacedMovie == matchingPlaylists.end()           ? 40048 // Episode
++                     : displacedMovie->itemType == VideoAssetType::EXTRA ? 40056
++                                                                         : 40049};
++  if (!CGUIDialogYesNo::ShowAndGetInput(CVariant{559}, CVariant{question}))
+     return false;
+ 
+   std::string base{item.GetDynPath()};
+@@ -99,11 +102,26 @@ bool ReassignPlaylist(const CFileItem& item,
+     int idMedia;
+   };
+   std::vector<Displaced> displaced;
++  std::vector<int> moviesLosingExtras;
+ 
+   db.BeginTransaction();
+ 
+   for (const auto& it : matchingPlaylists)
+   {
++    // An extra is the playlist, so it goes rather than falling back to the whole disc
++    if (it.mediaType == VideoDbContentType::MOVIES && it.itemType == VideoAssetType::EXTRA)
++    {
++      if (!db.DeleteVideoAsset(it.idFile) || !db.DeleteFile(it.idFile))
++      {
++        CLog::LogF(LOGERROR, "Failed to remove the extra of movie {} on playlist {}", it.idMedia,
++                   it.playlist);
++        db.RollbackTransaction();
++        return false;
++      }
++      moviesLosingExtras.emplace_back(it.idMedia);
++      continue;
++    }
++
+     const MediaType& mediaType{it.mediaType == VideoDbContentType::EPISODES ? MediaTypeEpisode
+                                                                             : MediaTypeMovie};
+ 
+@@ -193,6 +211,8 @@ bool ReassignPlaylist(const CFileItem& item,
+   CUtil::DeleteVideoDatabaseDirectoryCache();
+   for (const auto& d : displaced)
+     CVideoDatabase::AnnounceUpdate(d.mediaType, d.idMedia);
++  for (const int idMovie : moviesLosingExtras)
++    CVideoDatabase::AnnounceUpdate(MediaTypeMovie, idMovie);
+ 
+   return true;
+ }
+diff --git a/xbmc/video/dialogs/GUIDialogVideoManager.cpp b/xbmc/video/dialogs/GUIDialogVideoManager.cpp
+index f9255efb17a50f08f0d84bbd60d0437c2e39c210..a64e07c8feb89ccf197b3f69ca47704463c274fa 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoManager.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoManager.cpp
+@@ -550,7 +550,8 @@ bool CGUIDialogVideoManager::ChoosePlaylist(const std::shared_ptr<CFileItem>& it
+       (replaceExistingFile == ReplaceExistingFile::NO ||
+        existing.m_idFile != item->GetVideoInfoTag()->m_iFileId))
+   {
+-    CGUIDialogOK::ShowAndGetInput(CVariant{257}, CVariant{40047});
++    CGUIDialogOK::ShowAndGetInput(
++        CVariant{257}, CVariant{GetVideoAssetType() == VideoAssetType::EXTRA ? 40055 : 40047});
+     return false;
+   }
+ 
+@@ -562,7 +563,11 @@ bool CGUIDialogVideoManager::ChoosePlaylist(const std::shared_ptr<CFileItem>& it
+   int idVideoVersion{-1};
+   if (replaceExistingFile == ReplaceExistingFile::NO)
+   {
+-    idVideoVersion = ChooseVideoAsset(item, GetVideoAssetType(), "");
++    // An extra is offered the name the disc gives its playlist
++    idVideoVersion = ChooseVideoAsset(item, GetVideoAssetType(),
++                                      GetVideoAssetType() == VideoAssetType::EXTRA
++                                          ? item->GetVideoInfoTag()->GetAssetInfo().GetTitle()
++                                          : "");
+     if (idVideoVersion < 0)
+     {
+       *item = original;
+diff --git a/xbmc/video/dialogs/GUIDialogVideoManagerExtras.cpp b/xbmc/video/dialogs/GUIDialogVideoManagerExtras.cpp
+index cb09e6281f7421d2f9c347f15c2866aee73c21f0..2941170b2c329513e43934b3b682e0bcb17daf52 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoManagerExtras.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoManagerExtras.cpp
+@@ -27,13 +27,16 @@
+ #include "settings/SettingsComponent.h"
+ #include "storage/MediaManager.h"
+ #include "threads/IRunnable.h"
++#include "utils/DiscsUtils.h"
+ #include "utils/FileExtensionProvider.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+ #include "utils/log.h"
++#include "video/VideoInfoTag.h"
+ #include "video/VideoManagerTypes.h"
+ 
+ #include <algorithm>
++#include <memory>
+ #include <string>
+ 
+ static constexpr unsigned int CONTROL_BUTTON_ADD_EXTRAS = 23;
+@@ -130,6 +133,42 @@ bool CGUIDialogVideoManagerExtras::AddVideoExtra()
+ 
+   const MediaType mediaType{m_videoAsset->GetVideoInfoTag()->m_type};
+ 
++  // An extra chosen from a disc starts as the movie, so that the movie's own playlists are
++  // recognised, but takes nothing else of it
++  const auto discExtra{[this](const std::string& disc)
++                       {
++                         auto item{std::make_shared<CFileItem>(*m_videoAsset)};
++                         item->SetDynPath(disc);
++                         item->ClearArt();
++                         CVideoInfoTag* tag{item->GetVideoInfoTag()};
++                         tag->m_streamDetails.Reset();
++                         tag->GetAssetInfo().Clear();
++                         tag->GetAssetInfo().SetType(VideoAssetType::EXTRA);
++                         return item;
++                       }};
++  const auto discOf{[](const std::string& path)
++                    { return URIUtils::IsBlurayPath(path) ? URIUtils::GetDiscFile(path) : path; }};
++
++  // As Manage versions does, the disc of the extra selected is offered first: a playlist for the
++  // extra where it plays the whole disc, then another extra from it
++  std::string selectedDisc;
++  if (m_selectedVideoAsset && m_selectedVideoAsset->IsBluray())
++  {
++    if (!URIUtils::IsBlurayPath(m_selectedVideoAsset->GetDynPath()) &&
++        CGUIDialogYesNo::ShowAndGetInput(CVariant{40015}, CVariant{40052}) &&
++        !ChoosePlaylist(m_selectedVideoAsset, ReplaceExistingFile::YES))
++      return false;
++
++    selectedDisc = discOf(m_selectedVideoAsset->GetDynPath());
++    if (CGUIDialogYesNo::ShowAndGetInput(CVariant{40015}, CVariant{40058}))
++      return ChoosePlaylist(discExtra(m_selectedVideoAsset->GetDynPath()), ReplaceExistingFile::NO);
++  }
++
++  // The movie's own disc, unless that was the disc just offered
++  if (m_videoAsset->IsBluray() && discOf(m_videoAsset->GetDynPath()) != selectedDisc &&
++      CGUIDialogYesNo::ShowAndGetInput(CVariant{40015}, CVariant{40053}))
++    return ChoosePlaylist(discExtra(m_videoAsset->GetDynPath()), ReplaceExistingFile::NO);
++
+   // prompt to choose a video file
+   std::vector<CMediaSource> sources{*CMediaSourceSettings::GetInstance().GetSources("files")};
+ 
+@@ -142,13 +181,19 @@ bool CGUIDialogVideoManagerExtras::AddVideoExtra()
+           sources, CServiceBroker::GetFileExtensionProvider().GetVideoExtensions(),
+           CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(40015), path))
+   {
++    if ((URIUtils::IsBDFile(path) || ::UTILS::DISCS::IsBlurayDiscImage(path)) &&
++        CGUIDialogYesNo::ShowAndGetInput(CVariant{40015}, CVariant{40054}))
++      return ChoosePlaylist(discExtra(path), ReplaceExistingFile::NO);
++
+     const int dbId{m_videoAsset->GetVideoInfoTag()->m_iDbId};
+     const VideoDbContentType itemType = m_videoAsset->GetVideoContentType();
+ 
+     const VideoAssetInfo newAsset{m_database.GetVideoVersionInfo(path)};
+ 
+     std::string typeNewVideoVersion{
+-        CGUIDialogVideoManagerExtras::GenerateVideoExtra(URIUtils::GetFileName(path))};
++        URIUtils::IsOpticalMediaFile(path)
++            ? GenerateVideoExtra(URIUtils::GetParentPath(URIUtils::RemoveDiscPath(path)), path)
++            : GenerateVideoExtra(URIUtils::GetFileName(path))};
+ 
+     if (newAsset.m_idFile != -1 && newAsset.m_assetTypeId != -1)
+     {
