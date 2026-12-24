@@ -28,7 +28,8 @@
 # Then the file system is read, without writing, for what says that the system it belongs to did not close it
 # or that it has errors, and with any of them it is mounted read-only:
 #   NTFS   $Volume marked dirty, modified by chkdsk or with a flag that the kernel's driver does not write with
-#          (VOLUME_MUST_MOUNT_RO_MASK); a $LogFile whose restart page is not of version 1.1, or that has a log
+#          (VOLUME_MUST_MOUNT_RO_MASK) or does not recognize (outside VOLUME_FLAGS_MASK)
+#          Also a $LogFile whose restart page is not of version 1.1, or that has a log
 #          client in use without the flag that says that the volume is clean (Windows lost power or crashed:
 #          the journal holds changes that Windows has yet to apply, which a mount with write access would throw
 #          away). A hibernated Windows (also a shut-down with Fast Startup) is left to the driver, which
@@ -327,12 +328,14 @@ def check_ntfs(fd):
             break
     else:
         raise Unreadable('$Volume has no volume information')
+    # Only a journal that was left open tells us it was not closed cleanly.
+    # An unknown flag still prevents writes. Keep its value in the kernel log.
     if flags & 0x0001:
-        return 'windows', 'the volume is marked dirty'
+        return 'errors', 'the volume is marked dirty'
     if flags & 0x8000:
-        return 'windows', 'the volume was modified by chkdsk'
+        return 'other', 'the volume was modified by chkdsk'
     if flags & 0xC027 or flags & ~0xC03F:
-        return 'windows', f'the volume has flags 0x{flags:04x}'
+        return 'other', f'the volume has flags 0x{flags:04x}'
 
     log_runs, log_size = ntfs_data(mft_record(2))
 
@@ -353,7 +356,7 @@ def check_ntfs(fd):
         page = ntfs_restart_page(log_read, pos, log_size)
         if page is not None:
             if page[2] != '1.1':
-                return 'windows', f'its $LogFile is of version {page[2]}'
+                return 'other', f'its $LogFile is of version {page[2]}'
             pages.append(page)
             if pos:
                 break
@@ -361,7 +364,7 @@ def check_ntfs(fd):
     if empty:
         return None
     if not pages:
-        return 'windows', 'its $LogFile has no restart page that can be read'
+        return 'other', 'its $LogFile has no restart page that can be read'
     lsn, clean, _ = max(pages, key=lambda page: page[0])
     if not clean:
         return 'windows', 'its $LogFile was not closed cleanly'
@@ -549,7 +552,8 @@ def mount_write(dev, props):
     elif read_only:
         kmsg(f'{dev} is mounted read-only although it has write access: its {fstype} driver mounted it so (the '
              'kernel log above says why)')
-        mark(name, 'windows' if fstype == 'ntfs' else 'other', label)
+        # Mount status alone does not identify a particular cause.
+        mark(name, 'other', label)
     else:
         kmsg(f'{dev} is mounted with write access')
     return 0
