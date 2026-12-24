@@ -2707,6 +2707,8 @@ stage_ux() {
     'Port window failures: 0/6' || return 1
   check_summary playback-bar ux/bar_stays 'the playback bar opened with the mouse, alone and under every kind of dialog' \
     'Playback bar failures: 0/27' || return 1
+  check_summary bar-place ux/bar_place 'the bar of the player pixel by pixel, and its slider where a seek will go' \
+    $'Bar place failures: 0/27\nChanges caught: 6/6' || return 1
   check_summary home-sources-mutants ux/home_sources_mutants '76 changes of the code that those checks must catch' \
     'Home source mutants caught: 76/76' || return 1
   # the Bluetooth logic of the LibreELEC settings add-on: bluetooth.py of its recipe (archive checked against
