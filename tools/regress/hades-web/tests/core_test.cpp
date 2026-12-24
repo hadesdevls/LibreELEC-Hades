@@ -447,6 +447,13 @@ static void Calibrations()
   for (const char* bad : {"", ".cube", "a/b.cube", "a\\b.cube", "../b.cube", ".b.cube", "b.txt", "b", "b.cube\n", "b.cube/", "\xFF.cube"})
     Check(!IsFileName(bad), std::string("calibration: \"") + bad + "\" is the name of a file of the folder");
   Check(IsFileName("a.CUBE") && IsFileName("a b.3dl") && IsFileName("\xC3\xA1.3dlut") && IsFileName("a.cal") && IsFileName("a.clf"), "calibration: a good name");
+  Check(EndOfCorrection("CCSS\n\nDESCRIPTOR") == ".ccss" && EndOfCorrection("\r\n CCMX \nORIGINATOR") == ".ccmx" && EndOfCorrection("CCSS").empty() &&
+            EndOfCorrection("CCSSX\n").empty() && EndOfCorrection("ccss\n").empty() && EndOfCorrection("").empty() && EndOfCorrection("  \n").empty() &&
+            EndOfCorrection(std::string_view("CCSS\n\0", 6)).empty() && EndOfCorrection("LUT_3D_SIZE 33").empty(),
+        "calibration: a correction for a meter is told by what it begins with");
+  Check(CleanFileName("../OLED LG.CCSS", ".ccss") == "OLED LG.ccss" && CleanFileName("mine.ccss", ".ccmx") == "mine.ccmx" &&
+            CleanFileName("a.ccmx.cube", ".cube") == "a.ccmx.cube",
+        "calibration: the name of a correction for a meter");
   std::set<std::string> there{"a.cube", "a 2.cube"};
   const auto taken = [&there](const std::string& name) { return there.contains(name); };
   Check(FreeName("a.cube", taken) == "a 3.cube" && FreeName("b.cube", taken) == "b.cube", "calibration: a name that another one has");
@@ -727,6 +734,7 @@ static void Settings(const char* table)
       {"videoscreen.hadesfinesdr", "eleven values in one text: the TV has a window of sliders for them"},
       {"videoscreen.hadesfinehdr", "eleven values in one text: the TV has a window of sliders for them"},
       {"videoscreen.hadesdisplaycolours", "eight numbers in one text: the TV has a window for them"},
+      {"videoscreen.hadesmeter", "it opens a window on the TV: the page has the same guide (Op::METER)"},
       {"videoscreen.hadesscreenadjust", "it opens a window on the TV: the page has its values"},
       {"audiooutput.hadesequalizer", "the page has the equalizer apart (Op::EQUALIZER)"},
   };

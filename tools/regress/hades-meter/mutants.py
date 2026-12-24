@@ -135,6 +135,14 @@ MUTANTS = {
     'as-if-it-played': ('guide', M + 'Guide.cpp', 'Start(hdr, Step::MODE); m_playing != static_cast<int>(hdr))', 'Start(hdr, Step::MODE); step != Step::MODE)',
                         '^FAIL: a video that does not start, on the way to HDR'),
 
+    'cannot-and-does': ('guide', M + 'GuideWords.cpp', 'return c.can && NameOf(c.does) == name && c.does.text == text;',
+                        'return NameOf(c.does) == name && c.does.text == text;', '^FAIL: ... and not what is there to say why'),
+    'any-file': ('guide', M + 'GuideWords.cpp', 'return c.can && NameOf(c.does) == name && c.does.text == text;',
+                 'return c.can && NameOf(c.does) == name;', '^FAIL: only what is on that screen'),
+    'given-and-asked': ('guide', M + 'Guide.cpp', 'if (word.starts_with("codes-") && m_world.HasCodes())', 'if (word.empty())',
+                        '^FAIL: (... and given from the page|there is no correction of this meter yet|... one that comes from the page is|'
+                        'only what is on that screen)'),  # (it stays there, and what comes after is of the next screens)
+
     'any-kind': ('player', M + 'MeterLink.cpp', 'auto one = has(kind);', 'auto one = has("any");', '^FAIL: (i1d3 on a display of laser, told that it is laser|saying what)'),
 
     'open-to-all': ('vm', 'package/udev.d/70-hades-meter.rules', 'ATTR{idProduct}=="5020", GROUP="hadesmeter", MODE="0660"',

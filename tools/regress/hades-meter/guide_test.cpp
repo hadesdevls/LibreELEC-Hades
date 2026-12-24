@@ -17,6 +17,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <set>
 #include <thread>
 
@@ -278,7 +279,10 @@ private:
 class Person
 {
 public:
-  explicit Person(World& world) : m_w(world), m_g(world, world), m_thread([this, &world] { world.guide = &m_g; m_g.Run(); m_ended = true; }) {}
+  explicit Person(World& world, std::optional<Pressed> first = std::nullopt)
+    : m_w(world), m_g(world, world), m_thread([this, &world, first] { world.guide = &m_g; m_g.Run(first); m_ended = true; })
+  {
+  }
   ~Person()
   {
     m_g.Quit();
@@ -504,6 +508,56 @@ bool Soon(const Person& p, Is&& is)
   for (int i = 0; i < 5000 && !is(p.Now()); ++i)
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   return is(p.Now());
+}
+
+// What the page adds: it begins on a phone, and what only a phone can give is taken where the guide waits
+void FromAPage()
+{
+  {
+    World w;
+    w.film = true;
+    Person p(w, Pressed{Press::NEXT, 0, {}});
+    Say(p.Until(Step::FILM, 10.0) && w.film && !w.plays, "begun on a phone, it goes on from its first screen, and still asks about the film");
+    p.Do(Press::BACK);
+    Say(p.Until(Step::WELCOME, 10.0) && !p.Until(Step::FILM, 0.3), "... once: back there, it waits as any other");
+    p.Do(Press::CLOSE);
+    p.Until(Step::CLOSED);
+    Over(w, "begun on a phone");
+  }
+  {
+    World w;
+    w.codes = false;
+    w.says["fetch"] = {"net"};
+    Person p(w);
+    p.To(Step::CODES);
+    p.Then(Press::NEXT, 0, Step::TROUBLE);
+    p.Guide().Poke();
+    Say(!p.Until(Step::BUSY, 0.6) && p.Now().step == Step::TROUBLE, "the codes that could not be brought: another meter changes nothing");
+    w.codes = true;
+    p.Guide().Poke();
+    Say(p.Until(Step::AIM, 10.0), "... and given from the page, it goes on by itself");
+    Say(p.To(Step::KIND) && p.Now().files.empty(), "there is no correction of this meter yet");
+    w.files = {{"mine.ccss", "what is in it"}};
+    p.Guide().Poke();
+    Say(Soon(p, [](const State& s) { return s.files.size() == 1; }) && p.Now().step == Step::KIND, "... one that comes from the page is there at once");
+    const Words none = [](unsigned int) { return std::string("a word"); };
+    const Sheet sheet = SheetOf(p.Now(), none);
+    const auto file = PressedOn(sheet, "file.0", "mine.ccss");
+    Say(file && file->what == Press::FILE && !PressedOn(sheet, "file.0", "../mine.ccss") && !PressedOn(sheet, "file.0", "") &&
+            !PressedOn(sheet, "pick.99", "") && !PressedOn(sheet, "keep.0", "") && !PressedOn(sheet, "", "") && PressedOn(sheet, "pick.3", ""),
+        "only what is on that screen can be chosen, and by its name");
+    State s;
+    s.step = Step::SIGNAL;
+    s.display.hdr = "none";
+    Say(PressedOn(SheetOf(s, none), "pick.0", "") && !PressedOn(SheetOf(s, none), "pick.1", ""), "... and not what is there to say why it cannot be");
+    s.step = Step::MEASURING;
+    s.stage = Stage::GREYS;
+    s.done = 20, s.of = 80;
+    Say(SheetOf(s, none).part == 25 && PressedOn(SheetOf(s, none), "back.0", ""), "while it measures, a phone sees how much is done, and has the pause");
+    p.Do(Press::CLOSE);
+    p.Until(Step::CLOSED);
+    Over(w, "with files from a page");
+  }
 }
 
 void Codes()
@@ -960,7 +1014,11 @@ void Offered(int many)
       offered[step].insert(one.label + one.value);
       ++times[step + one.label];
       ++pressed, ++i;
-      if (!p.Guide().Do(one.does, now.screen))
+      // (half of them on a phone, which only says the name of what it was told)
+      const auto by = PressedOn(sheet, NameOf(one.does), one.does.text);
+      if (!by || by->what != one.does.what || by->number != one.does.number || by->text != one.does.text)
+        wrong.insert(step + ": \"" + one.label + "\" is not told by its name");
+      if (!p.Guide().Do(by && dice(2) ? *by : one.does, now.screen))
         continue; // (it went on by itself)
       const auto before = [&now](const State& s)
       {
@@ -1028,6 +1086,7 @@ int main(int argc, char** argv)
   else
   {
     TheWay();
+    FromAPage();
     Codes();
     Stops();
     Unplugged();

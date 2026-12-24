@@ -52,6 +52,10 @@ ORDERS = {
     'HAND': (210, PICTURE, 'NONE', 'NOTHING', ''), 'HAND_PUT': (211, PICTURE, 'NAMED', 'NOTHING', 'of the list, and a value that it takes'),
     'HAND_CURVE': (212, PICTURE, 'NAMED', 'NOTHING', 'a curve that can be drawn'), 'HAND_LINES': (213, PICTURE, 'WORDS', 'NOTHING', ''),
     'TRY_MANY': (214, PICTURE, 'WORDS', 'NOTHING', 'of the list'),
+    # ... and calibrated with a colour meter: what is pressed has to be on the screen that the guide shows now
+    'METER': (200, PICTURE, 'NONE', 'NOTHING', ''), 'METER_DO': (201, PICTURE, 'NAMED', 'NOTHING', 'of that screen, and one that can be chosen'),
+    'METER_GIVE': (202, PICTURE, 'NAMED', 'NOTHING', 'a correction of 1 MB, or the one file that has the codes, by its sum'),
+    'METER_OUT': (203, PICTURE, 'WORDS', 'NOTHING', 'one of its files'), 'METER_REPORT': (204, PICTURE, 'WORDS', 'NOTHING', 'one of its reports'),
     # the sound
     'EQUALIZER': (144, PICTURE, 'NONE', 'NOTHING', ''), 'EQUALIZER_ON': (145, PICTURE, 'NUMBER', 'NOTHING', ''),
     'EQUALIZER_IN': (146, PICTURE, 'NAMED', 'NOTHING', 'a file of 2 MB'), 'EQUALIZER_UNDO': (147, PICTURE, 'NONE', 'NOTHING', ''),
