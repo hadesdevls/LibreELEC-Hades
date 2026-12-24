@@ -1,0 +1,343 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 25 Jul 2026 19:08:41 +0100
+Subject: [PATCH] [Video][Player] Implement seek whilst paused.
+
+(cherry picked from commit 43edf43dc66fb3a18e85bab3a80ad0c020c66472)
+
+Hades: The actions are handled in Application.cpp here, not in
+ApplicationPlayer.cpp.
+---
+ addons/skin.estuary/xml/VideoOSD.xml          |  6 +-
+ xbmc/application/Application.cpp              | 22 +++++-
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        | 32 ++++++++-
+ xbmc/cores/VideoPlayer/VideoPlayer.h          | 11 +++
+ .../VideoPlayer/test/TestVideoPlayer.cpp      | 71 +++++++++++++++++++
+ xbmc/interfaces/builtins/PlayerBuiltins.cpp   | 13 +++-
+ .../android/activity/JNIXBMCMediaSession.cpp  | 13 ++--
+ 7 files changed, 149 insertions(+), 19 deletions(-)
+
+diff --git a/addons/skin.estuary/xml/VideoOSD.xml b/addons/skin.estuary/xml/VideoOSD.xml
+index cb69b672c4c8c58f90e10d2eaf8ec14ebcb6c5b2..500e47063cadfe8cf1e0652f21a33f8f98d6c81d 100644
+--- a/addons/skin.estuary/xml/VideoOSD.xml
++++ b/addons/skin.estuary/xml/VideoOSD.xml
+@@ -59,8 +59,7 @@
+ 						<include content="OSDButton">
+ 							<param name="texture" value="osd/fullscreen/buttons/rewind.png"/>
+ 						</include>
+-						<onclick condition="Player.Paused">PlayerControl(Play)</onclick>
+-						<onclick condition="!Player.Paused">PlayerControl(Rewind)</onclick>
++						<onclick>PlayerControl(Rewind)</onclick>
+ 						<visible>Player.SeekEnabled + !VideoPlayer.Content(livetv)</visible>
+ 					</control>
+ 					<control type="group" id="698">
+@@ -101,8 +100,7 @@
+ 						<include content="OSDButton">
+ 							<param name="texture" value="osd/fullscreen/buttons/forward.png"/>
+ 						</include>
+-						<onclick condition="Player.Paused">PlayerControl(Play)</onclick>
+-						<onclick condition="!Player.Paused">PlayerControl(Forward)</onclick>
++						<onclick>PlayerControl(Forward)</onclick>
+ 						<visible>Player.SeekEnabled + !VideoPlayer.Content(livetv)</visible>
+ 					</control>
+ 					<control type="radiobutton" id="607">
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index 0444cee23138958dd7b30530cd416cfd3fbd37a0..f7c8d6e0c49565d01921b66dbc0d9848c0ae90fe 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -1421,11 +1421,16 @@ bool CApplication::OnAction(const CAction &action)
+         appPlayer->SetPlaySpeed(1);
+       return true;
+     }
+-    if (!appPlayer->IsPaused())
++    const bool wasPaused = appPlayer->IsPaused();
++    // FF/RW while paused is only supported for video outside of menus
++    if (!wasPaused || (appPlayer->IsPlayingVideo() && !appPlayer->IsPlayingGame() &&
++                       !appPlayer->IsInMenu()))
+     {
+       if (action.GetID() == ACTION_PLAYER_FORWARD || action.GetID() == ACTION_PLAYER_REWIND)
+       {
+         float playSpeed = appPlayer->GetPlaySpeed();
++        if (playSpeed == 0)
++          playSpeed = 1;
+ 
+         if (action.GetID() == ACTION_PLAYER_REWIND && (playSpeed == 1)) // Enables Rewinding
+           playSpeed *= -2;
+@@ -1442,6 +1447,10 @@ bool CApplication::OnAction(const CAction &action)
+           playSpeed = 1;
+ 
+         appPlayer->SetPlaySpeed(playSpeed);
++
++        CGUIComponent* gui = CServiceBroker::GetGUI();
++        if (wasPaused && gui)
++          gui->GetAudioManager().Enable(appPlayer->IsPaused());
+         return true;
+       }
+       else if ((action.GetAmount() || appPlayer->GetPlaySpeed() != 1) &&
+@@ -1453,19 +1462,26 @@ bool CApplication::OnAction(const CAction &action)
+         iPower = std::abs(iPower);
+         // returns 0 -> MAX_FFWD_SPEED
+         int iSpeed = 1 << iPower;
++        // speed 1 would unpause
++        if (iSpeed == 1 && wasPaused)
++          return false;
+         if (iSpeed != 1 && action.GetID() == ACTION_ANALOG_REWIND)
+           iSpeed = -iSpeed;
+         appPlayer->SetPlaySpeed(static_cast<float>(iSpeed));
+         if (iSpeed == 1)
+           CLog::Log(LOGDEBUG,"Resetting playspeed");
++
++        CGUIComponent* gui = CServiceBroker::GetGUI();
++        if (wasPaused && gui)
++          gui->GetAudioManager().Enable(appPlayer->IsPaused());
+         return true;
+       }
+-      else if (action.GetID() == ACTION_PLAYER_INCREASE_TEMPO)
++      else if (action.GetID() == ACTION_PLAYER_INCREASE_TEMPO && !wasPaused)
+       {
+         CPlayerUtils::AdvanceTempoStep(appPlayer, TempoStepChange::INCREASE);
+         return true;
+       }
+-      else if (action.GetID() == ACTION_PLAYER_DECREASE_TEMPO)
++      else if (action.GetID() == ACTION_PLAYER_DECREASE_TEMPO && !wasPaused)
+       {
+         CPlayerUtils::AdvanceTempoStep(appPlayer, TempoStepChange::DECREASE);
+         return true;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 594f8c12e35909a0d3ca7572eb980056baa91a5e..5b29613f05d50448933e403d1b26b8418d81b541 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -5595,7 +5595,13 @@ void CVideoPlayer::HandleMessages()
+         m_stateClock = GetCaughtUpClock();
+       }
+ 
+-      if (speed != DVD_PLAYSPEED_PAUSE && m_playSpeed != DVD_PLAYSPEED_PAUSE && speed != m_playSpeed)
++      const SpeedChangeNotifications notifications =
++          GetSpeedChangeNotifications(m_playSpeed, speed, msg->IsTempo());
++
++      if (notifications.resumed)
++        m_callback.OnPlayBackResumed();
++
++      if (notifications.speedChanged)
+       {
+         m_callback.OnPlayBackSpeedChanged(speed / DVD_PLAYSPEED_NORMAL);
+         m_processInfo->SeekFinished(0);
+@@ -5615,10 +5621,12 @@ void CVideoPlayer::HandleMessages()
+           (m_playSpeed != DVD_PLAYSPEED_NORMAL && m_playSpeed != DVD_PLAYSPEED_PAUSE &&
+            !m_processInfo->IsTempoAllowed(static_cast<float>(m_playSpeed) / DVD_PLAYSPEED_NORMAL));
+ 
+-      // Seek when returning to normal 1.0x or tempo play from FF/RW
++      // Seek when returning to normal 1.0x, tempo play or pause from FF/RW
+       // back from RW: clock is not in sync with current pts
+       // back from FF: fill the empty audio queue to avoid no audio
+-      if ((speed == DVD_PLAYSPEED_NORMAL || isTempoSpeed) && wasFFRW)
++      // back to pause: realign the clock so frames buffered while paused are held
++      if ((speed == DVD_PLAYSPEED_NORMAL || speed == DVD_PLAYSPEED_PAUSE || isTempoSpeed) &&
++          wasFFRW)
+       {
+         double iTime = m_VideoPlayerVideo->GetCurrentPts();
+         if (iTime == DVD_NOPTS_VALUE)
+@@ -5815,6 +5823,24 @@ void CVideoPlayer::SetCaching(ECacheState state)
+   m_clock.SetSpeedAdjust(0);
+ }
+ 
++CVideoPlayer::SpeedChangeNotifications CVideoPlayer::GetSpeedChangeNotifications(int previousSpeed,
++                                                                                 int newSpeed,
++                                                                                 bool isTempo)
++{
++  SpeedChangeNotifications notifications;
++
++  const bool wasPaused = (previousSpeed == DVD_PLAYSPEED_PAUSE);
++  const bool unpausedToNormal = wasPaused && (newSpeed == DVD_PLAYSPEED_NORMAL || isTempo);
++
++  if (wasPaused && newSpeed != DVD_PLAYSPEED_PAUSE && !unpausedToNormal)
++    notifications.resumed = true;
++
++  if (newSpeed != DVD_PLAYSPEED_PAUSE && newSpeed != previousSpeed && !unpausedToNormal)
++    notifications.speedChanged = true;
++
++  return notifications;
++}
++
+ void CVideoPlayer::SetPlaySpeed(int speed)
+ {
+   if (IsPlaying())
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 09af7fec13a970928a4ddfd3e05e5a9dfdb526ee..2d69da1584d8f5f4bb046d818bf4c5f465301f5d 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -788,6 +788,17 @@ protected:
+   void ExecuteTimeSeek(int64_t target, Direction direction, bool accurate);
+   bool EvaluateIsStreaming() const;
+ 
++  struct SpeedChangeNotifications
++  {
++    bool resumed{false};
++    bool speedChanged{false};
++  };
++  // Callbacks to raise for a PLAYER_SETSPEED transition. Unpausing to normal or tempo
++  // speed is excluded because SetSpeed() already raises OnPlayBackResumed.
++  static SpeedChangeNotifications GetSpeedChangeNotifications(int previousSpeed,
++                                                              int newSpeed,
++                                                              bool isTempo);
++
+   bool m_players_created;
+ 
+   CFileItem m_item;
+diff --git a/xbmc/cores/VideoPlayer/test/TestVideoPlayer.cpp b/xbmc/cores/VideoPlayer/test/TestVideoPlayer.cpp
+index 299ad35fa13f2cde559e442fd3c9f60f44e03b3e..e1fc5a29feee07f563f52f03af7b698038be5834 100644
+--- a/xbmc/cores/VideoPlayer/test/TestVideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/test/TestVideoPlayer.cpp
+@@ -67,6 +67,13 @@ public:
+   }
+   bool InvokeEvaluateIsStreaming() const { return EvaluateIsStreaming(); }
+ 
++  static CVideoPlayer::SpeedChangeNotifications InvokeGetSpeedChangeNotifications(int previousSpeed,
++                                                                                  int newSpeed,
++                                                                                  bool isTempo)
++  {
++    return GetSpeedChangeNotifications(previousSpeed, newSpeed, isTempo);
++  }
++
+   void SetCurrentVideoId(int id) { m_CurrentVideo.id = id; }
+   void SetCurrentAudioId(int id) { m_CurrentAudio.id = id; }
+   void SetHasVideo(bool hasVideo) { m_HasVideo = hasVideo; }
+@@ -691,3 +698,67 @@ TEST(TestSelectionStreams, MatchesOnlyTheStreamsOfTheSource)
+   CDemuxStreamSubtitle cc1{CaptionStream(1)};
+   EXPECT_FALSE(selection.Matches(StreamType::SUBTITLE, STREAM_SOURCE_VIDEOMUX, {&cc1}));
+ }
++
++TEST_F(TestVideoPlayer, GetSpeedChangeNotifications_ResumeToNormalFromPause)
++{
++  const auto notifications = CTestVideoPlayer::InvokeGetSpeedChangeNotifications(
++      DVD_PLAYSPEED_PAUSE, DVD_PLAYSPEED_NORMAL, false);
++  EXPECT_FALSE(notifications.resumed);
++  EXPECT_FALSE(notifications.speedChanged);
++}
++
++TEST_F(TestVideoPlayer, GetSpeedChangeNotifications_ResumeToTempoFromPause)
++{
++  const auto notifications =
++      CTestVideoPlayer::InvokeGetSpeedChangeNotifications(DVD_PLAYSPEED_PAUSE, 1200, true);
++  EXPECT_FALSE(notifications.resumed);
++  EXPECT_FALSE(notifications.speedChanged);
++}
++
++TEST_F(TestVideoPlayer, GetSpeedChangeNotifications_FFFromPause)
++{
++  const auto notifications = CTestVideoPlayer::InvokeGetSpeedChangeNotifications(
++      DVD_PLAYSPEED_PAUSE, 2 * DVD_PLAYSPEED_NORMAL, false);
++  EXPECT_TRUE(notifications.resumed);
++  EXPECT_TRUE(notifications.speedChanged);
++}
++
++TEST_F(TestVideoPlayer, GetSpeedChangeNotifications_RWFromPause)
++{
++  const auto notifications = CTestVideoPlayer::InvokeGetSpeedChangeNotifications(
++      DVD_PLAYSPEED_PAUSE, -2 * DVD_PLAYSPEED_NORMAL, false);
++  EXPECT_TRUE(notifications.resumed);
++  EXPECT_TRUE(notifications.speedChanged);
++}
++
++TEST_F(TestVideoPlayer, GetSpeedChangeNotifications_SpeedChangeWhilePlaying)
++{
++  const auto notifications = CTestVideoPlayer::InvokeGetSpeedChangeNotifications(
++      2 * DVD_PLAYSPEED_NORMAL, 4 * DVD_PLAYSPEED_NORMAL, false);
++  EXPECT_FALSE(notifications.resumed);
++  EXPECT_TRUE(notifications.speedChanged);
++}
++
++TEST_F(TestVideoPlayer, GetSpeedChangeNotifications_ReturnToNormalFromFF)
++{
++  const auto notifications = CTestVideoPlayer::InvokeGetSpeedChangeNotifications(
++      2 * DVD_PLAYSPEED_NORMAL, DVD_PLAYSPEED_NORMAL, false);
++  EXPECT_FALSE(notifications.resumed);
++  EXPECT_TRUE(notifications.speedChanged);
++}
++
++TEST_F(TestVideoPlayer, GetSpeedChangeNotifications_PauseFromPlaying)
++{
++  const auto notifications = CTestVideoPlayer::InvokeGetSpeedChangeNotifications(
++      DVD_PLAYSPEED_NORMAL, DVD_PLAYSPEED_PAUSE, false);
++  EXPECT_FALSE(notifications.resumed);
++  EXPECT_FALSE(notifications.speedChanged);
++}
++
++TEST_F(TestVideoPlayer, GetSpeedChangeNotifications_NoActualChange)
++{
++  const auto notifications = CTestVideoPlayer::InvokeGetSpeedChangeNotifications(
++      2 * DVD_PLAYSPEED_NORMAL, 2 * DVD_PLAYSPEED_NORMAL, false);
++  EXPECT_FALSE(notifications.resumed);
++  EXPECT_FALSE(notifications.speedChanged);
++}
+diff --git a/xbmc/interfaces/builtins/PlayerBuiltins.cpp b/xbmc/interfaces/builtins/PlayerBuiltins.cpp
+index 47005198f06b4986c612ff1c63911b5db9bb14e9..af102748ed26f1e4824a9303b3859fc82fc584f9 100644
+--- a/xbmc/interfaces/builtins/PlayerBuiltins.cpp
++++ b/xbmc/interfaces/builtins/PlayerBuiltins.cpp
+@@ -20,6 +20,7 @@
+ #include "application/Application.h"
+ #include "application/ApplicationPlayer.h"
+ #include "application/ApplicationPowerHandling.h"
++#include "guilib/GUIAudioManager.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
+ #include "input/actions/Action.h"
+@@ -171,9 +172,15 @@ static int PlayerControl(const std::vector<std::string>& params)
+   }
+   else if (paramlow =="rewind" || paramlow == "forward")
+   {
+-    if (appPlayer->IsPlaying() && !appPlayer->IsPaused())
++    const bool wasPaused = appPlayer->IsPaused();
++    // FF/RW while paused is only supported for video outside of menus
++    if (appPlayer->IsPlaying() &&
++        (!wasPaused ||
++         (appPlayer->IsPlayingVideo() && !appPlayer->IsPlayingGame() && !appPlayer->IsInMenu())))
+     {
+       float playSpeed = appPlayer->GetPlaySpeed();
++      if (playSpeed == 0)
++        playSpeed = 1;
+ 
+       if (paramlow == "rewind" && playSpeed == 1) // Enables Rewinding
+         playSpeed *= -2;
+@@ -192,6 +199,10 @@ static int PlayerControl(const std::vector<std::string>& params)
+         playSpeed = 1;
+ 
+       appPlayer->SetPlaySpeed(playSpeed);
++
++      CGUIComponent* gui = CServiceBroker::GetGUI();
++      if (wasPaused && gui)
++        gui->GetAudioManager().Enable(appPlayer->IsPaused());
+     }
+   }
+   else if (paramlow == "tempoup" || paramlow == "tempodown")
+diff --git a/xbmc/platform/android/activity/JNIXBMCMediaSession.cpp b/xbmc/platform/android/activity/JNIXBMCMediaSession.cpp
+index 7106c7b95b1ae2f710269d43595cc9e5751381c1..9b8077fc34c26b4384a21c951f820d60729db137 100644
+--- a/xbmc/platform/android/activity/JNIXBMCMediaSession.cpp
++++ b/xbmc/platform/android/activity/JNIXBMCMediaSession.cpp
+@@ -149,10 +149,9 @@ void CJNIXBMCMediaSession::OnForwardRequested()
+   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+   if (appPlayer->IsPlaying())
+   {
+-    if (!appPlayer->IsPaused())
+-      CServiceBroker::GetAppMessenger()->PostMsg(
+-          TMSG_GUI_ACTION, WINDOW_INVALID, -1,
+-          static_cast<void*>(new CAction(ACTION_PLAYER_FORWARD)));
++    CServiceBroker::GetAppMessenger()->PostMsg(
++        TMSG_GUI_ACTION, WINDOW_INVALID, -1,
++        static_cast<void*>(new CAction(ACTION_PLAYER_FORWARD)));
+   }
+ }
+ 
+@@ -162,10 +161,8 @@ void CJNIXBMCMediaSession::OnRewindRequested()
+   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+   if (appPlayer->IsPlaying())
+   {
+-    if (!appPlayer->IsPaused())
+-      CServiceBroker::GetAppMessenger()->PostMsg(
+-          TMSG_GUI_ACTION, WINDOW_INVALID, -1,
+-          static_cast<void*>(new CAction(ACTION_PLAYER_REWIND)));
++    CServiceBroker::GetAppMessenger()->PostMsg(
++        TMSG_GUI_ACTION, WINDOW_INVALID, -1, static_cast<void*>(new CAction(ACTION_PLAYER_REWIND)));
+   }
+ }
+ 
