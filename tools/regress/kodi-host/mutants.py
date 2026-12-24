@@ -3406,6 +3406,16 @@ MUTANTS = [
     m('displaylut-hdr-signal-ignored', G + 'DisplayLut.h',
       [('    if (signal == SIGNAL_SDR)' + chr(10) + '      return say(', '    if (false)' + chr(10) + '      return say(')],
       {'display_lut': 3}),
+    # (a calibration that is a matrix: DisplayLutMatrix.h)
+    m('displaylut-matrix-turned', G + 'DisplayLutMatrix.h',
+      [('matrix[c * 3] * light[0] + matrix[c * 3 + 1] * light[1] + matrix[c * 3 + 2] * light[2]',
+        'matrix[c] * light[0] + matrix[c + 3] * light[1] + matrix[c + 6] * light[2]')], {'display_lut': 3}),
+    m('displaylut-matrix-of-the-signal', G + 'DisplayLutMatrix.h',
+      [('    light[c] = ToLight(transfer, signal[c]);', '    light[c] = signal[c];')], {'display_lut': 8}),
+    m('displaylut-matrix-adds-light', G + 'DisplayLutMatrix.h', [('    else if (value != 0.0)', '    else if (false)')],
+      {'display_lut': 2}),
+    m('displaylut-matrix-blue-first', G + 'DisplayLutMatrix.h',
+      [('{r / last, g / last, b / last}', '{b / last, g / last, r / last}')], {'display_lut': 13}),
     # ---- the change of mode from TMDS to HDMI FRL on nvidia-drm, and the way back from its hang (FrlModeChange.h)
     m('frl-offfirst-from-any-link', G + 'FrlModeChange.h',
       [('(link == Link::TMDS || link == Link::TMDS_SCRAMBLED)', 'link != Link::DP')], {'frl_mode_change_test': 3}),

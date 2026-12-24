@@ -5,13 +5,22 @@
  * of which kind (the SDR that Kodi's own renderer draws too; never native Dolby Vision that the TV maps, HDR that the
  * display maps itself, nor the videos of the DRM PRIME decoder), a LUT whose file says it was made for another kind of
  * picture refused, the LUTs of each display
- * kept apart (one display's never applied to another), and the line of the player information.
+ * kept apart (one display's never applied to another), and the line of the player information. And a calibration that is
+ * a matrix (DisplayLutMatrix.h): what text is one, the .cube made of it, point by point, and how far a picture through it
+ * is from the matrix itself (in dE ITP, ITU-R BT.2124: 1 is what an eye just sees).
  *   g++ -std=c++20 -Wall -Wextra -Werror -I <kodi>/xbmc -o t display_lut_test.cpp && ./t
  */
 #include "windowing/gbm/DisplayLut.h"
+#include "windowing/gbm/DisplayLutMatrix.h"
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <random>
 #include <string>
+#include <vector>
 
 using namespace KODI::WINDOWING::GBM::DISPLAY_LUT;
 static int g_checks = 0, g_failures = 0;
@@ -25,8 +34,152 @@ static void Check(bool ok, const std::string& what)
   }
 }
 
+//! The points of a .cube, red first
+static std::vector<std::array<double, 3>> PointsOf(const std::string& cube, std::string& head)
+{
+  std::vector<std::array<double, 3>> points;
+  for (size_t at = 0; at < cube.size();)
+  {
+    const size_t end = cube.find('\n', at);
+    const char* line = cube.c_str() + at;
+    if (*line >= '0' && *line <= '9')
+    {
+      char* next = nullptr;
+      std::array<double, 3> rgb{};
+      rgb[0] = std::strtod(line, &next);
+      rgb[1] = std::strtod(next, &next);
+      rgb[2] = std::strtod(next, nullptr);
+      points.push_back(rgb);
+    }
+    else
+      head.append(cube, at, end + 1 - at);
+    at = end + 1;
+  }
+  return points;
+}
+
+//! Between them, as it is drawn: in tetrahedra
+static std::array<double, 3> Through(const std::vector<std::array<double, 3>>& points, const std::array<double, 3>& in)
+{
+  constexpr int N = MATRIX_POINTS;
+  std::array<int, 3> i{}, order{0, 1, 2};
+  std::array<double, 3> f{}, out{};
+  for (size_t c = 0; c < 3; ++c)
+  {
+    i[c] = std::min(static_cast<int>(in[c] * (N - 1)), N - 2);
+    f[c] = in[c] * (N - 1) - i[c];
+  }
+  std::sort(order.begin(), order.end(), [&f](int a, int b) { return f[a] > f[b]; });
+  double before = 1.0;
+  for (int step = 0; step <= 3; ++step)
+  {
+    const double here = step < 3 ? f[order[step]] : 0.0;
+    const auto& point = points[static_cast<size_t>((i[2] * N + i[1]) * N + i[0])];
+    for (size_t c = 0; c < 3; ++c)
+      out[c] += (before - here) * point[c];
+    before = here;
+    if (step < 3)
+      ++i[order[step]];
+  }
+  return out;
+}
+
+//! ITU-R BT.2124, of two signals: SDR of 100 cd/m2 in BT.709, or PQ in BT.2020
+static double DeltaE(Transfer transfer, const std::array<double, 3>& a, const std::array<double, 3>& b)
+{
+  const auto itp = [transfer](const std::array<double, 3>& rgb)
+  {
+    double r = ToLight(transfer, std::clamp(rgb[0], 0.0, 1.0)), g = ToLight(transfer, std::clamp(rgb[1], 0.0, 1.0)),
+           u = ToLight(transfer, std::clamp(rgb[2], 0.0, 1.0));
+    if (transfer != Transfer::PQ)
+    {
+      const std::array<double, 3> in{r, g, u};
+      r = (0.6274 * in[0] + 0.3293 * in[1] + 0.0433 * in[2]) / 100.0;
+      g = (0.0691 * in[0] + 0.9195 * in[1] + 0.0114 * in[2]) / 100.0;
+      u = (0.0164 * in[0] + 0.0880 * in[1] + 0.8956 * in[2]) / 100.0;
+    }
+    const auto pq = [](double light) { return ToSignal(Transfer::PQ, std::max(light, 0.0)); };
+    const double l = pq((1688 * r + 2146 * g + 262 * u) / 4096), m = pq((683 * r + 2951 * g + 462 * u) / 4096),
+                 s = pq((99 * r + 309 * g + 3688 * u) / 4096);
+    return std::array<double, 3>{(l + m) / 2, (6610 * l - 13613 * m + 7003 * s) / 8192, (17933 * l - 17390 * m - 543 * s) / 4096};
+  };
+  const auto x = itp(a), y = itp(b);
+  return 720 * std::sqrt((x[0] - y[0]) * (x[0] - y[0]) + (x[1] - y[1]) * (x[1] - y[1]) + (x[2] - y[2]) * (x[2] - y[2]));
+}
+
+static void Matrices()
+{
+  std::string why;
+  const Matrix want{0.98, 0.02, 0.0, 0.01, 0.97, 0.02, -0.01, 0.0, 0.95};
+  for (const char* text : {"0.98 0.02 0 0.01 0.97 0.02 -0.01 0 0.95", "0.98,0.02,0\n0.01,0.97,0.02\r\n-0.01,0,0.95\r\n",
+                           "[[0.98, 0.02, 0.0], [0.01, 0.97, 0.02], [-0.01, 0.0, 0.95]]", "0,98 0,02 0\n0,01 0,97 0,02\n-0,01 0 0,95",
+                           "0,98; 0,02; 0; 0,01; 0,97; 0,02; -0,01; 0; 0,95", "# of my meter\n+0.98\t2e-2 0 0\n0.01 0.97 0.02 0\n-0.01 0 0.95 0"})
+  {
+    const auto got = ParseMatrix(text, why);
+    Check(got && *got == want, std::string("matrix: ") + text + " is not taken as it is");
+  }
+  for (const char* text : {"", "0.98", "1 0 0 0 1 0 0 0", "1 0 0 0 1 0 0 0 1 0", "1 0 0 0 1 0 0 0 x", "1 0 0 0 1 0 0 0 nan", "1 0 0 0 1 0 0 0 inf",
+                           "1 0 0 0 1 0 0 0 9", "1 0 0 0.1 0 1 0 0 0 0 1 0", "1 0 0 0 1 0 0 0 1e999", "1 0 0 0 1 0 0 0 1.0.0", "LUT_3D_SIZE 2"})
+  {
+    why.clear();
+    Check(!ParseMatrix(text, why) && !why.empty(), std::string("matrix: ") + text + " is taken for one");
+  }
+  Check(std::abs(ToSignal(Transfer::PQ, 0.01) - 0.508078) < 1e-6 && std::abs(ToLight(Transfer::PQ, 0.508078) - 0.01) < 1e-7 &&
+            std::abs(ToSignal(Transfer::PQ, 1.0) - 1.0) < 1e-12 && ToLight(Transfer::PQ, 0.0) == 0.0,
+        "matrix: PQ as SMPTE ST 2084 has it (100 cd/m2 is 0.508078)");
+  // (a red of 50 % whose light is taken to nine tenths, in a gamma of 2.4: 0.5 x 0.9 ^ (1 / 2.4))
+  const auto red = ThroughMatrix({0.9, 0, 0, 0, 1, 0, 0, 0, 1}, Transfer::GAMMA_24, {0.5, 0.25, 0});
+  Check(std::abs(red[0] - 0.478525) < 1e-5 && std::abs(red[1] - 0.25) < 1e-12 && red[2] == 0.0,
+        "matrix: the light of red, and only it");
+  const auto crossed = ThroughMatrix({1, 0, 0, 0.1, 1, 0, 0, 0, 1}, Transfer::GAMMA_22, {1, 0, 0});
+  Check(std::abs(crossed[1] - 0.351119) < 1e-5 && crossed[2] == 0.0, "matrix: a row makes one of the colours that go out");
+
+  struct Case
+  {
+    const char* what;
+    Matrix matrix;
+  };
+  // (what a meter gives for a good display; and BT.709 shown by a display of DCI-P3)
+  for (const Case& one : {Case{"a small correction", {0.97, 0.02, 0.01, 0.015, 0.965, 0.02, -0.01, 0.03, 0.90}},
+                          Case{"BT.709 on a display of DCI-P3", {0.8225, 0.1774, 0, 0.0332, 0.9669, 0, 0.0171, 0.0724, 0.9108}}})
+    for (const Transfer transfer : {Transfer::GAMMA_24, Transfer::GAMMA_22, Transfer::PQ})
+    {
+      const std::string name = std::string(one.what) + (transfer == Transfer::PQ ? ", PQ" : transfer == Transfer::GAMMA_24 ? ", 2.4" : ", 2.2");
+      std::string head;
+      const std::string cube = CubeOf(one.matrix, transfer, "a \"b\"\nc");
+      const auto points = PointsOf(cube, head);
+      Check(points.size() == size_t{65} * 65 * 65 && head.starts_with("TITLE \"a  b  c\"\n# LibreELEC Hades: full range\n") && head.ends_with("\nLUT_3D_SIZE 65\n") &&
+                cube.size() < size_t{16} << 20,
+            name + ": a .cube of 65 points a side, that says its range");
+      if (points.size() != size_t{65} * 65 * 65)
+        continue;
+      double apart = 0.0, worst = 0.0, sum = 0.0;
+      for (int k = 0; k < 65 * 65 * 65; k += 11)
+      {
+        const auto exact = ThroughMatrix(one.matrix, transfer, {k % 65 / 64.0, k / 65 % 65 / 64.0, k / 65 / 65 / 64.0});
+        for (size_t c = 0; c < 3; ++c)
+          apart = std::max(apart, std::abs(exact[c] - points[static_cast<size_t>(k)][c]));
+      }
+      Check(apart <= 0.51e-6, name + ": its points are the matrix");
+      std::mt19937 random(1);
+      std::uniform_real_distribution<double> any(0.0, 1.0);
+      constexpr int COLOURS = 100000;
+      for (int k = 0; k < COLOURS; ++k)
+      {
+        const std::array<double, 3> in{any(random), any(random), any(random)};
+        const double e = DeltaE(transfer, Through(points, in), ThroughMatrix(one.matrix, transfer, in));
+        worst = std::max(worst, e);
+        sum += e;
+      }
+      std::printf("matrix, %s: dE ITP %.3f at most, %.4f on average, of %d colours\n", name.c_str(), worst, sum / COLOURS, COLOURS);
+      Check(worst < 1.5 && sum / COLOURS < 0.03, name + ": a picture through it is not seen apart from the matrix itself");
+    }
+}
+
 int main()
 {
+  Matrices();
+
   // --- which outputs take a LUT, and of which kind
   Check(TakeOf(Output::SDR_MAPPED).lut && TakeOf(Output::SDR_MAPPED).kind == Kind::SDR,
         "HDR or Dolby Vision mapped to SDR takes the LUT for SDR");
@@ -121,6 +274,15 @@ int main()
         "... and nothing else changes");
   Check(!m.Remember(lg, Kind::SDR, "/a\tb.cube") && !m.Remember("", Kind::SDR, "/a.cube"),
         "a path with a tab, or no display: not noted");
+  // (a file that was deleted, and that two displays had)
+  CDisplayLutMemory two;
+  two.Remember(lg, Kind::SDR, "/a.cube");
+  two.Remember(lg, Kind::HDR, "/b.cube");
+  two.Remember(jvc, Kind::HDR, "/a.cube");
+  Check(two.Paths() == std::vector<std::string>{"/a.cube", "/b.cube", "/a.cube"}, "the files of all the displays");
+  Check(two.Forget("/a.cube") && two.Paths() == std::vector<std::string>{"/b.cube"} && two.Of(lg, Kind::HDR) == "/b.cube" &&
+            !two.Forget("/a.cube"),
+        "a file that was deleted is of no display, and the others stay");
   CDisplayLutMemory big;
   for (size_t i = 0; i <= CDisplayLutMemory::LIMIT; ++i)
     big.Remember("display " + std::to_string(i), Kind::SDR, "/lut" + std::to_string(i) + ".cube");
