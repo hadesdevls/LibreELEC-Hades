@@ -210,8 +210,9 @@ MUTANTS = {
                            '^FAIL: speakers: without a subwoofer'),
     'speakers-over-a-film': ('sound', H + 'WebSpeakers.cpp', '                 if (Playing())\n                   Hush();\n', '', '^FAIL: speakers: a film that starts'),
     'one-each': ('porter', C, '    *state = &g_aFile;\n    return MHD_YES;', '    return give_file(connection, file_of(connection, url));',
-                 '^FAIL: one: '),
-    'packed-for-all': ('porter', C, 'else if (packed)\n        return', 'else\n        return', '^FAIL: (served|packed): '),
+                 '^FAIL: (one: |slow: a file has only)'), # (nor is it given its own time)
+    'packed-for-all': ('porter', C, 'else if (packed)\n        return', 'else\n        return',
+                       '^FAIL: (served: |packed: |slow: .* takes a file)'), # (one so short is all given in time, and the next one's begins)
     'packed-unsaid': ('porter', C, 'if (!same && f->packed)', 'if (same && f->packed)', '^FAIL: packed: '),
     'name': ('porter', C, 'if (!names_us(host, &local))', 'if (!host)', '^FAIL: (who: by the name|line: to somewhere else)'),
     'network': ('porter', C, '((peer ^ g_nets[i].address) & g_nets[i].mask) == 0', '(peer | 1) != 0', '^FAIL: who: an address'),
