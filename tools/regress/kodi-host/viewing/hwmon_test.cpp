@@ -140,6 +140,46 @@ int main()
          "Fan speed: Water Pump 1 1001 rpm, Water Pump 2 1002 rpm, Water Pump 3 1003 rpm",
          "Fan speed: Water Pump 4 1004 rpm, Water Pump 5 1005 rpm, Water Pump 6 1006 rpm"});
 
+  // the drivers that nothing else loads: asked for where the PC has what they read, once, and before
+  // the devices are read. The disk of a USB bridge, a CD drive and the other chips of the bus ask
+  // for none
+  const auto asked = [&sys, &H](const std::string& what, const std::string& want, const std::string& second,
+                                const std::vector<std::string>& lines)
+  {
+    std::string got, later;
+    std::string* names = &got;
+    CSensors reader(sys.string(),
+                    [&](const std::string& driver)
+                    {
+                      *names += driver + " ";
+                      if (driver != "drivetemp")
+                        return;
+                      fs::create_directories(sys / (H + "20/device"));
+                      std::ofstream(sys / (H + "20/name")) << "drivetemp\n";
+                      std::ofstream(sys / (H + "20/temp1_input")) << "31000\n";
+                      std::ofstream(sys / (H + "20/device/model")) << "WDC WD40EFRX-68N\n";
+                    });
+    Check(what, reader.Read(), lines);
+    names = &later;
+    reader.Read();
+    ++g_checks;
+    const bool ok = got == want && later == second;
+    std::cout << (ok ? "ok   " : "FAIL ") << what << ": asked for [" << got << "] then [" << later << "]\n";
+    g_failed += !ok;
+  };
+  fs::remove_all(sys / "class/hwmon");
+  put("class/scsi_disk/6:0:0:0/device/vendor", "HIKSEMI ");
+  put("class/scsi_device/1:0:0:0/device/vendor", "ATA     ");
+  put("bus/i2c/devices/i2c-0/name", "SMBus PIIX4 adapter port 0 at 0b00");
+  put("bus/i2c/devices/0-0050/name", "ee1004");
+  asked("8 no SATA drive and no DDR5: no driver", "", "", {});
+  put("class/scsi_disk/0:0:0:0/device/vendor", "ATA     ");
+  put("bus/i2c/devices/0-0051/name", "spd5118");
+  put("bus/i2c/devices/0-0053/name", "spd5118");
+  asked("9 both: each driver once, and its drive in the same reading", "drivetemp spd5118 ", "",
+        {"WDC WD40EFRX-68N: 31 C"});
+  Check("10 without a loader, what is there", CSensors(sys.string()).Read(), {"WDC WD40EFRX-68N: 31 C"});
+
   // nothing is written: the times of the files stay
   std::vector<std::pair<fs::path, fs::file_time_type>> before;
   for (const auto& entry : fs::recursive_directory_iterator(sys))
@@ -154,7 +194,7 @@ int main()
     ++after;
   }
   ++g_checks;
-  std::cout << (same && after == before.size() ? "ok   " : "FAIL ") << "8 it writes nothing\n";
+  std::cout << (same && after == before.size() ? "ok   " : "FAIL ") << "11 it writes nothing\n";
   g_failed += !(same && after == before.size());
 
   fs::remove_all(sys);
