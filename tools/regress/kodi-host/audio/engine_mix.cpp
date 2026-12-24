@@ -1129,7 +1129,9 @@ TEST(AudioMix, PausePreservesTheSelectedSignal)
       switch (change)
       {
         case Change::REPLACE:
+          // What was kept has the version it was made with to its end.
           ASSERT_TRUE(ApplyChoice(owner, 0, "Channel: R\nPreamp: -12 dB"));
+          selected = processed.size() / device.stride;
           break;
         case Change::DISABLE:
           ASSERT_TRUE(owner.Disable(0));
@@ -1468,6 +1470,51 @@ TEST(AudioMix, SwitchingProfilesRevokesQueuedSound)
   owner.Unbind();
   EXPECT_EQ(current->pkt.get(), &current->ForPcmWrite(7));
   current->Return();
+}
+
+// The device still has to play what was mixed with the version in use. The
+// original of those packets can be much louder than both versions.
+TEST(AudioMix, ReplacingAFilterKeepsWhatIsQueued)
+{
+  for (const bool twice : {false, true})
+  {
+    auto format = Stereo(AE_FMT_FLOAT);
+    Opening sink;
+    sink.Set(7, format);
+    Mixer mixer;
+    CActiveAEBufferPool pool(format);
+    Input first(format, 1, mixer);
+    Input second(format, 2, mixer);
+    ASSERT_TRUE(pool.Create(10));
+    ASSERT_TRUE(mixer.Prepare(format, first, second));
+    second.Park();
+    auto& owner = mixer.Controls(sink);
+    owner.Publish(format, format, AE_QUALITY_MID, 10);
+    ASSERT_TRUE(owner.Bind(0));
+    ASSERT_TRUE(ApplyChoice(owner, 0, "Preamp: -20 dB"));
+    ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), FIRST));
+    auto* queued = mixer.Step();
+    ASSERT_TRUE(queued);
+    // An answer that the mixer never took does not count as the version in use.
+    if (twice)
+      ASSERT_TRUE(ApplyChoice(owner, 0, "Preamp: -3 dB"));
+    ASSERT_TRUE(ApplyChoice(owner, 0, "Preamp: -26 dB"));
+    EXPECT_NEAR(FIRST * std::pow(10.0, -1.0), Sample(queued->ForPcmWrite(7), 0, 0), 1.e-7);
+    ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), FIRST));
+    auto* next = mixer.Step();
+    ASSERT_TRUE(next);
+    EXPECT_NEAR(FIRST * std::pow(10.0, -1.3), Sample(next->ForPcmWrite(7), 0, 0), 1.e-7);
+    EXPECT_NEAR(FIRST * std::pow(10.0, -1.0), Sample(queued->ForPcmWrite(7), 0, 0), 1.e-7);
+    // Turning the equalizer off or signing out withdraws both at once.
+    if (twice)
+      ASSERT_TRUE(owner.Disable(0));
+    else
+      owner.LeaveProfile();
+    EXPECT_EQ(queued->pkt.get(), &queued->ForPcmWrite(7));
+    EXPECT_EQ(next->pkt.get(), &next->ForPcmWrite(7));
+    queued->Return();
+    next->Return();
+  }
 }
 
 // The integer output limits a decoded peak above full scale. It must not

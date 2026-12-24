@@ -1892,7 +1892,11 @@ mix_cases() {
     audio-mix-wrong-account|audio-mix-reopen) failed=ImportBelongsToOneAccountAndOpening ;;
     audio-mix-wrong-layout) failed=OnlyAUsablePcmRouteAcceptsAChoice ;;
     audio-mix-keep-revoked)
-      failed='PausePreservesTheSelectedSignal SwitchingProfilesRevokesQueuedSound' ;;
+      failed='PausePreservesTheSelectedSignal SwitchingProfilesRevokesQueuedSound
+              ReplacingAFilterKeepsWhatIsQueued' ;;
+    audio-mix-replace-revokes)
+      failed='PausePreservesTheSelectedSignal ReplacingAFilterKeepsWhatIsQueued' ;;
+    audio-mix-replace-untaken|audio-mix-keep-replaced) failed=ReplacingAFilterKeepsWhatIsQueued ;;
     audio-mix-peak-original) failed=DecodedPeaksKeepTheFilter ;;
     audio-mix-same-login) failed=LoginCannotReuseAnUnfinishedImport ;;
     audio-mix-review-skipped) failed=EqualizerRequiresCurrentPreview ;;
@@ -1930,7 +1934,7 @@ mix_cases() {
       else exit 1
     }
     END {
-      if (count!=23) exit 1
+      if (count!=24) exit 1
       n=split(bad, names, " ")
       for (i=1; i<=n; ++i) {
         if (!(names[i] in tests) || expected[names[i]]++) exit 1

@@ -4140,7 +4140,16 @@ MUTANTS = [
     m('audio-mix-wrong-layout', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp',
       [('opening->channels != route->device.m_channelLayout ||', '')], {'audio-mix': 2}),
     m('audio-mix-keep-revoked', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp',
-      [('m_allowed->store(false, std::memory_order_release);', '(void)m_allowed;')], {'audio-mix': 4}),
+      [('m_allowed->store(false, std::memory_order_release);', '(void)m_allowed;')], {'audio-mix': 6}),
+    # The device still has to play the packets of the version that another one replaces.
+    m('audio-mix-replace-revokes', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp',
+      [('  if (ready)\n  {\n    // The packets', '  RevokeLocked();\n  if (ready)\n  {\n    // The packets')],
+      {'audio-mix': 4}),
+    m('audio-mix-replace-untaken', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp',
+      [('    if (!Pending())\n    {\n', '    {\n')], {'audio-mix': 2}),
+    m('audio-mix-keep-replaced', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp',
+      [('  m_allowed.reset();\n  if (m_outgoing)\n    m_outgoing->store(false, std::memory_order_release);\n',
+        '  m_allowed.reset();\n')], {'audio-mix': 2}),
     # One decoded peak above full scale must not return its whole period to the original.
     m('audio-mix-peak-original', AEU + 'AEPeqProcessor.cpp',
       [('if (!std::isfinite(original))', 'if (!(std::abs(original) <= 1.0f))')],
