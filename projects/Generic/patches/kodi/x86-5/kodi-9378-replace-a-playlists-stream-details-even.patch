@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Mon, 7 Dec 2026 20:35:39 +0000
+Subject: [PATCH] [Bluray] Replace a playlist's stream details even without its
+ video
+
+CStreamParser::SetStreamDetails() reset the details only for a playlist
+with a valid video stream, as master's CBlurayDirectory did through
+CStreamDetails::SetStreams(), which returns without resetting them when
+given no valid stream. For a playlist without video, the details set
+before were kept, and its audio and subtitle streams were added to
+them. Reset them whatever the playlist has.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 3abf79ad84108a691c9d2441d413210991179f5d)
+---
+ xbmc/filesystem/bluray/StreamParser.cpp   |  4 +++-
+ xbmc/filesystem/test/TestStreamParser.cpp | 25 +++++++++++++++++++++++
+ 2 files changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/filesystem/bluray/StreamParser.cpp b/xbmc/filesystem/bluray/StreamParser.cpp
+index 9d949ab31b9d4c8a5cbbec4b23371e4d03ee7ff6..6c1c015eacb6a1e803317ae550159afa66eb9344 100644
+--- a/xbmc/filesystem/bluray/StreamParser.cpp
++++ b/xbmc/filesystem/bluray/StreamParser.cpp
+@@ -498,6 +498,9 @@ void CStreamParser::ConvertBlurayPlaylistInformation(const BlurayPlaylistInforma
+ 
+ void CStreamParser::SetStreamDetails(const PlaylistInformation& p, CStreamDetails& details)
+ {
++  // The playlist's details replace any there were, whether it has a video stream or not
++  details.Reset();
++
+   // Video stream (first one only), as CStreamDetails::SetStreams() sets it, and with the second
+   // HDR type, which CStreamDetailVideo doesn't take from a VideoStreamInfo
+   if (!p.videoStreams.empty() && p.videoStreams[0].valid)
+@@ -521,7 +524,6 @@ void CStreamParser::SetStreamDetails(const PlaylistInformation& p, CStreamDetail
+         detail->m_strHdrDetail.clear();
+     }
+ 
+-    details.Reset();
+     details.AddStream(detail.release());
+     if (alternate)
+       details.AddStream(alternate.release());
+diff --git a/xbmc/filesystem/test/TestStreamParser.cpp b/xbmc/filesystem/test/TestStreamParser.cpp
+index 0e3486248974cfc09abccb978d5ce057aba49229..f4d67b2c5f77782a8ab2b365e5340b9e742c9283 100644
+--- a/xbmc/filesystem/test/TestStreamParser.cpp
++++ b/xbmc/filesystem/test/TestStreamParser.cpp
+@@ -393,3 +393,28 @@ TEST(TestStreamParser, StreamDetailsKeepTheSecondHdrType)
+   EXPECT_EQ(details.GetVideoStreamCount(), 1);
+   EXPECT_EQ(details.GetVideoHdrType(1), "hdr10plus");
+ }
++
++TEST(TestStreamParser, StreamDetailsOfAPlaylistWithoutVideoReplaceThoseBefore)
++{
++  PlaylistInformation p;
++  p.duration = 2h;
++  p.videoStreams.emplace_back(AnalysedVideo(true, true, true));
++  AudioStreamInfo audio;
++  audio.valid = true;
++  audio.codecName = "truehd";
++  p.audioStreams.emplace_back(audio);
++
++  CStreamDetails details;
++  CStreamParser::SetStreamDetails(p, details);
++  ASSERT_EQ(details.GetVideoStreamCount(), 2);
++
++  // Neither the video nor the audio before are kept with those of a playlist without video
++  PlaylistInformation audioOnly;
++  audioOnly.duration = 1h;
++  audio.codecName = "ac3";
++  audioOnly.audioStreams.emplace_back(audio);
++  CStreamParser::SetStreamDetails(audioOnly, details);
++  EXPECT_EQ(details.GetVideoStreamCount(), 0);
++  EXPECT_EQ(details.GetAudioStreamCount(), 1);
++  EXPECT_EQ(details.GetAudioCodec(), "ac3");
++}
