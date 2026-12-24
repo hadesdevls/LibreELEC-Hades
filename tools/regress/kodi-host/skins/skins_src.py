@@ -81,21 +81,21 @@ need('const auto places = MOSAIC::Places(photos.size(), size, gap);' in mosaic,
      'a photo that can not be read leaves its place to the others')
 need('MOSAIC::Middle(photo.GetWidth(), photo.GetHeight(), width, height)' in mosaic, 'the middle of each photo')
 
-# the letters of the windows of Hades: those of Estuary, and in a skin without them the same sizes
+# the letters of the windows of Hades: Kodi makes them, all of them of the letter of Hades, in any skin that does not have
+# its own; Estuary has none
+manager = read('xbmc/guilib/GUIFontManager.cpp')
 fonts = {}
-for name, size in re.findall(r'\{"(Hades\w+)", (\d+), FONT_STYLE_\w+\}', read('xbmc/guilib/GUIFontManager.cpp')):
-    fonts[name] = int(size)
-need(len(fonts) == 5, 'the five fonts of the windows of Hades')
+for name, weight in re.findall(r'HadesFont\{"(Hades\w+)", \d+, FONT_STYLE_\w+(?:, (\d+))?', manager):
+    fonts[name] = int(weight or 0)
+need(len(fonts) == manager.count('HadesFont{"') and all(fonts.values()), 'each font of the windows of Hades says how heavy it is')
 sets = ET.parse(root / 'addons/skin.estuary/xml/Font.xml').getroot().findall('fontset')
-for one in sets:
-    own = {f.findtext('name'): int(f.findtext('size')) for f in one.iter('font') if f.findtext('name').startswith('Hades')}
-    need(own.keys() == fonts.keys(), f'Estuary defines them in its letters {one.get("id")}')
-    if one.get('id') == 'Default':
-        need(own == fonts, 'at the sizes that Kodi gives them in another skin')
+need(sets and not [f for one in sets for f in one.iter('font') if f.findtext('name').startswith('Hades')],
+     'Estuary leaves them to Kodi')
 used = set()
-for path in (root / 'system/hades').glob('*.xml'):
+for path in [*(root / 'system/hades').glob('*.xml'), *(root / 'system/hades/scopes').glob('*.xml')]:
     used |= {f.text for f in ET.parse(path).getroot().iter('font') if f.text and not f.text.startswith('$')}
-need(used and used <= fonts.keys(), f'the player information asks for no other font: {sorted(used - fonts.keys())}')
+need({x for x in used if x.startswith('HadesPanel')} and {x for x in used if x.startswith('HadesScope')} and
+     used <= fonts.keys(), f'the player information and the analyser ask for no other font: {sorted(used - fonts.keys())}')
 
 print(f'SKINS-SRC FAILED ({fails})' if fails else 'SKINS-SRC PASSED')
 sys.exit(fails != 0)

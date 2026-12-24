@@ -108,16 +108,16 @@ int main()
     Check(!fonts.GetFont(""), "no name, no font");
     const auto* panel = fonts.GetFont("HadesPanel");
     const auto& info = fonts.m_vecFontInfo.back();
-    Check(panel && panel->name == "HadesPanel" && fonts.loaded == 1 && info.size == 26 && info.style == FONT_STYLE_NORMAL,
+    Check(panel && panel->name == "HadesPanel" && fonts.loaded == 1 && info.size == 25 && info.style == FONT_STYLE_NORMAL,
           "a font of the windows of Hades is made at its size");
     Check(info.fileName == "Letter.ttf" && info.preserveAspect && info.weight == 300 && info.aspect == 0.9f,
           "of the letter of font13");
     Check(info.sourceRes.name == "1080i", "for windows drawn for 1080, whatever the skin is drawn for");
     Check(fonts.GetFont("hadespanel") == panel && fonts.loaded == 1, "once");
-    fonts.GetFont("HadesHeading");
-    Check(fonts.loaded == 2 && fonts.m_vecFontInfo.back().size == 35 &&
+    fonts.GetFont("HadesOfTheSkin");
+    Check(fonts.loaded == 2 && fonts.m_vecFontInfo.back().size == 40 &&
               fonts.m_vecFontInfo.back().style == FONT_STYLE_BOLD,
-          "each one with its own size and weight");
+          "each one with its own size and style");
   }
   {
     GUIFontManager fonts;
@@ -130,7 +130,7 @@ int main()
     fonts.Add("font10", "Other.ttf", 40);
     Check(!fonts.GetFont("HadesPanel") && !fonts.loaded, "a skin without font13 has nothing to make them of");
   }
-  // the fonts of a window that is drawn around its numbers are of the letter of Hades, in every skin
+  // the fonts of the windows of Hades are of its own letter, in every skin
   for (const bool there : {false, true})
   {
     CFileUtils::there = there;
