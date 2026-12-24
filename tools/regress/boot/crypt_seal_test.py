@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026-present Hades
 """crypt_seal_test.py <kernel> <system> <work folder> <folder>...: a storage that a person encrypted, in a sealed start
-(linux-9847), on the kernel of an image (its .kernel and .system files) in QEMU with KVM. <folder>: those with the usr of cryptsetup, of
+(linux-9989), on the kernel of an image (its .kernel and .system files) in QEMU with KVM. <folder>: those with the usr of cryptsetup, of
 dmsetup and of their libraries, and one with .ko files that the system does not have, where the image is of before.
 
 The disk is a file, with a boot partition and a storage of 64 MiB, which the guest makes: "crypt", LUKS2 as hades-crypt makes it;

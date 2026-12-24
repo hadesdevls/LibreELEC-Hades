@@ -408,7 +408,7 @@
 #                and 200, with "encrypt decrypt keys mutants"). cryptstart and cryptcut need a build folder with cryptsetup, or
 #                REGRESS_CRYPT_FROM: the folders, with colons, of packages of cryptsetup, libdevmapper and json-c installed for
 #                the image (NOT-RUN without them)
-#   cryptseal    (3.0) an encrypted storage in a sealed start (linux-9847: crypt_seal_test.py), on the kernel and the system of
+#   cryptseal    (3.0) an encrypted storage in a sealed start (linux-9989: crypt_seal_test.py), on the kernel and the system of
 #                the last image (REGRESS_LE_IMAGE, as growstorage) in QEMU with KVM: the secret of the drive is made and
 #                proven in the sectors of the partition, the key of the PC and that secret are not read by any device, the
 #                device of the storage stays as it is, and those of a person are opened and closed as ever; also with the
@@ -2479,7 +2479,7 @@ stage_cryptseal() {
   rg_log "$L" python3 -I "$HERE/crypt_seal_test.py" "$image.kernel" "$image.system" "$RG_W/crypt-seal" $from
   v=$(rg_pass "$L" '^ALL PASSED$' '^FAIL: ')
   rg_item crypt-seal "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' "$L") ok)"
-  [ -n "${REGRESS_CRYPT_KERNELS:-}" ] || rg_item crypt-seal.without NOT-RUN "no kernel without linux-9847 (REGRESS_CRYPT_KERNELS)"
+  [ -n "${REGRESS_CRYPT_KERNELS:-}" ] || rg_item crypt-seal.without NOT-RUN "no kernel without linux-9989 (REGRESS_CRYPT_KERNELS)"
   for k in $(echo "${REGRESS_CRYPT_KERNELS:-}" | tr : ' '); do
     n=$((n + 1)) L=$RG_W/logs/crypt-seal-$n.log
     rg_log "$L" python3 -I "$HERE/crypt_seal_test.py" "$k" "$image.system" "$RG_W/crypt-seal" $from

@@ -79,7 +79,7 @@ The runners of `dvbridge`, `playerinfo`, `kodi-host`, `fel`, `ffmpeg`, `boot`, `
 | `REGRESS_LE_BUILD` | a LibreELEC build folder of that tree, read only: headers, the toolchain's glad, googletest, swig, busybox |
 | `REGRESS_LE_IMAGE` | for `growstorage` of `boot`: the files `.kernel` and `.system` of an image, without that ending (default: the last ones of the `target` folder next to `REGRESS_LE_BUILD`) |
 | `REGRESS_CRYPT_FROM` | for `cryptstart`, `cryptcut` and `cryptseal` of `boot`, with a build folder that is older than cryptsetup in the image: the folders, with colons, where cryptsetup, libdevmapper and json-c are installed for the image (without it they are `NOT-RUN` there) |
-| `REGRESS_CRYPT_KERNELS` | for `cryptseal` of `boot`: kernels, with colons, without `linux-9847` or with a defect in it, each of which must fail (without it that part is `NOT-RUN`) |
+| `REGRESS_CRYPT_KERNELS` | for `cryptseal` of `boot`: kernels, with colons, without `linux-9989` or with a defect in it, each of which must fail (without it that part is `NOT-RUN`) |
 | `REGRESS_CRYPT_CUTS` | for `cryptcut` of `boot`: which cuts (default `encrypt:60 decrypt:60 keys:40 mutants`; `encrypt decrypt keys mutants` makes 300, 300 and 200) |
 | `REGRESS_UML` | for `installer`: a folder with `linux-a`, a kernel of User-Mode Linux with HOSTFS, EFI_PARTITION, VFAT_FS and EXT4_FS; without it `besideuml` is NOT-RUN |
 | `REGRESS_SOURCES` | folders that may hold `<package>/<archive>` of the recipes |
