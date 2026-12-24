@@ -821,7 +821,7 @@ build() {
       scopeactions|scopepercentiles|scopedrawer|scopesdr)
         $RG_PY "$S/scopes/${t}_gen.py" "$K" "$D" &&
           $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -pthread -I "$D" \
-            -I "$X/cores/VideoPlayer/VideoRenderers" "$S/scopes/${t}_test.cpp" -o "$D/t" ;;
+            -I "$X/cores/VideoPlayer/VideoRenderers" -I "$X" "$S/scopes/${t}_test.cpp" -o "$D/t" ;;
       profilesio) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/scopes/profilesio_test.cpp -o $D/t ;;
       chosen) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/profiles/chosen_test.cpp -o $D/t ;;
       profileconsent)
@@ -2024,7 +2024,7 @@ check_built() {
   elif [ "$t" = scopedrawer ]; then
     v=$(rg_exact_checks "$L" 51 0 "SCOPEDRAWER PASSED (0 failed)")
   elif [ "$t" = scopesdr ]; then
-    v=$(rg_exact_checks "$L" 36 0 "SCOPESDR PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 39 0 "SCOPESDR PASSED (0 failed)")
   elif [ "$t" = chosen ]; then
     v=$(rg_exact_checks "$L" 48 0 "ALL PASSED: 48 of 48")
   elif [ "$t" = chosen_src ]; then
@@ -2217,7 +2217,7 @@ mutant_item() { # <mutant> <test> <expected>
         v=$(rg_exact_checks "$D/run.log" 51 "$want" "SCOPEDRAWER FAILED ($want failed)" \
               "$H/scopes/scopedrawer.tsv" "$name")
       elif [ "$t" = scopesdr ]; then
-        v=$(rg_exact_checks "$D/run.log" 36 "$want" "SCOPESDR FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 39 "$want" "SCOPESDR FAILED ($want failed)" \
               "$H/scopes/scopesdr.tsv" "$name")
       elif [ "$t" = chosen ]; then
         v=$(rg_exact_checks "$D/run.log" 48 "$want" "NOT ALL PASSED: $want of 48 failed" \

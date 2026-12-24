@@ -9252,6 +9252,12 @@ MUTANTS += [
     m('scopesdr-inverse', 'xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h',
       [('1.0 / s.sdrGamma);',
         '1.0 / 2.4);')], {'scopesdr': 3}),
+    m('scopesdr-depth-of-full', 'xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h',
+      [('(!limited || limitedBits == o.limitedBits)', 'limitedBits == o.limitedBits')], {'scopesdr': 13}),
+    m('scopesdr-depth-alike', 'xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h',
+      [('(!limited || limitedBits == o.limitedBits)', 'true')], {'scopesdr': 1}),
+    m('scopesdr-depth-not-read', 'xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp',
+      [('  s.limitedBits = color.rangeBits;\n', '')], {'scopesdr': 2}),
 ]
 
 # A film can keep a picture profile and an output. The account may change while a choice is saved.

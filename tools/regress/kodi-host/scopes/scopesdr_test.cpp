@@ -29,7 +29,7 @@ enum { AVCOL_PRI_BT2020, AVCOL_PRI_BT709, AVCOL_RANGE_MPEG, AVCOL_RANGE_JPEG,
        AVCOL_TRC_ARIB_STD_B67, AVCOL_TRC_SMPTE2084, AVCOL_TRC_BT2020_10, AVCOL_TRC_IEC61966_2_1 };
 struct ImageColorMetadata
 {
-  int primaries{}, transfer{}, range{};
+  int primaries{}, transfer{}, range{}, rangeBits{8};
 };
 struct CWinSystemBase
 {
@@ -37,10 +37,12 @@ struct CWinSystemBase
   Colorimetry color{Colorimetry::DEFAULT};
   Eotf eotf{Eotf::TRADITIONAL_SDR};
   bool capture{}, limited{};
+  int codeBits{8};
   Eotf GetEotf() const { return eotf; }
   Colorimetry GetColorimetry() const { return color; }
   bool HasCaptureFramebuffer() const { return capture; }
   bool UseLimitedColor() const { return limited; }
+  int GetOutputCodeBits() const { return codeBits; }
 };
 struct Bridge
 {
@@ -128,7 +130,26 @@ void Outputs()
   ws.color = Colorimetry::BT2020_RGB;
   Check(output().primaries == Primaries::BT2020, "BT.2020 keeps its primaries");
   ws.color = Colorimetry::DEFAULT;
+  // the codes that a limited output of 8, 10 and 12 bits has at black and white, in those of 0-1023
+  bool ends = true;
+  for (int bits : {8,10,12})
+  {
+    ws.codeBits = bits;
+    const auto s = output();
+    const double top = (1 << bits) - 1, step = 1 << (bits - 8);
+    ends &= CodeOfNorm(s,0.0) == std::lround(16*step*1023/top) &&
+            CodeOfNorm(s,1.0) == std::lround(235*step*1023/top) &&
+            std::abs(NormOfCode(s,235*step*1023/top)-1.0) < 1e-12;
+  }
+  Check(ends, "a limited range is read at the depth of the output");
+  const auto twelve = output();
+  ws.codeBits = 8;
+  Check(output() != twelve, "a limited range of another depth is another scale");
   ws.limited = false;
+  const auto eight = output();
+  ws.codeBits = 12;
+  Check(output() == eight && eight == bright, "a full range is one scale at every depth");
+  ws.codeBits = 8;
   p.mapped = false;
   Check(output() == Signal{}, "a plain frame forgets earlier conversion data");
   p.mapped = true;
