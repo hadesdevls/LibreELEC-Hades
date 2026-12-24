@@ -6766,9 +6766,11 @@ hades_autorun() {
         grep -v '^sum \|^failed ' $d/kept; } >$d/list
       if [ -z "$n" ] || [ "$n" = 0 ]; then
         printf 'unseen\n[]\n' >/dev/.hades_autorun
-        echo
-        hades_system /usr/bin/python3 -I /usr/lib/libreelec/hades-confirm say 34691 --lang "$(hades_confirm_lang)" 2>/dev/null
-        echo
+        if ! hades_screen_card info - 34691; then
+          echo
+          hades_system /usr/bin/python3 -I /usr/lib/libreelec/hades-confirm say 34691 --lang "$(hades_confirm_lang)" 2>/dev/null
+          echo
+        fi
       fi
       hades_decision_keep hades-autorun <$d/list
     fi
@@ -6789,7 +6791,7 @@ hades_autorun() {
   [ ${#sum} = 64 ] || sum=none
   sed "1s/.*/sum $sum/" $d/list >$d/list.now && mv $d/list.now $d/list
   # (said here before it is kept, so that a power cut in between has it said again; where it cannot be kept, too)
-  if [ -s $d/new ] && [ $said = told ]; then
+  if [ -s $d/new ] && [ $said = told ] && ! hades_screen_card info - 34662 "$(cat $d/names)"; then
     echo
     hades_system /usr/bin/python3 -I /usr/lib/libreelec/hades-confirm say 34662 --detail "$(cat $d/names)" \
       --lang "$(hades_confirm_lang)" 2>/dev/null
@@ -6897,9 +6899,11 @@ hades_clean_start() {
   fi
   printf '%s\n%s\n' "$why" "$lang" >/dev/.hades_clean
   hades_seal_say "a clean start ($why): nothing of the storage of the drive runs, and it is in the folder your-storage"
-  echo
-  echo "Clean start: nothing of yours is running. The next start is as always."
-  echo
+  if ! hades_screen_card info 34763 34764; then
+    echo
+    echo "Clean start: nothing of yours is running. The next start is as always."
+    echo
+  fi
 }
 
 hades_requests() {
@@ -7242,7 +7246,7 @@ hades_drive_first() {
 # looked at again until it is asked for, but for its record in the storage, made again where it is gone.
 HADES_RESTART_SAY=""
 hades_sb_renew() {
-  local d=$HADES_REQ req="" st=/sysroot/flash/hades-sb-renew prog=/usr/lib/hades-secureboot/hades-sb-renew out rc line
+  local d=$HADES_REQ req="" st=/sysroot/flash/hades-sb-renew prog=/usr/lib/hades-secureboot/hades-sb-renew out rc line drawn=""
   local rec=/sysroot/storage/.hades-secureboot/renew cer key="" sec=/sys/kernel/security
   [ -z "$HADES_SEAL_SKIP" ] && ! hades_unsealed_always && [ "$LIVE" != yes ] || return 0
   [ -z "$HADES_BOOT_CHOSEN" ] || return 0
@@ -7304,20 +7308,46 @@ hades_sb_renew() {
   mount -o remount,ro /sysroot/sys/firmware/efi/efivars
   mount -o remount,ro /sysroot/flash
   [ "$(md5sum </sysroot/flash/HADES-SB.CER 2>/dev/null)" = "$cer" ] || hades_decisions_again
+  hades_sb_screen "$(echo "$out" | sed -n 's/^screen: \([a-z]*\)$/\1/p' | tail -n 1)" \
+    "$(echo "$out" | sed -n 's/^screen: code \([0-9]*\)$/\1/p' | tail -n 1)" && drawn=yes
   echo "$out" | while IFS= read -r line; do
     case "$line" in
-      "say: "*) echo "${line#say: }" ;;
+      "say: "*) [ -n "$drawn" ] || echo "${line#say: }" ;;
       "log: "*) hades_sb_say "${line#log: }" ;;
       "result: "*) hades_request_result "${line#result: }" ;;
     esac
   done
-  [ $rc = 0 ] || hades_sb_say "hades-sb-renew: status $rc, $(echo "$out" | grep -v '^say: \|^log: \|^result: \|^restart$' | tail -n 1)"
+  [ $rc = 0 ] || hades_sb_say "hades-sb-renew: status $rc, $(echo "$out" | grep -v '^say: \|^screen: \|^log: \|^result: \|^restart$' | tail -n 1)"
   if echo "$out" | grep -qx restart; then
     HADES_REQ_RESTART=yes
     HADES_RESTART_SAY="LibreELEC Hades starts again: the firmware asks what is said above."
     StartProgress countdown "Restart in 30s... " 30 "NOW"
   fi
   return 0
+}
+
+# What hades-sb-renew says, on a screen: what the firmware asks next, over the text of the console ($1 enrol or delete,
+# which the person chooses there, $2 the code); or that it is done, on the picture of the start. 0: nothing is left for the
+# console to say
+hades_sb_screen() {
+  local choose
+  case "$1" in
+    enrol) choose="Enroll MOK" ;;
+    delete) choose="Delete MOK" ;;
+    done)
+      hades_screen_card lock - 34772
+      return $?
+      ;;
+    *) return 1 ;;
+  esac
+  screen_new ring "$(screen_lang)"
+  screen_line title 34769
+  screen_line line 34770 "$choose"
+  screen_line card lock on
+  screen_line cardtitle "=$2"
+  screen_line cardline 34771
+  screen_on spin
+  return 1
 }
 
 # The certificate (its MD5) whose key the boot partition says that this computer has; "damaged" where neither of its two
