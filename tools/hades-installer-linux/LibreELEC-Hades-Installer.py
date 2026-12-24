@@ -154,7 +154,7 @@ import unicodedata
 import uuid
 import zlib
 
-PROGRAM_VERSION = '2.0'
+PROGRAM_VERSION = '3.0'
 
 # ------------------------------------------------------------------------------------------------------- language
 # Every text that a person reads is written in English here, and that English is the key of its translation in TEXTS

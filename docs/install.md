@@ -18,7 +18,7 @@ Run `LibreELEC-Hades-Installer.exe`. It lists your drives with their model, size
 
 ## With Linux
 
-`LibreELEC-Hades-Installer.py` is one Python program (Python 3.8 or newer, nothing else to install). Writing and updating need root (sudo); downloading and checking do not.
+`LibreELEC-Hades-Installer.py` is one Python program (Python 3.8 or newer, nothing else to install). Since 3.0, started with nothing else (`python3 LibreELEC-Hades-Installer.py`, without sudo) it opens a window where Python has Tk (`python3-tk`, `python3-tkinter` or `tk`, by the distribution), and a menu in the terminal where it has not. The window runs as you: only what works on a drive has the rights of root, and your system asks for them. What follows are its commands; those that write to a drive or read a whole one need root (sudo).
 
 1. Download the image with `SHA256SUMS` and `SHA256SUMS.sig` into one folder, or let the program do it: `python3 LibreELEC-Hades-Installer.py download`.
 2. Plug in the USB drive and run `sudo python3 LibreELEC-Hades-Installer.py write LibreELEC-Hades-<version>-Generic.x86_64.img.gz`. The program offers only the drives that it may write; to confirm, you type the name of the drive (for example `sdb`). Everything on it is erased, and what is written is read back and compared.
@@ -27,7 +27,10 @@ Run `LibreELEC-Hades-Installer.exe`. It lists your drives with their model, size
 It also does, as the installer for Windows does:
 
 - `--secure-boot` with `write`: the drive starts with Secure Boot on this PC ([below](#secure-boot-optional)); it needs the `openssl` program of your system;
+- `repair` and an image (since 3.0): the system of a drive is written again from it, of the same release or of another one, keeping its settings, add-ons, boot choices and Secure Boot;
 - `update` and an update file (`.tar`): LibreELEC Hades on a drive is updated at its next start, keeping its settings and add-ons;
+- `remove` (since 3.0): takes LibreELEC Hades off a drive. Where the disk has something else, only its two partitions go;
+- `this-pc`, `check` and `diagnostics` (since 3.0): what you will have with the graphics card and the display of this PC; whether a drive with LibreELEC Hades is whole, and its speed; and a copy of the diagnostics that it saved. None of them writes anything to a drive;
 - `write` to a whole disk inside the PC that your Linux does not use (not the disk it starts from, nor one with anything mounted, a swap, LVM, RAID or an encrypted volume on it): it shows the model, serial number, size and partitions of the disk, and to confirm you type ERASE, a space and the last 4 characters of its serial number;
 - `forget`: this PC forgets a drive that it starts with Secure Boot without asking (the drive keeps everything on it);
 - `boot-next`: the PC restarts once into LibreELEC Hades, through an entry that its boot menu already lists; it makes no entry and changes no boot order;

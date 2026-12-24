@@ -3,14 +3,39 @@ LibreELEC Hades installer for Linux
 
 One Python program (Python 3.8 or newer, nothing else to install) that:
 
+  - opens a window with all of this, or a menu in a terminal where there is no window;
   - writes LibreELEC Hades to a USB drive, a memory card or a disk inside the PC that your Linux does not use (the
     whole drive is erased);
-  - updates LibreELEC Hades on a drive with the update file of a release (.tar), keeping your settings and add-ons;
+  - updates LibreELEC Hades on a drive, or repairs it, from the image of a release (repair), or leaves the update file
+    of a release (.tar) on it for its next start (update); your settings and add-ons stay;
+  - removes LibreELEC Hades from a drive (remove);
+  - says what you will have on this PC (this-pc), checks a drive (check) and copies the diagnostics that it saved
+    (diagnostics), without writing anything to it;
   - downloads a release from GitHub, checked against its signature before it is kept;
   - takes a drive out of the list of drives that this PC starts with Secure Boot without asking (forget);
   - restarts the PC once into LibreELEC Hades (boot-next).
 
-Writing, updating, forget and boot-next need the rights of root (sudo). Downloading and checking do not.
+What writes to a drive or to the firmware, and what reads a whole drive, needs the rights of root. Downloading,
+checking a file and this-pc do not.
+
+
+The window
+----------
+
+  python3 LibreELEC-Hades-Installer.py
+
+Start it without sudo. It needs the Tk of Python, which many systems have and the others give in a package: python3-tk
+(Debian, Ubuntu, Mint, openSUSE), python3-tkinter (Fedora), tk (Arch). Without it, or without a display, the same
+command shows a menu in the terminal, and every command below works as well.
+
+The window runs as you, and never as root. When you press a button that works on a drive, your system asks for your
+password in its own window (pkexec), for that one thing and while it lasts; this program never sees it. The part that
+then has the rights looks at the drive once more by itself (its model, serial number and size, and that your system
+does not use it), and does nothing if it is not the one that the window showed. Where your system has no way to ask,
+the window gives you the command to type in a terminal.
+
+Appearance (below, on the left) has light and dark, and 100 to 200 %; at first it follows your system. --scale 150
+starts it at that size. All of it can be used with the keyboard: Tab, Enter, the space bar and Esc.
 
 
 Write a USB drive
@@ -41,6 +66,54 @@ built on it (LVM, RAID, an encrypted volume), or a serial number that cannot be 
 number, the size and the partitions of the disk, and to confirm you type ERASE, a space and the last 4 characters of
 its serial number. Installed there, LibreELEC Hades does not see the other NVMe and SATA disks of the PC (an entry of
 its boot menu shows them, read only).
+
+
+What you will have on this PC
+-----------------------------
+
+  python3 LibreELEC-Hades-Installer.py this-pc
+
+reads the graphics card and what each connected display or TV says that it takes, and tells you what picture and
+sound LibreELEC Hades gives with them. It changes nothing. What it could not read, it says so; to see it for certain,
+start the PC from a USB drive with LibreELEC Hades: nothing on the PC changes.
+
+
+Check, update and repair a drive
+--------------------------------
+
+  sudo python3 LibreELEC-Hades-Installer.py check --to <drive>
+
+looks at a drive that has LibreELEC Hades: whether what starts it is in place, whether its files are as they were
+written, its settings, its speed and its free space. The drive is opened only to read. With the image of its release
+(check <image> --to <drive>) it compares with that one.
+
+  sudo python3 LibreELEC-Hades-Installer.py repair LibreELEC-Hades-<version>-Generic.x86_64.img.gz --to <drive>
+
+writes the system partition of the drive again from the image, of the same release or of another one, and leaves the
+storage as it is: your settings, add-ons and library stay, and so do the choices of the boot menu, the diagnostics that
+were saved, and Secure Boot when the drive had it. If it is cut short, run it again.
+
+
+Get the diagnostics out of a drive
+----------------------------------
+
+  sudo python3 LibreELEC-Hades-Installer.py diagnostics --to <drive> --folder <folder>
+
+copies what the diagnostics of LibreELEC Hades saved on the drive into a new folder of yours, and checks it. It takes
+only what LibreELEC Hades has already taken the names and the addresses out of. The drive is opened only to read, and
+nothing is sent anywhere.
+
+
+Remove LibreELEC Hades
+----------------------
+
+  sudo python3 LibreELEC-Hades-Installer.py remove --to <drive>
+
+shows what it deletes and asks you to type REMOVE. From a drive that has LibreELEC Hades alone, everything goes; a
+USB drive becomes a normal one again, with one empty exFAT volume when your system can make it (mkfs.exfat). From a
+disk that has something else, only the two partitions of LibreELEC Hades go, and the rest stays as it is. It does not
+do it on a disk that your Linux is using: start LibreELEC Hades from a USB drive, and its installer takes it off that
+disk.
 
 
 Forget a drive, or restart into LibreELEC Hades
@@ -83,6 +156,7 @@ What it never does
     swap), nor the drive that holds the image or this program.
   - It never writes a disk inside the PC without the serial number of that disk typed, and never one that your
     system uses in any way.
+  - It never sees nor keeps a password, nor reads one that your system keeps.
   - It never makes or changes an entry of the boot menu of the PC, nor its boot order.
   - Nothing runs in the background and nothing is installed. It goes to the network only for "download", and only to
     the release page of LibreELEC Hades on GitHub (through the HTTPS proxy that https_proxy names, when it names one).
