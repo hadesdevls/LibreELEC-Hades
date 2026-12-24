@@ -1,0 +1,462 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 01:10:18 +0000
+Subject: [PATCH] [Hades][Python] Give an add-on the words that were already
+ typed
+
+A search that starts outside of an add-on had no way to hand its words
+over. The add-on asks for them with a keyboard of its own, so the user
+typed them there, or typed them twice.
+
+CScriptText holds the answer to the first text that one run of a plug-in
+asks for, through Dialog.input() or Keyboard.doModal(). It is offered to
+one exact address, and bound to the interpreter that runs it. It is given
+once. A hidden field, a password, never gets it and ends it. It also ends
+with the run, at its time limit, when it is withdrawn, and when the same
+add-on starts another run. In every other case the keyboard opens as it
+always did.
+
+Made without a text, it tells whether a folder asks for one: the request
+is answered as if the user had pressed Back.
+
+Nothing offers a text yet. While none waits, the two calls of Python only
+read a counter more than before.
+---
+ xbmc/filesystem/PluginDirectory.cpp      |  24 ++++-
+ xbmc/filesystem/PluginDirectory.h        |   3 +
+ xbmc/interfaces/generic/CMakeLists.txt   |   6 +-
+ xbmc/interfaces/generic/ScriptRunner.cpp |   1 +
+ xbmc/interfaces/generic/ScriptRunner.h   |   3 +
+ xbmc/interfaces/generic/ScriptText.cpp   | 122 +++++++++++++++++++++++
+ xbmc/interfaces/generic/ScriptText.h     |  86 ++++++++++++++++
+ xbmc/interfaces/legacy/Dialog.cpp        |  16 +++
+ xbmc/interfaces/legacy/Keyboard.cpp      |  18 ++++
+ 9 files changed, 274 insertions(+), 5 deletions(-)
+ create mode 100644 xbmc/interfaces/generic/ScriptText.cpp
+ create mode 100644 xbmc/interfaces/generic/ScriptText.h
+
+diff --git a/xbmc/filesystem/PluginDirectory.cpp b/xbmc/filesystem/PluginDirectory.cpp
+index 387e7e40d6a25673ad3c212be7d8a63cd7182358..9ef40a3477ff8570c6b7ce030300e14483fa61a0 100644
+--- a/xbmc/filesystem/PluginDirectory.cpp
++++ b/xbmc/filesystem/PluginDirectory.cpp
+@@ -19,6 +19,7 @@
+ #include "addons/PluginSource.h"
+ #include "addons/addoninfo/AddonType.h"
+ #include "interfaces/generic/RunningScriptObserver.h"
++#include "interfaces/generic/ScriptText.h"
+ #include "messaging/ApplicationMessenger.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+@@ -71,6 +72,12 @@ CPluginDirectory::~CPluginDirectory(void)
+ {
+ }
+ 
++void CPluginDirectory::OnScriptStarted(int scriptId)
++{
++  if (m_text)
++    m_text->Started(scriptId);
++}
++
+ bool CPluginDirectory::StartScript(const CURL& url, bool resume)
+ {
+   ADDON::AddonPtr addon;
+@@ -111,8 +118,13 @@ bool CPluginDirectory::StartScript(const CURL& url, bool resume)
+   if (path.empty() || (m_videoRow && !*m_videoRow))
+     return false;
+ 
+-  // run the script
+-  return RunScript(this, addon, url, resume);
++  // run the script, with the text that the user already gave for it, if any
++  m_text = CScriptText::Take(path);
++  CScriptText::Starting(addon->ID(), m_text);
++  const bool success = RunScript(this, addon, url, resume);
++  if (m_text)
++    m_text->End();
++  return success;
+ }
+ 
+ bool CPluginDirectory::GetResolvedPluginResult(CFileItem& resultItem)
+@@ -512,7 +524,13 @@ bool CPluginDirectory::RunScriptWithParams(const CURL& url, bool resume)
+     return false;
+   }
+ 
+-  return ExecuteScript(addon, url, resume) >= 0;
++  // Nobody waits for this one: its text ends with the next run, or at its time limit.
++  const auto text = CScriptText::Take(url.Get());
++  CScriptText::Starting(addon->ID(), text);
++  const int scriptId = ExecuteScript(addon, url, resume);
++  if (text)
++    text->Started(scriptId);
++  return scriptId >= 0;
+ }
+ 
+ void CPluginDirectory::SetResolvedUrl(int handle, bool success, const CFileItem *resultItem)
+diff --git a/xbmc/filesystem/PluginDirectory.h b/xbmc/filesystem/PluginDirectory.h
+index 7aca20561aaae03dc2ed624777a577a0185c4b9d..19d54cea3d70fe3c80982dff6e2faa54e9b5828f 100644
+--- a/xbmc/filesystem/PluginDirectory.h
++++ b/xbmc/filesystem/PluginDirectory.h
+@@ -18,6 +18,7 @@
+ class CURL;
+ class CFileItem;
+ class CFileItemList;
++class CScriptText;
+ enum class SortMethod;
+ 
+ namespace XFILE
+@@ -80,6 +81,7 @@ protected:
+   // implementations of CRunningScriptsHandler / CScriptRunner
+   bool IsSuccessful() const override { return m_success; }
+   bool IsCancelled() const override { return m_cancelled || (m_videoRow && !*m_videoRow); }
++  void OnScriptStarted(int scriptId) override;
+ 
+ private:
+   bool StartScript(const CURL& url, bool resume);
+@@ -88,6 +90,7 @@ private:
+   std::unique_ptr<CFileItem> m_fileResult;
+ 
+   std::shared_ptr<const std::atomic_bool> m_videoRow;
++  std::shared_ptr<CScriptText> m_text; //!< of the run in progress
+   std::atomic<bool> m_cancelled;
+   bool m_success = false; // set by script in EndOfDirectory
+   int m_totalItems = 0; // set by script in AddDirectoryItem
+diff --git a/xbmc/interfaces/generic/CMakeLists.txt b/xbmc/interfaces/generic/CMakeLists.txt
+index 8fd742d9036d0ef9786d136f02ffd71e7cce0d03..1971425bef618ddd6470f5b93982c5e087d2a623 100644
+--- a/xbmc/interfaces/generic/CMakeLists.txt
++++ b/xbmc/interfaces/generic/CMakeLists.txt
+@@ -2,7 +2,8 @@ set(SOURCES ILanguageInvoker.cpp
+             LanguageInvokerThread.cpp
+             RunningScriptObserver.cpp
+             ScriptInvocationManager.cpp
+-            ScriptRunner.cpp)
++            ScriptRunner.cpp
++            ScriptText.cpp)
+ 
+ set(HEADERS ILanguageInvocationHandler.h
+             ILanguageInvoker.h
+@@ -10,6 +11,7 @@ set(HEADERS ILanguageInvocationHandler.h
+             RunningScriptsHandler.h
+             RunningScriptObserver.h
+             ScriptInvocationManager.h
+-            ScriptRunner.h)
++            ScriptRunner.h
++            ScriptText.h)
+ 
+ core_add_library(generic_interface)
+diff --git a/xbmc/interfaces/generic/ScriptRunner.cpp b/xbmc/interfaces/generic/ScriptRunner.cpp
+index 2d592a435a9407269a15977b131e6b07dbaa462e..2cfd1b1a9fc54bb2a26f26b1cba522338813f099 100644
+--- a/xbmc/interfaces/generic/ScriptRunner.cpp
++++ b/xbmc/interfaces/generic/ScriptRunner.cpp
+@@ -97,6 +97,7 @@ bool CScriptRunner::RunScriptInternal(
+   m_addon = addon;
+ 
+   int scriptId = ExecuteScript(addon, url, handle, resume);
++  OnScriptStarted(scriptId);
+   if (scriptId < 0)
+     return false;
+ 
+diff --git a/xbmc/interfaces/generic/ScriptRunner.h b/xbmc/interfaces/generic/ScriptRunner.h
+index 7d5cab9df46e2cb201c26f447492edc1f05dfc69..52b48428752095b6af42c9c1ed39e7bbe67f3366 100644
+--- a/xbmc/interfaces/generic/ScriptRunner.h
++++ b/xbmc/interfaces/generic/ScriptRunner.h
+@@ -23,6 +23,9 @@ protected:
+   virtual bool IsSuccessful() const = 0;
+   virtual bool IsCancelled() const = 0;
+ 
++  //! \brief The script of RunScript() has started with this id, or could not (a negative one).
++  virtual void OnScriptStarted(int scriptId) {}
++
+   ADDON::AddonPtr GetAddon() const;
+ 
+   bool RunScript(const ADDON::AddonPtr& addon, const CURL& url, int handle, bool resume);
+diff --git a/xbmc/interfaces/generic/ScriptText.cpp b/xbmc/interfaces/generic/ScriptText.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d325cbf26c4905609865809fde2b36ccf73b36b7
+--- /dev/null
++++ b/xbmc/interfaces/generic/ScriptText.cpp
+@@ -0,0 +1,122 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "ScriptText.h"
++
++#include <algorithm>
++#include <condition_variable>
++#include <mutex>
++#include <utility>
++#include <vector>
++
++using namespace std::chrono_literals;
++
++namespace
++{
++// A script can ask before the thread that started it knows its id.
++constexpr auto START_LIMIT = 2s;
++
++std::mutex lock;
++std::condition_variable started;
++std::pair<std::string, std::shared_ptr<CScriptText>> offered;
++std::vector<std::shared_ptr<CScriptText>> running;
++} // namespace
++
++std::atomic_int CScriptText::m_waiting{0};
++
++CScriptText::CScriptText(std::optional<std::string> text, std::chrono::seconds limit)
++  : m_text(std::move(text)), m_end(Clock::now() + limit)
++{
++}
++
++void CScriptText::Offer(const std::string& url, const std::shared_ptr<CScriptText>& text)
++{
++  std::lock_guard guard(lock);
++  offered = {url, text};
++}
++
++std::shared_ptr<CScriptText> CScriptText::Take(const std::string& url)
++{
++  std::lock_guard guard(lock);
++  if (!offered.second)
++    return {};
++  if (offered.second->Expired())
++    offered = {};
++  if (offered.first != url)
++    return {};
++  return std::exchange(offered, {}).second;
++}
++
++void CScriptText::Drop(const CScriptText* text)
++{
++  std::erase_if(running, [text](const auto& item) { return item.get() == text; });
++  m_waiting = static_cast<int>(running.size());
++  started.notify_all();
++}
++
++void CScriptText::Starting(const std::string& addonId, const std::shared_ptr<CScriptText>& text)
++{
++  std::lock_guard guard(lock);
++  std::erase_if(running, [&addonId](const auto& item)
++                { return item->m_addonId == addonId || item->Expired(); });
++  if (text && !text->m_asked && !text->Expired())
++  {
++    text->m_addonId = addonId;
++    text->m_scriptId.reset();
++    running.push_back(text);
++  }
++  m_waiting = static_cast<int>(running.size());
++  started.notify_all();
++}
++
++void CScriptText::Started(int scriptId)
++{
++  std::lock_guard guard(lock);
++  if (scriptId < 0)
++    Drop(this);
++  m_scriptId = scriptId;
++  started.notify_all();
++}
++
++void CScriptText::End()
++{
++  std::lock_guard guard(lock);
++  if (offered.second.get() == this)
++    offered = {};
++  Drop(this);
++}
++
++CScriptText::Reply CScriptText::Answer(std::string_view addonId,
++                                       long scriptId,
++                                       bool hidden,
++                                       std::string& text)
++{
++  std::unique_lock guard(lock);
++  const auto find = [addonId]() -> std::shared_ptr<CScriptText>
++  {
++    const auto it = std::ranges::find(running, addonId, &CScriptText::m_addonId);
++    return it == running.end() ? nullptr : *it;
++  };
++  started.wait_for(guard, START_LIMIT,
++                   [&find]
++                   {
++                     const auto item = find();
++                     return !item || item->m_scriptId.has_value();
++                   });
++
++  const auto item = find();
++  if (!item || !item->m_scriptId || *item->m_scriptId != scriptId)
++    return Reply::KEYBOARD;
++
++  // The first request ends it, whatever comes of it.
++  Drop(item.get());
++  if (hidden || item->Expired())
++    return Reply::KEYBOARD;
++  item->m_asked = true;
++  if (!item->m_text)
++    return Reply::DECLINED;
++  text = *item->m_text;
++  return Reply::TEXT;
++}
+diff --git a/xbmc/interfaces/generic/ScriptText.h b/xbmc/interfaces/generic/ScriptText.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f787d5700732d3d3300f72911e3058c9fb22a859
+--- /dev/null
++++ b/xbmc/interfaces/generic/ScriptText.h
+@@ -0,0 +1,86 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++
++/*!
++ \brief The answer to the first text that one run of a plug-in asks for.
++
++ The user types the words of a search once, in Hades. The plug-in still asks for them with a
++ keyboard of its own, and gets them from here in place of the keyboard:
++
++ - The text belongs to one run. It is given to the interpreter of that run, and to no other.
++ - It is given once. A hidden field never gets it, and ends it.
++ - It ends with the run, at its time limit, when it is withdrawn, or when the same add-on starts
++   another run.
++
++ In every other case the plug-in shows its keyboard as always. Made without a text, it only finds
++ out whether the run asks for one: the request is answered as if the user had pressed Back.
++ */
++class CScriptText
++{
++public:
++  using Clock = std::chrono::steady_clock;
++
++  enum class Reply
++  {
++    KEYBOARD, //!< not for us: show the keyboard
++    TEXT, //!< the text was given
++    DECLINED //!< no text, as if the keyboard had been closed
++  };
++
++  CScriptText(std::optional<std::string> text, std::chrono::seconds limit);
++
++  //! \brief Keep it for the next run of this exact address, made by whichever window opens it.
++  static void Offer(const std::string& url, const std::shared_ptr<CScriptText>& text);
++
++  //! \brief What was offered to this address, if anything. It leaves the offer empty.
++  static std::shared_ptr<CScriptText> Take(const std::string& url);
++
++  /*!
++   \brief A run of an add-on is about to start, with its text if it has one.
++   A text that an earlier run of the same add-on did not ask for ends here.
++   */
++  static void Starting(const std::string& addonId, const std::shared_ptr<CScriptText>& text);
++
++  //! \brief The run of this text started as this script, or could not start (a negative id).
++  void Started(int scriptId);
++
++  //! \brief The run is over, or nobody wants its answer any more.
++  void End();
++
++  /*!
++   \brief A script asks for text.
++   \param addonId, scriptId the script that asks
++   \param hidden whether what is typed is hidden, as a password is
++   \param[in,out] text set only for Reply::TEXT
++   */
++  static Reply Answer(std::string_view addonId, long scriptId, bool hidden, std::string& text);
++
++  //! \brief Whether any text waits for a request. Cheap: nothing else is worked out without one.
++  static bool Waiting() { return m_waiting > 0; }
++
++  //! \brief Whether the run asked, and this answered.
++  bool Asked() const { return m_asked; }
++
++private:
++  bool Expired() const { return Clock::now() >= m_end; }
++  static void Drop(const CScriptText* text);
++
++  const std::optional<std::string> m_text;
++  const Clock::time_point m_end;
++  std::string m_addonId;
++  std::optional<int> m_scriptId; //!< none while it starts
++  std::atomic_bool m_asked{false};
++
++  static std::atomic_int m_waiting;
++};
+diff --git a/xbmc/interfaces/legacy/Dialog.cpp b/xbmc/interfaces/legacy/Dialog.cpp
+index 455c03ea2af648120a4046f474d77dd0fe5bb069..68f6ba6c68e8ea35ef4a6a5bca676c596630cebe 100644
+--- a/xbmc/interfaces/legacy/Dialog.cpp
++++ b/xbmc/interfaces/legacy/Dialog.cpp
+@@ -24,6 +24,7 @@
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIKeyboardFactory.h"
+ #include "guilib/GUIWindowManager.h"
++#include "interfaces/generic/ScriptText.h"
+ #include "messaging/ApplicationMessenger.h"
+ #include "messaging/helpers/DialogOKHelper.h"
+ #include "music/dialogs/GUIDialogMusicInfo.h"
+@@ -388,7 +389,22 @@ namespace XBMCAddon
+ 
+     String Dialog::input(const String& heading, const String& defaultt, int type, int option, int autoclose)
+     {
++      // Who asks can only be read while this thread holds the interpreter.
++      const bool waiting = languageHook && CScriptText::Waiting() &&
++                           (type == INPUT_ALPHANUM || type == INPUT_PASSWORD);
++      const String addonId = waiting ? languageHook->GetAddonId() : emptyString;
++      const long scriptId = waiting ? languageHook->GetInvokerId() : -1;
++
+       DelayedCallGuard dcguard(languageHook);
++      if (waiting)
++      {
++        std::string written;
++        const bool hidden = type == INPUT_PASSWORD || (option & ALPHANUM_HIDE_INPUT) != 0;
++        const auto reply = CScriptText::Answer(addonId, scriptId, hidden, written);
++        if (reply != CScriptText::Reply::KEYBOARD)
++          return written; // empty when declined, as a closed keyboard is
++      }
++
+       std::string value(defaultt);
+       KODI::TIME::SystemTime timedate;
+       KODI::TIME::GetLocalTime(&timedate);
+diff --git a/xbmc/interfaces/legacy/Keyboard.cpp b/xbmc/interfaces/legacy/Keyboard.cpp
+index 2b7e08cf465a0cff170191c0c13b4c23b2be2a61..f58fea8553bd077947fdebbc9842fe30fd75992e 100644
+--- a/xbmc/interfaces/legacy/Keyboard.cpp
++++ b/xbmc/interfaces/legacy/Keyboard.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "LanguageHook.h"
+ #include "guilib/GUIKeyboardFactory.h"
++#include "interfaces/generic/ScriptText.h"
+ #include "messaging/ApplicationMessenger.h"
+ #include "utils/Variant.h"
+ 
+@@ -29,7 +30,24 @@ namespace XBMCAddon
+ 
+     void Keyboard::doModal(int autoclose)
+     {
++      // Who asks can only be read while this thread holds the interpreter.
++      const bool waiting = languageHook && CScriptText::Waiting();
++      const String addonId = waiting ? languageHook->GetAddonId() : emptyString;
++      const long scriptId = waiting ? languageHook->GetInvokerId() : -1;
++
+       DelayedCallGuard dg(languageHook);
++      if (waiting)
++      {
++        std::string written;
++        const auto reply = CScriptText::Answer(addonId, scriptId, bHidden, written);
++        if (reply != CScriptText::Reply::KEYBOARD)
++        {
++          bConfirmed = reply == CScriptText::Reply::TEXT;
++          strText = bConfirmed ? written : strDefault;
++          return;
++        }
++      }
++
+       // using keyboardfactory method to get native keyboard if there is.
+       strText = strDefault;
+       std::string text(strDefault);
