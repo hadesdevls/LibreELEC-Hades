@@ -285,7 +285,7 @@ MUTANTS = {
     'wire-length': ('wire', R + 'websocket/WebSocket.cpp', '(m_masked ? sizeof(m_mask) : 0)', '0', 'SANITIZER'),
     'wire-left': ('wire', R + 'WebServer.cpp', 'static_cast<ConnectionHandler*>(std::exchange(*con_cls, nullptr))', 'nullptr', 'SANITIZER'),
     'answer-for-ever': ('impostor', R + 'ProjectorLink.cpp', '    const size_t at = m_buffer.find_first_of(until);\n',
-                        '    max = 1 << 30;\n    const size_t at = m_buffer.find_first_of(until);\n', '^FAIL: .*: a line of [0-9]+ letters in the log'),
+                        '    max = 1 << 30;\n    const size_t at = m_buffer.find_first_of(until);\n', '^FAIL: endless: '),
     'lut-empty': ('readers', L, '    if (!lut) {\n        say(why, ws, "no lines of values");', '    if (false) {\n        say(why, ws, "no lines of values");', 'SANITIZER'),
     'lut-knee': ('readers', L, 'two = step > 1;', 'two = true;', '^FAIL: (one with no width: 0 1 2|a calibration )'),
     'lut-range': ('readers', L, 'b <= 255 && b - a >= 1) {\n            lut->out', 'b <= 255 && b > a) {\n            lut->out',

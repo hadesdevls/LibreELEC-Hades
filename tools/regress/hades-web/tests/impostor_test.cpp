@@ -3,7 +3,8 @@
  *
  * Whatever answers at the address of the projector: one that says what a projector would, changed, cut, repeated, late or
  * without an end. What Hades asks of it, as the panel of its controls does, ends when it was told to, and what is kept of
- * the answers has a size. Usage: impostor_test <rounds> [<seed>] [<file: the answers of the last round>].
+ * the answers has a size. And first, for each brand, one whose answer has no end: it is let go at once, and not read for as
+ * long as it is waited for. Usage: impostor_test <rounds> [<seed>] [<file: the answers of the last round>].
  * "FAIL: ..." for what does not hold. */
 
 #include "changed.h"
@@ -213,6 +214,89 @@ private:
   std::thread m_thread;
 };
 
+//! One that lets in, and whose next answer has no end
+class CEndless
+{
+public:
+  explicit CEndless(Brand brand)
+  {
+    m_listening = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_in at{};
+    at.sin_family = AF_INET;
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t size = sizeof(at);
+    if (bind(m_listening, reinterpret_cast<sockaddr*>(&at), size) || listen(m_listening, 1) ||
+        getsockname(m_listening, reinterpret_cast<sockaddr*>(&at), &size))
+      std::abort();
+    port = ntohs(at.sin_port);
+    m_thread = std::thread([this, brand] { Run(brand); });
+  }
+  ~CEndless()
+  {
+    m_stop = true;
+    m_thread.join();
+    close(m_listening);
+  }
+  uint16_t port{0};
+
+private:
+  bool Ready(int fd, short what)
+  {
+    for (pollfd one{fd, what, 0}; !m_stop; one.revents = 0)
+      if (poll(&one, 1, 20) > 0)
+        return one.revents & what;
+    return false;
+  }
+  //! Waits for what it is asked, and says this
+  bool Answer(int fd, const std::string& what)
+  {
+    char data[4096];
+    return Ready(fd, POLLIN) && recv(fd, data, sizeof(data), 0) > 0 && send(fd, what.data(), what.size(), MSG_NOSIGNAL) > 0;
+  }
+  void Run(Brand brand)
+  {
+    if (!Ready(m_listening, POLLIN))
+      return;
+    const int fd = accept4(m_listening, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    if (fd < 0)
+      return;
+    bool in = true;
+    if (brand == Brand::JVC)
+      in = send(fd, "PJ_OK", 5, MSG_NOSIGNAL) > 0 && Answer(fd, "PJACK");
+    else if (brand == Brand::EPSON)
+      in = Answer(fd, "ESC/VP.net\x10\x03\0\0\x20\0"s);
+    if (const std::string more(4096, 'A'); in && (brand == Brand::SONY_ADCP || Answer(fd, more)))
+      while (Ready(fd, POLLOUT) && send(fd, more.data(), more.size(), MSG_NOSIGNAL) > 0)
+        ;
+    close(fd);
+  }
+
+  std::atomic<bool> m_stop{false};
+  int m_listening{-1};
+  std::thread m_thread;
+};
+
+void Endless()
+{
+  const std::atomic<bool> stop{false};
+  // (SDCP says first how much it is going to say, in one byte)
+  for (const Brand brand : {Brand::JVC, Brand::EPSON, Brand::SONY_ADCP})
+  {
+    CEndless other(brand);
+    Timeouts timeouts;
+    timeouts.gapMs = 0;
+    CSession session(brand, "127.0.0.1", other.port, "", {}, [](const auto&...) {}, &stop, timeouts);
+    const double began = Now();
+    Result result = session.Open();
+    if (Power power{Power::UNKNOWN}; result.Ok())
+      result = session.GetPower(power);
+    const double took = Now() - began;
+    // (what it waits for an answer is 5 s: read until then, it would be as much as the network can bring)
+    Check(result.failure == Failure::PROTOCOL && result.detail.starts_with("an answer too long: ") && took < 4,
+          "endless: " + std::string(BrandName(brand)) + ": let go after " + std::to_string(took) + " s: " + result.detail.substr(0, 60));
+  }
+}
+
 //! The diary of the panel, where there is one
 template<typename Panel>
 size_t Longest(Panel& panel, double now)
@@ -230,6 +314,7 @@ int main(int argc, char** argv)
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
   const long rounds = argc > 1 ? std::atol(argv[1]) : 500;
   const uint64_t seed = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 1;
+  Endless();
   std::mt19937_64 random(seed);
   const auto below = [&random](size_t n) { return static_cast<size_t>(random() % n); };
   CImpostor impostor(seed + 7);
