@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 10:08:47 +0000
+Subject: [PATCH] [Hades][Calibration] Write its numbers as the language does
+
+What was measured was written with a point before its decimals in every
+language: 16.8 in Spanish or German, which write 16,8, while the video
+analyser next to it had the comma. The guide is told now which mark the
+language of the interface has, and the page of a phone, which shows what
+the guide says, has it too. The report stays with points: it is in
+English.
+---
+ xbmc/windowing/gbm/measure/GuideWords.cpp | 28 +++++++++++------------
+ xbmc/windowing/gbm/measure/GuideWords.h   |  3 ++-
+ xbmc/windowing/gbm/measure/Session.cpp    |  4 +++-
+ 3 files changed, 18 insertions(+), 17 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/measure/GuideWords.cpp b/xbmc/windowing/gbm/measure/GuideWords.cpp
+index a0a66aaee321c536d68423a08fe5276673a4e6d1..909e057835e785262e3a664ed5cdd4aefc78b889 100644
+--- a/xbmc/windowing/gbm/measure/GuideWords.cpp
++++ b/xbmc/windowing/gbm/measure/GuideWords.cpp
+@@ -38,19 +38,14 @@ constexpr unsigned int SDR = 59237;
+ constexpr unsigned int PREVIOUS = 63206;
+ constexpr unsigned int AGAIN = 66015;
+ 
+-std::string Number(double value, int places)
++std::string NumberWith(char mark, double value, int places)
+ {
+   std::array<char, 40> text{};
+   const auto end = std::to_chars(text.data(), text.data() + text.size(), value, std::chars_format::fixed, places);
++  std::replace(text.data(), end.ptr, '.', mark);
+   return {text.data(), end.ptr};
+ }
+ 
+-//! As many places as say something of a light
+-std::string Light(double value)
+-{
+-  return Number(value, value < 0.1 ? 3 : value < 10.0 ? 2 : value < 100.0 ? 1 : 0);
+-}
+-
+ std::string Minutes(double minutes)
+ {
+   return std::to_string(std::max(1, static_cast<int>(std::ceil(minutes))));
+@@ -107,10 +102,13 @@ std::string Models()
+          "Spyder5, SpyderX, SpyderX2, Spyder 2024, ColorHug, ColorHug2";
+ }
+ 
+-Sheet SheetOf(const State& s, const Words& w)
++Sheet SheetOf(const State& s, const Words& w, char mark)
+ {
+   Sheet out;
+   out.screen = s.screen;
++  const auto figure = [mark](double value, int places) { return NumberWith(mark, value, places); };
++  // (as many places as say something of a light)
++  const auto light = [&figure](double value) { return figure(value, value < 0.1 ? 3 : value < 10.0 ? 2 : value < 100.0 ? 1 : 0); };
+   const auto add = [&out](Press what, const std::string& label, int number = 0, std::string note = {}) -> Choice&
+   { return out.choices.emplace_back(Choice{{what, number, {}}, label, std::move(note)}); };
+   const bool report = s.report.empty() || s.report == "-"; // (it is not saved yet)
+@@ -173,7 +171,7 @@ Sheet SheetOf(const State& s, const Words& w)
+         add(Press::NEXT, w(RESUME));
+       else
+       {
+-        out.note = s.light < 0.0 ? w(67059) : Put(w(67057), Light(s.light)) + "\n" + w(s.steady ? 67058 : 67059);
++        out.note = s.light < 0.0 ? w(67059) : Put(w(67057), light(s.light)) + "\n" + w(s.steady ? 67058 : 67059);
+         add(Press::NEXT, w(67060));
+       }
+       add(Press::BACK, w(s.from == Step::UNPLUGGED ? 67155 : PREVIOUS));
+@@ -190,8 +188,8 @@ Sheet SheetOf(const State& s, const Words& w)
+     case Step::AIMED:
+       out.title = w(67062);
+       // (three times how much one is from another: nearly all of them are nearer)
+-      out.text = Put(w(67063), Number(std::max(300.0 * s.facts.noise.share, 0.1), 1));
+-      out.note = s.facts.black[1] > std::max(0.05, 6.0 * s.facts.noise.floor) ? Put(w(67065), Light(s.facts.black[1])) : w(67064);
++      out.text = Put(w(67063), figure(std::max(300.0 * s.facts.noise.share, 0.1), 1));
++      out.note = s.facts.black[1] > std::max(0.05, 6.0 * s.facts.noise.floor) ? Put(w(67065), light(s.facts.black[1])) : w(67064);
+       add(Press::NEXT, w(NEXT));
+       add(Press::AGAIN, w(AGAIN));
+       break;
+@@ -284,14 +282,14 @@ Sheet SheetOf(const State& s, const Words& w)
+       out.title = w(better ? 67159 : looked || s.result.before.mean > RIGHT ? 67162 : 67160);
+       out.text = looked || better ? "" : w(67161);
+       const auto far = [&](unsigned int name, const Error& before, const Error& after)
+-      { out.numbers.push_back({w(name), Number(before.mean, 1), better ? Number(after.mean, 1) : ""}); };
++      { out.numbers.push_back({w(name), figure(before.mean, 1), better ? figure(after.mean, 1) : ""}); };
+       far(67163, s.result.before, s.result.after);
+       if (!looked)
+         far(67164, s.result.greysBefore, s.result.greysAfter);
+-      out.numbers.push_back({w(67166), Light(s.facts.white) + " cd/m²", better ? Light(s.result.white) + " cd/m²" : ""});
+-      out.numbers.push_back({w(BLACK), Light(s.facts.black[1]) + " cd/m²", ""});
++      out.numbers.push_back({w(67166), light(s.facts.white) + " cd/m²", better ? light(s.result.white) + " cd/m²" : ""});
++      out.numbers.push_back({w(BLACK), light(s.facts.black[1]) + " cd/m²", ""});
+       if (s.facts.gamma > 0.0)
+-        out.numbers.push_back({w(GAMMA), Number(s.facts.gamma, 2), ""});
++        out.numbers.push_back({w(GAMMA), figure(s.facts.gamma, 2), ""});
+       out.note = s.report.empty() ? w(67165) : s.report == "-" ? w(67193) : Put(w(67170), s.report);
+       if (better)
+         add(Press::COMPARE, w(67167));
+diff --git a/xbmc/windowing/gbm/measure/GuideWords.h b/xbmc/windowing/gbm/measure/GuideWords.h
+index 0c1905f724b5cde6cf66ed33b920b67bf512f65c..f0a8f5fa4962b5e31359aa6170c8035c3534deea 100644
+--- a/xbmc/windowing/gbm/measure/GuideWords.h
++++ b/xbmc/windowing/gbm/measure/GuideWords.h
+@@ -66,7 +66,8 @@ struct Sheet
+ 
+ using Words = std::function<std::string(unsigned int id)>;
+ 
+-Sheet SheetOf(const State& state, const Words& words);
++//! \param mark what the language of the interface has before the decimals of a number
++Sheet SheetOf(const State& state, const Words& words, char mark = '.');
+ 
+ //! What a choice goes by on the way to a page and back: "pick.3" (HADESWEB::IsName())
+ std::string NameOf(const Pressed& pressed);
+diff --git a/xbmc/windowing/gbm/measure/Session.cpp b/xbmc/windowing/gbm/measure/Session.cpp
+index 5a7146f8519f7c166d7ac08b0d9a1865130715b9..c662c3da0478c5f1fe633d7b53190916d73e0e61 100644
+--- a/xbmc/windowing/gbm/measure/Session.cpp
++++ b/xbmc/windowing/gbm/measure/Session.cpp
+@@ -12,6 +12,7 @@
+ #include "FileItem.h"
+ #include "GUIPassword.h"
+ #include "Kept.h"
++#include "LangInfo.h"
+ #include "MeterLink.h"
+ #include "Picture.h"
+ #include "ServiceBroker.h"
+@@ -55,6 +56,7 @@
+ #include <filesystem>
+ #include <fstream>
+ #include <iterator>
++#include <locale>
+ #include <system_error>
+ #include <thread>
+ #include <utility>
+@@ -763,7 +765,7 @@ State CSession::Now() const
+ 
+ Sheet CSession::InWords(const State& state)
+ {
+-  return SheetOf(state, Text);
++  return SheetOf(state, Text, std::use_facet<std::numpunct<char>>(g_langInfo.GetOriginalLocale()).decimal_point());
+ }
+ 
+ bool CSession::Can()
