@@ -867,6 +867,42 @@ def screens(m, ok, refused):
             f.truncate(pc.size)
             f.write(body)
         ok(m.contents(pc.disk) == ([], want), f'no partitions, but {what}: {"nothing" if not want else "it is not known"}')
+    # (only where it is certain is there nothing on it: the list of the installer opens on such a disk)
+    def fat32():
+        b = bytearray(b'\xeb\x58\x90mkfs.fat' + bytes(501))
+        struct.pack_into('<HBHB', b, 11, 512, 8, 32, 2)
+        b[510:] = b'\x55\xaa'
+        return bytes(b)
+    sectors = pc.size // 512
+    gpt = os.path.join(pc.folder, 'gpt')
+    make(gpt, pc.size, usual())
+    with open(gpt, 'rb') as f:
+        tail = os.pread(f.fileno(), 33 * 512, (sectors - 33) * 512)
+        front = os.pread(f.fileno(), 34 * 512, 0)
+    os.remove(gpt)
+    empty_mbr = bytes(510) + b'\x55\xaa'
+    for what, body, want in (('a FAT over all of it, whose first sector ends as a table does', {0: fat32()}, 2),
+                             ('an exFAT over all of it', {0: b'\xeb\x76\x90EXFAT   ' + bytes(499) + b'\x55\xaa'}, 2),
+                             ('a table of the old kind without partitions', {0: empty_mbr}, 0),
+                             ('the start was cleared, and a file system is where the first partition began', {MIB: ntfs(500 * MIB, ['Films'])}, 1),
+                             ('the start was cleared, and the copy of the table is at the end', {(sectors - 33) * 512: tail}, 1),
+                             ('a new table of the old kind, and the copy of the one of before is at the end', {0: empty_mbr, (sectors - 33) * 512: tail}, 1),
+                             ('the mark of a RAID at the end', {pc.size - 4096: b'Intel Raid ISM Cfg Sig. 1.3.00'}, 1),
+                             ('a table that does not have the sum that it says', {0: front[:1024] + bytes(32 * 512)}, 2)):
+        with open(pc.path, 'r+b') as f:
+            f.truncate(0)
+            f.truncate(pc.size)
+            for at, b in body.items():
+                f.seek(at)
+                f.write(b)
+        got = m.contents(pc.disk)
+        ok(got == ([], want), f'no partitions, but {what}: {"nothing" if not want else "it is not known"} ({got})')
+    with open(pc.path, 'r+b') as f:
+        f.truncate(0)
+        f.truncate(pc.size)
+    pc.disk.members.append((pc.disk.path, 'isw_raid_member'))
+    ok(m.contents(pc.disk) == ([], 2), 'zeros, on a disk that is a member of a RAID: it is not known')
+    pc.disk.members.clear()
     pc.disk.path = os.path.join(WORK, 'not-there')
     ok(m.contents(pc.disk) == ([], 2), 'a disk that cannot be read: it is not known')
     pc.drop()
@@ -883,6 +919,10 @@ def screens(m, ok, refused):
     m.facts(out, b.notes)
     got = json.load(open(out, encoding='utf-8'))
     ok([x['refused'] for x in got] == [None, [35028], [35029], [35030], [35031, 4096]], f'why a disk is not offered ({[x["refused"] for x in got]})')
+    with open(out + '.kinds', encoding='utf-8') as text:
+        lines = text.read().split('\n')
+    ok(lines == [f'{b.path}|system|Ubuntu', '/dev/not-there-c|medium|it is not known what it holds', *(f'/dev/not-there-{n}|data|it is not known what it holds' for n in 'def'), ''],
+       f'the kind of each disk, for the order of a list, and one that cannot be read is not said to be empty ({lines})')
     x = got[0]
     ok((x['model'], x['serial'], x['size'], x['link'], x['systems'], x['state']) == ('Test disk', 'SERIAL9', 20 * GB, 'usb', ['Ubuntu'], 'free') and
        x['parts'] == [[1, 100 * MIB, ''], [2, 700 * MIB, ''], [7, 90 * MIB, '']], f'what the disk is and has ({x})')
@@ -895,6 +935,15 @@ def screens(m, ok, refused):
     x = json.load(open(out, encoding='utf-8'))[0]
     ok(x['state'] == 'unfinished' and [k for k, _ in x['map']].count('ours') == 2, f'the partitions of an installation that was begun ({x["map"]})')
     b.drop()
+
+    # the kind of a disk, of all that contents() may say
+    def kind(**x):
+        return m.kinds([{'path': '/dev/x', 'dark': 0, 'systems': [], 'parts': [], 'refused': None, **x}])[0][1:]
+    some, all_of_it, part = 'it is not known what some of it holds', 'it is not known what it holds', [[1, GB, 'x']]
+    for x, want in (({}, ('empty', '')), ({'refused': (35031, 4096)}, ('no', '')), ({'parts': part}, ('data', '')), ({'dark': 1}, ('data', some)), ({'dark': 2}, ('data', all_of_it)),
+                    ({'parts': part, 'dark': 2}, ('data', all_of_it)), ({'parts': part, 'systems': ['Windows', 'Ubuntu'], 'dark': 1}, ('system', 'Windows, Ubuntu')),
+                    ({'systems': ['a|b\\n'], 'parts': part}, ('system', 'a b n')), ({'parts': part, 'systems': ['LibreELEC Hades'], 'refused': (35028,)}, ('medium', ''))):
+        ok(kind(**x) == want, f'its kind in the list: {want[0]}{" (" + want[1] + ")" if want[1] else ""} of {x} ({kind(**x)})')
 
     # what a screen says of what is not done, and of how it ended
     said = os.path.join(WORK, 'said')
@@ -969,7 +1018,17 @@ MUTATIONS = (
     ('a disk that is in use is not shown', 'if d.size and not any(', 'if d.size and not d.system and not any('),
     ('any key that the TPM keeps is taken', 'ok = kept == hashlib.sha256(spki).digest() if kept else', 'ok = True if kept else'),
     ('BitLocker is taken for something known', "LOCKED = {'an encrypted volume (LUKS)', 'BitLocker', 'LVM', 'RAID'}", "LOCKED = {'an encrypted volume (LUKS)', 'LVM', 'RAID'}"),
-    ('a disk that nobody reads is said to be empty', 'return [], 0 if bare else 2', 'return [], 0'),
+    ('a disk that nobody reads is said to be empty', 'return [], unknown_of(d, read, size, sector)', 'return [], 0'),
+    ('a file system over all of a disk is taken for a table without partitions', "or start[:1] == b'\\xe9' or start[:1] + start[2:3] == b'\\xeb\\x90'", ''),
+    ('what is where the first partition began is not looked at', 'start, end = read(0, 2 * MIB), read(max(0, size - MIB), MIB)\n    if len(start) < min(2 * MIB, size)',
+     'start, end = read(0, MIB), read(max(0, size - MIB), MIB)\n    if len(start) < min(MIB, size)'),
+    ('what is at the end of a disk is not looked at', 'return 1 if any(start) or any(end) else 0', 'return 1 if any(start) else 0'),
+    ('the copy of the table is not looked at', "return 1 if end[-sector:][:8] == b'EFI PART' and entries_of_table(read, end[-sector:], sector) != {} else 0", 'return 0'),
+    ('the sum of a table without partitions is not looked at', "and binascii.crc32(raw) == struct.unpack_from('<I', head, 88)[0]", ''),
+    ('a member of a RAID is taken for an empty disk', '    if any(p == d.path for p, _ in d.members):\n        return 2\n    sector = sector or 512\n', '    sector = sector or 512\n'),
+    ('a disk of which it is not known what it holds is of the kind of the empty ones', "elif x['dark'] or x['parts']:", "elif x['parts']:"),
+    ('a disk with partitions is of the kind of the empty ones', "elif x['dark'] or x['parts']:", "elif x['dark']:"),
+    ('a disk with a system is of the kind of those with data', "            kind, what = 'system', ', '.join(x['systems'])\n", "            kind, what = 'data', ', '.join(x['systems'])\n"),
     ('a disk that cannot be read is said to be empty', 'return names, 2 if not names else 1', 'return names, 0'),
     ('the folders of an NTFS are not looked at', "{'windows', 'program files'} <= (n := ntfs_root(part)) or 'bootmgr' in n", 'False'),
     ('the medium is offered', '    if any(point in MEDIUM for point, _ in d.mounts):\n        return (35028,)\n', ''),

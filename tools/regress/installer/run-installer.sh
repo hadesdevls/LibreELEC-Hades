@@ -274,7 +274,7 @@ stage_beside() {
   rg_log "$L" $RG_PY "$HERE/beside_test.py" "$T/$BESIDE/hades-beside" "$T/$SCRIPT" "$RG_W/beside"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item beside "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' "$L") ok)"
-  mutations beside "$L" B 27
+  mutations beside "$L" B 36
   rg_rm "$T"
 }
 

@@ -8,7 +8,10 @@ partition table and the firmware. The installer (/usr/bin/installer) asks the pe
 the system; this program looks, says and changes.
 
   hades-beside list [<file>]              the disks: <device>|<sequence number>|<state>|<what it is, for a menu>; and into
-                                          the file what the screens show of them (hades-installer-screen)
+                                          the file what the screens show of them (hades-installer-screen), and into
+                                          <file>.kinds, for the order of a list of them: <device>|<kind>|<what it has>. The
+                                          kind is "empty" (nothing is on it, for certain), "data" (also what is not known),
+                                          "system", "no" (empty, and nothing can be installed on it) or "medium"
   hades-beside look <disk>                what a person is told of that disk
   hades-beside serials [<file>]           the disks, for a menu: <device>|<serial number>|<model>|<bytes>; and the file, as list
                                           does, without what is for "beside another system"
@@ -601,18 +604,44 @@ def ntfs_root(read):
         return set()
 
 
+def entries_of_table(read, head, sector):
+    '''{number: the type of a partition} of the GPT with that header, None where its entries are not what it says they are.'''
+    at, count, size = struct.unpack_from('<QII', head, 72)
+    raw = read(at * sector, min(count, 1024) * size) if 128 <= size <= 4096 else b''
+    found = {i // size + 1: str(uuid.UUID(bytes_le=raw[i:i + 16])) for i in range(0, len(raw) - size + 1, size) if any(raw[i:i + 16])}
+    whole = count <= 1024 and len(raw) == count * size and binascii.crc32(raw) == struct.unpack_from('<I', head, 88)[0]
+    return found or ({} if whole else None)
+
+
 def table_of(read, sector):
     '''{number: the type of a partition} as the start of the disk says it, {} for a table without any, None where there is no
     table. (For what is said of a disk alone: Table looks at both copies.)'''
     head = read(sector, sector)
     if head[:8] == b'EFI PART':
-        at, count, size = struct.unpack_from('<QII', head, 72)
-        raw = read(at * sector, min(count, 1024) * size) if 128 <= size <= 4096 else b''
-        return {i // size + 1: str(uuid.UUID(bytes_le=raw[i:i + 16])) for i in range(0, len(raw) - size + 1, size) if any(raw[i:i + 16])}
+        return entries_of_table(read, head, sector)
     b = read(0, 512)
     if b[510:512] == b'\x55\xaa' and all(b[446 + 16 * i] in (0, 0x80) for i in range(4)):
         return {i + 1: f'{b[450 + 16 * i]:02x}' for i in range(4) if b[450 + 16 * i]}
     return None
+
+
+def unknown_of(d, read, size, sector):
+    '''How much is not known of a disk without partitions: 0 only where it is certain that there is nothing on it.'''
+    if any(p == d.path for p, _ in d.members):
+        return 2
+    sector = sector or 512
+    start, end = read(0, 2 * MIB), read(max(0, size - MIB), MIB)
+    if len(start) < min(2 * MIB, size) or len(end) < min(MIB, size):
+        return 2
+    if any(start[:MIB]):
+        # (a table without partitions, and not a file system on the whole of it, whose first sector looks like such a table
+        # but begins with a jump, nor something that no one here reads)
+        if table_of(read, sector) != {} or kind_of(read) or start[:1] == b'\xe9' or start[:1] + start[2:3] == b'\xeb\x90':
+            return 2
+        # (the copy of a GPT, at its end, may still have the partitions that its start lost)
+        return 1 if end[-sector:][:8] == b'EFI PART' and entries_of_table(read, end[-sector:], sector) != {} else 0
+    # (nothing where a table goes. There may be more where nearly every first partition begins, and at the end)
+    return 1 if any(start) or any(end) else 0
 
 
 def contents(d):
@@ -620,13 +649,10 @@ def contents(d):
     read, never written, and what cannot be told for certain is said not to be known.'''
     names, dark, known, menus = [], 0, 0, b''
     try:
-        with opened(d.path) as (read, _, sector, _fd):
+        with opened(d.path) as (read, size, sector, _fd):
             types = table_of(read, sector)
             if not d.partitions:
-                # (a file system on the whole of it, or something that no one here reads)
-                start = read(0, MIB)
-                bare = types == {} and not kind_of(read) or len(start) == min(MIB, d.size) and not any(start)
-                return [], 0 if bare else 2
+                return [], unknown_of(d, read, size, sector)
             for p in d.partitions:
                 def part(at, n, p=p):
                     return read(p.start + at, max(0, min(n, p.size - at)))
@@ -690,8 +716,26 @@ def parts_of(look):
     return out
 
 
+def kinds(found):
+    '''[(device, kind, what it has, in English)] of the disks of facts(). A disk is "empty" only where it is certain that there
+    is nothing on it: Enter alone may lead to that one, and to no other.'''
+    out = []
+    for x in found:
+        what = ('', 'it is not known what some of it holds', 'it is not known what it holds')[x['dark']]
+        if x['refused'] == (35028,):
+            kind = 'medium'
+        elif x['systems']:
+            kind, what = 'system', ', '.join(x['systems'])
+        elif x['dark'] or x['parts']:
+            kind = 'data'
+        else:
+            kind = 'no' if x['refused'] else 'empty'
+        out.append((x['path'], kind, re.sub(r'[|\\]', ' ', what)))
+    return out
+
+
 def facts(path, notes=None):
-    '''All of it for every disk of this PC, into a file, for hades-installer-screen. notes: also what each is for an
+    '''All of it for every disk of this PC, into a file, for hades-installer-screen, and its kind into another. notes: also what each is for an
     installation beside another system.'''
     out = []
     for d in H.list_disks():
@@ -710,6 +754,8 @@ def facts(path, notes=None):
         out.append(x)
     with open(path, 'w', encoding='utf-8') as f:
         json.dump(out, f)
+    with open(path + '.kinds', 'w', encoding='utf-8') as f:
+        f.writelines('|'.join(line) + '\n' for line in kinds(out))
 
 
 # ------------------------------------------------------------------------------------------------------------- the notes
