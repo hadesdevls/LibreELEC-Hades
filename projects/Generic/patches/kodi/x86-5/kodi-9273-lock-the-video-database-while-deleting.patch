@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Malard <malard@gmail.com>
+Date: Mon, 30 Nov 2026 00:09:59 +0000
+Subject: [PATCH] [PVR][recordings] Lock the video database while deleting
+ metadata
+
+DeleteRecording used the connection without the lock every other use holds,
+and a database not reachable when PVR started was never opened again.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 214a79e8265d89990731414f73a3f0367adee775)
+---
+ xbmc/pvr/recordings/PVRRecordings.cpp | 24 ++++++++++++++----------
+ 1 file changed, 14 insertions(+), 10 deletions(-)
+
+diff --git a/xbmc/pvr/recordings/PVRRecordings.cpp b/xbmc/pvr/recordings/PVRRecordings.cpp
+index 63e43b00a571bd66d1465c2b6b3ec59f6e52316e..97c12b3273b8db8b3cb5ade06d2c7004a406176b 100644
+--- a/xbmc/pvr/recordings/PVRRecordings.cpp
++++ b/xbmc/pvr/recordings/PVRRecordings.cpp
+@@ -358,25 +358,29 @@ bool CPVRRecordings::ResetResumePoint(const std::shared_ptr<CPVRRecording>& reco
+ 
+ bool CPVRRecordings::DeleteRecording(const std::shared_ptr<CPVRRecording>& recording)
+ {
+-  CVideoDatabase& db = GetVideoDatabase();
+-  if (db.IsOpen() && recording->Delete())
+   {
+-    recording->DeleteMetadata(db);
+-    return true;
++    std::unique_lock lock(m_critSection);
++    if (!GetVideoDatabase().IsOpen())
++      return false;
+   }
+-  return false;
++
++  if (!recording->Delete())
++    return false;
++
++  // The connection is shared with the updates from the backend
++  std::unique_lock lock(m_critSection);
++  recording->DeleteMetadata(GetVideoDatabase());
++  return true;
+ }
+ 
+ CVideoDatabase& CPVRRecordings::GetVideoDatabase()
+ {
+   if (!m_database)
+-  {
+     m_database = std::make_unique<CVideoDatabase>();
+-    m_database->Open();
+ 
+-    if (!m_database->IsOpen())
+-      CLog::LogF(LOGERROR, "Failed to open the video database");
+-  }
++  // The database may not be reachable yet when PVR starts
++  if (!m_database->IsOpen() && !m_database->Open())
++    CLog::LogF(LOGERROR, "Failed to open the video database");
+ 
+   return *m_database;
+ }
