@@ -8,7 +8,7 @@
 # lost). Every other language of Estuary that has strings of Hades (ids from 32000; Estuary's own are below) is checked the same way, and each
 # string of Hades it has carries the msgid of en_gb (Kodi shows a translation only where its msgid is the English of the build), with no id
 # that en_gb does not have. In es_es, es_ar, es_mx and those languages, no string of Hades has an empty msgstr (Kodi would show the
-# English in its place).
+# English in its place). And every text of Hades in Kodi's own catalogue has its Spanish in those three.
 # Usage: po_check.py <Kodi tree>
 import pathlib, re, sys, xml.dom.minidom
 
@@ -77,5 +77,23 @@ for l in others:
     fail += not ok
     print(f"{'ok  ' if ok else 'FAIL'} {l} against en_gb: {len(tr)} strings of Hades, another msgid {other[:10]}, "
           f"not in en_gb {unknown[:10]}, empty msgstr {blank[:10]}")
+# the texts of Hades in Kodi's own catalogue (ids 60000 to 67999): each in Spanish, in the catalogue that Hades lays over that
+# of the language or, with the same English, in Estuary's
+OVER = "system/language-overlay/resource.language.{}/strings.po"
+core = msgids["addons/resource.language.en_gb/resources/strings.po"]
+for l in ("es_es", "es_ar", "es_mx"):
+    text = (root / OVER.format(l)).read_text(encoding="utf-8")
+    ids = re.findall(r'^msgctxt "#(\d+)"$', text, re.M)
+    have = {i: (m, s) for i, m, s in re.findall(
+        r'^msgctxt "#(\d+)"\nmsgid "((?:[^"\\]|\\.)*)"\nmsgstr "((?:[^"\\]|\\.)*)"$', text, re.M)}
+    mine = [i for i in core if 60000 <= int(i) < 68000 and core[i]]
+    there = {m for i, m in msgids[EST.format(l)].items() if msgstrs[EST.format(l)].get(i)}
+    missing = sorted(i for i in mine if i not in have and core[i] not in there)
+    other = sorted(i for i in have if i in core and have[i][0] != core[i])
+    blank = sorted(i for i in have if not have[i][1])
+    ok = len(ids) == len(set(ids)) == len(have) and not missing and not other and not blank
+    fail += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {l} over Kodi's: {len(have)} of {len(ids)} strings, another msgid {other[:10]}, "
+          f"missing {missing[:10]}, empty msgstr {blank[:10]}")
 print("PO-CHECK", "ALL PASSED" if not fail else f"FAILED ({fail})")
 sys.exit(1 if fail else 0)

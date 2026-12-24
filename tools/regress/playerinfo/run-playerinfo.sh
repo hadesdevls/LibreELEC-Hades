@@ -7,7 +7,8 @@
 # direction (a broken copy of the files must fail it):
 #   pocheck     settings.xml parses; each strings.po is well formed, without a duplicate id, every entry apart from the
 #               next as Kodi reads them; the ids of Hades in Estuary's files in order; the strings of Hades of every
-#               language with the msgid of en_gb and a msgstr that is not empty (po_check.py)
+#               language with the msgid of en_gb and a msgstr that is not empty; and every text of Hades in Kodi's own
+#               catalogue in the three Spanish ones (po_check.py)
 #   picheck     make-playerinfo.py --check (system/hades is what it makes of Estuary's files); validate_skin.py (the
 #               strings in four languages, $VAR/$MAP/includes, the properties read and published, tabs and pages,
 #               no text of the pages that says TV-led in native Dolby Vision Low-Latency, and the row Live bitrate
@@ -68,7 +69,8 @@ PY
 PO_FILES="system/settings/settings.xml addons/resource.language.en_gb/resources/strings.po
   addons/skin.estuary/language/resource.language.en_gb/strings.po addons/skin.estuary/language/resource.language.es_es/strings.po
   addons/skin.estuary/language/resource.language.es_ar/strings.po addons/skin.estuary/language/resource.language.es_mx/strings.po
-  addons/skin.estuary/language/resource.language.de_de/strings.po"
+  addons/skin.estuary/language/resource.language.de_de/strings.po system/language-overlay/resource.language.es_es/strings.po
+  system/language-overlay/resource.language.es_ar/strings.po system/language-overlay/resource.language.es_mx/strings.po"
 # po_mutant <name> <file> <python: the text t of the file changed>: a copy with one fault; po_check.py must fail it
 po_mutant() {
   local d=$RG_W/po-$1 f=$2 r
@@ -110,6 +112,10 @@ stage_pocheck() {
   po_mutant empty addons/skin.estuary/language/resource.language.de_de/strings.po \
     "import re; m = re.search(r'^msgctxt \"#5[0-9]{4}\"\nmsgid \".*\"\nmsgstr (\".+\")\$', t, re.M); t = t[:m.start(1)] + '\"\"' + t[m.end(1):]" \
     "a string of Hades in de_de with an empty msgstr"
+  po_mutant nospanish system/language-overlay/resource.language.es_mx/strings.po \
+    "i = t.index('msgctxt \"#66483\"'); t = t[:i] + t[t.index('msgctxt ', i + 1):]" "a text of Hades in Kodi's catalogue with no Spanish of Mexico"
+  po_mutant oldenglish system/language-overlay/resource.language.es_ar/strings.po \
+    "i = t.index('msgid \"', t.index('msgctxt \"#66483\"')); t = t[:i + 7] + 'X' + t[i + 7:]" "one whose Spanish of Argentina is of another English"
 }
 
 # --------------------------------------------------------------------------------------------------- picheck
