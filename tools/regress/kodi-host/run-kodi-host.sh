@@ -95,7 +95,9 @@
 #             build's swig, pwr() of hades-diag's watch-dv.sh with the image's busybox, and the plane of the speakers
 #             of the player information through Kodi's data cache and the audio engine's clear of it (speakers_test.cpp:
 #             HadesPlayerInfo.h with DataCacheCore.cpp and AEChannelInfo.cpp), and the use of an amdgpu GPU from the
-#             time of its graphics engine in the fdinfo of Kodi's DRM files (gpusensors_test.cpp: GPUSensors.h)
+#             time of its graphics engine in the fdinfo of Kodi's DRM files (gpusensors_test.cpp: GPUSensors.h), and
+#             (2.1) restarting once into another system of the PC (othersystem_test.py: HadesFirmwareBoot.cpp with the
+#             real hades-bootnext, and the tests of HadesBootState.cpp)
 #   ux        the depth of a scrolling label, Kodi's TestActiveAEFollowDisplay with googletest (with the rule of issue
 #             #24: what the user chose wins while its device is there) and TestActiveAEKeptOutputs (the outputs kept
 #             lit for a sound: hades-keep-outputs, and the device of an output that the user chose), the Bluetooth logic
@@ -2537,6 +2539,23 @@ stage_own() {
     for p in P1 P2 P3 P4 P5 P6; do
       grep -a -q "^mutation $p caught$" $L && rg_item pwr.mut.$p PASSED "caught" ||
         rg_item pwr.mut.$p FAILED "$(grep -a -m1 "MUTATION $p" $L || echo 'no line of it')"
+    done
+  fi
+  # (2.1) restarting once into another system: Kodi's side of it with the real hades-bootnext and the busybox of the
+  # image, on a firmware made in a folder; its 14 mutations are made by the test itself
+  local S=projects/Generic/filesystem/usr/lib/libreelec/hades-bootnext v
+  gtest > /dev/null || rg_fail "googletest of the build folder"
+  rg_le_tree $RG_W/le $S
+  L=$RG_W/logs/othersystem.log
+  if [ -z "$bb" ] || [ ! -f "$RG_W/le/$S" ]; then
+    rg_item othersystem FAILED "no busybox of the image, or no hades-bootnext at $REGRESS_LE_REF"
+  else
+    rg_log "$L" $RG_PY $H/own/othersystem_test.py "$KT" "$RG_W/le/$S" "$H/../boot/bootnext_test.py" "$bb" "$RG_SHARED/gtest" "$RG_W/othersystem"
+    v=$(rg_pass "$L" '^ALL PASSED$' '^FAIL')
+    rg_item othersystem "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+    for p in $(seq 1 14); do
+      grep -a -q "^ok: mutation K$p caught$" $L && rg_item othersystem.mut.K$p PASSED "caught" ||
+        rg_item othersystem.mut.K$p FAILED "$(grep -a -m1 "FAIL: mutation K$p " $L || echo 'no line of it')"
     done
   fi
 }
