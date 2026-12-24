@@ -74,7 +74,7 @@ inside, line = cover(edge(side, side, 34)), 1 - cover(edge(side, side, 32.5, 1.5
 sheet = np.empty((side, side, 4), np.uint8)
 light = (line * 0.09)[..., None]
 sheet[..., :3] = np.round(np.array((21, 23, 28)) * (1 - light) + 255 * light)
-sheet[..., 3] = np.round(inside * (0.93 + line * 0.04) * 255)
+sheet[..., 3] = np.round(inside * 255)  # (nothing of what is behind is read through it)
 Image.fromarray(sheet).save(out / "sheet.png", optimize=True)
 Image.fromarray(np.pad(sheet, ((40, 40), (40, 40), (0, 0)))).save(out / "sheet-inset.png", optimize=True)
 
