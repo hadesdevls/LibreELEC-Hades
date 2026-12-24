@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:14:09 +0000
+Subject: [PATCH] [Hades][FFmpegImage] Read a tile grid's profile from its
+ group
+
+FFmpeg 9.1 (libavformat 63.10) gives the side data of a tile grid to its
+stream group, and to AVStreamGroupTileGrid only as a copy for
+compatibility, which it deprecates. The rotation was already read from
+the group; the ICC profile of the grid, which came later, was read from
+the copy. Both come from the same place now, chosen once.
+
+The bytes are the same. It takes away the six warnings of
+FFmpegImage.cpp, and the profile is still found when FFmpeg takes the
+copy out.
+---
+ xbmc/guilib/FFmpegImage.cpp | 16 +++++++++-------
+ 1 file changed, 9 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/guilib/FFmpegImage.cpp b/xbmc/guilib/FFmpegImage.cpp
+index af2970b722c036eb7525d3c63b7e15623631b6af..47bc5fc451de669df19891286dd90cf3421a65de 100644
+--- a/xbmc/guilib/FFmpegImage.cpp
++++ b/xbmc/guilib/FFmpegImage.cpp
+@@ -883,15 +883,17 @@ AVFrame* CFFmpegImage::ExtractTileGridFrame()
+   }
+ 
+ #if LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(61, 9, 100)
+-  // irot/imir of a grid apply to the grid, not its tiles (Hades: FFmpeg 9.1 gives them to the
+-  // group, and to the grid only as a deprecated copy)
++  // (Hades: FFmpeg 9.1 gives the grid's side data to the group, and to the grid only as a
++  // deprecated copy)
+ #if LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(63, 10, 100)
+-  const AVPacketSideData* sideData{av_packet_side_data_get(
+-      m_tileGrid->coded_side_data, m_tileGrid->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX)};
++  const auto* const owner{m_tileGrid};
+ #else
+-  const AVPacketSideData* sideData{av_packet_side_data_get(
+-      grid->coded_side_data, grid->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX)};
++  const auto* const owner{grid};
+ #endif
++
++  // irot/imir of a grid apply to the grid, not its tiles
++  const AVPacketSideData* sideData{av_packet_side_data_get(
++      owner->coded_side_data, owner->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX)};
+   AVFrameSideData* matrix{
+       sideData ? av_frame_new_side_data(canvas, AV_FRAME_DATA_DISPLAYMATRIX, sideData->size)
+                : nullptr};
+@@ -900,7 +902,7 @@ AVFrame* CFFmpegImage::ExtractTileGridFrame()
+ 
+   // the grid's own ICC profile describes the picture, so it wins over the tiles'
+   const AVPacketSideData* gridProfile{av_packet_side_data_get(
+-      grid->coded_side_data, grid->nb_coded_side_data, AV_PKT_DATA_ICC_PROFILE)};
++      owner->coded_side_data, owner->nb_coded_side_data, AV_PKT_DATA_ICC_PROFILE)};
+   if (gridProfile)
+   {
+     av_frame_remove_side_data(canvas, AV_FRAME_DATA_ICC_PROFILE);
