@@ -1531,7 +1531,7 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       gpu_disjoint) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB $S/chroma/gpu_disjoint_test.cpp -o $D/t ;;
       disjoint_src) cp $S/chroma/disjoint_src_check.py $D/t ;;
       precision_src) cp $S/chroma/precision_src_check.py $D/t ;;
-      chroma_shader) gcc -std=gnu11 -O1 -g -Wall -Wextra ${WERR:-} -I "$GLINC" $S/chroma/chroma_shader_test.c -o $D/t                        /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -lm ;;
+      chroma_shader|chroma_edges) gcc -std=gnu11 -O1 -g -Wall -Wextra ${WERR:-} -I "$GLINC" $S/chroma/${t}_test.c -o $D/t                        /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -lm ;;
       copy_dither) gcc -std=gnu11 -O1 -g -Wall -Wextra ${WERR:-} -I "$GLINC" -I $K/tools/dvbridge $S/chroma/copy_dither_test.c                      $K/tools/dvbridge/dvbridge_gl_pack.c -o $D/t                      /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -lm ;;
       copy_moved) gcc -std=gnu11 -O1 -g -Wall -Wextra ${WERR:-} -I "$GLINC" -I $K/tools/dvbridge $S/chroma/copy_moved_test.c                      $K/tools/dvbridge/dvbridge_gl_pack.c -o $D/t                      /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -lm ;;
       projector_policy) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/projector/projector_policy_test.cpp \
@@ -1625,7 +1625,7 @@ run() {
     settings_resize-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 180 $D/t ;;
     settings_resize*) timeout 120 $D/t ;;
     vrr_pacer) timeout 60 $D/t 10 ;;
-    chroma_shader) env $RG_GPU_ENV timeout 600 $D/t $K ;;
+    chroma_shader|chroma_edges) env $RG_GPU_ENV timeout 600 $D/t $K ;;
     copy_dither) env $RG_GPU_ENV timeout 600 $D/t ;;
     copy_moved) env $RG_GPU_ENV timeout 600 $D/t ;;
     stereo-names|cefix-src|permemory-src|devchange-src|vpaudio-src|keepalive-src|discsounds-src|keptposition-src|forcedstandin-src|\
@@ -1824,6 +1824,7 @@ pass_re() {
     disjoint_src) echo '^DISJOINT-SRC PASSED$' ;;
     precision_src) echo '^PRECISION-SRC PASSED$' ;;
     chroma_shader) echo '^CHROMA-SHADER PASSED$' ;;
+    chroma_edges) echo '^CHROMA-EDGES PASSED$' ;;
     copy_dither) echo '^COPY-DITHER PASSED$' ;;
     copy_moved) echo '^COPY-MOVED PASSED$' ;;
     projector_policy) echo '^PROJECTOR-POLICY PASSED$' ;;
@@ -1899,7 +1900,7 @@ fail_re() {
   esac
 }
 # the tests that run with the GPU or a minute's wait, one at a time
-heavy() { case $1 in eos|render_refused|scopes_gl|chroma_shader|drmconnector-bounded|pieces|aesink-race|reslist-*|netcache) return 0 ;; *) return 1 ;; esac; }
+heavy() { case $1 in eos|render_refused|scopes_gl|chroma_shader|chroma_edges|drmconnector-bounded|pieces|aesink-race|reslist-*|netcache) return 0 ;; *) return 1 ;; esac; }
 
 # check <test>...: each test against the tree as it is: built (WERR=-Werror where its flags take it), run, judged
 check() {
@@ -3170,8 +3171,8 @@ stage_forcedsubs() {
 STAGES="$STAGES forcedsubs"
 stage_chroma() {
   GLINC=$(rg_glinc) || rg_fail "no GLES headers in the build folder"
-  check chroma_step chroma_start chroma_src chroma_shader copy_dither copy_moved gpu_disjoint disjoint_src precision_src
-  mutants chroma_step chroma_start chroma_src chroma_shader copy_dither copy_moved gpu_disjoint disjoint_src precision_src
+  check chroma_step chroma_start chroma_src chroma_shader chroma_edges copy_dither copy_moved gpu_disjoint disjoint_src precision_src
+  mutants chroma_step chroma_start chroma_src chroma_shader chroma_edges copy_dither copy_moved gpu_disjoint disjoint_src precision_src
   mutants_clean
 }
 

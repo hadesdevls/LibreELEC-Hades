@@ -18,7 +18,9 @@
  *     missed refresh (its pictures stay the same bytes), and one measured neither way never changes;
  *  4. the flips of the commits that carry those pictures (CFlipChain): a flip more than 1.5 refresh periods after the
  *     one before missed its refresh, the tag of each picture comes back with it, the chain ends where the pictures
- *     end, and a flip that is not known breaks it.
+ *     end, and a flip that is not known breaks it;
+ *  5. Hades: Lanczos 3 with its edges cleaned (WantEdges()) is a level above it, where that is asked for: the first that
+ *     a video loses, measured again before Spline16, and back with the next video; never with another filter.
  * Built with -I <Kodi tree>/xbmc/cores/VideoPlayer/VideoRenderers; each failure prints FAIL; the last
  * line says CHROMA-STEP PASSED or FAILED.
  */
@@ -314,11 +316,63 @@ void TestFlipChain()
   o = c.Flipped(5001 * ns, p, true);
   Check(o.tag == 0 && !o.late, "the first picture of a new run, on time, not late from the pause");
 }
+
+void TestEdges()
+{
+  const double p = 16.683;
+  CStepDown s;
+  s.WantEdges(true);
+  s.Start();
+  Check(s.Current() == Filter::LANCZOS3 && s.Edges() && s.Level() == Drawn{Filter::LANCZOS3, true},
+        "a video starts at Lanczos 3 with its edges cleaned, where that is asked for");
+  Check(std::string(Name(s.Level())) == "Lanczos 3 with clean edges" && std::string(Name(Drawn(Filter::LANCZOS3))) == "Lanczos 3",
+        "the log names the two apart");
+  const int cleaned = s.Tag();
+  Feed(s, CStepDown::SKIP, 1.0, p);
+  Window(s, 10, 0.9 * p, 1.0, p);
+  Check(Window(s, 10, 0.9 * p, 1.0, p) && s.Current() == Filter::LANCZOS3 && !s.Edges() && s.Tag() != cleaned,
+        "behind twice: the edges go first, the filter stays");
+  Check(!Feed(s, CStepDown::SKIP, 100.0, p) && s.Current() == Filter::LANCZOS3,
+        "the pictures after it are left out, as after any change of level");
+  Window(s, 10, 0.9 * p, 1.0, p);
+  Check(Window(s, 10, 0.9 * p, 1.0, p) && s.Current() == Filter::SPLINE16, "behind twice more: Spline16");
+  s.WantEdges(false);
+  s.WantEdges(true);
+  Check(!s.Edges() && s.Level() == Drawn(Filter::SPLINE16), "asked for again in the same video: not given back");
+  s.Start();
+  Check(s.Edges() && s.Tag() == cleaned, "a new video starts with them again");
+  // not asked for: the level of before, and its two windows take Spline16 at once
+  s.WantEdges(false);
+  Check(!s.Edges() && s.Level() == Drawn(Filter::LANCZOS3) && s.Tag() == static_cast<int>(Filter::LANCZOS3),
+        "not asked for: Lanczos 3 as it was");
+  Feed(s, CStepDown::SKIP, 1.0, p);
+  Window(s, 10, 0.9 * p, 1.0, p);
+  Check(Window(s, 10, 0.9 * p, 1.0, p) && s.Current() == Filter::SPLINE16, "... and its first step is Spline16");
+  Check(Drawn(Filter::LANCZOS3, true).edges && !Drawn(Filter::SPLINE16, true).edges && !Drawn(Filter::SITED, true).edges,
+        "no other filter is drawn with its edges cleaned: they leave no halo to take out");
+  // by the refreshes missed too, and never with a forced filter that is not Lanczos 3
+  CStepDown r;
+  r.WantEdges(true);
+  r.Start(-1, CStepDown::Measure::MISSED_REFRESHES);
+  for (unsigned int i = 0; i < CStepDown::SKIP; ++i)
+    r.Presented(true, p);
+  Presentations(r, 5, p);
+  Check(Presentations(r, 5, p) && r.Current() == Filter::LANCZOS3 && !r.Edges(),
+        "the same by the refreshes missed: the edges first");
+  for (int f = 0; f < FILTERS; ++f)
+  {
+    CStepDown forced;
+    forced.WantEdges(true);
+    forced.Start(f);
+    Check(forced.Edges() == (static_cast<Filter>(f) == Filter::LANCZOS3), "a forced filter: with Lanczos 3 alone");
+  }
+}
 } // namespace
 
 int main()
 {
   TestShift();
+  TestEdges();
   TestStart();
   TestSkipAndWindows();
   TestMark();

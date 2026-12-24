@@ -3612,12 +3612,12 @@ MUTANTS = [
       {'lut_src': 1}),
     # ---- the chroma of the 4:2:0 pictures that Kodi's GLES renderer draws itself
     m('chroma-step-one-window', CS, [('    const bool down = cannot || (w.behind && m_behindBefore);',
-                                      '    const bool down = cannot || w.behind;')], {'chroma_step': 7}),
-    m('chroma-step-never', CS, [('    if (!down)\n      return false;\n', '    return false;\n', 2)], {'chroma_step': 13}),
+                                      '    const bool down = cannot || w.behind;')], {'chroma_step': 12}),
+    m('chroma-step-never', CS, [('    if (!down)\n      return false;\n', '    return false;\n', 2)], {'chroma_step': 18}),
     m('chroma-step-at-the-mark', CS, [('    m_over += ms > LOADED * periodMs ? 1 : 0;',
                                        '    m_over += ms >= LOADED * periodMs ? 1 : 0;')], {'chroma_step': 1}),
-    m('chroma-step-no-skip', CS, [('    if (m_skip > 0)\n    {', '    if (false)\n    {', 2)], {'chroma_step': 15}),
-    m('chroma-step-past-sited', CS, [('Filter::SPLINE16 : Filter::SITED;', 'Filter::SPLINE16 : Filter::KODI;', 2)],
+    m('chroma-step-no-skip', CS, [('    if (m_skip > 0)\n    {', '    if (false)\n    {', 2)], {'chroma_step': 19}),
+    m('chroma-step-past-sited', CS, [('Filter::SPLINE16 : Filter::SITED;', 'Filter::SPLINE16 : Filter::KODI;')],
       {'chroma_step': 4}),
     m('chroma-step-forced-timed', CS, [('    return !m_forced && (m_filter', '    return (m_filter')], {'chroma_step': 3}),
     m('chroma-step-period-kept', CS, [('      m_frames = 0; // (another refresh rate: a window of its own)', '', 2)],
@@ -3626,7 +3626,7 @@ MUTANTS = [
       [('    if (periodMs != m_periodMs)\n    {\n      m_behindBefore = false;\n'
         '      m_frames = 0; // (another refresh rate: a window of its own)\n    }\n'
         '    if (m_frames == 0)', '    if (m_frames > 0 && periodMs != m_periodMs)\n      if (m_frames == 0)', 2)],
-      {'chroma_step': 22}),
+      {'chroma_step': 27}),
     m('chroma-start-burst', CS, [('    m_skip += WINDOW - w.frames;', '')],
       {'chroma_start': 10}),
     m('chroma-start-rate', CS, [('      m_behindBefore = false;\n      m_frames = 0;', '      m_frames = 0;',2)],
@@ -3650,9 +3650,9 @@ MUTANTS = [
     # ---- Hades: the step-down by missed refreshes where the GPU has no usable timer (CFlipChain, Presented()), and
     # what the renderer and the window system do for it (chroma_src_check.py)
     m('chroma-refresh-ignored-before', CS, [('    if (!CountingRefreshes() || !(periodMs > 0))\n      return false;',
-                                             '    return false;')], {'chroma_step': 9}),
+                                             '    return false;')], {'chroma_step': 10}),
     m('chroma-refresh-one-window', CS, [('    const bool down = w.behind && m_behindBefore;', '    const bool down = w.behind;')],
-      {'chroma_step': 5}),
+      {'chroma_step': 6}),
     m('chroma-refresh-on-timed-gpu', CS, [('    if (!CountingRefreshes() || !(periodMs > 0))', '    if (!Measuring() || !(periodMs > 0))')],
       {'chroma_step': 3}),
     m('chroma-refresh-none-measured', CS, [('           m_measure != Measure::NONE;', '           true;')], {'chroma_step': 1}),
@@ -10553,4 +10553,15 @@ MUTANTS += [
     m('playpage-src-untranslated', 'system/language-overlay/resource.language.de_de/strings.po',
       [('msgid "More than enough"\nmsgstr "Mehr als genug"', 'msgid "More than enough"\nmsgstr ""')],
       {'playpage_src': 1}),
+    # ---- (3.0) the halos of the edges of the chroma taken out, there alone
+    m('chroma-edges-rows-as-they-are', CF, [('    rows[j] = KodiChromaEdges(row, taps);', '    rows[j] = row;')], {'chroma_edges': 132}),
+    m('chroma-edges-column-as-it-is', CF, [('  return KodiChromaEdges(sum, rows);', '  return sum;')], {'chroma_edges': 132}),
+    m('chroma-edges-crests-cut', CF, [('vec2 keep = 8.0 * min(l, r)', 'vec2 keep = 0.0 * min(l, r)')], {'chroma_edges': 79}),
+    m('chroma-edges-first-code', CF, [('clamp(abs(d) * m_chromaCodes - 1.0, 0.0, 1.0)', 'min(1.0, m_chromaCodes)')],
+      {'chroma_edges': 169}),
+    m('chroma-step-edges-last', CS, [('    if (Edges())\n      m_edgesOut = true;\n    else\n', '')], {'chroma_step': 5}),
+    m('chroma-step-edges-same-tag', CS, [('static_cast<int>(m_filter) + (Edges() ? FILTERS : 0)', 'static_cast<int>(m_filter)')],
+      {'chroma_step': 1}),
+    m('chroma-step-edges-of-any-filter', CS, [('edges(e && f == Filter::LANCZOS3)', 'edges(e)')], {'chroma_step': 1}),
+    m('chroma-step-edges-next-video', CS, [('    m_edgesOut = false;\n', '')], {'chroma_step': 1}),
 ]

@@ -74,14 +74,14 @@ need(re.search(r'KodiFlipsKnown\(\)\)\s*return Measure::MISSED_REFRESHES;', cm),
      'a GPU without a timer is not measured by its missed refreshes where the flips are read')
 need(re.search(r'm_chroma\.Start\([^;]*ChromaMeasure\(\)\);', rd), 'a new video does not take ChromaMeasure()')
 # the pictures told, and what came back taken
-need(re.search(r'm_chroma\.CountingRefreshes\(\)[^;]*KodiPictureDrawn\(static_cast<int>\(m_chroma\.Current\(\)\)\)',
-               rd), 'the renderer does not tell the window system of a picture whose refresh is counted')
+need(re.search(r'm_chroma\.CountingRefreshes\(\)[^;]*KodiPictureDrawn\([^;]*: m_chroma\.Tag\(\)\)', rd), 'the renderer does not tell the window system of a picture whose refresh is counted')
 fc = body(rd, 'void CLinuxRendererGLES::ChromaFlipsCollect(')
 need('KodiFlipsTake()' in fc and 'm_chroma.Presented(' in fc, 'what the flips said is not given to the step-down')
-need('outcome.tag != static_cast<int>(m_chroma.Current())' in fc, 'a flip of a picture of the level before is taken '
+need('outcome.tag != m_chroma.Tag()' in fc, 'a flip of a picture of the level before is taken '
      'for this level')
 tc = body(rd, 'void CLinuxRendererGLES::ChromaTimerCollect(')
-need(re.search(r'MISSED_REFRESHES\)\s*\{\s*ChromaFlipsCollect\(\);', tc), 'ChromaTimerCollect() does not take the '
+need(re.search(r'bool flips = m_chroma\.HowMeasured\(\) == [\w:]*MISSED_REFRESHES;', tc) and
+     re.search(r'if \(flips\)\s*\{\s*ChromaFlipsCollect\(\);', tc), 'ChromaTimerCollect() does not take the '
      'flips on a GPU without a timer')
 # the window system: the flips of those commits
 pr = body(ws, 'void CWinSystemGbmGLESContext::PresentRender(')

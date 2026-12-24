@@ -141,12 +141,17 @@ static GLuint compile(GLenum type, const char *src, const char *what)
     return sh;
 }
 
+/* what chroma_edges_test.c, which includes this file, adds to the defines of Lanczos 3, and gives m_chromaCodes */
+static const char *MORE_DEFINES = "";
+static float CHROMA_CODES;
+
 /* the program of a layout and filter: basic (GLES 2.0) or filter (GLES 3.1) shader */
 static GLuint program(const char *tree, int filt310, enum layout l, enum filter f, const char *what)
 {
     char defines[512];
-    snprintf(defines, sizeof(defines), "%s%s%s", LAYOUT_DEFINES[l], f != KODI ? "#define KODI_CHROMA\n" : "",
-             f == LANCZOS3 ? "#define KODI_CHROMA_LANCZOS3\n" : f == SPLINE16 ? "#define KODI_CHROMA_SPLINE16\n" : "");
+    snprintf(defines, sizeof(defines), "%s%s%s%s", LAYOUT_DEFINES[l], f != KODI ? "#define KODI_CHROMA\n" : "",
+             f == LANCZOS3 ? "#define KODI_CHROMA_LANCZOS3\n" : f == SPLINE16 ? "#define KODI_CHROMA_SPLINE16\n" : "",
+             f == LANCZOS3 ? MORE_DEFINES : "");
     char *vs = load(tree, filt310 ? "3.1" : "2.0", filt310 ? "gles310_yuv2rgb.vert" : "gles_yuv2rgb.vert",
                     filt310 ? "" : LAYOUT_DEFINES[l]);
     char *fs = load(tree, filt310 ? "3.1" : "2.0", filt310 ? "gles310_yuv2rgb_filter.frag" : "gles_yuv2rgb_basic.frag",
@@ -369,6 +374,8 @@ static int draw(GLuint prog, int filt310, GLuint tex[3], const struct siting *s,
         glUniform4f(ls, CW, CH, 1.0f / CW, 1.0f / CH);
     if (lh >= 0)
         glUniform2f(lh, (float)s->x, (float)s->y);
+    if (glGetUniformLocation(prog, "m_chromaCodes") >= 0)
+        glUniform1f(glGetUniformLocation(prog, "m_chromaCodes"), CHROMA_CODES);
     glViewport(0, 0, ow, oh);
     glDisable(GL_BLEND);
     const GLfloat vert[4][3] = {{0, 0, 0}, {(float)ow, 0, 0}, {(float)ow, (float)oh, 0}, {0, (float)oh, 0}};
@@ -464,13 +471,9 @@ static void one(const char *tree, int filt310, enum layout l, enum filter f, con
     glDeleteProgram(prog);
 }
 
-int main(int argc, char **argv)
+/* an OpenGL ES 3.1 context with textures of 16 bits, current */
+static int context(void)
 {
-    if (argc < 2) {
-        fprintf(stderr, "usage: chroma_shader_test <Kodi tree>\n");
-        return 2;
-    }
-    const char *tree = argv[1];
     EGLDisplay dpy = EGL_NO_DISPLAY;
     PFNEGLGETPLATFORMDISPLAYEXTPROC get = (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
     if (get)
@@ -483,19 +486,31 @@ int main(int argc, char **argv)
     if (dpy == EGL_NO_DISPLAY || !eglInitialize(dpy, &major, &minor) || !eglBindAPI(EGL_OPENGL_ES_API) ||
         !eglChooseConfig(dpy, cfgAttr, &cfg, 1, &n) || !n) {
         printf("FAIL: no EGL display of OpenGL ES 3\n");
-        return 1;
+        return 0;
     }
     EGLContext ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctxAttr);
     EGLSurface pb = eglCreatePbufferSurface(dpy, cfg, pbAttr);
     if (ctx == EGL_NO_CONTEXT || pb == EGL_NO_SURFACE || !eglMakeCurrent(dpy, pb, pb, ctx)) {
         printf("FAIL: no OpenGL ES 3.1 context\n");
-        return 1;
+        return 0;
     }
     if (!strstr((const char *)glGetString(GL_EXTENSIONS), "GL_EXT_texture_norm16")) {
         printf("FAIL: no GL_EXT_texture_norm16\n");
-        return 1;
+        return 0;
     }
     printf("GL_RENDERER %s\n", (const char *)glGetString(GL_RENDERER));
+    return 1;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2) {
+        fprintf(stderr, "usage: chroma_shader_test <Kodi tree>\n");
+        return 2;
+    }
+    const char *tree = argv[1];
+    if (!context())
+        return 1;
     const double scales[2] = {1.0, 2.5};
     for (int l = NV12_RRG; l <= YV12; ++l)
         for (int f = KODI; f <= LANCZOS3; ++f)

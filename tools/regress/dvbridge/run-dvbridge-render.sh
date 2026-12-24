@@ -54,7 +54,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min sdrshadows l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside preview passes raster1080"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min sdrshadows l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside preview passes plainchroma raster1080"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -2944,6 +2944,44 @@ pack;engine;dvbridge_render.c;other raster;a frame packed for a raster that is n
 form;engine;dvbridge_metadata.h;as they are given;the offsets of the RPU sent as they are
 M
   rg_rm "$O/chart.yuv"
+}
+
+# The chroma of the pictures that are no Dolby Vision without the halo that Lanczos 3 leaves beside an edge
+# (plainchroma_test.c, 3.0): off, the bytes of before; on, nothing beyond the two colours of an edge but a code or so,
+# and a fine pattern as the filter gives it (its crests are the picture's); a picture of Dolby Vision, whose chroma the
+# standard scales up, the same bytes. Four mutants must each fail their check: that chroma cleaned too, a picture
+# drawn again that does not know about it, and in libplacebo the crests cut and the halo measured too small.
+stage_plainchroma() {
+  local K L F O v m want
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  rg_inputs "$LIST" "$IN" > /dev/null || rg_fail "inputs"
+  O=$RG_W/plainchroma; rg_fresh "$O"
+  rg_bridge "$K" "$L" "$F" "$TS/plainchroma_test.c" "$O/t" ||
+    { rg_item plainchroma FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  rg_log "$O/plainchroma.log" gpu nice -n 19 timeout 1200 "$O/t" "$IN/profile8.meta"
+  rg_rm "$O/t"
+  v=$(rg_pass "$O/plainchroma.log" '^PASSED: 0 failed$')
+  rg_item plainchroma "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/plainchroma.log") checks"
+  while IFS=';' read -r m want; do
+    case $m in
+      lp-*) v=$(lpvar "plainchroma-${m#lp-}" "$TS/lp-mut-plainchroma-${m#lp-}.py") &&
+              rg_bridge "$K" "$v" "$F" "$TS/plainchroma_test.c" "$O/$m" ;;
+      *) mutant "plainchroma-$m" "$TS/mut-plainchroma-$m.py" dvbridge_render.c &&
+           rg_bridge "$RG_W/mut/plainchroma-$m" "$L" "$F" "$TS/plainchroma_test.c" "$O/$m" ;;
+    esac || { rg_item "plainchroma-mutant-$m" FAILED "the mutant no longer applies or does not build"; continue; }
+    rg_log "$O/$m.log" gpu nice -n 19 timeout 1200 "$O/$m" "$IN/profile8.meta"
+    if grep -a -q "^FAIL: $want" "$O/$m.log"; then
+      rg_item "plainchroma-mutant-$m" PASSED "caught by \"$want\": $(grep -a -c '^FAIL:' "$O/$m.log") checks fail"
+    else
+      rg_item "plainchroma-mutant-$m" FAILED "NOT CAUGHT by \"$want\": $(grep -a -c '^FAIL:' "$O/$m.log") checks fail"
+    fi
+    rg_rm "$O/$m" "$RG_W/mut/plainchroma-$m" "$RG_W/lp-plainchroma-${m#lp-}"
+  done <<'M'
+dv;Dolby Vision: on, the same bytes
+key;HDR10, upright edges
+lp-crest;HDR10, a sine
+lp-codes;HDR10, upright edges
+M
 }
 
 rg_main "$STAGES" "$@"
