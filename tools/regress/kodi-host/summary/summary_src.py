@@ -257,13 +257,14 @@ need('si->m_framesSent += AudioTime::PacketFrames(info.GetDuration(), info.m_sam
      'music: count whole passthrough units before adding them to the track position')
 app = read('xbmc/application/ApplicationPlayer.cpp')
 video = body(read('xbmc/cores/VideoPlayer/VideoPlayer.cpp'), 'bool CVideoPlayer::CloseFile(')
+upnp = body(read('xbmc/network/upnp/UPnPPlayer.cpp'), 'bool CUPnPPlayer::CloseFile(')  # before every way out of it
 need('SetPlayerOwner(m_pPlayer.get());' in body(app, 'void CApplicationPlayer::CreatePlayer(') and
      'SetPlayerOwner(nullptr);' in body(app, 'std::shared_ptr<IPlayer> CApplicationPlayer::LetGoOfPlayer(') and
      'if (CServiceBroker::GetDataCacheCore().ResetForPlayer(this))\n    m_processInfo->SetDataCache(' in video and
      'ResetForPlayer(this);' in body(music, 'bool PAPlayer::CloseFile(') and
      'ResetForPlayer(this);' in body(read('xbmc/cores/ExternalPlayer/ExternalPlayer.cpp'),
                                     'bool CExternalPlayer::CloseFile(') and
-     body(read('xbmc/network/upnp/UPnPPlayer.cpp'), 'bool CUPnPPlayer::CloseFile(').count('ResetForPlayer(this);') == 2,
+     upnp.count('return ') == len(re.findall(r'ResetForPlayer\(this\);\n +return ', upnp)) > 0,
      'a late close resets only the cache it still owns')
 for path in ('addons/skin.estuary/xml/Variables.xml', 'system/hades/HadesIncludes.xml'):
     overview = read(path).partition('<variable name="HadesOvAudioOutVar">')[2].partition('</variable>')[0]

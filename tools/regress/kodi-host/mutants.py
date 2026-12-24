@@ -6445,6 +6445,8 @@ MUTANTS = [
     m('summary-src-no-early-return', EGLES,
       [('  if (!summary && !publishing.values && !m_playerInfoShown)\n    return;\n', '  if (false)\n    return;\n')],
       {'summary_src': 1}),
+    m('summary-src-upnp-way-out', 'xbmc/network/upnp/UPnPPlayer.cpp', [('      stopped = false;\n', '      return false;\n')],
+      {'summary_src': 1}),
     # ---- (2.0) Dolby Vision through a DisplayPort to HDMI converter or a passive dual-mode adaptor (issue #57,
     # output/dvconverter_test.cpp): what Automatic offers after the test (the rule before: never), Off, the
     # verdicts, the identity of the converter and its words, the tests kept and their file, when the test
