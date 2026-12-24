@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:24:16 +0000
+Subject: [PATCH] [Video] Open the kept listing on return to a slow SMB folder
+
+Kodi keeps on disc a listing that took over a second and opens it on
+the next visit. The return from full screen deleted that copy and asked
+the server again, so a large or slow folder made the user wait for the
+whole listing after every video.
+
+Use the kept listing when there is one, and keep a new one that was
+slow, as any other visit to the folder does. The checks of the source,
+profile and account come first, and the filter and selection return.
+
+Fixes: eb9adc8a335b ("[Video] Return to the active SMB folder after playback")
+---
+ xbmc/windows/GUIMediaWindow.cpp | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/windows/GUIMediaWindow.cpp b/xbmc/windows/GUIMediaWindow.cpp
+index a52b7f09e0005c20a7ab2b8caf64942de597f25a..3fe58140d7702b35e5eec525b3967e0caca0cc52 100644
+--- a/xbmc/windows/GUIMediaWindow.cpp
++++ b/xbmc/windows/GUIMediaWindow.cpp
+@@ -181,6 +181,17 @@ struct CGUIMediaWindow::VideoShare
+ 
+   void List(CGUIMediaWindow& window)
+   {
++    if (!Current(window) || !Matches())
++      return;
++
++    // A slow folder has its listing on disc. Open it at once, as GetDirectory() does.
++    if (auto kept = std::make_unique<CFileItemList>(path);
++        kept->Load(window.GetID()) && kept->GetPath() == path)
++    {
++      items = std::move(kept);
++      return;
++    }
++
+     using Result = XFILE::CVirtualDirectory::ListingResult;
+     XFILE::CVirtualDirectory folder(window.m_rootDir);
+     folder.ReleaseDirImpl();
+@@ -199,7 +210,11 @@ struct CGUIMediaWindow::VideoShare
+       if (result == Result::LISTED)
+       {
+         if (fresh->GetPath() == path)
++        {
++          if (elapsed > 1s && fresh->CacheToDiscIfSlow())
++            fresh->Save(window.GetID());
+           items = std::move(fresh);
++        }
+         return;
+       }
+ 
+@@ -404,7 +419,7 @@ bool CGUIMediaWindow::OnMessage(CGUIMessage& message)
+     }
+ 
+     if (share->items && share->Matches())
+-      Refresh(true);
++      Refresh();
+     else
+     {
+       m_videoShare.reset();
