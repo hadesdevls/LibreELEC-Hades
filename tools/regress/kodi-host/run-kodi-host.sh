@@ -69,9 +69,10 @@
 #             and the HDR tunnel on a retry or a repeated picture (output/hdr_tunnel.py)
 #             Dolby Vision start and end frames and their diagnostics (output/dv_signal.py)
 #             First visible picture, retries and texture reuse on the three paths (output/first_draw.py)
-#   linkdepth the depth of the link (LinkDepth.h) and what in the sources writes "max bpc" (src_check.py); the depth
-#             that amdgpu, i915 and xe say they send, for the player information (linkbpc_test.cpp: LinkBpc.h on a
-#             debugfs made for it; its callers in src_check.py)
+#   linkdepth the depth of the link (LinkDepth.h) and what in the sources writes "max bpc" (src_check.py); what the
+#             output sends as its driver says it, for the player information and the log (outputsaid_test.cpp:
+#             OutputSaid.h on a debugfs made for it; its callers in src_check.py), and its bits alone where an older
+#             kernel says no more (linkbpc_test.cpp: LinkBpc.h)
 #   fix       a render that libplacebo failed (dvbridge_render.c on the software GPU, a real profile 7 stream as
 #             input), the reads of the connector (DRMConnector.cpp), what a replacement retires (RetiredKept.h),
 #             the callers of both, the list of the audio outputs (ActiveAESink.cpp), and in the source what kodi.log
@@ -945,7 +946,7 @@ build() {
       playpage_src) cp $S/playpage/playpage_src.py $D/t ;;
       *_test) $CXX ${WERR:-} -Wshadow $SAN -I $X -I $K/$GB -I $S/output/presfix $S/output/presfix/$t.cpp -o $D/t ;;
       linkdepth) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/linkdepth/linkdepth_test.cpp -o $D/t ;;
-      linkbpc) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/linkdepth/linkbpc_test.cpp -o $D/t ;;
+      linkbpc|outputsaid) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/linkdepth/${t}_test.cpp -o $D/t ;;
       src_check) cp $S/linkdepth/src_check.py $D/t ;;
       render_refused) RG_BRIDGE_SKIP="dvbridge_fel dvbridge_dmabuf" EXTRA_CF="$SAN" \
                         LDEXTRA="$SAN -Wl,--wrap=pl_renderer_get_errors" \
@@ -1756,7 +1757,7 @@ run() {
     linebreak) $D/t $D/ref.txt ;;
     # (its files in a folder of its own under the test's)
     lang-overlay) timeout 120 $D/t $D/work ;;
-    linkbpc) timeout 60 $D/t $D/work ;;
+    linkbpc|outputsaid) timeout 60 $D/t $D/work ;;
     lang-src) $RG_PY $D/t $K ;;
     *) $D/t ;;
   esac
@@ -1781,6 +1782,7 @@ pass_re() {
     *_test) echo '(-TEST PASSED|^HDRSETTLE-TEST: [1-9][0-9]* checks, 0 failed)' ;;
     linkdepth) echo 'LINKDEPTH-TEST PASSED' ;;
     linkbpc) echo 'LINKBPC-TEST PASSED' ;;
+    outputsaid) echo 'OUTPUTSAID-TEST PASSED' ;;
     src_check) echo '^SRC-CHECK PASSED' ;;
     render_refused) echo '^RENDER-REFUSED PASSED' ;;
     drmconnector-*) echo ' PASSED \(0 failed\)$' ;;
@@ -2636,8 +2638,8 @@ for line in open(sys.argv[1], encoding="utf-8"):
   mutants_clean
 }
 stage_linkdepth() {
-  check linkdepth linkbpc src_check
-  mutants linkdepth linkbpc src_check
+  check linkdepth linkbpc outputsaid src_check
+  mutants linkdepth linkbpc outputsaid src_check
   mutants_clean
 }
 # the FFmpeg of bluray_analysis_test.cpp: the MPEG-TS demuxer and the decoders and parsers of the streams of its clips

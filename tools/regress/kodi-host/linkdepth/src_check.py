@@ -326,28 +326,46 @@ check('SETTING_VIDEOSCREEN_HADESPASSIVEDEEP = "videoscreen.hadespassivedeep";' i
       "<level>3</level>" in pd.group(1) and "<default>false</default>" in pd.group(1) and
       'name="supportspassivedeep"' in pd.group(1),
       "S4 ... which is Expert, off by default, and shown where an amdgpu DisplayPort output is")
-# S5 (3.0) the depth that amdgpu, i915 and xe say they send (LinkBpc.h): the page says it where it is known, before the
-# limit, and what the kernel said of HDR with its format after it; it is asked with every publication of what goes out,
-# so that the summary has it too, and the file is read by the reader's task alone, on a thread of the job manager.
-ob = nocomm(body(gles, "unsigned int CWinSystemGbmGLESContext::OutputBpcSaid("))
+# S5 (3.0) what the output sends, as its driver says it (OutputSaid.h): the page says it where it is known, before what
+# was asked for; it is asked with every publication of what goes out, so that the summary has it too, and read by a task
+# of the job manager alone; the page tells a difference from what was asked for only while it is open and once it stays.
+os5 = nocomm(body(gles, "OUTPUT_SAID::Said CWinSystemGbmGLESContext::OutputSaid("))
+rd5 = nocomm(body(gles, "std::function<OUTPUT_SAID::Said()> CWinSystemGbmGLESContext::OutputReading("))
+la5 = nocomm(body(gles, "void CWinSystemGbmGLESContext::LogOutputAround("))
 pi = nocomm(body(gles, "void CWinSystemGbmGLESContext::PublishPlayerInfo("))
 pd2 = nocomm(body(gles, "void CWinSystemGbmGLESContext::PublishDVInfo("))
-check(before(pi, 'm_playerInfoDriver == "nvidia-drm"', "OutputBpcSaid(publishing.values)", 'depthkind"] = "reported"',
-             'depthkind"] = "upto"', 'depthkind"] = "link"', 'depthkind"] = "dv"') and
-      re.search(r'else if \(const unsigned int said = OutputBpcSaid\(publishing\.values\)\)\s*\{\s*'
-                r'info\["hades\.out\.depthkind"\] = "reported";\s*info\["hades\.out\.depth"\] = std::to_string\(said\);\s*\}'
+check(before(pi, "OutputSaid(publishing.values)", "said = OUTPUT_SAID::OfNvidia(link, nvidiaBpc);",
+             'depthkind"] = "reported"', 'depthkind"] = "upto"', "if (link.Known())", "if (said.link.Known())",
+             'depthkind"] = "dv"', 'depthkind"] = "link"') and
+      re.search(r'else if \(const unsigned int depth = said\.link\.bpc\)\s*\{\s*'
+                r'info\["hades\.out\.depthkind"\] = "reported";\s*info\["hades\.out\.depth"\] = std::to_string\(depth\);\s*\}'
                 r'\s*else if \(bpc\)', pi) is not None,
       "S5 the page says the depth that the driver says before the limit")
-check(before(pd2, "PublishDisplayDeclares();", "OutputBpcSaid(false);", "PublishPlaybackSummary("),
-      "S5 ... it is asked with every publication, before the summary")
-check("GetJobManager()->Submit(" in ob and "LB::Read(" not in ob and gles.count("LINK_BPC::Read(") == 0 and
-      gles.count("_current_bpc") == 0,
+check(re.search(r'if \(said\.link\.Known\(\)\)\s*\{\s*info\["hades\.out\.depthkind"\] = "link";\s*'
+                r'info\["hades\.out\.depth"\] = std::to_string\(said\.link\.bpc\);\s*'
+                r'info\["hades\.out\.linkformat"\] = DVBRIDGE::LINK::DisplayName\(said\.link\.format\);', pi) is not None,
+      "S5 ... and its format with it, in SDR too, before what it answered to a question about HDR")
+check(before(pi, "if (publishing.values)\n        {\n          asked.signal", "OUTPUT_SAID::Compare(said, asked, byMode)",
+             "if (m_outputDiffers->Holds(text, now))", 'info["hades.out.differs"] = text;'),
+      "S5 ... and a difference from what was asked for, with the page open, once it stays")
+check(before(pd2, "PublishDisplayDeclares();", "OutputSaid(false);", "PublishPlaybackSummary(info, now);",
+             "if (!force)\n    LogOutputAround(now);"),
+      "S5 ... it is asked with every publication, before the summary, and logged around a video after it")
+check("GetJobManager()->Submit(" in os5 and "Read(" not in os5 and gles.count("LINK_BPC::Read(") == 0 and
+      gles.count("OUTPUT_SAID::Read(") == 1 and "{ return OUTPUT_SAID::Read(file, bpcFile); };" in rd5 and
+      gles.count("_current_bpc") == 0 and gles.count("hades_output") == 0,
       "S5 ... and read only by the reader, on a thread of the job manager")
-check(before(ob, "!drm->SelectedModeOnOutput()", "return 0;", "GetPropertyValue(name)"),
+check(before(rd5, "fcntl(drm->GetFileDescriptor(), F_DUPFD_CLOEXEC, 0)", "close(*opened);", "return [fd, id =",
+             "drmModeObjectGetProperties(*fd, id, DRM_MODE_OBJECT_CONNECTOR)", "OUTPUT_SAID::OfNvidia(linkSaid, bpcSaid)") and
+      before(la5, "GetJobManager()->Submit(", "reading()") and la5.count("reading()") == 1,
+      "S5 ... nvidia-drm too, with a descriptor of its own, and for the lines of the log")
+check(before(os5, "!drm->SelectedModeOnOutput()", "return {};", "GetPropertyValue(name)"),
       "S5 ... not while a mode waits for its commit")
-check(all(x in ob for x in ("mode->clock", "mode->htotal", "mode->vtotal", 'value("max bpc")',
-                            'value("HDR_OUTPUT_METADATA") != 0', 'value("Colorspace")',
-                            'value("color format")', "m_displayDeclaresGen", "HoldsOutput()")),
-      "S5 ... for the output as it is: its display, mode, limit, HDR, colour and transport")
+check(all(x in os5 for x in ("mode->clock", "mode->htotal", "mode->vtotal", 'value("max bpc")', "ReadOutputEotf()",
+                             "HDR10PlusSent()", 'value("Colorspace")', 'value("color format")', 'value("Broadcast RGB")',
+                             "m_displayDeclaresGen", "HoldsOutput()")),
+      "S5 ... for the output as it is: its display, mode, limit, HDR, colour, range and transport")
+check(before(la5, "bool sdrMenus = !m_hdr10Menus;", "sdrMenus = sdrMenus && !m_dvMenus;", "OUTPUT_SAID::LineOf("),
+      "S5 ... and an output that stays in HDR after a video is a warning only with the menus in SDR")
 print("%s: %d failed" % ("SRC-CHECK PASSED" if not failures else "SRC-CHECK FAILED", failures))
 sys.exit(1 if failures else 0)

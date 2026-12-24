@@ -109,6 +109,10 @@ SAMPLES = {
     # times): at the widest, 16 (a video at 6 fps on a display whose VRR starts at 90 Hz)
     "hades.out.vrrtext": [("$ADDON[skin.estuary 54307]", "16")],
     "hades.out.colorspace": ["Default", "BT2020_RGB", "BT2020_YCC", "DCI-P3_RGB_D65"],  # what Hades sets
+    # W what the driver says of it (OutputSaid.h): the colorimetry and, in the words of the interface, the range
+    "hades.out.colour": ["BT.2020, $ADDON[skin.estuary 52008]", "BT.2020, $ADDON[skin.estuary 52009]"],
+    "hades.out.differs": [("$LOCALIZE[66170]", "SDR, BT.709", "HDR10+, BT.2020"),
+                          ("$LOCALIZE[66170]", "10 bits, YCbCr 4:2:2", "12 bits, YCbCr 4:2:2")],
     "hades.out.depth": ["8", "10", "12"],
     "hades.out.linkformat": ["RGB", "YCbCr 4:4:4", "YCbCr 4:2:2", "YCbCr 4:2:0"],  # DVBridgeLink.h DisplayName()
     "hades.out.fbformat": ["XR24", "AR30", "AB4H", "XB4H"],  # FourccName()
