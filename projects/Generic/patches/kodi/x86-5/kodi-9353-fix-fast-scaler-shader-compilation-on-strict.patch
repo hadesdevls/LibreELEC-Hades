@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Stephan Sundermann <stephansundermann@gmail.com>
+Date: Thu, 17 Dec 2026 20:04:35 +0100
+Subject: [PATCH] [GLES] Fix FAST scaler shader compilation on strict GLES 3.1
+ drivers
+
+Strict GLSL ES 3.10 compilers reject texture2D() and require #version
+on the first line of both shader stages. Use texture() for chroma and
+dithering, keeping texture2D() for GLES 2.0 users of the shared code.
+(cherry picked from commit 1d6bbe3c6150e406e4f2c54afd17d7604910b50d)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ system/shaders/GLES/2.0/gles_dither_body.frag       |  4 ++++
+ system/shaders/GLES/3.1/gles310_yuv2rgb.vert        |  4 ++--
+ system/shaders/GLES/3.1/gles310_yuv2rgb_filter.frag | 12 ++++++------
+ 3 files changed, 12 insertions(+), 8 deletions(-)
+
+diff --git a/system/shaders/GLES/2.0/gles_dither_body.frag b/system/shaders/GLES/2.0/gles_dither_body.frag
+index bdcf377af96372df3a8e277ff5829975b85cb7c4..bcc47d886d9e90072d9a431d416ad9898f98b425 100644
+--- a/system/shaders/GLES/2.0/gles_dither_body.frag
++++ b/system/shaders/GLES/2.0/gles_dither_body.frag
+@@ -2,7 +2,11 @@
+   if (m_ditherEnabled > 0.0)
+   {
+     vec2 ditherpos = gl_FragCoord.xy / m_dithersize;
++#if __VERSION__ >= 300
++    float ditherval = texture(m_dither, ditherpos).r * 16.0;
++#else
+     float ditherval = texture2D(m_dither, ditherpos).r * 16.0;
++#endif
+     rgb = floor(rgb * m_ditherquant + ditherval) / m_ditherquant;
+   }
+ #endif
+diff --git a/system/shaders/GLES/3.1/gles310_yuv2rgb.vert b/system/shaders/GLES/3.1/gles310_yuv2rgb.vert
+index c794dd01d447ea73c597182d5e96d21d7d434272..81f728cc1b5b792c0207de4ad1d1908717311e54 100644
+--- a/system/shaders/GLES/3.1/gles310_yuv2rgb.vert
++++ b/system/shaders/GLES/3.1/gles310_yuv2rgb.vert
+@@ -1,3 +1,5 @@
++#version 310 es
++
+ /*
+  *  Copyright (C) 2024 Team Kodi
+  *  This file is part of Kodi - https://kodi.tv
+@@ -6,8 +8,6 @@
+  *  See LICENSES/README.md for more information.
+  */
+ 
+-#version 310 es
+-
+ in vec4 m_attrpos;
+ in vec2 m_attrcordY;
+ in vec2 m_attrcordU;
+diff --git a/system/shaders/GLES/3.1/gles310_yuv2rgb_filter.frag b/system/shaders/GLES/3.1/gles310_yuv2rgb_filter.frag
+index 05bb66b259e240e4cd867ed6b28cef17da89f170..fa82a52edf4abd6617d9fdf01f9ea2865dde7928 100644
+--- a/system/shaders/GLES/3.1/gles310_yuv2rgb_filter.frag
++++ b/system/shaders/GLES/3.1/gles310_yuv2rgb_filter.frag
+@@ -1,3 +1,5 @@
++#version 310 es
++
+ /*
+  *  Copyright (C) 2024 Team Kodi
+  *  This file is part of Kodi - https://kodi.tv
+@@ -6,8 +8,6 @@
+  *  See LICENSES/README.md for more information.
+  */
+ 
+-#version 310 es
+-
+ precision highp float;
+ // Hades: the samples at full precision too (a lowp sample may be a 16-bit float; the filters add up to 36
+ // of them, some with negative weights)
+@@ -99,15 +99,15 @@ void main()
+ #elif defined(XBMC_YV12) || defined(XBMC_NV12)
+ 
+   yuv = vec4(filter_0(m_sampY, m_cordY),
+-             texture2D(m_sampU, m_cordU).g,
+-             texture2D(m_sampV, m_cordV).a,
++             texture(m_sampU, m_cordU).g,
++             texture(m_sampV, m_cordV).a,
+              1.0);
+ 
+ #elif defined(XBMC_NV12_RRG)
+ 
+   yuv = vec4(filter_0(m_sampY, m_cordY),
+-             texture2D(m_sampU, m_cordU).r,
+-             texture2D(m_sampV, m_cordV).g,
++             texture(m_sampU, m_cordU).r,
++             texture(m_sampV, m_cordV).g,
+              1.0);
+ 
+ #endif
