@@ -8,6 +8,8 @@ During video playback, press **O** to open the skin's player information. If the
 
 To open the Hades pages directly, assign `ActivateWindow(hadesplayerinfo)` to a remote button or a keyboard shortcut. A skin can supply `DialogHadesPlayerInfo.xml`. Hades supplies the dialog when that file is absent.
 
+With *Show the player information of Hades first* on (`videoscreen.hadesplayerinfofirst`, 2.1), **O** opens the Hades pages in such a skin, the second press the skin's own dialog, and the third closes it. `ActivateWindow(hadesplayerinfo,playback)` opens them on the Playback page.
+
 In 2.1 a skin that provides the full set of pages, including the overview and Dolby Vision, can use `<window hadesplayerinfo="full">` in `DialogPlayerProcessInfo.xml`. Set `hadesplayerinfo="partial"` to keep the second press available, for example when a page depends on an optional add-on. Without this attribute Hades recognizes the original Estuary and standalone page layouts after resolving includes. A badge or a single property alone keeps the second press available.
 
 ### Picture profiles in player information
@@ -15,6 +17,29 @@ In 2.1 a skin that provides the full set of pages, including the overview and Do
 `hades.pic.reason` describes the current selection in the language of the interface. It includes the position in the list for a selected profile. For an automatic match it gives the conditions that mattered, such as 23.976 fps or the mastering peak range. A manual choice can apply even if the video does not meet those conditions. If no profile applies, the line distinguishes an automatic miss from a manual choice to keep each setting as it is.
 
 Label the reason **Picture profile** even when `hades.pic.profile` (the name) is empty. Both are details of the current video. A match can leave `hades.pic.changed` empty. Use the [same sample](#reading-details-from-a-python-add-on) for all three fields. Treat the reason as display text and leave room for it to scroll.
+
+### The Playback page
+
+Since 2.1, while the player information is open:
+
+| Property | What it holds |
+| --- | --- |
+| `hades.conn.code` | `plenty`, `tight`, `short`, `waiting` (the player waits for it) or `complete` (all of the file is here); empty where the source does not say. `hades.conn.state` is the same in words |
+| `hades.conn.from`, `.arriving`, `.takes`, `.fastest`, `.ahead`, `.least`, `.emptyin`, `.out`, `.note` | Where the video is read from, what arrives, what the film takes on average, the most that arrived, how much is held ahead, the least that was, when it would run out, the times it did, and why nothing is known |
+| `hades.conn.arrivingbar`, `.takesbar` | What arrives and what the film takes, as two bars of the same scale: whole numbers from 0 to 100, the larger one 100. A `progress` control takes them with `<info>Window(Home).Property(...)</info>` |
+| `hades.ev.lost` | The pictures lost since the video began, in words |
+| `hades.ev.1.time`, `hades.ev.1.text` to `hades.ev.8.*` | The last events, the newest first |
+| `hades.fix.name`, `hades.fix.value` | The setting that decides what the first line says, and its value; empty where there is none to change |
+| `hades.mini.corner`, `hades.mini.gaveway` | The corner of the line over the video, and `yes` where it went away for this video |
+| `hades.share.file`, `hades.share.image` | The text of this playback that was saved, and the picture of its QR code |
+
+| Built-in function | What it does |
+| --- | --- |
+| `PlayerControl(HadesRemedy)` | Opens the setting of `hades.fix.name` over the video |
+| `PlayerControl(HadesMiniLine)` | Asks for the corner of the line over the video |
+| `PlayerControl(HadesSharePlayback)` | Saves the text of this playback and shows its QR code, opening the page first where it is closed |
+
+The line over the video is the dialog `DialogHadesMiniInfo.xml`, which a skin can supply. Its text is the property `hades.mini.text` of that dialog. The dialog is moved to the corner that is set, and `hades.mini.right` is `yes` where the line ends at that corner instead of beginning at it.
 
 ### SDR output in the Video tab
 

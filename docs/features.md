@@ -43,6 +43,30 @@ Nothing here replaces anything that LibreELEC does. Without a Dolby Vision TV, m
 
 **Status.** Seen working on an RTX 4080 SUPER with an LG C5 (author), and, with changing the output from the on-screen controls, on a Ryzen 7 5800H (user); see [what has been tested](tested.md).
 
+### What arrives, and what happened: the Playback page
+
+**What it does.** The last page of the player information is about the playback itself. *Connection* says where the video is read from (this device, the home network or the Internet), and in plain words whether what arrives is more than enough, just enough or not enough. Beside it, two bars compare what arrives with what the film needs, and under it is how much is held ahead; if the video ran out of data, when. What cannot be known is not shown: an HLS stream or an input stream add-on does not say what it reads. *Since it began* says how many pictures were lost, and lists what went wrong with the minute of the film (pictures lost, waits for data, a new synchronization of sound and picture, another output). What a start, a seek or a pause loses by design does not count.
+
+Where the first line of the panel names something that one setting of Kodi or Hades decides, *Change it here* opens that setting over the video, without stopping it. It is offered only for settings that the chosen level of settings shows, and asks for the code where the settings are locked.
+
+The rows with a technical term (FEL, L1, L5, dialogue level, FRL and others) explain it at the foot of the panel when they have the focus: go to the "?" in the corner, then up.
+
+*Share this playback* writes what the panel shows in a short text, `/storage/logfiles/hades-playback-<date>.txt`, and shows it as a QR code for a phone. It has no title, file name, address, user name or network name, and nothing is sent anywhere.
+
+**You would want it** when a film stops to load, to know whether the connection is the cause; to understand what a row says; or to tell somebody what you see without a photo of the screen.
+
+**Where.** Press O while a video plays, then go right to *Playback*. In a skin without these pages, press O twice, or turn on *Settings > Player > Videos > Player information > Show the player information of Hades first* (Advanced) for them to open with the first press.
+
+**Status.** Not tried on hardware yet.
+
+### A line that stays over the video
+
+**What it does.** A small line in a corner says what plays while you watch: the format, the sound, the bitrate and the pictures lost. It goes away under menus and with the video paused under its controls. It stays inside the picture, never over a black bar, since the Dolby Vision metadata say where the bars are. Where the graphics chip has to draw the picture in a simpler way because something is over it, the line goes away for the rest of that video.
+
+**Where.** The *Playback* page of the player information (O), or *Settings > Player > Videos > Player information > Line over the video*: the corner, or off (the default).
+
+**Status.** Not tried on hardware yet. While it shows, frames are composed with it over the picture, as with any menu.
+
 ### The video analyzer
 
 **What it does.** Over a video that plays: a histogram of the brightness in cd/m² (HDR) or IRE (SDR) with the peak of the video and of your display; the waveform of the brightness, of RGB or the RGB parade; the colors on the CIE 1931 chart with the BT.709, P3 and BT.2020 gamuts; the peak and the average over time; where the picture clips; the picture profile that applies; and, where Hades maps the picture to your display, the picture as it comes in against the picture as it goes out. It measures on the graphics card a few times a second and never changes the picture or the Dolby Vision signal. Turned off, nothing of it runs.
