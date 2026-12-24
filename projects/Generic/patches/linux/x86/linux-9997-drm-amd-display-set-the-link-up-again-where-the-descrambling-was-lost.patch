@@ -1,0 +1,435 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:18:49 +0000
+Subject: [PATCH] drm/amd/display: set the link up again where the descrambling
+ was lost
+
+A display can keep the scrambling setup of its HDMI link after a
+hot-plug event and stop descrambling it. The driver read TMDS_Config,
+found it right, and left a black screen.
+
+Where TMDS_Config is right, read Scrambler_Status and Status_Flags_0 as
+well, and set the output up again by the rules of
+drm_hdmi_descrambling.h, the same as on i915. Those repairs count with
+the ones of a lost TMDS_Config. The output stays off for 300 ms before
+its link comes up, only for them, as i915 does by default.
+
+DC reads Scrambler_Status right after it sends the link, too soon to
+tell, and does not use the answer. So the display is looked at once more
+a second after a mode set above 340 MHz, until it is known to fill the
+register in, and eight times at most. That look never sets anything up.
+
+The new parameter amdgpu.hdmi_descrambling has the values of the one of
+i915: 0 only writes the loss to the kernel log, 1 is the default, and 2
+also acts for a display that has never said that it descrambles a link.
+The kernel log has what the display answers at the first look after each
+hot-plug event, and at a later one where that changes.
+
+A display that never fills the register in, a link at 340 MHz or less,
+and one whose SCDC cannot be read are left as they were. Not tried on
+hardware.
+---
+ .../gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c |  10 +
+ .../gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h |  10 +
+ .../display/amdgpu_dm/amdgpu_dm_connector.c   | 181 ++++++++++++++++--
+ .../display/amdgpu_dm/amdgpu_dm_connector.h   |   4 +
+ drivers/gpu/drm/amd/display/dc/dc.h           |   2 +
+ .../gpu/drm/amd/display/dc/link/link_dpms.c   |   6 +
+ 6 files changed, 201 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+index 2c7a2816dc5d..682f549b09a9 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -5658,6 +5658,16 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	}
+ 	spin_unlock_irqrestore(&adev_to_drm(adev)->event_lock, flags);
+ 
++	/* Hades: the HDMI links that this commit set up */
++	for_each_new_connector_in_state(state, connector, new_con_state, i) {
++		if (!new_con_state->crtc)
++			continue;
++		new_crtc_state = drm_atomic_get_new_crtc_state(state, new_con_state->crtc);
++		if (new_crtc_state && new_crtc_state->active &&
++		    drm_atomic_crtc_needs_modeset(new_crtc_state))
++			amdgpu_dm_hdmi_link_set_up(connector, to_dm_crtc_state(new_crtc_state));
++	}
++
+ 	/* Signal HW programming completion */
+ 	drm_atomic_helper_commit_hw_done(state);
+ 
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+index c0b0b8bc1ed2..4c5ad75cb55a 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+@@ -35,6 +35,7 @@
+ #include <drm/drm_plane.h>
+ #include "link_service_types.h"
+ #include <drm/drm_writeback.h>
++#include <drm/drm_hdmi_descrambling.h>
+ 
+ /*
+  * This file contains the definition for amdgpu_display_manager
+@@ -955,6 +956,15 @@ struct amdgpu_dm_connector {
+ 		bool waited;		/* the look at the end of the gap is spent */
+ 		bool said;		/* the log said that it has to wait */
+ 	} hdmi_resets;
++	/*
++	 * Hades: whether the display descrambles a link above 340 MHz (drm_hdmi_descrambling.h),
++	 * what the log said last of it, whether the look on its way is one after a hot-plug event,
++	 * and the ones after a mode set that only learn whether the display says it
++	 */
++	struct drm_hdmi_descrambling hdmi_descrambling;
++	u32 hdmi_descrambling_said;
++	bool hdmi_look_event;
++	unsigned int hdmi_learns;
+ 
+ 	/* HDMI compliance automation */
+ 	bool hdmi_comp_auto;
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+index 8d214e9a3925..39bd555c87dc 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+@@ -6345,14 +6345,27 @@ EXPORT_IF_KUNIT(dm_force_atomic_commit);
+  * and it stayed black for good. That one is repaired at once, up to DM_HDMI_SCDC_RESETS times in
+  * the gap. One more waits for the end of the gap, with a look of its own there, once; then
+  * the link is left until a hot-plug event that comes later than that.
++ *
++ * A display can also keep the setup and stop descrambling the link. That is looked at with it, on
++ * a link above 340 MHz, and drm_hdmi_descrambling.h says when the output is set up again for it;
++ * those repairs count with the others, and the output stays off DM_HDMI_OFF_MS first, as on i915
++ * (hdmi_relink_off_ms).
+  */
+ #include <drm/display/drm_scdc_helper.h>
+ 
+ #define DM_HDMI_SCDC_RESET_GAP_S 30
+ #define DM_HDMI_SCDC_RESETS 3
+ #define DM_HDMI_SCDC_LOOKS 5
++#define DM_HDMI_SCDC_WAIT_LOOKS 15	/* with the ones that decide nothing yet */
++#define DM_HDMI_OFF_MS 300
++#define DM_HDMI_LEARNS 8
+ #define DM_HDMI_SCDC_LOOK_MS 1000
+ 
++static unsigned int amdgpu_dm_hdmi_descrambling = DRM_HDMI_DESCRAMBLING_DECLARED;
++module_param_named(hdmi_descrambling, amdgpu_dm_hdmi_descrambling, uint, 0644);
++MODULE_PARM_DESC(hdmi_descrambling,
++		 "HDMI above 340 MHz: a display that kept the setup of the link after a hot-plug event and no longer descrambles it (0: only the kernel log says it, 1: the output is set up again once where the display has said before that it descrambles one, default, 2: also where it never has)");
++
+ enum dm_hdmi_scdc_verdict {
+ 	DM_HDMI_SCDC_NOT_HERE,	/* no setup to keep on this stream, or DC does not write it */
+ 	DM_HDMI_SCDC_BUSY,	/* a commit of the connector on its way writes it itself */
+@@ -6360,6 +6373,8 @@ enum dm_hdmi_scdc_verdict {
+ 	DM_HDMI_SCDC_KEPT,	/* the sink has what the stream needs */
+ 	DM_HDMI_SCDC_TOO_SOON,	/* lost again within the gap: not set up again before it ends */
+ 	DM_HDMI_SCDC_RESET,	/* lost: the stream is set up again */
++	DM_HDMI_SCDC_UNLOCKED,	/* kept, and the link not descrambled: set up again as well */
++	DM_HDMI_SCDC_WAIT,	/* kept, and not known yet whether the link is descrambled */
+ };
+ 
+ /*
+@@ -6420,6 +6435,78 @@ static u8 dm_hdmi_scdc_wanted_of(const struct amdgpu_dm_connector *aconnector,
+ 				   stream->timing.flags.LTE_340MCSC_SCRAMBLE != 0);
+ }
+ 
++/* Which display a stream is made for (drm_hdmi_descrambling.h) */
++static u32 dm_hdmi_display(const struct dc_stream_state *stream)
++{
++	return drm_hdmi_descrambling_display(stream->sink->dc_edid.raw_edid,
++					     stream->sink->dc_edid.length);
++}
++
++/*
++ * The display has the setup of the link (@config); whether it stopped descrambling it. The kernel
++ * log says what it answers at the first look after an event, and at a later one where that changes.
++ */
++static enum dm_hdmi_scdc_verdict
++dm_hdmi_descrambling_look(struct amdgpu_dm_connector *aconnector,
++			  const struct dm_crtc_state *acrtc_state, u8 config)
++{
++	struct drm_connector *connector = &aconnector->base;
++	struct drm_hdmi_descrambling_look look = {
++		.display = dm_hdmi_display(acrtc_state->stream),
++		.output = acrtc_state->base.crtc->base.id,
++		.clock = acrtc_state->stream->phy_pix_clk,
++		.high_rate = config & SCDC_TMDS_BIT_CLOCK_RATIO_BY_40,
++		.now_ms = ktime_to_ms(ktime_get()),
++	};
++	enum drm_hdmi_descrambling_verdict verdict;
++	const char *what;
++	bool too_soon;
++	u32 said;
++
++	if (look.high_rate)
++		drm_hdmi_descrambling_read(connector->ddc, &look);
++	verdict = drm_hdmi_descrambling_verdict(&aconnector->hdmi_descrambling, &look,
++						READ_ONCE(amdgpu_dm_hdmi_descrambling));
++	if (verdict == DRM_HDMI_DESCRAMBLING_NOT_HERE)
++		return DM_HDMI_SCDC_KEPT;
++
++	too_soon = verdict == DRM_HDMI_DESCRAMBLING_RELINK &&
++		   !dm_hdmi_scdc_reset_allowed(aconnector);
++	if (too_soon)
++		what = "the display lost the descrambling: the output was set up again too often to do it now";
++	else
++		what = drm_hdmi_descrambling_name(verdict);
++	said = verdict << 24 | config << 16 | look.flags << 8 | too_soon << 2 | look.locked << 1 |
++	       look.valid;
++	if (aconnector->hdmi_looks <= 1 || said != aconnector->hdmi_descrambling_said) {
++		aconnector->hdmi_descrambling_said = said;
++		if (!look.valid || !look.flags_read)
++			drm_info(connector->dev,
++				 "[CONNECTOR:%d:%s] SCDC at look %u after a hot-plug event: TMDS_Config 0x%02x as the output, scrambling seen %s, its status not read: %s\n",
++				 connector->base.id, connector->name, aconnector->hdmi_looks,
++				 config, look.valid ? str_yes_no(look.locked) : "not known", what);
++		else
++			drm_info(connector->dev,
++				 "[CONNECTOR:%d:%s] SCDC at look %u after a hot-plug event: TMDS_Config 0x%02x as the output, scrambling seen %s, clock detected %s, channels 0/1/2 locked %s/%s/%s: %s\n",
++				 connector->base.id, connector->name, aconnector->hdmi_looks,
++				 config, str_yes_no(look.locked),
++				 str_yes_no(look.flags & SCDC_CLOCK_DETECT),
++				 str_yes_no(look.flags & SCDC_CH0_LOCK),
++				 str_yes_no(look.flags & SCDC_CH1_LOCK),
++				 str_yes_no(look.flags & SCDC_CH2_LOCK), what);
++	}
++
++	switch (verdict) {
++	case DRM_HDMI_DESCRAMBLING_WAIT:
++	case DRM_HDMI_DESCRAMBLING_ASLEEP:
++		return DM_HDMI_SCDC_WAIT;
++	case DRM_HDMI_DESCRAMBLING_RELINK:
++		return too_soon ? DM_HDMI_SCDC_TOO_SOON : DM_HDMI_SCDC_UNLOCKED;
++	default:
++		return DM_HDMI_SCDC_KEPT;
++	}
++}
++
+ static enum dm_hdmi_scdc_verdict dm_hdmi_scdc_look(struct amdgpu_dm_connector *aconnector,
+ 						   const struct dm_crtc_state *acrtc_state)
+ {
+@@ -6450,7 +6537,7 @@ static enum dm_hdmi_scdc_verdict dm_hdmi_scdc_look(struct amdgpu_dm_connector *a
+ 		drm_dbg_kms(connector->dev,
+ 			    "[CONNECTOR:%d:%s] SCDC TMDS_Config 0x%02x after a hot-plug event: the display kept the scrambling setup of the link\n",
+ 			    connector->base.id, connector->name, config);
+-		break;
++		return dm_hdmi_descrambling_look(aconnector, acrtc_state, config);
+ 	case DM_HDMI_SCDC_TOO_SOON:
+ 		if (aconnector->hdmi_resets.said)
+ 			break;
+@@ -6492,13 +6579,15 @@ static struct dm_crtc_state *dm_hdmi_look_state(struct amdgpu_dm_connector *acon
+  * right after it: one that has the setup now can lose it again, one that does not would be set up
+  * again for nothing.
+  */
+-static void dm_hdmi_scdc_reset(struct amdgpu_dm_connector *aconnector)
++static void dm_hdmi_scdc_reset(struct amdgpu_dm_connector *aconnector,
++			       enum dm_hdmi_scdc_verdict verdict)
+ {
+ 	struct drm_connector *connector = &aconnector->base;
+ 	struct amdgpu_device *adev = drm_to_adev(connector->dev);
+ 	const struct dm_crtc_state *acrtc_state;
+ 	u8 wanted, config = 0;
+ 	int read = -ENODEV;
++	u32 display = 0;
+ 
+ 	if (!dm_hdmi_scdc_gap_over(aconnector)) {
+ 		aconnector->hdmi_resets.count++;
+@@ -6509,14 +6598,25 @@ static void dm_hdmi_scdc_reset(struct amdgpu_dm_connector *aconnector)
+ 		aconnector->hdmi_resets.count = 1;
+ 	}
+ 	aconnector->hdmi_resets.said = false;
++	acrtc_state = dm_hdmi_look_state(aconnector);
++	if (acrtc_state)
++		display = dm_hdmi_display(acrtc_state->stream);
+ 
+ 	/*
+ 	 * DC keeps the pipe of a stream that comes out the same, unless its link is not valid
+ 	 * (pipe_need_reprogram()): it is not after a detection, and is again after each commit.
+ 	 */
+-	scoped_guard(mutex, &adev->dm.dc_lock)
++	scoped_guard(mutex, &adev->dm.dc_lock) {
+ 		aconnector->dc_link->link_state_valid = false;
++		aconnector->dc_link->hdmi_off_ms =
++			verdict == DM_HDMI_SCDC_UNLOCKED ? DM_HDMI_OFF_MS : 0;
++	}
+ 	dm_force_atomic_commit(connector);
++	/* (the commit is blocking: its set up has taken the time off, or there was none) */
++	scoped_guard(mutex, &adev->dm.dc_lock)
++		aconnector->dc_link->hdmi_off_ms = 0;
++	if (verdict == DM_HDMI_SCDC_UNLOCKED)
++		drm_hdmi_descrambling_relink(&aconnector->hdmi_descrambling, display);
+ 
+ 	aconnector->hdmi_resets.last = jiffies;
+ 	acrtc_state = dm_hdmi_look_state(aconnector);
+@@ -6535,7 +6635,7 @@ static void dm_hdmi_look_next(struct amdgpu_dm_connector *aconnector,
+ 
+ 	if (!aconnector->hdmi_look_ready || verdict == DM_HDMI_SCDC_NOT_HERE)
+ 		return;
+-	if (verdict == DM_HDMI_SCDC_RESET) {
++	if (verdict == DM_HDMI_SCDC_RESET || verdict == DM_HDMI_SCDC_UNLOCKED) {
+ 		aconnector->hdmi_looks = 0;
+ 	} else if (verdict == DM_HDMI_SCDC_TOO_SOON && aconnector->hdmi_resets.took) {
+ 		if (aconnector->hdmi_resets.waited)
+@@ -6544,13 +6644,61 @@ static void dm_hdmi_look_next(struct amdgpu_dm_connector *aconnector,
+ 		aconnector->hdmi_looks = DM_HDMI_SCDC_LOOKS - 1;
+ 		at = max_t(long, aconnector->hdmi_resets.last + DM_HDMI_SCDC_RESET_GAP_S * HZ -
+ 				 jiffies, 1);
+-	} else if (aconnector->hdmi_looks >= DM_HDMI_SCDC_LOOKS) {
++	} else if (aconnector->hdmi_looks >= (verdict == DM_HDMI_SCDC_WAIT ?
++					      DM_HDMI_SCDC_WAIT_LOOKS : DM_HDMI_SCDC_LOOKS)) {
+ 		return;
+ 	}
++	aconnector->hdmi_look_event = true;
+ 	/* (frozen over a suspend, whose resume sets the output up) */
+ 	mod_delayed_work(system_freezable_wq, &aconnector->hdmi_look_work, at);
+ }
+ 
++/*
++ * Hades: a commit set the output of @connector up. A display that says later that it descrambles
++ * the link fills the register in, and is one whose loss of it is known: DC reads the register right
++ * after it sends the link, which is too soon to tell, so the display is looked at once,
++ * DM_HDMI_SCDC_LOOK_MS later, only for that, until it is known.
++ */
++void amdgpu_dm_hdmi_link_set_up(struct drm_connector *connector,
++				const struct dm_crtc_state *acrtc_state)
++{
++	struct amdgpu_dm_connector *aconnector;
++	int known;
++
++	if (connector->connector_type == DRM_MODE_CONNECTOR_WRITEBACK)
++		return;
++	aconnector = to_amdgpu_dm_connector(connector);
++	drm_hdmi_descrambling_set_up(&aconnector->hdmi_descrambling);
++	if (!aconnector->hdmi_look_ready || !acrtc_state->stream ||
++	    !(dm_hdmi_scdc_wanted_of(aconnector, acrtc_state) & SCDC_TMDS_BIT_CLOCK_RATIO_BY_40))
++		return;
++	known = drm_hdmi_descrambling_known(&aconnector->hdmi_descrambling,
++					    dm_hdmi_display(acrtc_state->stream), false);
++	if ((known >= 0 && aconnector->hdmi_descrambling.known[known].clock) ||
++	    aconnector->hdmi_learns >= DM_HDMI_LEARNS)
++		return;
++	if (queue_delayed_work(system_freezable_wq, &aconnector->hdmi_look_work,
++			       msecs_to_jiffies(DM_HDMI_SCDC_LOOK_MS)))
++		aconnector->hdmi_learns++;
++}
++
++static void dm_hdmi_learn(struct amdgpu_dm_connector *aconnector,
++			  const struct dm_crtc_state *acrtc_state)
++{
++	struct drm_connector *connector = &aconnector->base;
++	struct drm_hdmi_descrambling_look look = {
++		.display = dm_hdmi_display(acrtc_state->stream),
++	};
++
++	if (!(dm_hdmi_scdc_wanted_of(aconnector, acrtc_state) & SCDC_TMDS_BIT_CLOCK_RATIO_BY_40) ||
++	    (connector->state->commit &&
++	     !try_wait_for_completion(&connector->state->commit->hw_done)))
++		return;
++	drm_hdmi_descrambling_read(connector->ddc, &look);
++	if (look.locked)
++		drm_hdmi_descrambling_declared(&aconnector->hdmi_descrambling, &look);
++}
++
+ /* Hades: a look after a hot-plug event, DM_HDMI_SCDC_LOOK_MS after the one before */
+ STATIC_IFN_KUNIT void amdgpu_dm_hdmi_look_work(struct work_struct *work)
+ {
+@@ -6560,9 +6708,13 @@ STATIC_IFN_KUNIT void amdgpu_dm_hdmi_look_work(struct work_struct *work)
+ 	struct amdgpu_device *adev = drm_to_adev(dev);
+ 	enum dm_hdmi_scdc_verdict verdict = DM_HDMI_SCDC_NOT_HERE;
+ 	const struct dm_crtc_state *acrtc_state;
++	bool event;
+ 
+ 	guard(mutex)(&aconnector->hpd_lock);
+ 
++	event = aconnector->hdmi_look_event;
++	aconnector->hdmi_look_event = false;
++
+ 	/* HPD is low: the debounce work looks at the display once it is back, or gone */
+ 	if (amdgpu_in_reset(adev) || delayed_work_pending(&aconnector->hdmi_hpd_debounce_work))
+ 		return;
+@@ -6572,11 +6724,15 @@ STATIC_IFN_KUNIT void amdgpu_dm_hdmi_look_work(struct work_struct *work)
+ 	if (acrtc_state && dm_hdmi_scdc_wanted_of(aconnector, acrtc_state)) {
+ 		scoped_guard(mutex, &adev->dm.dc_lock)
+ 			dc_exit_ips_for_hw_access(adev->dm.dc);
+-		aconnector->hdmi_looks++;
+-		verdict = dm_hdmi_scdc_look(aconnector, acrtc_state);
+-		if (verdict == DM_HDMI_SCDC_RESET)
+-			dm_hdmi_scdc_reset(aconnector);
+-		dm_hdmi_look_next(aconnector, verdict);
++		if (event) {
++			aconnector->hdmi_looks++;
++			verdict = dm_hdmi_scdc_look(aconnector, acrtc_state);
++			if (verdict == DM_HDMI_SCDC_RESET || verdict == DM_HDMI_SCDC_UNLOCKED)
++				dm_hdmi_scdc_reset(aconnector, verdict);
++			dm_hdmi_look_next(aconnector, verdict);
++		} else {
++			dm_hdmi_learn(aconnector, acrtc_state);
++		}
+ 	}
+ 	drm_modeset_unlock_all(dev);
+ }
+@@ -6616,6 +6772,7 @@ void dm_restore_drm_connector_state(struct drm_device *dev,
+ 	 * we deduce we are in a state where we can not rely on usermode call
+ 	 * to turn on the display, so we do it here
+ 	 */
++	drm_hdmi_descrambling_hotplug(&aconnector->hdmi_descrambling);
+ 	if (acrtc_state->stream->sink != aconnector->dc_sink) {
+ 		dm_force_atomic_commit(&aconnector->base);
+ 		/* Hades: ... and looked at from here on, if it is an HDMI one */
+@@ -6633,8 +6790,8 @@ void dm_restore_drm_connector_state(struct drm_device *dev,
+ 	}
+ 	aconnector->hdmi_looks = 1;
+ 	verdict = dm_hdmi_scdc_look(aconnector, acrtc_state);
+-	if (verdict == DM_HDMI_SCDC_RESET)
+-		dm_hdmi_scdc_reset(aconnector);
++	if (verdict == DM_HDMI_SCDC_RESET || verdict == DM_HDMI_SCDC_UNLOCKED)
++		dm_hdmi_scdc_reset(aconnector, verdict);
+ 	dm_hdmi_look_next(aconnector, verdict);
+ }
+ EXPORT_IF_KUNIT(dm_restore_drm_connector_state);
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.h
+index 4ad628587cef..bc017713c482 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.h
+@@ -79,6 +79,10 @@ enum drm_mode_status amdgpu_dm_connector_mode_valid(struct drm_connector *connec
+ void dm_restore_drm_connector_state(struct drm_device *dev,
+ 				    struct drm_connector *connector);
+ 
++/* Hades: a commit set the output of the connector up (drm_hdmi_descrambling.h) */
++void amdgpu_dm_hdmi_link_set_up(struct drm_connector *connector,
++				const struct dm_crtc_state *acrtc_state);
++
+ void amdgpu_dm_update_freesync_caps(struct drm_connector *connector,
+ 				    const struct drm_edid *drm_edid,
+ 				    bool do_mccs);
+diff --git a/drivers/gpu/drm/amd/display/dc/dc.h b/drivers/gpu/drm/amd/display/dc/dc.h
+index d3c484f45333..1489fae06eb0 100644
+--- a/drivers/gpu/drm/amd/display/dc/dc.h
++++ b/drivers/gpu/drm/amd/display/dc/dc.h
+@@ -1842,6 +1842,8 @@ struct dc_scratch_space {
+ 	bool is_dig_mapping_flexible;
+ 	bool hpd_status; /* HPD status of link without physical HPD pin. */
+ 	bool is_hpd_pending; /* Indicates a new received hpd */
++	/* Hades: ms that the output stays off before its HDMI link is next set up, once; 0: none */
++	uint32_t hdmi_off_ms;
+ 
+ 	/* USB4 DPIA links skip verifying link cap, instead performing the fallback method
+ 	 * for every link training. This is incompatible with DP LL compliance automation,
+diff --git a/drivers/gpu/drm/amd/display/dc/link/link_dpms.c b/drivers/gpu/drm/amd/display/dc/link/link_dpms.c
+index 1a5dca9d03ce..7b239bce221b 100644
+--- a/drivers/gpu/drm/amd/display/dc/link/link_dpms.c
++++ b/drivers/gpu/drm/amd/display/dc/link/link_dpms.c
+@@ -1887,6 +1887,12 @@ static void enable_link_hdmi(struct pipe_ctx *pipe_ctx)
+ 		return;
+ 	}
+ 
++	/* Hades: a display that stopped descrambling the link sees it go first */
++	if (link->hdmi_off_ms) {
++		msleep(link->hdmi_off_ms);
++		link->hdmi_off_ms = 0;
++	}
++
+ 	if (dc_is_hdmi_signal(pipe_ctx->stream->signal)) {
+ 		unsigned short masked_chip_caps = pipe_ctx->stream->link->chip_caps &
+ 				AMD_EXT_DISPLAY_PATH_CAPS__EXT_CHIP_MASK;
+-- 
+2.53.0
+
