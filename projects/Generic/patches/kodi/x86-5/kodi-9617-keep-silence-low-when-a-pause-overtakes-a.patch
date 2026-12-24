@@ -1,0 +1,201 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 03:38:32 +0000
+Subject: [PATCH] [Hades][ActiveAE] Keep silence low when a pause overtakes a
+ resume
+
+While a pause keeps the sound, the output goes on with silence, filled
+up to what the sound that played out with the picture stopped leaves
+room for. That counts on the place of the sound at a first pause, with
+a full device. When the next pause comes before the output has heard of
+the resume, or before its first packet has gone out, the picture has
+run and nothing of the sound has: the place is nearer each time, and
+the device was filled as at the first pause. At the resume that lasted,
+that silence was longer than the time left, and what the picture had
+passed meanwhile was left out without need: two packets of TrueHD after
+three such pauses, and 140 ms of PCM on an output that cannot give back
+what it holds.
+
+The sink now keeps the place that the sound had when such a pause came.
+Its next piece of silence ends before that place, as long as the device
+is left with 50 ms, which keeps it going. Nothing changes at a pause
+that the output hears of in time, or where the place is farther than the
+100 ms that the silence is kept at already.
+
+Fixes: aee7958f7021 ("ActiveAESink: a pause of passthrough gives back what it had not written")
+Fixes: b2a1fc2e9445 ("ActiveAE: a pause keeps decoded sound, none plays over a stopped picture")
+---
+ .../Engines/ActiveAE/ActiveAESink.cpp         | 26 ++++++++++++++++---
+ .../Engines/ActiveAE/ActiveAESink.h           |  9 +++++--
+ .../AudioEngine/Utils/PassthroughPause.h      | 17 +++++++++---
+ .../Utils/test/TestPassthroughPause.cpp       | 10 +++++++
+ 4 files changed, 52 insertions(+), 10 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index e58cbc53afee580bb33da5154ade825bca83cad3..160afab3022be4b21226d3972d3beb5e3396cc88 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -434,6 +434,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+         {
+           SinkHeldRaw held;
+           held.gapPending = m_resumeGap.has_value();
++          m_heldPlaceMs = PlaceMs();
+           m_resumeGap.reset();
+           ReturnBuffers(true);
+           if (!m_sink || m_requestedFormat.m_dataFormat != AE_FMT_RAW || !m_needIecPack)
+@@ -443,7 +444,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+           }
+           m_sink->GetDelay(held.device);
+           held.ranDry = !held.gapPending && RanDry(held.device);
+-          m_lowSilence = held.ranDry;
++          m_lowSilence = held.gapPending || held.ranDry;
+           SetHeldPause();
+           msg->Reply(CSinkControlProtocol::ACC, &held, sizeof(held));
+           return;
+@@ -463,6 +464,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+           {
+             memcpy(&gap, msg->data, sizeof(gap));
+             m_resumeGap = gap;
++            m_heldPlaceMs.reset();
+             m_lowSilence = true;
+           }
+           return;
+@@ -1904,6 +1906,15 @@ bool CActiveAESink::RanDry(const AEDelayStatus& device) const
+   return m_streamWrote && (m_silenceAfter || device.GetDelay() <= 0);
+ }
+ 
++std::optional<double> CActiveAESink::PlaceMs() const
++{
++  if (!m_resumeGap)
++    return m_heldPlaceMs;
++  const std::chrono::duration<double, std::milli> since =
++      std::chrono::steady_clock::now() - m_resumeGap->at;
++  return m_resumeGap->aheadMs - since.count();
++}
++
+ std::optional<std::chrono::milliseconds> CActiveAESink::HeldSilenceWait()
+ {
+   // Hades: silence kept low (m_lowSilence)
+@@ -1911,8 +1922,13 @@ std::optional<std::chrono::milliseconds> CActiveAESink::HeldSilenceWait()
+   {
+     AEDelayStatus status;
+     m_sink->GetDelay(status);
+-    const auto wait = AE::PTPAUSE::LowSilenceWaitMs(status.GetDelay() * 1000,
+-                                                    m_sink->GetCacheTotal() * 1000);
++    double pieceMs{0.0};
++    if (m_requestedFormat.m_dataFormat == AE_FMT_RAW)
++      pieceMs = m_sampleOfSilence.pkt ? m_sampleOfSilence.pkt->pause_burst_ms : 0;
++    else if (m_sampleOfSilence.pkt && m_sinkFormat.m_sampleRate > 0)
++      pieceMs = 1000.0 * m_sampleOfSilence.pkt->nb_samples / m_sinkFormat.m_sampleRate;
++    const auto wait = AE::PTPAUSE::LowSilenceWaitMs(
++        status.GetDelay() * 1000, m_sink->GetCacheTotal() * 1000, PlaceMs(), pieceMs);
+     if (!wait)
+       return std::nullopt;
+     return std::chrono::milliseconds(static_cast<int>(std::ceil(*wait)));
+@@ -2038,6 +2054,7 @@ void CActiveAESink::WakeForOrder()
+ void CActiveAESink::LetHeldPcmGo()
+ {
+   m_lowSilence = false;
++  m_heldPlaceMs.reset();
+   m_streamWrote = false;
+   m_unwrittenHead.clear();
+   m_heldPcmMs.reset();
+@@ -2053,6 +2070,7 @@ void CActiveAESink::HoldPcm(Message* msg)
+ {
+   SinkHeldPcm held;
+   held.gapPending = m_resumeGap.has_value();
++  m_heldPlaceMs = PlaceMs();
+   m_resumeGap.reset();
+   m_holdWanted = false;
+   m_orderWake.Reset();
+@@ -2089,7 +2107,7 @@ void CActiveAESink::HoldPcm(Message* msg)
+   held.frames = static_cast<unsigned int>(frames.size() / held.frameSize);
+   // (what the device gave back of the sound goes on from there)
+   held.ranDry &= frames.empty();
+-  m_lowSilence = held.ranDry;
++  m_lowSilence = held.gapPending || held.ranDry;
+ 
+   std::vector<uint8_t> reply(sizeof(held) + frames.size());
+   memcpy(reply.data(), &held, sizeof(held));
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+index 851e257d058c92c83d40d1384eb1cfa046aa8164..6ba01aa8549552071722f8fdb9849674ec7327f9 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+@@ -272,6 +272,9 @@ protected:
+   //! long the silence that keeps the device alive waits before its next frame (PassthroughPause.h,
+   //! HeldSilenceWaitMs() and LowSilenceWaitMs()); nullopt: now
+   std::optional<std::chrono::milliseconds> HeldSilenceWait();
++  //! Hades: the time that the next sound of a resumed stream has to its place, ms (SinkResumeGap),
++  //! as it was at the pause that overtook the resume; nullopt: it has none
++  std::optional<double> PlaceMs() const;
+   //! Hades: whether the stream that a pause holds had run dry (SinkHeldRaw::ranDry); device: what the
+   //! device holds as the pause comes
+   bool RanDry(const AEDelayStatus& device) const;
+@@ -328,9 +331,11 @@ protected:
+   //! Hades: it resumed: the pause to put before the next packet written (RESUMEGAP)
+   std::optional<SinkResumeGap> m_resumeGap;
+   //! Hades: the silence that keeps the device alive is kept low (PassthroughPause.h,
+-  //! LowSilenceWaitMs()): at a pause that came with the stream run dry (SinkHeldRaw::ranDry), and
+-  //! from a resume until its sound flows
++  //! LowSilenceWaitMs()): at a pause that came with the stream run dry (SinkHeldRaw::ranDry) or
++  //! before the gap of the last resume went out, and from a resume until its sound flows
+   bool m_lowSilence{false};
++  //! Hades: at such a pause before the gap, the time that the next sound still had to its place, ms
++  std::optional<double> m_heldPlaceMs;
+   //! Hades: a stream has written to the output since it was opened or flushed, and the silence of
+   //! the sink has gone after it
+   bool m_streamWrote{false};
+diff --git a/xbmc/cores/AudioEngine/Utils/PassthroughPause.h b/xbmc/cores/AudioEngine/Utils/PassthroughPause.h
+index 6473cb3572635df65d11c136c895d17724929592..f26ddcf3eabb619a6f917ca839b7e91db4b305e1 100644
+--- a/xbmc/cores/AudioEngine/Utils/PassthroughPause.h
++++ b/xbmc/cores/AudioEngine/Utils/PassthroughPause.h
+@@ -187,15 +187,24 @@ inline std::optional<double> HeldSilenceWaitMs(double deviceMs, double cacheMs,
+ //! holds at a pause of E-AC-3 (HeldSilenceWaitMs()), enough that a thread held up does not let it run
+ //! dry
+ constexpr double LOW_SILENCE_MS = 100.0;
++//! and what it goes down to where the next sound has less time to it than that
++constexpr double LEAST_SILENCE_MS = 50.0;
+ 
+ //! The silence that the device holds plays before the next sound of the stream. Where that sound
+ //! has no time to it (the stream had run dry at the pause), all of that silence puts it late, and it
+ //! is kept low: the sink writes its next piece once the device is down to LOW_SILENCE_MS (half of
+-//! what it can hold, cacheMs, where that is less). For passthrough and for PCM (PcmPause.h).
+-//! nullopt: write it now; else, ms to wait first.
+-inline std::optional<double> LowSilenceWaitMs(double deviceMs, double cacheMs)
++//! what it can hold, cacheMs, where that is less). Where the sound has a place, placeMs from now (a
++//! pause overtook its resume), the piece, of pieceMs, ends before it, as long as that leaves the
++//! device LEAST_SILENCE_MS. For passthrough and for PCM (PcmPause.h). nullopt: write it now; else,
++//! ms to wait first.
++inline std::optional<double> LowSilenceWaitMs(double deviceMs,
++                                              double cacheMs,
++                                              std::optional<double> placeMs = std::nullopt,
++                                              double pieceMs = 0.0)
+ {
+-  const double least = std::min(LOW_SILENCE_MS, cacheMs / 2);
++  double least = std::min(LOW_SILENCE_MS, cacheMs / 2);
++  if (placeMs)
++    least = std::clamp(*placeMs - pieceMs, std::min(LEAST_SILENCE_MS, least), least);
+   if (deviceMs <= least)
+     return std::nullopt;
+   return deviceMs - least;
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestPassthroughPause.cpp b/xbmc/cores/AudioEngine/Utils/test/TestPassthroughPause.cpp
+index 8f66a961059ac55513140618544cae2a01f96cd1..115e3480fe2df2de2e154595943e8b6f84fbd071 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestPassthroughPause.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestPassthroughPause.cpp
+@@ -282,6 +282,16 @@ TEST(TestPassthroughPause, SilenceKeptLow)
+   EXPECT_FALSE(LowSilenceWaitMs(30.0, 60.0));
+   ASSERT_TRUE(LowSilenceWaitMs(40.0, 60.0));
+   EXPECT_NEAR(10.0, *LowSilenceWaitMs(40.0, 60.0), 1e-9);
++  // the next sound has its place: the piece ends before it
++  EXPECT_FALSE(LowSilenceWaitMs(60.0, 200.0, 80.0, 20.0));
++  ASSERT_TRUE(LowSilenceWaitMs(90.0, 200.0, 80.0, 20.0));
++  EXPECT_NEAR(30.0, *LowSilenceWaitMs(90.0, 200.0, 80.0, 20.0), 1e-9);
++  // far enough, it changes nothing; too near, the device keeps 50 ms, or half of what it can hold
++  EXPECT_FALSE(LowSilenceWaitMs(100.0, 200.0, 180.0, 20.0));
++  EXPECT_FALSE(LowSilenceWaitMs(50.0, 200.0, 10.0, 20.0));
++  ASSERT_TRUE(LowSilenceWaitMs(60.0, 200.0, 10.0, 20.0));
++  EXPECT_NEAR(10.0, *LowSilenceWaitMs(60.0, 200.0, 10.0, 20.0), 1e-9);
++  EXPECT_FALSE(LowSilenceWaitMs(30.0, 60.0, 0.0, 20.0));
+ }
+ 
+ TEST(TestPassthroughPause, PauseBurstsWhileTheSoundIsKept)
