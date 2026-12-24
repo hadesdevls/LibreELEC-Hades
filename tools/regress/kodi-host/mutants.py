@@ -9504,6 +9504,75 @@ MUTANTS += [
       {'install': 'exit'}),
 ]
 
+# ---- (3.0) what a skin may ask for: the view of each content, the first real item of a folder, System information in
+# two columns, the letters of the windows of Hades; and the mosaic of a folder of photos (skins/)
+VCTL, MWIN, VNAV = 'xbmc/view/GUIViewControl.cpp', 'xbmc/windows/GUIMediaWindow.cpp', 'xbmc/video/windows/GUIWindowVideoNav.cpp'
+MOSA, PICT, SYSL = 'xbmc/pictures/PictureMosaic.h', 'xbmc/pictures/Picture.cpp', 'xbmc/windows/SystemInfoLine.h'
+SYSI, FNTM = 'xbmc/windows/GUIWindowSystemInfo.cpp', 'xbmc/guilib/GUIFontManager.cpp'
+MUTANTS += [
+    m('skins-view-over-the-chosen-one', VCTL, [('id == 0 ? GetDefaultView() : -1', 'GetDefaultView()')], {'skinviews': 2}),
+    m('skins-view-never', VCTL, [('id == 0 ? GetDefaultView() : -1', '-1')], {'skinviews': 4}),
+    m('skins-view-unasked', VCTL, [('if (condition && condition->Get(m_parentWindow))', 'if (condition)')],
+      {'skinviews': 2}),
+    m('skins-view-any', VCTL, [('if (condition && condition->Get(m_parentWindow))',
+                                'if (!condition || condition->Get(m_parentWindow))')], {'skinviews': 5}),
+    m('skins-first-item-everywhere', MWIN, [('return m_skipParentItem && m_vecItems', 'return m_vecItems')],
+      {'skinviews': 3}),
+    m('skins-first-item-never', MWIN, [('m_viewControl.SetSelectedItem(GetFirstItemIndex());', 'm_viewControl.SetSelectedItem(0);')],
+      {'skinviews': 2}),
+    m('skins-first-item-of-nothing', MWIN, [('m_vecItems->Size() > 1 && ', '')], {'skinviews': 'exit'}),
+    m('skins-way-back-taken-for-a-folder', MWIN, [('if (m_skipParentItem && pItem->IsParentFolder())', 'if (false)')],
+      {'skinviews': 1}),
+    m('skins-first-episode-hidden', VNAV, [('!m_isFirstEntry && m_viewControl.GetSelectedItem() > 0',
+                                            'm_viewControl.GetSelectedItem() > 0')], {'skinviews': 3}),
+    m('skins-all-seen-on-the-way-back', VNAV, [('index > 0 ? index : GetFirstItemIndex()', 'index')], {'skinviews': 1}),
+    m('skins-mosaic-three-alike', MOSA, [('  if (count == 3)\n', '  if (count == 0)\n')], {'skinmosaic': 1}),
+    m('skins-mosaic-row-not-filled', MOSA, [('const auto [left, width] = part(size, inRow, i);',
+                                             'const auto [left, width] = part(size, across, i);')], {'skinmosaic': 1}),
+    m('skins-mosaic-corner', MOSA, [('  middle.x = (width - middle.width) / 2;\n', '')], {'skinmosaic': 2}),
+    m('skins-mosaic-whole-photo', MOSA, [('middle.height = std::min(height, share(width, toHeight, toWidth));', ';')],
+      {'skinmosaic': 1}),
+    m('skins-mosaic-side-of-exif', MOSA, [('orientation >= 4 && orientation <= 7', 'orientation >= 5 && orientation <= 8')],
+      {'skinmosaic': 1}),
+    m('skins-mosaic-not-turned', PICT, [('    if (MOSAIC::IsOnItsSide(orientation))\n      std::swap(width, height);\n', '')],
+      {'skins_src': 1}),
+    m('skins-mosaic-of-logos', 'xbmc/pvr/PVRChannelGroupImageFileLoader.cpp',
+      [('CPicture::CreateTiledThumb(channelIcons)', 'CPicture::CreateMosaicThumb(channelIcons)')], {'skins_src': 1}),
+    m('skins-mosaic-from-four', 'xbmc/pictures/PictureThumbLoader.cpp', [('items.Size() < 3 ||', 'items.Size() < 4 ||')],
+      {'skins_src': 1}),
+    m('skins-line-any-colon', SYSL, [('text.find(": ")', 'text.find(":")')], {'skinsysinfo': 1}),
+    m('skins-line-wide-colon-lost', SYSL, [('const size_t cut = std::min(narrow, wide);', 'const size_t cut = narrow;')],
+      {'skinsysinfo': 1}),
+    m('skins-line-headings-are-a-disk', SYSL,
+      [("[](char c) { return c >= '0' && c <= '9'; }", '[](char) { return true; }'),
+       ("columns[i + 1].second.front() != '/'", 'false')], {'skinsysinfo': 1}),
+    m('skins-line-folder-cut', SYSL, [('std::string(Trim(text.substr(columns[i + 1].first)))',
+                                       'std::string(columns[i + 1].second)')], {'skinsysinfo': 1}),
+    m('skins-system-one-column-cut', SYSI, [('  if (!m_columns)\n  {\n    SET_CONTROL_LABEL(id, text);\n    return;\n  }\n', '')],
+      {'skins_src': 1}),
+    m('skins-system-drawn-in-every-frame', SYSI, [('  if (shown == line)\n    return;\n', '')], {'skins_src': 1}),
+    m('skins-font-of-the-skin-size', FNTM, [('wanted->size, wanted->style', 'letter.size, wanted->style')],
+      {'skinhadesfont': 2}),
+    m('skins-font-for-the-skin-resolution', FNTM, [('TranslateResolution("1080i", drawnFor);',
+                                                    'TranslateResolution("720p", drawnFor);')], {'skinhadesfont': 1}),
+    m('skins-font-instead-of-its-font13', FNTM, [('  if (CGUIFont* const font = LoadHadesFont(strFontName))\n    return font;\n', '')],
+      {'skinhadesfont': 'exit'}),
+    m('skins-font-asked-only', FNTM, [('  if (!fallback || strFontName.empty())\n    return nullptr;\n', '  if (strFontName.empty())\n    return nullptr;\n'),
+                                      ('  if (!StringUtils::EqualsNoCase(strFontName, "font13"))\n    return GetFont("font13");',
+                                       '  if (fallback && !StringUtils::EqualsNoCase(strFontName, "font13"))\n    return GetFont("font13");')],
+      {'skinhadesfont': 1}),
+    m('skins-font-other-size-than-estuary', FNTM, [('{"HadesPanel", 23, FONT_STYLE_NORMAL}', '{"HadesPanel", 24, FONT_STYLE_NORMAL}')],
+      {'skins_src': 1, 'skinhadesfont': 1}),
+    m('skins-dialog-that-is-gone', 'xbmc/guilib/GUIWindowManager.cpp',
+      [('    if (it == m_mapWindows.end() || it->second.get() != static_cast<CGUIWindow*>(pMsg->lpVoid))\n      break;\n'
+        '    const std::shared_ptr<CGUIWindow> window = it->second;\n', '    auto* const window = static_cast<CGUIWindow*>(pMsg->lpVoid);\n    (void)it;\n')],
+      {'skinscriptdialog': 'exit'}),
+    m('skins-dialog-of-another', 'xbmc/guilib/GUIWindowManager.cpp',
+      [(' || it->second.get() != static_cast<CGUIWindow*>(pMsg->lpVoid))', ')')], {'skinscriptdialog': 1}),
+    m('skins-estuary-names-a-view', 'addons/skin.estuary/xml/View_500_Wall.xml',
+      [('<viewtype label="31102">', '<viewtype label="31102" default="Container.Content(movies)">')], {'skins_src': 1}),
+]
+
 # ---- (2.0) sessions: what the memory of the addresses learns of an address is taken again by a request with the same
 # credentials only, by their fingerprint: the memory (knownredirect, credentials), the fingerprint (credentials) and
 # CCurlFile, the type of an address, the stream factory and CarryOver(), never logging it (credentials_src)

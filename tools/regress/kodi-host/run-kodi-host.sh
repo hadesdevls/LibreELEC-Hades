@@ -510,6 +510,9 @@
 #   compare   (2.1) two picture profiles compared over a video: its rules (compare/compare_test.cpp), its window with
 #             stand-ins for Kodi's (compare/compare_dialog_test.cpp), the mapping made again when the profile of the
 #             video changes (compare/reread_test.cpp), and where the source starts and ends it, with their mutants
+#   skins     (3.0) what a skin may ask for: the view that each content opens with, the first real item of a folder,
+#             System information in two columns, the letters of the windows of Hades; the mosaic of a folder of photos;
+#             the dialog of a script that a new skin has deleted (skins/), with their mutants
 # usage: run-kodi-host.sh all | verdict [<log>] | <stage>...      (settings: lib/regress.sh)
 # Needs REGRESS_KODI_GIT, REGRESS_LE_BUILD (googletest, swig, TinyXML, libdrm and GLES headers, busybox, CMake and Ninja),
 # REGRESS_SOURCES (libplacebo, FFmpeg, LibreELEC-settings, libcec, libultrahdr) and REGRESS_INPUTS (inputs-kodi-host.tsv).
@@ -4985,6 +4988,55 @@ stage_discextras() {
   mutants_clean
 }
 STAGES="$STAGES discextras"
+
+# (3.0) what a skin may ask Kodi for (skins/): the view that each content opens with and the first real item of a
+# folder (views_test.cpp: the functions of GUIViewControl.cpp, GUIMediaWindow.cpp and GUIWindowVideoNav.cpp), System
+# information as names and values (sysinfo_test.cpp: SystemInfoLine.h), the letters of the windows of Hades
+# (hadesfont_test.cpp: the functions of GUIFontManager.cpp), the mosaic of a folder of photos (mosaic_test.cpp:
+# PictureMosaic.h), the dialog of a script that a new skin has deleted (scriptdialog_test.cpp: the functions of
+# GUIWindowManager.cpp and WindowDialogMixin.cpp), how they are wired and that Estuary asks for none of it
+# (skins_src.py); and their mutants
+eval "build_before_skins() $(declare -f build | tail -n +2)"
+build() {
+  case $1 in
+    skinmosaic|skinsysinfo)
+      mkdir -p "$3" && $CXX ${WERR:-} -Wshadow $SAN -I "$2/xbmc" "$H/skins/${1#skin}_test.cpp" \
+        -o "$3/t" > "$3/build.log" 2>&1 < /dev/null ;;
+    skinviews|skinhadesfont|skinscriptdialog)
+      mkdir -p "$3" && { $RG_PY "$H/skins/${1#skin}_gen.py" "$2" "$3" &&
+        $CXX ${WERR:-} -Wshadow $SAN -I "$3" "$H/skins/${1#skin}_test.cpp" -o "$3/t"; } > "$3/build.log" 2>&1 < /dev/null ;;
+    skins_src) mkdir -p "$3" && cp $H/skins/skins_src.py "$3/t" ;;
+    *) build_before_skins "$@" ;;
+  esac
+}
+eval "run_before_skins() $(declare -f run | tail -n +2)"
+run() {
+  case $1 in
+    skinmosaic|skinsysinfo|skinviews|skinhadesfont|skinscriptdialog) "$3/t" ;;
+    skins_src) $RG_PY "$3/t" "$2" ;;
+    *) run_before_skins "$@" ;;
+  esac
+}
+eval "pass_re_before_skins() $(declare -f pass_re | tail -n +2)"
+pass_re() {
+  case $1 in
+    skinmosaic) echo '^ALL PASSED: 13 of 13$' ;;
+    skinsysinfo) echo '^ALL PASSED: 17 of 17$' ;;
+    skinviews) echo '^ALL PASSED: 36 of 36$' ;;
+    skinhadesfont) echo '^ALL PASSED: 11 of 11$' ;;
+    skinscriptdialog) echo '^ALL PASSED: 4 of 4$' ;;
+    skins_src) echo '^SKINS-SRC PASSED$' ;;
+    *) pass_re_before_skins "$@" ;;
+  esac
+}
+eval "fail_re_before_skins() $(declare -f fail_re | tail -n +2)"
+fail_re() { case $1 in skinmosaic|skinsysinfo|skinviews|skinhadesfont|skinscriptdialog|skins_src) echo '^FAIL: ' ;; *) fail_re_before_skins "$@" ;; esac; }
+stage_skins() {
+  check skinmosaic skinsysinfo skinviews skinhadesfont skinscriptdialog skins_src
+  mutants skinmosaic skinsysinfo skinviews skinhadesfont skinscriptdialog skins_src
+  mutants_clean
+}
+STAGES="$STAGES skins"
 
 . "$RG_LIB/run_parts.sh"
 rg_parts_main audio mode48 "$STAGES" "$@"

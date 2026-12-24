@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 LibreELEC Hades
+#
+# skins_src.py <Kodi tree>: how Kodi is wired to what a skin may ask for (3.0): the view that each content opens with,
+# the first real item of a folder, the two columns of System information, the letters of the windows of Hades; and the
+# mosaic of a folder of photos. Estuary asks for none of it
+import re
+import sys
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+root = Path(sys.argv[1])
+fails = 0
+
+
+def read(path):
+    return (root / path).read_text(encoding='utf-8')
+
+
+def body(source, start):
+    first = source.index(start)
+    return source[first:source.index('\n}\n', first)]
+
+
+def need(good, what):
+    global fails
+    if not good:
+        fails += 1
+        print('FAIL: ' + what)
+
+
+factory = read('xbmc/guilib/GUIControlFactory.cpp')
+need('if (const char* const wanted = itemElement->Attribute("default"))\n      viewDefault = wanted;' in factory,
+     'the condition of a view is read from its viewtype')
+need('if (!viewDefault.empty() && control->IsContainer())' in factory, 'and given to a container only')
+media = read('xbmc/windows/GUIMediaWindow.cpp')
+need('m_skipParentItem = skipParent && StringUtils::EqualsNoCase(skipParent, "true");' in
+     body(media, 'bool CGUIMediaWindow::Load('), 'each window reads skipparent, and forgets that of another skin')
+
+estuary = [ET.parse(p).getroot() for p in sorted((root / 'addons/skin.estuary/xml').glob('*.xml'))]
+need(not any(v.get('default') for x in estuary for v in x.iter('viewtype')), 'Estuary names no view for a content')
+need(not any(v.get('skipparent') for x in estuary for v in x.iter('views')), 'Estuary opens a folder on its first item')
+info = ET.parse(root / 'addons/skin.estuary/xml/SettingsSystemInfo.xml').getroot()
+need(not any(c.get('id', '').startswith('2') and len(c.get('id')) == 3 for c in info.iter('control')),
+     'Estuary shows System information in one column')
+
+system = read('xbmc/windows/GUIWindowSystemInfo.cpp')
+need('m_columns = GetControl(CONTROL_TEXT_START + CONTROL_VALUE_OFFSET) != nullptr;' in
+     body(system, 'bool CGUIWindowSystemInfo::OnMessage('), 'the two columns only with their controls')
+need('m_shown = {};' in body(system, 'bool CGUIWindowSystemInfo::OnMessage('), 'a window that opens says all again')
+need('if (!m_columns)\n  {\n    SET_CONTROL_LABEL(id, text);\n    return;' in
+     body(system, 'void CGUIWindowSystemInfo::SetLine('), 'one column has the line as it was')
+need('SET_CONTROL_LABEL(i++' not in body(system, 'void CGUIWindowSystemInfo::FrameMove()'),
+     'every line of a page goes through SetLine()')
+need('if (shown == line)\n    return;' in body(system, 'void CGUIWindowSystemInfo::SetColumns('),
+     'a line that says the same is not drawn again')
+
+need('CPicture::CreateMosaicThumb(imagesToTile)' in read('xbmc/pictures/PictureFolderImageFileLoader.cpp'),
+     'a folder of photos has the mosaic')
+need('CPicture::CreateTiledThumb(channelIcons)' in read('xbmc/pvr/PVRChannelGroupImageFileLoader.cpp'),
+     'the logos of a group of channels stay whole')
+need('if (items.Size() < 3 || pItem->IsCBR() || pItem->IsCBZ())' in read('xbmc/pictures/PictureThumbLoader.cpp'),
+     'from three photos on')
+mosaic = body(read('xbmc/pictures/Picture.cpp'), 'std::unique_ptr<CTexture> CPicture::CreateMosaicThumb(')
+need('if (MOSAIC::IsOnItsSide(orientation))\n      std::swap(width, height);' in mosaic,
+     'a photo on its side is cut for its place once turned')
+need('const auto places = MOSAIC::Places(photos.size(), size, gap);' in mosaic,
+     'a photo that can not be read leaves its place to the others')
+need('MOSAIC::Middle(photo.GetWidth(), photo.GetHeight(), width, height)' in mosaic, 'the middle of each photo')
+
+# the letters of the windows of Hades: those of Estuary, and in a skin without them the same sizes
+fonts = {}
+for name, size in re.findall(r'\{"(Hades\w+)", (\d+), FONT_STYLE_\w+\}', read('xbmc/guilib/GUIFontManager.cpp')):
+    fonts[name] = int(size)
+need(len(fonts) == 5, 'the five fonts of the windows of Hades')
+sets = ET.parse(root / 'addons/skin.estuary/xml/Font.xml').getroot().findall('fontset')
+for one in sets:
+    own = {f.findtext('name'): int(f.findtext('size')) for f in one.iter('font') if f.findtext('name').startswith('Hades')}
+    need(own.keys() == fonts.keys(), f'Estuary defines them in its letters {one.get("id")}')
+    if one.get('id') == 'Default':
+        need(own == fonts, 'at the sizes that Kodi gives them in another skin')
+used = set()
+for path in (root / 'system/hades').glob('*.xml'):
+    used |= {f.text for f in ET.parse(path).getroot().iter('font') if f.text and not f.text.startswith('$')}
+need(used and used <= fonts.keys(), f'the player information asks for no other font: {sorted(used - fonts.keys())}')
+
+print(f'SKINS-SRC FAILED ({fails})' if fails else 'SKINS-SRC PASSED')
+sys.exit(fails != 0)
