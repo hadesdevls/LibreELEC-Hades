@@ -1112,20 +1112,53 @@ void Sheets()
       out += c == '"' || c == '\\' ? std::string("\\") + c : c == '\n' ? "\\n" : std::string(1, c);
     return out + '"';
   };
+  // What the window of the TV has room for (system/hades/overlays/DialogHadesMeter.xml). A line of its width takes 36
+  // letters or more of the font of its text, by the widths of each text in every language with the fonts of both skins,
+  // and 43 of the smaller one; the one that is beside the square, 32
+  const auto room = [&](const char* name, const Sheet& sheet)
+  {
+    const auto letters = [](std::string_view text) { return std::ranges::count_if(text, [](char c) { return (c & 0xc0) != 0x80; }); };
+    const auto lines = [&](const std::string& text, int width)
+    {
+      int count = 1;
+      long at = 0;
+      for (size_t from = 0; from < text.size();)
+      {
+        const size_t to = std::min(text.find_first_of(" \n", from), text.size());
+        const long word = letters(std::string_view(text).substr(from, to - from));
+        if (at && at + 1 + word > width)
+          ++count, at = 0;
+        at += word + (at ? 1 : 0);
+        if (to < text.size() && text[to] == '\n')
+          ++count, at = 0;
+        from = to + 1;
+      }
+      return count;
+    };
+    const auto fits = [&](const std::string& text, int width, int most)
+    {
+      if (lines(text, width) > most)
+        std::fprintf(stderr, "FAIL: of \"%s\", \"%s\" has no room\n", name, text.c_str()), g_tight = true;
+    };
+    const bool numbers = !sheet.numbers.empty();
+    if (sheet.look == Sheet::Look::SIDE)
+    {
+      fits(sheet.text, 32, 6);
+      fits(sheet.note, 32, 3);
+      return;
+    }
+    fits(sheet.text, 36, numbers ? 2 : 9);
+    fits(sheet.note, numbers ? 43 : 36, numbers ? 2 : sheet.text.empty() ? 9 : 5);
+    for (const Choice& one : sheet.choices)
+    {
+      fits(one.label, 36, 1);
+      fits(one.note, numbers ? 43 : 36, numbers ? 2 : sheet.text.empty() ? 9 : 5);
+    }
+  };
   const auto put = [&](const char* name, const State& s, const char* more = "")
   {
     const Sheet sheet = SheetOf(s, words);
-    // (what the window of the TV has room for: a button, 36 letters; two lines over the numbers, 76)
-    const auto letters = [](const std::string& text) { return std::count_if(text.begin(), text.end(), [](char c) { return (c & 0xc0) != 0x80; }); };
-    const auto fits = [&](const std::string& text, int most)
-    {
-      if (letters(text) > most)
-        std::fprintf(stderr, "FAIL: of \"%s\", \"%s\" has no room\n", name, text.c_str()), g_tight = true;
-    };
-    for (const Choice& one : sheet.choices)
-      fits(one.label, 36);
-    if (!sheet.numbers.empty())
-      fits(sheet.text, 76);
+    room(name, sheet);
     std::string out = "  \"" + std::string(name) + "\": {\"n\": " + std::to_string(sheet.screen) + ", \"title\": " + quoted(sheet.title) + ",\n   \"text\": " +
                       quoted(sheet.text) + ",\n   \"note\": " + quoted(sheet.note) + ", \"first\": " + std::to_string(sheet.first);
     if (sheet.part >= 0)
@@ -1147,6 +1180,8 @@ void Sheets()
   State s;
   s.step = Step::WELCOME;
   put("none", s);
+  s.plugged = {"Spyder5"};
+  room("spyder", SheetOf(s, words)); // (the one that says more)
   s.plugged = {"i1Display, ColorChecker Display, ColorMunki Display"};
   s.undo[0] = {true, "12/22/2026"};
   put("offer", s);

@@ -123,10 +123,12 @@ build_fuzz() { # <tree> <out>
 
 # sheets <tree> <built folder>: what the test of the page has for the screens of the guide is what the guide says
 sheets() {
+  STALE=
   "$2/guide_test" "$1/kodi/strings.po" sheets "$1/kodi/es_es.po" > "$2/sheets.json" &&
     cmp "$2/sheets.json" "$HERE/../hades-web/tests/page/sheets.json" && echo "ok: the page is tested with the screens of this guide" && return
   echo "FAIL: hades-web/tests/page/sheets.json is not what guide_test says: write it again with 'guide_test <en_gb> sheets <es_es>'"
-  [ -n "${FEW:-}" ] # (of a variant, what has to fail comes after)
+  STALE=1
+  [ -n "${FEW:-}" ] # (of a variant, what has to fail may come after)
 }
 
 # one <test> <tree> <built folder>: runs it
@@ -145,7 +147,7 @@ one() {
     link) "$3/link_test" "$3" 1500 ;;
     calibration)
       "$3/calibration_test" maths && "$3/calibration_test" faults && "$3/fast/calibration_test" random "${FEW:-$DISPLAYS}" ;;
-    guide) "$3/kept_test" && sheets "$2" "$3" && "$3/guide_test" "$2/kodi/strings.po" && "$3/fast/guide_test" "$2/kodi/strings.po" "${FEW:-$PEOPLE}" ;;
+    guide) "$3/kept_test" && sheets "$2" "$3" && "$3/guide_test" "$2/kodi/strings.po" && "$3/fast/guide_test" "$2/kodi/strings.po" "${FEW:-$PEOPLE}" && [ -z "$STALE" ] ;;
     player) python3 "$HERE/player_test.py" "$3/hades-meter" "$3/player_test" "$3" ${VM_SHORT:-} ;;
     vm)
       mkdir -p "$3/vm"
