@@ -114,6 +114,8 @@ export function log() {
 const UPDATES = {looking: () => t('update.looking'), current: () => t('update.current'), getting: () => t('update.getting'),
   waiting: () => t('update.waiting'),
   failed: () => t('update.failed')};
+/** The page of a version, that the signed manifest of the channel names: only a link of https is one (WebPc.cpp says the same) */
+const isSafe = link => typeof link === 'string' && URL.canParse(link) && new URL(link).protocol === 'https:';
 const updateName = u => u?.state === 'newer' ? t('update.newer', {version: u.version}) : UPDATES[u?.state]?.() || t('update.unknown');
 function update() {
   const inside = el('div');
@@ -122,6 +124,8 @@ function update() {
     const u = state.pc?.update || {}, busy = ['looking', 'getting', 'waiting'].includes(u.state);
     fill(inside, u, () => [el('h3', {role: 'status', text: updateName(u)}),
       el('p', {text: u.state === 'newer' ? t('update.newer.why') : t('update.why')}),
+      u.state === 'newer' && isSafe(u.notes) && el('p', {}, el('a', {class: 'link', href: u.notes, target: '_blank', rel: 'noopener noreferrer',
+        text: t('update.notes', {version: u.version})})),
       !busy && button({name: u.state === 'newer' ? t('update.install') : t('update.look'), class: 'btn on wide',
         run: async () => {
           const came = await order('update', u.state === 'newer' ? 1 : 0);
