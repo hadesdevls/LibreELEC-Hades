@@ -1,0 +1,226 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Fri, 13 Nov 2026 16:57:23 +0000
+Subject: [PATCH] [NfoFile] Parse only the movie sought of an nfo holding
+ several.
+
+An export writes a disc's versions and extras as the movies of one
+nfo, and a scan reads each of them in turn. Each was parsed with all
+that follows it to the end of the document, so the work grew with the
+square of their number: on a local source, two exported nfos of 63
+movies each (1.7 and 2.1 MB) took 11 s of a 22 s scan of movies, in a
+Debug build. Reading all the movies of the first takes 0.7 s now,
+against 4.1 s.
+
+Of a document holding several movies, only the one sought is parsed
+now, up to its end tag. The element read is the same: it was the first
+of what was parsed. Where that part doesn't parse, as when an end tag
+stands inside a movie's text or a comment, the movie is parsed with
+all that follows it, as before. A document of one movie, or of anything
+else, is parsed as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit c73452ecd9681289c576e69a8b8b4c56c246222e)
+
+Hades: the reading of a text without a file stays.
+---
+ xbmc/NfoFile.cpp                          |  24 +++++-
+ xbmc/NfoFile.h                            |   4 +-
+ xbmc/video/test/TestVideoTagLoaderNFO.cpp | 100 ++++++++++++++++++++++
+ 3 files changed, 124 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/NfoFile.cpp b/xbmc/NfoFile.cpp
+index bf2cc54fc556c7bec3422172257e563f8687727e..e75449ede580cb1e036b9529b7971b5dddf24abe 100644
+--- a/xbmc/NfoFile.cpp
++++ b/xbmc/NfoFile.cpp
+@@ -23,6 +23,7 @@
+ #include <cstdint>
+ #include <memory>
+ #include <string>
++#include <string_view>
+ #include <vector>
+ 
+ using namespace XFILE;
+@@ -40,7 +41,26 @@ const TiXmlElement* CNfoFile::GetRootElement() const
+   if (!m_xmlParsed)
+   {
+     if (m_headPos < m_doc.size())
+-      m_xmlDoc.Parse(m_doc.substr(m_headPos), TIXML_ENCODING_UNKNOWN);
++    {
++      // Of a document holding several movies, only the one sought: parsing all that follows it as
++      // each is read in turn would take time growing with the square of their number
++      size_t length{std::string::npos};
++      if (m_addonType == AddonType::SCRAPER_MOVIES &&
++          m_doc.find("<movie", m_headPos + 1) != std::string::npos)
++      {
++        static constexpr std::string_view MOVIE_END{"</movie>"};
++        if (const size_t end{m_doc.find(MOVIE_END, m_headPos)}; end != std::string::npos)
++          length = end + MOVIE_END.size() - m_headPos;
++      }
++      // An end tag inside the movie's text or a comment cuts it short, which won't parse: then it
++      // is parsed with all that follows it, as before
++      if (!m_xmlDoc.Parse(m_doc.substr(m_headPos, length), TIXML_ENCODING_UNKNOWN) &&
++          length != std::string::npos)
++      {
++        m_xmlDoc.Clear();
++        m_xmlDoc.Parse(m_doc.substr(m_headPos), TIXML_ENCODING_UNKNOWN);
++      }
++    }
+     m_xmlParsed = true;
+   }
+   return m_xmlDoc.RootElement();
+@@ -149,7 +169,7 @@ CInfoScanner::InfoType CNfoFile::Reparse(int index)
+     return NONE;
+   }
+ 
+-  // Discard the element parsed previously and re-parse starting from the requested one
++  // Discard the element parsed previously, to parse the requested one
+   m_xmlDoc.Clear();
+   m_xmlParsed = false;
+ 
+diff --git a/xbmc/NfoFile.h b/xbmc/NfoFile.h
+index 7f5955779d78e9948a516e2935edc770929fe7c8..9648d9f14f2b7ca463a13fbaacbd560f5834039e 100644
+--- a/xbmc/NfoFile.h
++++ b/xbmc/NfoFile.h
+@@ -43,7 +43,7 @@ public:
+    */
+   CInfoScanner::InfoType CreateFromText(const std::string& text, const ADDON::ScraperPtr& info);
+ 
+-  /*! \brief Re-parse the already loaded document, starting at its nth <movie> element.
++  /*! \brief Parse the already loaded document's nth <movie> element.
+    Only valid after a successful Create(), and only for movie documents - nothing else can hold
+    more than one entry.
+    \param index 1-based index of the <movie> element to parse
+@@ -94,7 +94,7 @@ private:
+                                                  const ADDON::ScraperPtr& info);
+   bool SeekToMovieIndex(int index);
+ 
+-  // Returns the root element of m_doc (from m_headPos)
++  // Returns the element of m_doc at m_headPos, parsed once: of several movies, that one alone
+   const TiXmlElement* GetRootElement() const;
+ 
+   std::string m_doc;
+diff --git a/xbmc/video/test/TestVideoTagLoaderNFO.cpp b/xbmc/video/test/TestVideoTagLoaderNFO.cpp
+index f7b2c5f737cd444919e623ffa896ba8f226b27a4..12e9c190c18a7cff198c3533b47c4e55d1a233e0 100644
+--- a/xbmc/video/test/TestVideoTagLoaderNFO.cpp
++++ b/xbmc/video/test/TestVideoTagLoaderNFO.cpp
+@@ -7,8 +7,13 @@
+  */
+ 
+ #include "FileItem.h"
++#include "InfoScanner.h"
+ #include "NfoFile.h"
++#include "ServiceBroker.h"
+ #include "URL.h"
++#include "addons/AddonManager.h"
++#include "addons/Scraper.h"
++#include "addons/addoninfo/AddonType.h"
+ #include "filesystem/Directory.h"
+ #include "filesystem/File.h"
+ #include "filesystem/SpecialProtocol.h"
+@@ -19,6 +24,7 @@
+ #include "video/tags/VideoTagLoaderNFO.h"
+ 
+ #include <fstream>
++#include <memory>
+ #include <random>
+ #include <string>
+ #include <vector>
+@@ -232,3 +238,97 @@ TEST(TestVideoTagLoaderNFO, AnNfoIsNotReadWithoutAScraper)
+ 
+   XFILE::CDirectory::RemoveRecursive(folder);
+ }
++
++// Each movie of an nfo holding several, as an export writes a disc's versions and extras, is read
++// in turn, whole and alone
++TEST(TestVideoTagLoaderNFO, EachMovieOfAnNfoHoldingSeveralIsReadWhole)
++{
++  std::error_code ec;
++  const std::string tmpdir{KODI::PLATFORM::FILESYSTEM::temp_directory_path(ec)};
++  ASSERT_FALSE(ec);
++  std::string dir{URIUtils::AddFileToFolder(
++      tmpdir, fmt::format("NfoMoviesTest{:08x}", std::random_device{}()))};
++  URIUtils::AddSlashAtEnd(dir);
++  ASSERT_TRUE(XFILE::CDirectory::Create(dir));
++  const std::string video{URIUtils::AddFileToFolder(dir, "Film.mkv")};
++  std::ofstream(video, std::ios::out);
++
++  constexpr int MOVIES{5};
++  std::string nfo{"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\" ?>\n<movies>\n"};
++  for (int movie = 1; movie <= MOVIES; ++movie)
++    nfo += fmt::format("    <movie version=\"0\">\n"
++                       "        <title>Film {0}</title>\n"
++                       "        <playlist>{0}</playlist>\n"
++                       "        <dateadded>2024-02-0{0} 05:38:04</dateadded>\n"
++                       "    </movie>\n",
++                       movie);
++  nfo += "</movies>\n";
++  std::ofstream(URIUtils::AddFileToFolder(dir, "Film.nfo"), std::ios::out | std::ios::binary)
++      << nfo;
++
++  ADDON::AddonPtr addon;
++  ASSERT_TRUE(CServiceBroker::GetAddonMgr().GetAddon(
++      "metadata.local", addon, ADDON::AddonType::SCRAPER_MOVIES, ADDON::OnlyEnabled::CHOICE_NO));
++  CVideoTagLoaderNFO loader(CFileItem(video, false),
++                            std::dynamic_pointer_cast<ADDON::CScraper>(addon), false);
++
++  for (int movie = 1; movie <= MOVIES; ++movie)
++  {
++    CVideoInfoTag tag;
++    ASSERT_EQ(movie == 1 ? loader.Load(tag, false) : loader.LoadVersion(movie, tag),
++              CInfoScanner::InfoType::FULL);
++    EXPECT_EQ(tag.m_strTitle, fmt::format("Film {}", movie));
++    EXPECT_EQ(loader.GetBlurayPlaylist(), movie);
++    // The last of its elements
++    EXPECT_EQ(tag.m_dateAdded.GetAsDBDateTime(), fmt::format("2024-02-0{} 05:38:04", movie));
++  }
++  CVideoInfoTag tag;
++  EXPECT_EQ(loader.LoadVersion(MOVIES + 1, tag), CInfoScanner::InfoType::NONE);
++
++  XFILE::CDirectory::RemoveRecursive(dir);
++}
++
++// A movie's end tag inside its text or a comment ends nothing: each movie is still read whole
++TEST(TestVideoTagLoaderNFO, AMoviesEndTagInItsTextOrACommentEndsNothing)
++{
++  std::error_code ec;
++  const std::string tmpdir{KODI::PLATFORM::FILESYSTEM::temp_directory_path(ec)};
++  ASSERT_FALSE(ec);
++  std::string dir{URIUtils::AddFileToFolder(
++      tmpdir, fmt::format("NfoEndTagTest{:08x}", std::random_device{}()))};
++  URIUtils::AddSlashAtEnd(dir);
++  ASSERT_TRUE(XFILE::CDirectory::Create(dir));
++  const std::string video{URIUtils::AddFileToFolder(dir, "Film.mkv")};
++  std::ofstream(video, std::ios::out);
++  std::ofstream(URIUtils::AddFileToFolder(dir, "Film.nfo"), std::ios::out | std::ios::binary)
++      << "<movies>\n"
++         "  <movie>\n"
++         "    <title>Film</title>\n"
++         "    <plot><![CDATA[Literal </movie> marker]]></plot>\n"
++         "    <dateadded>2024-02-01 05:38:04</dateadded>\n"
++         "  </movie>\n"
++         "  <movie>\n"
++         "    <title>Version</title>\n"
++         "    <!-- </movie> -->\n"
++         "    <dateadded>2024-02-02 05:38:04</dateadded>\n"
++         "  </movie>\n"
++         "  <movie><title>Extra</title></movie>\n"
++         "</movies>\n";
++
++  ADDON::AddonPtr addon;
++  ASSERT_TRUE(CServiceBroker::GetAddonMgr().GetAddon(
++      "metadata.local", addon, ADDON::AddonType::SCRAPER_MOVIES, ADDON::OnlyEnabled::CHOICE_NO));
++  CVideoTagLoaderNFO loader(CFileItem(video, false),
++                            std::dynamic_pointer_cast<ADDON::CScraper>(addon), false);
++
++  CVideoInfoTag film;
++  ASSERT_EQ(loader.Load(film, false), CInfoScanner::InfoType::FULL);
++  EXPECT_EQ("Literal </movie> marker", film.m_strPlot);
++  EXPECT_EQ("2024-02-01 05:38:04", film.m_dateAdded.GetAsDBDateTime());
++  CVideoInfoTag version;
++  ASSERT_EQ(loader.LoadVersion(2, version), CInfoScanner::InfoType::FULL);
++  EXPECT_EQ("Version", version.m_strTitle);
++  EXPECT_EQ("2024-02-02 05:38:04", version.m_dateAdded.GetAsDBDateTime());
++
++  XFILE::CDirectory::RemoveRecursive(dir);
++}
