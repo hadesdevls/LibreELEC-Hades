@@ -134,12 +134,12 @@ must_fail() {
 # (9613 changes texts of the seal next to texts that 9612 changes: it applies only after 9612, and leaves with it;
 # 9730 changes the client of 9200, and 9731 texts of 9613; the patches made on top of these leave with them: 9720 (on
 # 9200), 9740, 9790, 9791, 9795 and 9798 (on 9731), 9796 and 9797 (on 9730), and 9867 (on 9798))
-# (and 9870 to 9873, 9907 and 9923, on the client as these leave it; 9910, 9911, 9921, 9922, 9924 and 9925, on the pages and
-# the texts of 9795, 9798 and 9893)
+# (and 9870 to 9873, 9907 and 9923, on the client as these leave it; 9910, 9911, 9921, 9922, 9924, 9925 and 9931, on the
+# pages and the texts of 9795, 9798 and 9893)
 WITHOUT="9200 9201 9610 9612 9613 9730 9731 9720 9740 9790 9791 9795 9796 9797 9798 9867 9870 9871 9872 9873 9893 9907 9910 9911 9921 9922
-  9923 9924 9925"
+  9923 9924 9925 9931"
 # (made on top of the pages and the texts of the patches that these tests leave out, and nothing that they look at)
-LATER="9910 9911 9921 9922 9924 9925"
+LATER="9910 9911 9921 9922 9924 9925 9931"
 # (a third argument: one patch more, which must fail alone too: <name>.without-<patch>; a fourth: the patches made on
 # top of it, which leave with it; a fifth: the start of the names of its own checks, one of which must fail then)
 addon_stage() {

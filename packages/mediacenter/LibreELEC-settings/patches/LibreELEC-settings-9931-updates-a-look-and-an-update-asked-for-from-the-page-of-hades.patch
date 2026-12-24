@@ -1,0 +1,216 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 08:36:42 +0000
+Subject: [PATCH] updates: a look and an update asked for from the page of
+ Hades
+
+"Hades in your browser" says whether there is a new version, and lets a
+phone that administers this system ask for it. The update channel is
+here, so the page asks this service, through the socket that opens its
+window: "hades-update-look" looks at the channel, and
+"hades-update-install" downloads the newest version and restarts, as
+Available Versions does. Kodi sends the second one only after a yes at
+the TV, which a phone cannot give.
+
+What the channel gave, asked for from here, from a phone or by itself, is
+in a property of the Home window that Kodi reads. Why a look gave
+nothing goes there too when a phone asked, and not in a dialog of the
+TV. What is checked of a version does not change.
+---
+ resources/lib/modules/updates.py | 91 +++++++++++++++++++++++++++++---
+ service.py                       | 21 ++++++++
+ 2 files changed, 104 insertions(+), 8 deletions(-)
+
+diff --git a/resources/lib/modules/updates.py b/resources/lib/modules/updates.py
+index 5b5c4ce..0981113 100644
+--- a/resources/lib/modules/updates.py
++++ b/resources/lib/modules/updates.py
+@@ -804,7 +804,7 @@ class updates(modules.Module):
+             log.log('Update in progress (exit)', log.DEBUG)
+             return
+         if not self.UPDATE_REQUEST_URL:
+-            self.hades_check(force=force)
++            self.hades_tell_phone(self.hades_check(force=force))
+             return
+         if self.struct['update']['settings']['SubmitStats']['value'] == '1':
+             systemid = oe.SYSTEMID
+@@ -1039,13 +1039,88 @@ class updates(modules.Module):
+             log.log(f'Update channel {channel.name}: this version ({channel.release_serial}) has been withdrawn by the '
+                     f'policy of the root keys (floor {t.floor}, revoked {sorted(t.revoked)})', log.WARNING)
+             if interactive:
+-                xbmcgui.Dialog().ok('LibreELEC Hades', oe._(30003))
++                self.hades_say(oe._(30003), 'LibreELEC Hades')
+             elif not getattr(self, 'hades_told_withdrawn', False):
+                 self.hades_told_withdrawn = True
+                 xbmcgui.Dialog().notification('LibreELEC Hades', oe._(30002), 'special://xbmc/media/icon256x256.png',
+                                               15000)
+         return t
+ 
++    # Hades: "Hades in your browser", the page that a phone controls this system with (Kodi, xbmc/network/hadesweb): it
++    # asks for a look at the update channel, and for the newest version once somebody said yes to it at the TV. Kodi
++    # asks through the socket of this service (service.py), and what comes of it is in HADES_PHONE, a property of the
++    # Home window that Kodi reads: "state" ("looking", "current", "newer", "getting", "waiting" for the next start or
++    # "failed"), "version" and "why".
++    HADES_PHONE = 'hades.update'
++
++    def hades_publish(self, state, version=None, why=None):
++        said = {'state': state}
++        if version:
++            said['version'] = version
++        if why:
++            said['why'] = why
++        xbmcgui.Window(10000).setProperty(self.HADES_PHONE, json.dumps(said))
++
++    def hades_say(self, text, heading=None):
++        '''Why a look at the update channel gave nothing: on the screen, or on the phone that asked for it.'''
++        if getattr(self, 'hades_for_phone', False):
++            self.hades_said = text
++        else:
++            xbmcgui.Dialog().ok(heading or oe._(32013), text)
++
++    def hades_tell_phone(self, verdict):
++        '''What a look at the update channel (hades_check) gave, for the page of the phone. Returns it.'''
++        why = getattr(self, 'hades_said', None)
++        self.hades_said = None
++        version = getattr(self, 'hades_release', {}).get('version')
++        if getattr(self, 'hades_downloaded', False):
++            self.hades_publish('waiting', version)
++        elif hasattr(self, 'update_in_progress'):
++            self.hades_publish('getting', version)
++        elif verdict == hades_update.OFFER:
++            self.hades_publish('newer', version)
++        elif verdict == hades_update.REINSTALL:
++            self.hades_publish('failed', why=oe._(33193) % version)
++        elif verdict is not None:
++            self.hades_publish('current')
++        elif why:
++            self.hades_publish('failed', why=why)
++        return verdict
++
++    @log.log_function()
++    def hades_look_for_phone(self):
++        '''A look at the update channel that a phone asked for: nothing of it goes to the screen. Returns what it
++        gives, as hades_check.'''
++        if hasattr(self, 'update_in_progress') or getattr(self, 'hades_downloaded', False):
++            return self.hades_tell_phone(None)
++        if not getattr(self, 'hades_channel', None):
++            self.hades_publish('failed')
++            return None
++        self.hades_publish('looking')
++        self.hades_for_phone = True
++        try:
++            verdict = self.hades_check(force=True, interactive=True, quiet=True)
++        finally:
++            self.hades_for_phone = False
++        if verdict is None and not getattr(self, 'hades_said', None):
++            self.hades_publish('failed')
++            return None
++        return self.hades_tell_phone(verdict)
++
++    @log.log_function()
++    def hades_install_for_phone(self):
++        '''The newest version, that a phone asked for and somebody said yes to at the TV (Kodi asks that): as from
++        Available Versions, with its progress and what goes wrong on the screen, and a restart at the end.'''
++        if self.hades_look_for_phone() != hades_update.OFFER:
++            return
++        version = self.hades_release['version']
++        log.log(f'Update channel: {version}, asked for from a phone and allowed at the TV', log.INFO)
++        hades_update.forget_hold(self.HADES_TRUST)
++        self.update_in_progress = True
++        self.hades_publish('getting', version)
++        if not self.hades_download(silent=False):
++            self.hades_publish('newer', version)
++
+     @log.log_function()
+     def hades_check(self, force=False, interactive=False, quiet=False):
+         '''Asks the channel; returns what it gives (hades_update.OFFER, CURRENT, REINSTALL or WITHDRAWN), or None when
+@@ -1078,7 +1153,7 @@ class updates(modules.Module):
+                             'than this version', log.INFO)
+                 if interactive and not (quiet and not seen):
+                     # (a manifest taken before and gone now is not "the newest version": it cannot be told)
+-                    xbmcgui.Dialog().ok(oe._(32013), oe._(32985 if seen else 32984))
++                    self.hades_say(oe._(32985 if seen else 32984))
+                     if seen:
+                         return None
+                 return hades_update.CURRENT
+@@ -1096,13 +1171,13 @@ class updates(modules.Module):
+             log.log(f'Update channel {channel.name}: not asked yet: {e}; it is asked again in '
+                     f'{self.HADES_RETRY // 60} minutes', log.INFO)
+             if interactive:
+-                xbmcgui.Dialog().ok(oe._(32013), self.hades_why(e, download=False))
++                self.hades_say(self.hades_why(e, download=False))
+             return None
+         except (hades_update.ChannelError, OSError) as e:
+             self.hades_retry = False
+             log.log(f'Update channel {channel.name}: nothing is taken ({type(e).__name__}): {e}', log.ERROR)
+             if interactive:
+-                xbmcgui.Dialog().ok(oe._(32013), self.hades_why(e, download=False))
++                self.hades_say(self.hades_why(e, download=False))
+             return None
+         self.hades_retry = False
+         self.last_update_check = time.time()
+@@ -1110,7 +1185,7 @@ class updates(modules.Module):
+         if verdict == hades_update.CURRENT:
+             log.log(f'Update channel {channel.name}: manifest {m["serial"]}, nothing newer than this version', log.INFO)
+             if interactive and not quiet:
+-                xbmcgui.Dialog().ok(oe._(32013), oe._(32984))
++                self.hades_say(oe._(32984))
+             return verdict
+         if verdict == hades_update.WITHDRAWN:
+             # (the newest release of the manifest, withdrawn by the policy since: nothing is offered)
+@@ -1118,7 +1193,7 @@ class updates(modules.Module):
+                     f'({release["serial"]}), which the policy of the root keys has withdrawn: not offered', log.WARNING)
+             self.hades_release_withdrawn = release['version']
+             if interactive and not quiet:
+-                xbmcgui.Dialog().ok(oe._(32013), oe._(30004) % release['version'])
++                self.hades_say(oe._(30004) % release['version'])
+             return verdict
+         if verdict == hades_update.REINSTALL:
+             log.log(f'Update channel {channel.name}: manifest {m["serial"]} offers {release["version"]}, which '
+@@ -1158,7 +1233,7 @@ class updates(modules.Module):
+         the settings kept when this system left that version, offered to restore), none that the policy has withdrawn;
+         and the copies of the settings kept before updates, to restore. Without a list (none published, or one that is
+         not taken), the newest version of the manifest, as before.'''
+-        verdict = self.hades_check(force=True, interactive=True, quiet=True)
++        verdict = self.hades_tell_phone(self.hades_check(force=True, interactive=True, quiet=True))
+         if verdict is None:
+             return
+         listed = None
+diff --git a/service.py b/service.py
+index f2dea32..c208386 100644
+--- a/service.py
++++ b/service.py
+@@ -51,9 +51,30 @@ class Service_Thread(threading.Thread):
+                     if oe.winOeMain.visible != True:
+                         threading.Thread(
+                             target=oe.openConfigurationWindow).start()
++            # Hades: from the page that a phone controls this system with (updates.py, HADES_PHONE)
++            if message in ('hades-update-look', 'hades-update-install'):
++                threading.Thread(target=self.hades_update, args=(message == 'hades-update-install',), daemon=True).start()
+             if message == 'exit':
+                 self.stopped = True
+ 
++    # Hades: one at a time; another one meanwhile is for the same
++    HADES_UPDATE = threading.Lock()
++
++    @log.log_function()
++    def hades_update(self, install):
++        if not self.HADES_UPDATE.acquire(blocking=False):
++            return
++        try:
++            updates = oe.dictModules['updates']
++            if install:
++                updates.hades_install_for_phone()
++            else:
++                updates.hades_look_for_phone()
++        except Exception as e:
++            log.log(f'An update asked for from a phone: {type(e).__name__}: {e}', log.ERROR)
++        finally:
++            self.HADES_UPDATE.release()
++
+     @log.log_function()
+     def stop(self):
+         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+-- 
+2.53.0
+

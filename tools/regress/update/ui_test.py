@@ -96,6 +96,8 @@ class Dialog:
 
 xbmcgui = types.ModuleType('xbmcgui')
 xbmcgui.Dialog = Dialog
+HOME = {}
+xbmcgui.Window = lambda n: types.SimpleNamespace(setProperty=lambda k, v: HOME.__setitem__((n, k), v))
 xbmcgui.DLG_YESNO_NO_BTN, xbmcgui.DLG_YESNO_YES_BTN = 10, 11
 xbmc = types.ModuleType('xbmc')
 
@@ -506,6 +508,52 @@ SHOWN.clear()
 SCRIPT[:] = []
 check('policy not kept: kept at the next look, and the update downloaded', u.hades_check() == hu.OFFER
       and os.path.exists(os.path.join(u.LOCAL_UPDATE_DIR, E201['file']['name'])), SHOWN)
+
+# ---- asked for from the page of Hades, on a phone: nothing on the screen, and what came of it for Kodi
+
+
+def told():
+    return json.loads(HOME.get((10000, 'hades.update'), '{}'))
+
+
+def cut(url, limit, timeout=30, context=None):
+    raise hu.Transient(f'{url}: cut')
+
+
+SERVED[BASE + 'hades-releases.json'], SERVED[BASE + 'hades-releases.json.sig'] = releases(2, [E20, E201])
+u = fresh_module('phone')
+SHOWN.clear()
+RAN.clear()
+u.hades_look_for_phone()
+check('phone: a newer version, said to the phone only', told() == {'state': 'newer', 'version': '2.0.1'} and SHOWN == []
+      and RAN == [], (told(), SHOWN))
+hu.fetch = cut
+u.hades_look_for_phone()
+check('phone: no answer of the channel, said to the phone with its reason and not on the screen',
+      told().get('state') == 'failed' and told().get('why') and SHOWN == [], (told(), SHOWN))
+u.hades_manual_update()
+check('screen: the same said on the screen when it is asked for there', [s[0] for s in SHOWN] == ['ok'], SHOWN)
+u.hades_install_for_phone()
+check('phone: nothing installed without an answer of the channel', not os.path.exists(
+    os.path.join(u.LOCAL_UPDATE_DIR, E201['file']['name'])) and RAN == [], RAN)
+hu.fetch = fake_fetch
+u.hades_install_for_phone()
+check('phone: installed, with its signed manifest and without another question', os.path.exists(
+    os.path.join(u.LOCAL_UPDATE_DIR, E201['file']['name'])) and os.path.exists(
+    os.path.join(u.LOCAL_UPDATE_DIR, 'hades-manifest.json')) and not any(s[0] in ('yesno', 'select') for s in SHOWN)
+      and any('reboot' in str(r) for r in RAN) and told()['state'] == 'getting', (told(), RAN, SHOWN))
+u.hades_look_for_phone()
+check('phone: then it waits for the next start', told() == {'state': 'waiting', 'version': '2.0.1'}, told())
+RAN.clear()
+u = fresh_module('phone-newest', serial=2000199)
+u.hades_look_for_phone()
+check('phone: this one is the newest', told() == {'state': 'current'}, told())
+u.hades_install_for_phone()
+check('phone: nothing to install then', RAN == [] and not os.path.exists(u.LOCAL_UPDATE_DIR), RAN)
+u = fresh_module('phone-no-channel')
+u.hades_channel = None
+u.hades_look_for_phone()
+check('phone: a system without a channel', told() == {'state': 'failed'}, told())
 
 shutil.rmtree(T, ignore_errors=True)
 print('ALL PASSED' if not FAILS else f'FAILED: {len(FAILS)} checks')
