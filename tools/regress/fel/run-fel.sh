@@ -14,15 +14,16 @@
 #                   joined), made of the packets of one of the files: each picture paired with its own;
 #   mel_test        the rule of the MEL in the module (dvbridge_mel.h): five schedules of FEL and MEL, a seek, and the
 #                   two-track transport stream;
-#   fel_tracks_test the module on streams of two tracks joined as Kodi joins them (DVLayerMerge.cpp), and every start
-#                   at a random-access picture;
+#   fel_tracks_test the module on streams of two tracks joined as Kodi joins them (DVLayerMerge.cpp), every start
+#                   at a random-access picture, and two clips one after the other, each with the times of its own
+#                   (tests/mkjoin.py), as the title of a disc is: every picture on both sides of the join has its layer;
 #   dvmerge_test    the join of two tracks (CDVLayerMerge): the transport stream, its disc form, Matroska, MP4 and the
 #                   variants made of them, the file of issue 1, packets made here;
 #   fel_drain_test  a drain in the middle of a stream (CDrainRestart, DrainRestart.h): ten cases, and its units.
 # Every picture, MEL and dump file of the runs is compared byte for byte with the reference (ref/outputs.sha256), and
 # each mutant of the module, of the join and of CDrainRestart (mutants/) must make its test fail as it is told.
 # Host test only: it builds and runs everything under $REGRESS_WORK/fel and reads the Kodi tree of $REGRESS_KODI_REF.
-# usage: run-fel.sh all | verdict [<log>] | <stage>...        stages: inputs build suite order outputs mutants drain
+# usage: run-fel.sh all | verdict [<log>] | <stage>...        stages: inputs build suite order join outputs mutants drain
 # Settings (environment), besides those of lib/regress.sh: REGRESS_FEL_PAR, how many runs at once (default 3; a run
 # takes about 1 GB with the sanitizers).
 set -uo pipefail
@@ -69,10 +70,11 @@ build() {
         [ "$what" = mel ] && src=mel_test.c
         g++ -std=c++20 $SAN -Wall -Wextra -I"$FF/include" -I"$J" -I"$TESTS" -c "$TESTS/merge_shim.cpp" -o "$O/shim.o" &&
           g++ -std=c++20 $SAN -Wall -Wextra -I"$FF/include" -I"$J" -I"$S" -c "$J/DVLayerMerge.cpp" -o "$O/merge.o" &&
+          g++ -std=c++20 $SAN -Wall -Wextra -I"$FF/include" -I"$H" -I"$TESTS" -c "$TESTS/pairing_shim.cpp" -o "$O/pair.o" &&
           gcc -std=gnu11 $SAN -Wall -Wextra -I"$FF/include" -I"$S" -c "$S/dvbridge_probe.c" -o "$O/probe.o" &&
           gcc -std=gnu11 $SAN -Wall -Wextra -Wno-unused-function -I"$FF/include" -I"$S" -I"$TESTS" -I"$VA" \
             -c "$TESTS/$src" -o "$O/t.o" &&
-          g++ $SAN -o "$OUT" "$O/t.o" "$O/shim.o" "$O/merge.o" "$O/probe.o" $LIBS ;;
+          g++ $SAN -o "$OUT" "$O/t.o" "$O/shim.o" "$O/merge.o" "$O/pair.o" "$O/probe.o" $LIBS ;;
       merge)
         # (as Kodi's demuxer runs it: an error of undefined behaviour stops the run through UBSAN_OPTIONS)
         gcc -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer -I"$FF/include" -I"$S" \
@@ -99,7 +101,7 @@ mutant_tree() {
   K=$(rg_kodi) || return 1
   rg_fresh "$M/$n/$DVL" "$M/$n/$DRH" "$M/$n/tools"
   cp -a "$K/tools/dvbridge" "$M/$n/tools/" && cp -a "$K/$DVL/DVLayerMerge.cpp" "$K/$DVL/DVLayerMerge.h" "$K/$DVL/StreamGroupStreams.h" "$M/$n/$DVL/" &&
-    cp -a "$K/$DRH/DrainRestart.h" "$K/$DRH/DVMetadataBuffer.h" "$M/$n/$DRH/" || return 1
+    cp -a "$K/$DRH/DrainRestart.h" "$K/$DRH/DVMetadataBuffer.h" "$K/$DRH/DVPairingTime.h" "$M/$n/$DRH/" || return 1
   f=$($RG_PY -c 'import runpy, sys; print(runpy.run_path(sys.argv[1])["FILE"])' "$HERE/mutants/$n.py") || return 1
   rg_edit "$M/$n/$f" "$HERE/mutants/$n.py"
 }
@@ -132,7 +134,7 @@ stage_build() {
   rg_ff_bridge > /dev/null || { rg_item build FAILED "the FFmpeg of the recipe for the host was not built: $RG_SHARED/ff-bridge.log"; return 1; }
   rg_fresh "$B"
   echo "Kodi $REGRESS_KODI_REF $(rg_kodi_commit): $(sha256sum "$K/tools/dvbridge/dvbridge_fel.c" "$K/tools/dvbridge/dvbridge_mel.h" \
-    "$K/$DVL/DVLayerMerge.cpp" "$K/$DRH/DrainRestart.h" "$K/$DRH/DVMetadataBuffer.h" | cut -c1-12 | tr '\n' ' ')"
+    "$K/$DVL/DVLayerMerge.cpp" "$K/$DRH/DrainRestart.h" "$K/$DRH/DVMetadataBuffer.h" "$K/$DRH/DVPairingTime.h" | cut -c1-12 | tr '\n' ' ')"
   local t
   for t in rpu tracks mel merge drain context buffer order; do
     while [ "$(jobs -r | wc -l)" -ge "$RG_JOBS" ]; do wait -n; done
@@ -142,7 +144,7 @@ stage_build() {
   built_item build "$B/rpu" "$B/tracks" "$B/mel" "$B/merge" "$B/drain" "$B/context" "$B/buffer" "$B/order"
   local v
   rg_log "$RG_W/logs/context.log" timeout 15 "$B/context"
-  v=$(rg_exact_checks "$RG_W/logs/context.log" 37 0 "RPU CONTEXT PASSED (0 failed)")
+  v=$(rg_exact_checks "$RG_W/logs/context.log" 43 0 "RPU CONTEXT PASSED (0 failed)")
   rg_item context "$(rg_say "$v")" "$(rg_rest "$v")"
   rg_log "$RG_W/logs/buffer.log" timeout 15 "$B/buffer"
   v=$(rg_exact_checks "$RG_W/logs/buffer.log" 14 0 "RPU BUFFER PASSED (0 failed)")
@@ -260,9 +262,10 @@ stage_mutants() {
   rg_fresh "$M"
   mkdir -p "$R"
   E="FEL_TRUTH=$T/truth-mkv.txt FEL_WHOLE=$T/whole.pics FEL_HOLD=8"
-  local ok_nowait=0 ok_nopeak=0 ok_rev=0 ok_discnum=0 ok_discver=0 ok_content=0
+  local ok_nowait=0 ok_nopeak=0 ok_sets=0 ok_rev=0 ok_discnum=0 ok_discver=0 ok_content=0
   mutated fel-nowait rpu "$B/m-nowait" && ok_nowait=1
   mutated fel-nopeak rpu "$B/m-nopeak" && ok_nopeak=1
+  mutated order-sets rpu "$B/m-order-sets" && ok_sets=1
   mutated merge-reversed merge "$B/m-reversed" && ok_rev=1
   mutated merge-disc-numbers merge "$B/m-discnum" && ok_discnum=1
   mutated merge-disc-verified merge "$B/m-discver" && ok_discver=1
@@ -273,6 +276,7 @@ stage_mutants() {
     echo "m-nowait-named|$B/m-nowait|ASAN_OPTIONS=detect_leaks=0 $E FEL_POOL=12 FEL_EXPECT=named|$I/BL_EL.mkv kodi"
   } >> "$RG_W/logs/mutant-jobs.txt"
   [ $ok_nopeak = 1 ] && echo "m-nopeak|$B/m-nopeak|ASAN_OPTIONS=detect_leaks=0 $E|$I/BL_EL.mkv kodi" >> "$RG_W/logs/mutant-jobs.txt"
+  [ $ok_sets = 1 ] && echo "m-order-sets|$B/m-order-sets|ASAN_OPTIONS=detect_leaks=0 $E|$I/BL_EL.mkv kodi start=457" >> "$RG_W/logs/mutant-jobs.txt"
   [ $ok_rev = 1 ] && echo "m-reversed|$B/m-reversed|ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1|$I/FEL_test_for_AVS.m2ts $I/BL_EL.mkv $I/FEL_test_as_disc.m2ts $I" >> "$RG_W/logs/mutant-jobs.txt"
   [ $ok_discnum = 1 ] && echo "m-discnum|$B/m-discnum|ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1|$I/FEL_test_for_AVS.m2ts $I/BL_EL.mkv $I/FEL_test_as_disc.m2ts $I" >> "$RG_W/logs/mutant-jobs.txt"
   [ $ok_discver = 1 ] && echo "m-discver|$B/m-discver|ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1|$I/FEL_test_for_AVS.m2ts $I/BL_EL.mkv $I/FEL_test_as_disc.m2ts $I" >> "$RG_W/logs/mutant-jobs.txt"
@@ -299,6 +303,12 @@ stage_mutants() {
   if [ $ok_nopeak = 1 ]; then
     v=$(rg_exact_checks "$R/m-nopeak.log" 25 1 "FAILED" "$HERE/ref/failures.expected" "m-nopeak")
     rg_item mutant-fel-nopeak "$(rg_say "$v")" "$(rg_rest "$v") (the most surfaces held not counted: $(grep -a -m1 '^FAIL:' "$R/m-nopeak.log" | cut -c7-120))"
+  fi
+  if [ $ok_sets = 1 ]; then
+    # a file played from its middle: the numbers of the first access units of the layer, read with the parameter sets of
+    # the base layer, look like pictures again, and the layer is taken to come late
+    v=$(rg_exact_checks "$R/m-order-sets.log" 15 3 "FAILED" "$HERE/ref/failures.expected" "m-order-sets")
+    rg_item mutant-order-sets "$(rg_say "$v")" "$(rg_rest "$v") (pictures of the layer compared before its parameter sets came)"
   fi
   if [ $ok_rev = 1 ]; then
     # as before that rule: the group of FEL_test_dual_blrecord.mkv and of BL_EL_plus_1080.mkv refused for their size
@@ -328,19 +338,20 @@ stage_mutants() {
   while read -r context want; do
     if mutated "$context" context "$B/$context"; then
       rg_log "$R/$context.log" timeout 15 "$B/$context"
-      v=$(rg_exact_checks "$R/$context.log" 37 "$want" "RPU CONTEXT FAILED ($want failed)" \
+      v=$(rg_exact_checks "$R/$context.log" 43 "$want" "RPU CONTEXT FAILED ($want failed)" \
             "$HERE/ref/rpu-context.tsv" "$context")
       rg_item "mutant-$context" "$(rg_say "$v")" "$(rg_rest "$v")"
     fi
   done <<'CONTEXT_CASES'
-rpu-different-carrier 9
-rpu-same-bytes 14
+rpu-different-carrier 12
+rpu-same-bytes 17
 rpu-skip-mapping 1
 rpu-skip-compression 2
-rpu-old-offset 1
-rpu-latest-only 8
+rpu-join-forget 2
+rpu-join-zero 1
+rpu-latest-only 9
 rpu-unrelated-bytes 2
-rpu-clamped-pts 1
+rpu-clamped-pts 2
 CONTEXT_CASES
   if mutated rpu-buffer-copy buffer "$B/rpu-buffer-copy"; then
     rg_log "$R/rpu-buffer-copy.log" timeout 15 "$B/rpu-buffer-copy"
@@ -446,4 +457,38 @@ stage_order() {
   done
 }
 
-rg_main "inputs build suite order outputs mutants drain" "$@"
+# two clips one after the other (fel_tracks_test joined), with the base layer decoded by several threads and by one; the
+# mutants of what pairs the pictures across the join, with the failed checks of each
+JOIN_CHECKS=19
+JOIN_MUTANTS="join-run:12 join-resend:2"
+
+stage_join() {
+  local m want v built=""
+  mkdir -p "$R" "$M"
+  python3 -I "$TESTS/mkjoin.py" "$IN/samples/FEL_test_for_AVS.m2ts" "$RG_W/joined.m2ts" 0x1011 0x1015 60 60 \
+    > "$RG_W/logs/joined-file.log" 2>&1 ||
+    { rg_item join FAILED "the file of two clips was not made: $(tail -n 1 "$RG_W/logs/joined-file.log")"; return 1; }
+  {
+    echo "join|$B/tracks|-|$RG_W/joined.m2ts joined"
+    echo "join-one|$B/tracks|-|$RG_W/joined.m2ts joined base1"
+  } > "$RG_W/logs/join-jobs.txt"
+  for m in $JOIN_MUTANTS; do
+    m=${m%%:*}
+    mutated "$m" tracks "$B/m-$m" || continue
+    built="$built $m"
+    echo "m-$m|$B/m-$m|ASAN_OPTIONS=detect_leaks=0|$RG_W/joined.m2ts joined" >> "$RG_W/logs/join-jobs.txt"
+  done
+  runs "$RG_W/logs/join-jobs.txt"
+  for m in join join-one; do
+    v=$(rg_exact_checks "$R/$m.log" $JOIN_CHECKS 0 "ALL PASSED")
+    rg_item "$m" "$(rg_say "$v")" "$(rg_rest "$v")"
+  done
+  for m in $JOIN_MUTANTS; do
+    want=${m#*:} m=${m%%:*}
+    case " $built " in *" $m "*) ;; *) continue ;; esac
+    v=$(rg_exact_checks "$R/m-$m.log" $JOIN_CHECKS "$want" "FAILED" "$HERE/ref/failures.expected" "m-$m")
+    rg_item "mutant-$m" "$(rg_say "$v")" "$(rg_rest "$v")"
+  done
+}
+
+rg_main "inputs build suite order join outputs mutants drain" "$@"

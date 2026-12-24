@@ -25,6 +25,9 @@
 //
 // The times go the way they go in Kodi: from the stream's time base to seconds in floating point, less the
 // start time, to microseconds cut off (CDVDDemuxFFmpeg::ConvertTimestamp(), CDVDVideoCodecFFmpeg::AddData()).
+// The pictures are paired by the times that the demuxer gave their packets (CDVPairingTime, DVPairingTime.h, through
+// pairing_shim.cpp), whatever the player did to them: it moves them where those of the stream jump, and takes them away
+// while it is not sure of a jump.
 // Base pictures wait for their enhancement pictures as in CDVDVideoCodecFFmpeg::GetPairedPicture(), with
 // its limits. That part is written again here, and so is what the demuxer and the decoder do around the
 // module (they cannot be built for the host): the runs marked "as it was" leave one of those out, to show
@@ -47,7 +50,7 @@
 // runs of two modules picture by picture.
 //
 // Usage: fel_tracks_test <file with the two tracks: transport stream, MP4 or Matroska> [base1] [quick] [moved]
-//                        [swap] [starts] [noconfig]
+//                        [swap] [starts] [noconfig] [joined]
 //   noconfig  the module does not get the hvcC record of an MP4 or Matroska enhancement track
 //   FEL_DUMP=<file> in the environment: the pictures of the run by the times, for a comparison of containers
 //   base1  the base layer is decoded with one thread (slow), as with a hardware decoder: its pictures come
@@ -57,7 +60,10 @@
 //   swap   the two tracks change places. The base track of the test stream is coded in the order it is
 //          presented, and its enhancement track is not: swapped, the base layer is the one that is reordered
 //   starts with quick: the files that start at a random-access picture of the base layer only
+//   joined the file is two clips, one after the other, each with the times of its own (mkjoin.py): the title of a disc.
+//          Only the runs across the join are made
 #include "merge_shim.h"
+#include "pairing_shim.h"
 
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -182,11 +188,13 @@ struct options
   unsigned offsetFrom;   // from this packet on the player takes offsetSeconds off every time
   double offsetSeconds;
   int64_t offsetTicks;   // ... and the stream itself takes this many ticks of its time base off its times
+  double run;            // the packets are of a later run of the stream, whose times are paired by with this many
+                         // seconds taken off (CDVPairingTime); 0: of the first one
   // as it was:
   int guess;   // a base picture without the time of its packet is paired by the time the decoder guesses,
                // and three late pictures in a row start the layer again whatever it is paired by
   int noCheck; // the demuxer does not check the time of an enhancement unit against the times it makes
-  int noGuard; // the decoder does not start the layer again when the player moves the times
+  int noGuard; // the pictures are paired by the times that the player left the packets
 };
 
 struct outcome
@@ -199,9 +207,11 @@ struct outcome
   unsigned unusable;       // times of enhancement units that the demuxer could not use
   unsigned ambiguous;      // pictures that went out without the layer because their time was not theirs alone
   unsigned repeats;        // resynchronizations because a base packet had the time of an earlier one
+  unsigned joins;          // places where the times went back (CDVPairingTime::Joins())
   int replayZeroPaired;    // with replayAfter: the picture of the time 0 was paired before the stream was
                            // played again
   double tick;             // the time base of the base track, in seconds
+  int64_t clipShift;       // of the times of the last clip here, in that time base (struct clips)
   int timed;
   char reason[160]; // of the first resynchronization
   char fallback[160]; // of the one by which the module went over to picture order
@@ -248,8 +258,16 @@ static double g_start; // of the file, in seconds, as the demuxer has it
 // By the number of a packet in the run: when the stream presents its base picture, and its enhancement
 // access unit (AV_NOPTS_VALUE: it does not say), in the time base of the base track.
 static int64_t g_own[PACKETS_MAX], g_layer[PACKETS_MAX];
-// ... and how often the player had moved the times when it came (what the decoder hands on to its picture)
-static unsigned g_epoch[PACKETS_MAX];
+// ... and its number, which the decoder hands on to its picture (CDVPairingTime::Number())
+static uint64_t g_number[PACKETS_MAX];
+// A file that is two clips has times that come again. For what the stream says of its packets each clip has times of its
+// own here, a quarter of an hour after those of the one before.
+struct clips
+{
+  int64_t last, shift;
+};
+static const struct clips FIRST_CLIP = {AV_NOPTS_VALUE, 0};
+static unsigned g_joinAt; // the first packet of the second clip; 0: there is one
 // what the stream says of every enhancement access unit, read once from the whole stream: when it is
 // presented (time base of the base track) and its RPU as coded (a hash; 0: none), sorted by time. In a run, whether
 // the module was given it (with its time, in a run by times).
@@ -436,6 +454,19 @@ static uint64_t PacketRpu(const AVPacket* packet)
   return find.rpu ? RpuHash(find.rpu + 2, find.size - 2) : 0;
 }
 
+// Whether a clip starts at this packet of the base track
+static int NextClip(struct clips* clips, const AVPacket* packet, AVRational timeBase)
+{
+  if (packet->dts == AV_NOPTS_VALUE)
+    return 0;
+  const int64_t second = av_rescale_q(1, (AVRational){1, 1}, timeBase);
+  const int next = clips->last != AV_NOPTS_VALUE && packet->dts + second / 2 < clips->last;
+  if (next)
+    clips->shift += clips->last - packet->dts + 900 * second;
+  clips->last = packet->dts;
+  return next;
+}
+
 static int TruthIndex(int64_t time)
 {
   unsigned lo = 0, hi = g_numTruth;
@@ -465,6 +496,8 @@ static int BuildTruth(const char* path)
   g_lengthSize = merge_length_size(source);
   g_numTruth = 0;
   g_streamPackets = 0;
+  g_joinAt = 0;
+  struct clips clips = FIRST_CLIP;
   while (merge_read(source, packet) >= 0)
   {
     int has, key, baseKey;
@@ -476,11 +509,13 @@ static int BuildTruth(const char* path)
       ++g_streamPackets;
       g_streamBaseKey[g_streamPackets] = (unsigned char)baseKey;
       g_streamLayerKey[g_streamPackets] = (unsigned char)(has && key);
+      if (NextClip(&clips, packet, stream->time_base) && !g_joinAt)
+        g_joinAt = g_streamPackets;
     }
     if (packet->stream_index == index && has && packet->pts != AV_NOPTS_VALUE &&
         LayerDifference(packet, &difference, &timeBase) && g_numTruth < PACKETS_MAX)
     {
-      const int64_t time = packet->pts + av_rescale_q(difference, timeBase, stream->time_base);
+      const int64_t time = packet->pts + clips.shift + av_rescale_q(difference, timeBase, stream->time_base);
       unsigned k = g_numTruth++;
       while (k && g_truthTime[k - 1] > time)
       {
@@ -510,8 +545,7 @@ struct state
   unsigned numPending;
   int failed; // m_dvFailed
   unsigned lateInRow;
-  double offset;  // what the player took off the times of the last packet
-  unsigned epoch; // m_dvEpoch: how often that has changed, from 1
+  struct pairing* pairing; // m_dvPairing
 };
 
 // CDVDVideoCodecFFmpeg::ResyncDVEnhancement()
@@ -537,9 +571,7 @@ static int Emit(struct state* s, int baseEnded)
   struct picture* p = &s->pending[0];
   AVFrame* layer = NULL;
   const int timed = dvbridge_fel_timed(s->fel);
-  const int sameTimes = s->o->noGuard || !timed ||
-                        (p->own > 0 && p->own < PACKETS_MAX && g_epoch[p->own] == s->epoch);
-  const int usable = p->pts != AV_NOPTS_VALUE && (p->timed || s->o->guess) && sameTimes;
+  const int usable = p->pts != AV_NOPTS_VALUE && (p->timed || s->o->guess);
   int result = usable ? dvbridge_fel_take(s->fel, p->pts, &layer) : 2;
   // as Kodi's UseLayerDVMetadata(): the metadata the picture goes out with
   p->carried = RpuHash(g_pendingRpu[0], g_pendingRpuSize[0]);
@@ -732,7 +764,7 @@ static int Run(const char* path, const struct options* o, struct outcome* out)
   struct state s = {0};
   s.out = out;
   s.o = o;
-  s.epoch = 1;
+  s.pairing = pairing_new();
   AVCodecParameters* bare = NULL;
   if (o->bare)
   {
@@ -770,6 +802,7 @@ static int Run(const char* path, const struct options* o, struct outcome* out)
   AVPacket* packet = av_packet_alloc();
   AVFrame* frame = av_frame_alloc();
   unsigned n = 0;
+  struct clips clips = FIRST_CLIP;
   int sparse = o->sparseUntil > 0;
   int end = 0, baseEnded = 0, replayed = 0;
   while (!baseEnded)
@@ -800,8 +833,9 @@ static int Run(const char* path, const struct options* o, struct outcome* out)
       int timed = LayerDifference(packet, &difference, &timeBase);
       // what the stream says, before anything is done to the packet
       const int64_t apart = timed ? av_rescale_q(difference, timeBase, stream->time_base) : 0;
-      g_own[n] = packet->pts;
-      g_layer[n] = has && timed && packet->pts != AV_NOPTS_VALUE ? packet->pts + apart : AV_NOPTS_VALUE;
+      NextClip(&clips, packet, stream->time_base);
+      g_own[n] = packet->pts == AV_NOPTS_VALUE ? AV_NOPTS_VALUE : packet->pts + clips.shift;
+      g_layer[n] = has && timed && packet->pts != AV_NOPTS_VALUE ? g_own[n] + apart : AV_NOPTS_VALUE;
       if (has && key && out->numKeys < 8)
         out->keys[out->numKeys++] = n;
       if (baseKey && out->numBaseKeys < 32)
@@ -843,6 +877,12 @@ static int Run(const char* path, const struct options* o, struct outcome* out)
       const double offset = o->offsetFrom && n >= o->offsetFrom ? o->offsetSeconds : 0.0;
       const int64_t back = o->offsetFrom && n >= o->offsetFrom ? o->offsetTicks : 0;
       const int unknown = o->unknownCount && n >= o->unknownFrom && n < o->unknownFrom + o->unknownCount;
+      // CDVDVideoCodecFFmpeg::AddData(): the times as the demuxer gave them
+      const int64_t demuxPts = n == o->noPts || packet->pts == AV_NOPTS_VALUE
+                                   ? AV_NOPTS_VALUE
+                                   : KodiTime(packet->pts, stream->time_base, o->run);
+      const int64_t demuxDts =
+          packet->dts == AV_NOPTS_VALUE ? AV_NOPTS_VALUE : KodiTime(packet->dts, stream->time_base, o->run);
       packet->pts = unknown || n == o->noPts || packet->pts == AV_NOPTS_VALUE
                         ? AV_NOPTS_VALUE
                         : KodiTime(packet->pts - back, stream->time_base, offset);
@@ -850,22 +890,16 @@ static int Run(const char* path, const struct options* o, struct outcome* out)
                         ? AV_NOPTS_VALUE
                         : KodiTime(packet->dts - back, stream->time_base, offset);
       packet->opaque = (void*)(intptr_t)n;
-      // CDVDVideoCodecFFmpeg::AddData()
-      if (offset != s.offset)
-      {
-        ++s.epoch;
-        if (!o->noGuard && dvbridge_fel_timed(s.fel))
-          Resync(&s, "the player moved the times of the stream");
-        s.offset = offset;
-      }
+      // CDVDVideoCodecFFmpeg::SendPacket()
+      pairing_next(s.pairing, demuxPts, demuxDts);
+      g_number[n] = pairing_number(s.pairing);
 #if HAVE_TIME_ZERO
-      // ... and says where the 0 of the demuxer has gone with what the player took off the times (not in
-      // the runs in which it is the stream itself whose times jump: the player took nothing off)
-      dvbridge_fel_time_zero(s.fel, (int64_t)((0.0 - (o->noGuard ? 0.0 : offset) * 1000000) / 1000000 * 1000000));
+      // ... and says where the 0 of the demuxer is among the times that the pictures are paired by
+      dvbridge_fel_time_zero(s.fel, o->noGuard ? 0 : pairing_zero(s.pairing) + (int64_t)(-o->run * 1000000));
 #endif
-      g_epoch[n] = s.epoch;
       // the module is given this access unit, with its time when the run is by times
-      if (has && g_layer[n] != AV_NOPTS_VALUE && packet->pts != AV_NOPTS_VALUE && (!o->timed || timed))
+      if (has && g_layer[n] != AV_NOPTS_VALUE && (o->noGuard ? packet->pts : pairing_time(s.pairing)) != AV_NOPTS_VALUE &&
+          (!o->timed || timed))
       {
         const int t = TruthIndex(g_layer[n]);
         if (t >= 0)
@@ -876,8 +910,11 @@ static int Run(const char* path, const struct options* o, struct outcome* out)
       }
       if (avcodec_send_packet(base, packet) < 0)
         printf("note: the base decoder refused packet %u\n", n);
+      if (!o->noGuard)
+        packet->pts = pairing_time(s.pairing);
       if (!dvbridge_fel_submit(s.fel, packet))
         s.failed = 1;
+      pairing_taken(s.pairing);
       av_packet_unref(packet);
       if (n == o->resyncAfter)
         Resync(&s, "a failure of the layer, made here");
@@ -914,13 +951,17 @@ static int Run(const char* path, const struct options* o, struct outcome* out)
         baseEnded = 1;
         break;
       }
-      // CDVDVideoCodecFFmpeg::GetPictureCommon(): the time of the picture is that of its packet; without
-      // one, what the decoder guesses
+      // CDVDVideoCodecFFmpeg::GetPictureCommon(): the time that the picture is paired by is that of its packet,
+      // as the demuxer gave it (as it was: the player's, and without one what the decoder guesses)
       struct picture* p = &s.pending[s.numPending++];
       memset(p, 0, sizeof(*p));
-      p->timed = frame->pts != AV_NOPTS_VALUE;
-      p->pts = p->timed ? frame->pts : frame->best_effort_timestamp;
       p->own = (int)(intptr_t)frame->opaque;
+      p->pts = o->noGuard ? frame->pts
+               : p->own > 0 && p->own < PACKETS_MAX ? pairing_time_of(s.pairing, g_number[p->own])
+                                                    : AV_NOPTS_VALUE;
+      p->timed = p->pts != AV_NOPTS_VALUE;
+      if (!p->timed && (o->guess || o->noGuard))
+        p->pts = frame->best_effort_timestamp;
       if (p->own > 0 && p->own < PACKETS_MAX)
         g_outputPacket[p->own] = 1;
       if (s.numPending > out->maxPending)
@@ -944,8 +985,8 @@ static int Run(const char* path, const struct options* o, struct outcome* out)
           dvbridge_fel_base_picture(s.fel, p->pts);
 #endif
 #if HAVE_RING
-        if (parsed && coded)
-          dvbridge_fel_base_metadata(s.fel, frame->pts, coded->data, coded->size, parsed->data, parsed->size);
+        if (p->timed && parsed && coded)
+          dvbridge_fel_base_metadata(s.fel, p->pts, coded->data, coded->size, parsed->data, parsed->size);
 #endif
       }
       av_frame_unref(frame);
@@ -995,6 +1036,8 @@ static int Run(const char* path, const struct options* o, struct outcome* out)
 #if HAVE_BASE_FLUSHED
       dvbridge_fel_base_flushed(s.fel);
 #endif
+      pairing_flush(s.pairing);
+      clips = FIRST_CLIP;
       s.failed = 0;
       s.lateInRow = 0;
     }
@@ -1016,6 +1059,9 @@ static int Run(const char* path, const struct options* o, struct outcome* out)
   out->own = dvbridge_fel_own_rpus(s.fel);
   out->ranked = dvbridge_fel_ranked(s.fel);
 #endif
+  out->joins = pairing_joins(s.pairing);
+  out->clipShift = clips.shift;
+  pairing_free(s.pairing);
   dvbridge_fel_destroy(s.fel);
   avcodec_free_context(&base);
   avcodec_parameters_free(&par);
@@ -1183,18 +1229,95 @@ static void Dump(const char* path, const struct outcome* r)
 
 static int g_otherStream;
 
+// The pictures of a clip of a joined file (0, 1) that went out without their enhancement picture, and of them those whose
+// time is no picture's: the demuxer made it 0, as it does with all that come up to half a second before the start
+static void Without(const struct outcome* r, int clip, unsigned* without, unsigned* zero)
+{
+  *without = *zero = 0;
+  for (unsigned i = 0; i < r->count; ++i)
+  {
+    const struct picture* p = &r->pictures[i];
+    if (p->paired || p->own <= 0 || ((unsigned)p->own >= g_joinAt) != clip)
+      continue;
+    ++*without;
+    const int64_t shift = clip && r->clipShift ? r->clipShift : 0;
+    *zero += ((double)(g_own[p->own] - shift)) * r->tick <= g_start;
+  }
+}
+
+// ---- two clips one after the other: every picture of both has its enhancement picture, whatever the player does with
+// the times at the join
+static void Joined(const char* path, int base1)
+{
+  char text[400];
+  const unsigned packets = g_streamPackets;
+  printf("%u packets; the second clip starts at packet %u\n", packets, g_joinAt);
+  Check(g_joinAt > 24 && packets > g_joinAt + 48, "the file is two clips, the times of the second one from the start again");
+  if (!g_joinAt)
+    return;
+  // how many packets at the join come without a time, and what the player does with the times then
+  static const unsigned unsure[] = {0, 1, 13};
+  for (int timed = 1; timed >= 0; --timed)
+    for (unsigned k = 0; k < sizeof(unsure) / sizeof(*unsure); ++k)
+    {
+      struct options o = {.timed = timed, .seek = -1, .base1 = base1, .unknownFrom = g_joinAt, .unknownCount = unsure[k],
+                          .offsetFrom = g_joinAt + unsure[k], .offsetSeconds = -(double)(g_joinAt - 1) * 1001 / 24000};
+      Run(path, &o, &g_other);
+      snprintf(text, sizeof(text), "  by %s, %u packets at the join without a time from the player",
+               timed ? "the times" : "picture order", unsure[k]);
+      Show(text, &g_other);
+      snprintf(text, sizeof(text), "by %s, the player not sure of the jump for %u packets: all the %u pictures of the "
+               "two clips have their own enhancement picture (%u do) and RPU (%u do), and the layer never starts again "
+               "(%u times)", timed ? "the times" : "picture order", unsure[k], packets, g_other.paired - g_other.wrong,
+               g_other.pairedOwn, g_other.resyncs);
+      Check(g_other.count == packets && g_other.paired == packets && !g_other.wrong && !g_other.resyncs &&
+                g_other.pairedOwn == packets && g_other.joins == 1 && g_other.timed == timed, text);
+    }
+  // each clip starts three pictures after its first one: the demuxer makes the times of those 0, in both
+  {
+    struct options o = {.timed = 1, .seek = -1, .base1 = base1, .startLater = 3 * 1001.0 / 24000, .unknownFrom = g_joinAt,
+                        .unknownCount = 1};
+    Run(path, &o, &g_other);
+    Show("  each clip starts three pictures after its first one", &g_other);
+    unsigned without[2], zero[2];
+    for (int clip = 0; clip < 2; ++clip)
+      Without(&g_other, clip, &without[clip], &zero[clip]);
+    // (the first packets of the first clip say no time, so it starts by picture order, and again with the first time; in
+    // the second one only the pictures without a time of their own are left out, and one that needs one of them)
+    snprintf(text, sizeof(text), "clips that start after their first pictures: no picture gets another's enhancement "
+             "picture, those of the time 0 of either clip go out without one (%u and %u), and the layer goes on through "
+             "the join (%u and %u pictures without in all, %u starts)", zero[0], zero[1], without[0], without[1],
+             g_other.resyncs);
+    Check(!g_other.wrong && zero[0] == 4 && zero[1] == 4 && without[1] == 5 && g_other.joins == 1 &&
+              g_other.resyncs == 1 && strstr(g_other.reason, "gives the times"), text);
+  }
+  // played on over the join, and then from the start again
+  {
+    struct options o = {.timed = 1, .seek = -1, .base1 = base1, .unknownFrom = g_joinAt, .unknownCount = 1,
+                        .replayAfter = g_joinAt + 24};
+    Run(path, &o, &g_other);
+    Show("  after a seek back over the join", &g_other);
+    snprintf(text, sizeof(text), "from the start again after a seek back over the join: every picture has its own "
+             "(%u of %u), and the layer never starts again (%u times)", g_other.paired - g_other.wrong, packets,
+             g_other.resyncs);
+    Check(g_other.count == packets && g_other.paired == packets && !g_other.wrong && !g_other.resyncs, text);
+  }
+}
+
 int main(int argc, char** argv)
 {
   g_otherStream = getenv("FEL_OTHER_STREAM") && *getenv("FEL_OTHER_STREAM");
   if (argc < 2)
     return 2;
-  int base1 = 0, quick = 0, moved = 0, starts = 0, seeks = 0;
+  int base1 = 0, quick = 0, moved = 0, starts = 0, seeks = 0, joined = 0;
   for (int i = 2; i < argc; ++i)
   {
     if (!strcmp(argv[i], "seeks"))
       seeks = 1; // with quick: the five seeks all the same
     else if (!strcmp(argv[i], "starts"))
       starts = 1; // with quick: the files that start later all the same
+    else if (!strcmp(argv[i], "joined"))
+      joined = 1;
     else if (!strcmp(argv[i], "base1"))
       base1 = 1;
     else if (!strcmp(argv[i], "quick"))
@@ -1221,6 +1344,13 @@ int main(int argc, char** argv)
     return 1;
   }
   printf("the stream presents %u enhancement access units at times it says\n", g_numTruth);
+  if (joined)
+  {
+    pairing_units(Check);
+    Joined(argv[1], base1);
+    printf("%s\n", g_failures ? "FAILED" : "ALL PASSED");
+    return g_failures != 0;
+  }
   FILE* pictures = getenv("FEL_PICTURES") ? fopen(getenv("FEL_PICTURES"), "w") : NULL;
 
   // ---- the whole stream by picture order
@@ -1612,7 +1742,7 @@ int main(int argc, char** argv)
            "neighbour (%u in these runs)\n", wrongAsItWas ? "shown:" : "not shown here:", wrongAsItWas);
 
     // the player is not sure of a jump: packets without any time
-    wrong = 0;
+    wrong = lost = resyncs = 0;
     int stayed = 1;
     for (unsigned count = 9; count <= 21; count += 12)
     {
@@ -1623,11 +1753,13 @@ int main(int argc, char** argv)
       Show(text, &g_other);
       printf("  ... %u pictures without their enhancement picture\n", Lost(&g_other, &g_times));
       wrong += g_other.wrong;
+      lost += Lost(&g_other, &g_times);
+      resyncs += g_other.resyncs;
       stayed &= g_other.timed;
     }
-    Check(!wrong && (!HAVE_TIME_UNUSABLE || stayed),
-          "packets without any time (the player is not sure of a jump) are holes: the stream stays paired by its "
-          "times");
+    Check(!wrong && !lost && !resyncs && stayed,
+          "packets whose times the player took away (it is not sure of a jump) are paired by those of the demuxer: no "
+          "picture goes out without its enhancement picture for it");
    }
 
     // the file starts later than its first pictures: the demuxer gives 0 to times up to half a second before
@@ -1665,9 +1797,9 @@ int main(int argc, char** argv)
     if (base1 && !g_swap)
       Check(wrongAsItWas > 0, "... and with one thread for the base layer these runs show it");
 
-    // The same files, played by a player that has taken something off every time before (it joined a jump
-    // to its clock in what it played earlier, and keeps that): the times that the demuxer set to 0 come as
-    // one other time. Nothing may change for that: the same pictures paired, and no resynchronization.
+    // The same files, played as a later clip of a stream whose times went back at its start: the times that the
+    // demuxer set to 0 come as one other time. Nothing may change for that: the same pictures paired, and no
+    // resynchronization.
     {
       unsigned restarted = 0, fewer = 0, runs = 0, ambiguous = 0;
       wrong = 0;
@@ -1679,8 +1811,7 @@ int main(int argc, char** argv)
         const unsigned paired = g_other.paired, first = FirstPaired(&g_other), resyncs = g_other.resyncs;
         for (unsigned t = 0; t < sizeof(taken) / sizeof(*taken); ++t)
         {
-          start.offsetFrom = 1;
-          start.offsetSeconds = taken[t];
+          start.run = taken[t];
           Run(argv[1], &start, &g_other);
           ++runs;
           wrong += g_other.wrong;
@@ -1688,14 +1819,14 @@ int main(int argc, char** argv)
           fewer += g_other.paired < paired;
           ambiguous += g_other.ambiguous;
           if (g_other.resyncs > resyncs || g_other.paired != paired)
-            printf("  the file starts %.3f pictures after its first one, the player has taken %.2f s off the times: "
+            printf("  the file starts %.3f pictures after its first one, %.2f s taken off the times: "
                    "%u of %u pictures paired (%u without that), the first one is picture %u (%u), %u "
                    "resynchronizations (%s)\n", later[k], taken[t], g_other.paired, g_other.count, paired,
                    FirstPaired(&g_other), first, g_other.resyncs, g_other.reason);
         }
       }
       snprintf(text, sizeof(text),
-               "a player that had taken something off the times before (%u runs): the times that the demuxer set "
+               "times that something was taken off, a later clip (%u runs): the times that the demuxer set "
                "to 0 are known wherever they have gone (%u pictures of such a time went out without the layer), "
                "the layer does not start again for them, and the same pictures are paired", runs, ambiguous);
       Check(!wrong && (!HAVE_TIME_ZERO || (!restarted && !fewer)), text);
@@ -1736,19 +1867,18 @@ int main(int argc, char** argv)
                    "of packet %d (%u wrong, %u went out without the layer for their time)\n", file.resyncAfter,
                    g_other.wrongOwn, g_other.wrongLayer, g_other.wrong, g_other.ambiguous);
         }
-        // ... and with a player that had taken something off the times before: the 0 is another time
+        // ... and as a later clip of a stream, something taken off its times: the 0 is another time
         static const double taken[] = {-3600, 7.25};
         for (unsigned k = 0; u + 1 == numUnits && k < 4; ++k)
         {
           file.resyncAfter = k % 2 ? at - 1 : 0;
-          file.offsetFrom = 1;
-          file.offsetSeconds = taken[k / 2];
+          file.run = taken[k / 2];
           Run(argv[1], &file, &g_other);
           ++takenRuns;
           takenWrong += g_other.wrong;
           passed += g_other.ambiguous;
           if (g_other.wrong)
-            printf("  ... the player has taken %.2f s off the times, the layer starts again after packet %u: the "
+            printf("  ... %.2f s taken off the times, the layer starts again after packet %u: the "
                    "picture of packet %d got the enhancement unit of packet %d\n", taken[k / 2], file.resyncAfter,
                    g_other.wrongOwn, g_other.wrongLayer);
         }
@@ -1774,8 +1904,8 @@ int main(int argc, char** argv)
       snprintf(text, sizeof(text),
                "a file that starts at the time of a random-access unit of the layer (%u such units): no picture of "
                "the time 0 is paired, also when the layer starts again for a failure of its own around the unit "
-               "(%u runs; the first picture of that time got the unit), and with the 0 moved by "
-               "the player (%u runs); %u pictures went out without the layer for their time", numUnits, restartRuns,
+               "(%u runs; the first picture of that time got the unit), and with the 0 moved, as in a "
+               "later clip (%u runs); %u pictures went out without the layer for their time", numUnits, restartRuns,
                takenRuns, passed);
       Check(!plainWrong && !restartWrong && !takenWrong && passed > 0, text);
       if (lateRuns)
@@ -1814,20 +1944,20 @@ int main(int argc, char** argv)
 
       // The player moves the times while the stream has not given the time of an enhancement unit yet: they
       // go back by twelve pictures, so the base packets after that have the times that packets before it
-      // had, in what is another count of the times. They are not the times of earlier packets.
+      // had, for the player. They are not the times of earlier packets.
       const unsigned at = units[0].packet;
       struct options back = {.timed = 1, .seek = -1, .limit = at + 80, .base1 = base1, .untimedUntil = at - 3,
                              .skipUntil = g_times.keys[0], .offsetFrom = at - 7, .offsetSeconds = 12 * frame};
       Run(argv[1], &back, &g_other);
       Show("the player moves the times back by twelve pictures before the stream gives its times", &g_other);
-      Check(!g_other.wrong && g_other.timed && !g_other.repeats,
+      Check(!g_other.wrong && g_other.timed && !g_other.repeats && !g_other.resyncs,
             "times that the player moved before the stream gave the time of an enhancement unit are not compared "
             "with the times from before: the layer does not start again for a time that came twice");
     }
 
     // the player joins a jump to its clock: every time from a packet on is moved
-    wrong = wrongAsItWas = 0;
-    unsigned wrongBack = 0, resyncsBack = 0; // without the player's count, where the times went back
+    wrong = wrongAsItWas = lost = resyncs = 0;
+    unsigned wrongBack = 0, resyncsBack = 0; // by the times of the player, where they went back
     static const double moves[] = {-3, -10, 3, -24, 24};
     for (unsigned k = 0; k < sizeof(moves) / sizeof(*moves); ++k)
     {
@@ -1857,11 +1987,13 @@ int main(int argc, char** argv)
           if (!noGuard)
           {
             wrong += g_other.wrong;
+            lost += Lost(&g_other, &g_times);
+            resyncs += g_other.resyncs;
             printf("  the player takes %.0f pictures off the times from packet %u on: %u of %u pictures paired, %u "
                    "resynchronizations\n", moves[k], from, g_other.paired, g_other.count, g_other.resyncs);
             continue;
           }
-          // Without the count of the player: the times of the stream itself jump. Taking pictures off them
+          // By the times that the player left the packets: those of the stream itself jump. Taking pictures off them
           // makes them later, and adding makes them go back: times come again, for other pictures.
           if (moves[k] > 0)
           {
@@ -1879,11 +2011,11 @@ int main(int argc, char** argv)
       }
     }
     snprintf(text, sizeof(text),
-             "the player moves the times of the stream (ten cases): the layer starts again, and no picture gets "
-             "the enhancement picture of another time; without that, %u did where the times became later", wrongAsItWas);
-    Check(!wrong, text);
+             "the player moves the times of the stream (ten cases): the layer goes on, and every picture gets its "
+             "own enhancement picture; paired by those times, %u got another one where they became later", wrongAsItWas);
+    Check(!wrong && !lost && !resyncs, text);
     snprintf(text, sizeof(text),
-             "times of the stream that go back (four cases, no word from the player): a base packet has the time "
+             "times that go back and are given to the module as they are (four cases): a base packet has the time "
              "of an earlier one, the layer starts again (%u times), and no picture gets the enhancement picture of "
              "another time", resyncsBack);
     Check(!HAVE_BASE_TIMES || (!wrongBack && resyncsBack >= 4), text);

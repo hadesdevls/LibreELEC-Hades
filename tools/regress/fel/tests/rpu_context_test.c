@@ -84,10 +84,17 @@ static void sequence(struct dvbridge_fel *f)
     own_metadata(f, out, 0);
     check(equals(out, 'R', 2), "restarted layer uses B");
     av_frame_free(&out);
+    /* the next clip of a disc: its times come after all of those before (dvbridge_fel_time_zero()) */
+    queue_own(f, 145, 20, 'R');
     dvbridge_fel_time_zero(f, 90000);
-    queue_own(f, 150, 20, 'R');
-    check(!dvbridge_fel_layer_rpu(f, 150, &out) && !out, "old clock is not reused");
+    check(get_own(f, 145, 'R', 1), "an RPU known before a join is still the one of its picture");
+    queue_own(f, 150, 40, 'R');
+    check(get_own(f, 150, 'R', 2), "a reading from before a join is still had by its time");
+    queue_own(f, 90100, 90020, 'R');
+    check(!dvbridge_fel_layer_rpu(f, 90100, &out) && !out, "the time of a packet after a join is not that of one before it");
     av_frame_free(&out);
+    put(f, 90020, 'R', 3);
+    check(get_own(f, 90100, 'R', 3), "and it is had when that packet comes");
     dvbridge_fel_base_flushed(f);
     queue_own(f, 160, 40, 'R');
     check(!dvbridge_fel_layer_rpu(f, 160, &out) && !out, "a seek forgets previous readings");
@@ -218,6 +225,19 @@ static void ambiguous(struct dvbridge_fel *f)
     queue_own(f, 21, f->zero, 'R');
     check(!dvbridge_fel_layer_rpu(f, 21, &out) && !out, "a clamped carrier cannot select a dependent reading");
     av_frame_free(&out);
+    /* after a join another time stands for 0: the one before is still that of no picture */
+    const int64_t before = f->zero;
+    dvbridge_fel_time_zero(f, before + 500000);
+    queue_own(f, 30, before, 'R');
+    check(!dvbridge_fel_layer_rpu(f, 30, &out) && !out, "nor can it after a join");
+    av_frame_free(&out);
+    put(f, f->zero, 'R', 4);
+    queue_own(f, 40, f->zero, 'R');
+    check(get_own(f, 40, 'R', 4), "the zero after a join is unique until two packets have it");
+    dvbridge_fel_base_flushed(f);
+    put(f, before, 'R', 5);
+    queue_own(f, 50, before, 'R');
+    check(get_own(f, 50, 'R', 5), "a seek forgets the zero from before a join as well");
     dvbridge_fel_base_flushed(f);
     put(f, f->zero, 'R', 3);
     queue_own(f, 22, f->zero, 'R');
@@ -231,7 +251,7 @@ static void ambiguous(struct dvbridge_fel *f)
 int main(void)
 {
     struct dvbridge_fel f = {0};
-    f.last_base = AV_NOPTS_VALUE;
+    f.last_base = f.zero_before = AV_NOPTS_VALUE; /* (as dvbridge_fel_create()) */
     sequence(&f);
     ambiguous(&f);
     handover(&f);

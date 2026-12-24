@@ -3,6 +3,6 @@
 # Treat a duplicated time zero as a unique carrier.
 FILE = 'tools/dvbridge/dvbridge_fel.c'
 PAIRS = [
-    ('same_time(carrier, f->zero, f->tolerance))',
-     'false && same_time(carrier, f->zero, f->tolerance))'),
+    ('(f->rpu.use_prev || f->rpu.compressed) && no_one_time(f, carrier))',
+     '(f->rpu.use_prev || f->rpu.compressed) && false && no_one_time(f, carrier))'),
 ]
