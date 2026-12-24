@@ -50,6 +50,7 @@ def build(root, work):
     labels = (root / 'guilib/guiinfo/GUIInfoLabel.cpp').read_text()
     (work / 'actions.inc').write_text(
         extract((root / 'utils/URIUtils.cpp').read_text(), 'void URIUtils::AddSlashAtEnd(') +
+        extract((root / 'utils/URIUtils.cpp').read_text(), 'bool URIUtils::IsLibraryContent(') +
         extract((root / 'FileItem.cpp').read_text(), 'CFileItem::CFileItem(std::string_view strPath,') +
         extract(strings, 'int StringUtils::Replace(std::string& str, std::string_view') +
         extract(strings, 'std::string StringUtils::Paramify(') +

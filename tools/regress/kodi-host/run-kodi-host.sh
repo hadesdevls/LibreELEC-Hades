@@ -2588,8 +2588,8 @@ stage_ux() {
     'Home pin failures: 0/82807' || return 1
   check_summary home-sources ux/home_sources '156 source, profile, search, focus and return checks' \
     'Home source failures: editor 0/16, profiles 0/20, availability 0/27, search 0/11, focus 0/29, return 0/53' || return 1
-  check_summary home-video-row ux/home_video_row '59 selection, navigation, lifetime and cancellation checks' \
-    'Video row failures: sources 0/8, rows 0/15, cancellation 0/8, regular 0/10, clicks 0/18' || return 1
+  check_summary home-video-row ux/home_video_row '86 selection, navigation, library, lifetime and cancellation checks' \
+    'Video row failures: sources 0/8, rows 0/15, cancellation 0/8, regular 0/10, library 0/27, clicks 0/18' || return 1
   check_summary folder-filter ux/folder_filter '154 plug-in URL, filter, search and return checks' \
     'Checks 154, failures 0' || return 1
   # the Bluetooth logic of the LibreELEC settings add-on: bluetooth.py of its recipe (archive checked against

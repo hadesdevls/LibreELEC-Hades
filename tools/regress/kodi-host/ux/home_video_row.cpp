@@ -41,6 +41,7 @@ SortOrder SortOrderFromString(const std::string&) { return SortOrder::NONE; }
 namespace StringUtils
 {
 bool EqualsNoCase(const std::string& a, const std::string& b) { return a == b; }
+bool EndsWith(const std::string& a, const std::string& b) { return a.ends_with(b); }
 int Replace(std::string&, std::string_view, std::string_view);
 std::string Paramify(std::string);
 void Trim(std::string& s)
@@ -77,6 +78,8 @@ namespace URIUtils
 {
 bool IsURL(const std::string& url) { return url.find("://") != std::string::npos; }
 bool IsDOSPath(const std::string&) { return false; }
+bool IsProtocol(const std::string& url, const std::string& type) { return url.starts_with(type + "://"); }
+bool IsLibraryContent(const std::string&);
 bool HasSlashAtEnd(const std::string& s) { return s.ends_with('/'); }
 void AddSlashAtEnd(std::string&);
 }
@@ -86,7 +89,7 @@ struct Trace
 {
   Source source{Source::VIDEO};
   int plugin{}, unknown{}, install{}, scripts{}, cache{}, labels{}, thumbs{}, copies{}, batches{};
-  bool cancelled{}, success{true};
+  bool cancelled{}, success{true}, nothing{};
   std::string path;
   std::function<void()> onLookup, onScript, onThumb;
 } trace;
@@ -374,6 +377,8 @@ struct CDirectory
   {
     ++trace.cache;
     trace.path = path;
+    if (trace.nothing)
+      return true;
     items.Add(std::make_shared<CFileItem>(Entry("standard")));
     items.SetProperty("node.target", "music");
     return true;
@@ -513,7 +518,7 @@ struct Checks
       std::fprintf(stderr, "Home video row: %s\n", label);
     }
   }
-} sources, rows, cancellation, standard, clicks;
+} sources, rows, cancellation, standard, library, clicks;
 
 CDirectoryJob& Last()
 {
@@ -840,6 +845,52 @@ void Legacy()
   ordinaryPlugin.GetDirectory(CURL{path}, items);
   standard("ordinary cancellation", trace.cancelled && trace.scripts == 1);
 }
+
+// What a change of the library does to a row: OnEventPublished() says whether it can leave it as it is.
+void Library()
+{
+  using Topic = Row::Topic;
+  auto look = [](Row& row, bool nothing)
+  {
+    trace = {};
+    trace.nothing = nothing;
+    row.Update(false);
+    auto& job = Last();
+    row.OnJobComplete(queue.jobs.size(), job.DoWork(), &job);
+    row.Update(false);
+  };
+  for (const char* url : {"special://skin/playlists/inprogress_movies.xsp", "library://video/inprogressshows.xml/",
+                          "videodb://recentlyaddedmovies/", "musicdb://recentlyaddedalbums/"})
+  {
+    TiXmlElement element{url};
+    Row row(&element, home);
+    look(row, true);
+    library("nothing yet", Fetch(row).empty() && !row.IsUpdating());
+    library("an empty row takes a change", !row.OnEventPublished(Topic::VIDEO_LIBRARY) &&
+            !row.OnEventPublished(Topic::AUDIO_LIBRARY) && !row.IsUpdating());
+    // (what CDirectoryAnnouncer does next, for "OnUpdate" and the end of a scan)
+    const auto jobs = queue.jobs.size();
+    row.OnEventPublished();
+    library("one more look", row.IsUpdating());
+    look(row, false);
+    library("its first item", queue.jobs.size() == jobs + 1 && Fetch(row).size() == 1);
+    library("a row with a film takes what is of video", !row.OnEventPublished(Topic::VIDEO_LIBRARY) &&
+            row.OnEventPublished(Topic::AUDIO_LIBRARY));
+    row.OnEventPublished();
+    look(row, true);
+    library("empty again, and it still takes a change", Fetch(row).empty() &&
+            !row.OnEventPublished(Topic::VIDEO_LIBRARY));
+  }
+  // Nothing of the library changes what an add-on, a server or a folder answers: they are not asked again.
+  for (const char* url : {"plugin://plugin.video.test/none", "smb://server/films/", "/storage/videos/"})
+  {
+    TiXmlElement element{url};
+    Row row(&element, home);
+    look(row, true);
+    library("an empty row of another source", Fetch(row).empty() && row.OnEventPublished(Topic::VIDEO_LIBRARY) &&
+            row.OnEventPublished(Topic::AUDIO_LIBRARY) && !row.IsUpdating());
+  }
+}
 } // namespace
 
 int main()
@@ -848,10 +899,13 @@ int main()
   RowTests();
   Cancellation();
   Legacy();
+  Library();
   Actions();
   std::printf("Video row failures: sources %d/%d, rows %d/%d, cancellation %d/%d, regular %d/%d, "
-              "clicks %d/%d\n",
+              "library %d/%d, clicks %d/%d\n",
               sources.failed, sources.total, rows.failed, rows.total, cancellation.failed,
-              cancellation.total, standard.failed, standard.total, clicks.failed, clicks.total);
-  return sources.failed || rows.failed || cancellation.failed || standard.failed || clicks.failed;
+              cancellation.total, standard.failed, standard.total, library.failed, library.total, clicks.failed,
+              clicks.total);
+  return sources.failed || rows.failed || cancellation.failed || standard.failed || library.failed ||
+         clicks.failed;
 }
