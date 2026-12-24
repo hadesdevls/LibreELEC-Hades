@@ -710,6 +710,9 @@ snapshot() {
   # LibreELEC, or own settings, and what it is made of
   echo "== network access"
   lim sh /usr/lib/hades-diag/net-access.sh
+  # Hades: how LibreELEC Hades is set up on this PC (state.sh): the seal and the protection, the menu of systems, the
+  # updates, the space, Hades in the browser, the keyboards, what leaves the card, and the settings that were changed
+  lim sh /usr/lib/hades-diag/state.sh
   echo "== sockets (the Varlink system installer of systemd 262 must not listen)"
   echo "systemd-sysinstall.socket: enabled=$(lim systemctl is-enabled systemd-sysinstall.socket) active=$(lim systemctl is-active systemd-sysinstall.socket)"
   lim systemctl list-sockets --all --no-pager | grep -iE "sysinstall|listen" | head -20

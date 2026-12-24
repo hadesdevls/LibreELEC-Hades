@@ -45,6 +45,9 @@ makeinstall_target() {
   # (the network access in effect, which the report says: collect.sh)
   cp ${PKG_DIR}/scripts/net-access.sh ${INSTALL}/usr/lib/hades-diag
   chmod 0755 ${INSTALL}/usr/lib/hades-diag/net-access.sh
+  # (how LibreELEC Hades is set up on this PC: collect.sh)
+  cp ${PKG_DIR}/scripts/state.sh ${INSTALL}/usr/lib/hades-diag
+  chmod 0755 ${INSTALL}/usr/lib/hades-diag/state.sh
   mkdir -p ${INSTALL}/usr/lib/systemd/system-sleep
   cp ${PKG_DIR}/scripts/sleep.sh ${INSTALL}/usr/lib/systemd/system-sleep/hades-sleep
   chmod 0755 ${INSTALL}/usr/lib/systemd/system-sleep/hades-sleep
