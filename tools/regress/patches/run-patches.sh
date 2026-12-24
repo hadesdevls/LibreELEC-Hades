@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# run-patches.sh: what the patches of the tree at REGRESS_LE_REF say of themselves:
+# run-patches.sh: what the patches and the recipes of the tree at REGRESS_LE_REF say of themselves:
 #   identity  every patch of Hades (packages/ and projects/) is signed by Hades' own identity, Hades
 #             <15710513+hadesdevls@users.noreply.github.com> (identity_check.py): a patch signed by a misspelt account
 #             (hadesdvls, three kernel patches of 1.2 before review) or by the owner's account would be published so.
@@ -10,6 +10,8 @@
 #   settings  (1.3.1) the download of an update says when it writes the file to the drive and checks it
 #             (settings_writing_test.py): LibreELEC-settings of the recipe (REGRESS_SOURCES, its SHA256 checked) with
 #             the tree's patches at --fuzz=0. And the other way: without LibreELEC-settings-9121 it must fail.
+#   users     no two users or groups of the image have one number (users_check.py): to the kernel they would be one. And
+#             the other way: a recipe that takes a number that another has must be found.
 # usage: run-patches.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
 # Writes only under $REGRESS_WORK/patches.
 set -uo pipefail
@@ -80,4 +82,25 @@ stage_settings() {
   rg_rm "$T"
 }
 
-rg_main "identity settings" "$@"
+stage_users() {
+  local T=$RG_W/tree L=$RG_W/logs/users.log R=packages/mediacenter/hades-web/package.mk
+  rg_le_tree "$T" packages projects || { rg_item users FAILED "no tree of $REGRESS_LE_REF"; return 1; }
+  rg_log "$L" $RG_PY "$HERE/users_check.py" "$T"
+  if [ "$(rg_exit "$L")" = 0 ]; then
+    rg_item users PASSED "$(rg_last "$L")"
+  else
+    rg_item users FAILED "$(grep -a -m1 -E '^(WRONG|BAD)' "$L" | cut -c1-200)"
+  fi
+  # the other way: the user of the page takes the number of the one of the Blu-ray menus
+  sed -i -E 's/^( *add_user hadesweb x )[0-9]+ /\1975 /' "$T/$R"
+  L=$RG_W/logs/users-mutant.log
+  rg_log "$L" $RG_PY "$HERE/users_check.py" "$T"
+  if [ "$(rg_exit "$L")" != 0 ] && grep -a -q '^WRONG user 975 is hadesbdj .* and hadesweb ' "$L"; then
+    rg_item users.mutant PASSED "hadesweb with the number of hadesbdj is found: $(rg_last "$L")"
+  else
+    rg_item users.mutant FAILED "hadesweb with the number of hadesbdj is not found: $(rg_last "$L")"
+  fi
+  rg_rm "$T"
+}
+
+rg_main "identity settings users" "$@"
