@@ -129,5 +129,21 @@ for c in droot.iter('control'):
 if ubad or ushown != {'5557'} or utabs != ['5557']:
     fails.append('the upscaler of the videos of this kind is not reachable as it must be (buttons shown on %s, OK on tabs '
                  '%s, other controls that run it: %s)' % (sorted(ushown), sorted(utabs), ', '.join(ubad) or 'none'))
+# Kodi puts what a $VAR or an $INFO says in its place once, from the outside in: one inside of the words that go around another
+# is shown as it is written ("(4K$VAR[..."). $LOCALIZE, $ADDON and $COMMA go in before, and may be there
+def nested(xml):
+    for m in re.finditer(r'\$(?:ESC)?(?:INFO|VAR)\[', xml):
+        i, depth = m.end(), 1
+        while depth and i < len(xml) and xml[i] != '\n':
+            depth += {'[': 1, ']': -1}.get(xml[i], 0)
+            i += 1
+        if re.search(r'\$(?:ESC)?(?:INFO|VAR)\[', xml[m.end():i]):
+            yield xml[m.start():i]
+
+
+ESTUARY = ROOT + 'addons/skin.estuary/xml/'
+for f in [H + 'DialogHadesPlayerInfo.xml', H + 'HadesIncludes.xml'] + [ESTUARY + f for f in ('DialogPlayerProcessInfo.xml', 'Variables.xml')]:
+    for words in nested(open(f, encoding='utf-8').read()):
+        fails.append('%s: a value inside of the words of another is shown as it is written: %s' % (os.path.basename(f), words[:160]))
 print('FAILED %d\n  ' % len(fails) + '\n  '.join(fails) if fails else 'generated pages: all checks passed (%d variables, %d maps)' % (len(defined), len(maps)))
 sys.exit(1 if fails else 0)
