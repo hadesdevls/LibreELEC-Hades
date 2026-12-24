@@ -289,6 +289,7 @@
 #             use generated cores and extensions, plus a sample comparison with decoded tones (audio/dts).
 #             TrueHD checks MAT bursts and decoded tones at six rates (audio/mat).
 #             Music checks passthrough bursts, retries, seeks and the final read (audio/music).
+#             FLAC seeks are checked against PCM before compression, including partial reads.
 #             ALSA checks partial writes and recovery with a simulated device (audio/alsa).
 #   libcec    the logical address of libCEC on a kernel CEC adapter (issue #24): libCEC of the recipe (its archive
 #             and its patches, with --fuzz=0) built for the host with the toolchain's CMake, with every patch and
@@ -1212,6 +1213,19 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       eac3burst) $CXX -DNDEBUG $SAN -pthread -I $X -I $GT $X/cores/AudioEngine/Utils/test/TestEAC3Burst.cpp \
                    $RG_SHARED/gtest/main.o $RG_SHARED/gtest/gtest-all.o -o $D/t ;;
       alsawrites) bash "$S/audio/alsa/build.sh" "$X" "$D" "$REGRESS_LE_BUILD" ;;
+      flacseek)
+        local codec="$X/cores/paplayer" ff="$RG_SHARED/ff-audio-asan/prefix"
+        grep -Fxq '  m_flac = stream->codec == AV_CODEC_ID_FLAC;' "$codec/VideoPlayerCodec.cpp" &&
+          grep -Fxq '  bool m_flac{false};' "$codec/VideoPlayerCodec.h" &&
+          sed -n '/^#define READ_/p' "$codec/ICodec.h" > "$D/status.inc" &&
+          sed -n '/^static size_t FlacSeekPrefix(/,/^}$/p
+                  /^bool VideoPlayerCodec::Seek(/,/^}$/p
+                  /^bool VideoPlayerCodec::PacketIsBeforeSeek(/,/^}$/p
+                  /^int VideoPlayerCodec::ReadPCM(/,/^}$/p' "$codec/VideoPlayerCodec.cpp" > "$D/seek.inc" &&
+          $CXX ${WERR:-} -pedantic -Wshadow -g0 $SAN -fno-omit-frame-pointer -no-pie \
+            -I"$D" -I"$X" -isystem "$ff/include" "$S/audio/music/flac_seek_test.cpp" \
+            "$ff/lib/libavformat.a" "$ff/lib/libavcodec.a" "$ff/lib/libswresample.a" \
+            "$ff/lib/libavutil.a" -pthread -lm -o "$D/t" ;;
       musicpackets) bash "$S/audio/dts/build.sh" "$X" "$D" "$RG_W/t/musicpackets" \
                          "$RG_SHARED/ff-audio-asan/prefix" "$FMT" "$RG_W/t/dtspackets" music ;;
       matpackets) bash "$S/audio/dts/build.sh" "$X" "$D" "$RG_W/t/matpackets" \
@@ -1305,7 +1319,7 @@ run() {
   case $t in
     skinchoice|libraryselection|picturelayers|steporder) timeout 12 "$D/t" ;;
     alsawrites) ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=1:quarantine_size_mb=24" timeout 60 "$D/t" ;;
-    eac3packets|dtspackets|matpackets|musicpackets) ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=1" timeout 35 "$D/t" ;;
+    eac3packets|dtspackets|matpackets|musicpackets|flacseek) ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=1" timeout 35 "$D/t" ;;
     display) $RG_PY "$H/output/display_test.py" "$K" "$(cat "$D/ffmpeg")" "$D" ;;
     modelist) if [ "$K" = "$KT" ]; then $D/t 20000; else $D/t 4000; fi ;;
     reslist-address|reslist-thread) e=0
@@ -1722,6 +1736,8 @@ check_built() {
     v=$(dts_result "$L" positive 0)
   elif [ "$t" = matpackets ]; then
     v=$(mat_result "$L" positive 0)
+  elif [ "$t" = flacseek ]; then
+    v=$(rg_exact_checks "$L" 21 0 "FLAC SEEK PASSED (0 failed)")
   elif [ "$t" = musicpackets ]; then
     v=$(music_result "$L" positive 0)
   elif [ "$t" = alsawrites ]; then
@@ -1875,6 +1891,9 @@ mutant_item() { # <mutant> <test> <expected>
         v=$(dts_result "$D/run.log" "$name" "$want")
       elif [ "$t" = matpackets ]; then
         v=$(mat_result "$D/run.log" "$name" "$want")
+      elif [ "$t" = flacseek ]; then
+        v=$(rg_exact_checks "$D/run.log" 21 "$want" "FLAC SEEK FAILED ($want failed)" \
+              "$H/audio/music/flac_seek_expected.tsv" "$name")
       elif [ "$t" = musicpackets ]; then
         v=$(music_result "$D/run.log" "$name" "$want")
       elif [ "$t" = alsawrites ]; then
@@ -2897,9 +2916,9 @@ stage_audio() {
   # (2.0: audio-pause_long, a pause longer than the time the output is kept alive, three minutes: alone, not in the
   # whole of audio-asan and audio-tsan)
   local -a positive=(audio-asan audio-tsan audio-sinkae-asan audio-sinkae-tsan audio-paplayer vpaudio-src
-                     audio-pause_long keepalive-src dtspackets matpackets musicpackets alsawrites)
+                     audio-pause_long keepalive-src dtspackets matpackets musicpackets alsawrites flacseek)
   local -a negative=(audio-sync audio-races audio-remap audio-sink audio-recovery audio-seek_raw audio-pause_pcm audio-sync_raw
-                     audio-units audio-tsan audio-paplayer vpaudio-src audio-pause_long keepalive-src dtspackets matpackets musicpackets alsawrites)
+                     audio-units audio-tsan audio-paplayer vpaudio-src audio-pause_long keepalive-src dtspackets matpackets musicpackets alsawrites flacseek)
   queued_checks "${REGRESS_AUDIO_PIPELINE:-0}"
   mutants_clean
 }

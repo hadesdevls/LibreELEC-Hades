@@ -7875,6 +7875,42 @@ MUTANTS += [
       {'dtspackets': 2}),
 ]
 
+# Decoded FLAC and packet boundaries in the music player.
+MUTANTS += [
+    m('flac-offset', 'xbmc/cores/paplayer/VideoPlayerCodec.cpp',
+      [('const double skip = static_cast<double>(wanted) - nearest;',
+        'const double skip = static_cast<double>(wanted) - nearest - 1;')],
+      {'flacseek': 12}),
+    m('flac-codec', 'xbmc/cores/paplayer/VideoPlayerCodec.cpp',
+      [('&& m_flac && !m_skipDecodedOutput',
+        '&& !m_skipDecodedOutput')],
+      {'flacseek': 1}),
+    m('flac-side', 'xbmc/cores/paplayer/VideoPlayerCodec.cpp',
+      [('&& !m_skipDecodedOutput && !pPacket->iSideDataElems)',
+        '&& !m_skipDecodedOutput)')],
+      {'flacseek': 1}),
+    m('flac-clock', 'xbmc/cores/paplayer/VideoPlayerCodec.cpp',
+      [('std::abs(first - nearest) <= tolerance && ',
+        '')],
+      {'flacseek': 1}),
+    m('flac-duration', 'xbmc/cores/paplayer/VideoPlayerCodec.cpp',
+      [('std::abs(count - samples) <= tolerance',
+        'count > 0')],
+      {'flacseek': 1}),
+    m('flac-rate', 'xbmc/cores/paplayer/VideoPlayerCodec.cpp',
+      [('m_audioFrame.format.m_sampleRate == m_format.m_sampleRate)\n      {\n        prefix = FlacSeekPrefix(target, start, duration, m_format.m_sampleRate,',
+        'm_audioFrame.format.m_sampleRate > 0)\n      {\n        prefix = FlacSeekPrefix(target, start, duration, m_audioFrame.format.m_sampleRate,')],
+      {'flacseek': 1}),
+    m('flac-size', 'xbmc/cores/paplayer/VideoPlayerCodec.cpp',
+      [('stride && m_nDecodedLen == stride * m_audioFrame.nb_frames',
+        'stride && m_nDecodedLen >= stride * m_audioFrame.nb_frames')],
+      {'flacseek': 1}),
+    m('flac-dts', 'xbmc/cores/paplayer/VideoPlayerCodec.cpp',
+      [('start = pPacket->pts != DVD_NOPTS_VALUE ? pPacket->pts : pPacket->dts;',
+        'start = pPacket->pts;')],
+      {'flacseek': 1}),
+]
+
 # Music passthrough through the decoder, including a demuxer's final read.
 MUTANTS += [
     m('music-queued', 'xbmc/cores/paplayer/VideoPlayerCodec.cpp',
