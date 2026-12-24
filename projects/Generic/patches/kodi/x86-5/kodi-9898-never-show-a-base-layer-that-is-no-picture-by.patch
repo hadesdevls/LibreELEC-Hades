@@ -1,0 +1,525 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:27:33 +0000
+Subject: [PATCH] [Hades][DV] Never show a base layer that is no picture by
+ itself
+
+The base layer of Dolby Vision profiles 5, 10.0 and 20.0 is in IPT-PQ-c2:
+shown as it is, it is green and purple. Kodi never does so where the bridge
+rebuilds such a stream or sends it natively, but for one hole: a picture that
+comes without its metadata. After 12 of them in a row the decoder said that
+they were HDR10, and in a mode for native output even the first of them, before
+any metadata came, was already drawn by Kodi's own shaders.
+
+Such a picture now says that its base layer is never shown, and no way of
+drawing takes it as it is. The video plays on: a picture without metadata of
+its own is composed with those of the last one that had them, from the 12th on
+without what they say of its scene, which is another one by then. After 48,
+two seconds, the stream goes to the ordinary output of its kind, rebuilt as
+HDR10, until its metadata are steadily back, as a stream of any other profile
+goes to its base layer, and a notice says that its colours are approximate.
+
+Where none ever came, it is composed as what IPT-PQ-c2 is: the matrices that
+every such stream has, and no curve; for profile 20 the one that takes the
+narrow range of BT.2100 to the full one, as Apple's films have it.
+
+One of profile 5 or 10 plays as HDR10 as before where no metadata was ever
+read of it and its pictures say themselves that they are HDR10: a video coded
+again whose file kept the record of its source.
+---
+ .../resources/strings.po                      |  8 ++
+ .../resource.language.es_ar/strings.po        |  4 +
+ .../resource.language.es_es/strings.po        |  4 +
+ .../resource.language.es_mx/strings.po        |  4 +
+ tools/dvbridge/dvbridge_measured.c            | 64 +++++++++++++
+ tools/dvbridge/dvbridge_measured.h            | 12 +++
+ .../DVDCodecs/Video/DVDVideoCodec.cpp         |  1 +
+ .../DVDCodecs/Video/DVDVideoCodec.h           |  3 +
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   | 89 ++++++++++++++++---
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.h     |  6 ++
+ .../DVDCodecs/Video/DVPlaybackPolicy.h        | 32 +++++++
+ .../VideoRenderers/LinuxRendererGLES.cpp      | 13 +++
+ .../VideoRenderers/LinuxRendererGLES.h        |  2 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 21 +++++
+ 14 files changed, 253 insertions(+), 10 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 2c19860d6a62e8ac2e7821dec539363f8740ea93..a78841fa9fbb2e65b0d2e436ad1ff7786c2bb25e 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -35035,3 +35035,11 @@ msgstr ""
+ msgctxt "#67105"
+ msgid "This input of the TV is not offering Dolby Vision now, or native Dolby Vision output is off. On many TVs it comes back when the input leaves its game mode. Then turn this on again. Until then these films go out as before."
+ msgstr ""
++
++#. Hades: notification of a Dolby Vision video whose pictures come without the metadata (RPU) that they are
++#. composed with, and whose base layer is no picture by itself: it plays on, composed as the last picture
++#. that had them (the details are in the log)
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#67106"
++msgid "The data that this Dolby Vision video makes its colours with is missing from this part of the file. The colours are approximate until it comes back."
++msgstr ""
+diff --git a/system/language-overlay/resource.language.es_ar/strings.po b/system/language-overlay/resource.language.es_ar/strings.po
+index a241910df23e7b26ace228288e550fb503cd0b3f..159724d978e6808cdb73ad17f9b87f81f6376284 100644
+--- a/system/language-overlay/resource.language.es_ar/strings.po
++++ b/system/language-overlay/resource.language.es_ar/strings.po
+@@ -8315,3 +8315,7 @@ msgstr "Las películas 3D vistas en 2D salen en Dolby Vision hacia esta pantalla
+ msgctxt "#67105"
+ msgid "This input of the TV is not offering Dolby Vision now, or native Dolby Vision output is off. On many TVs it comes back when the input leaves its game mode. Then turn this on again. Until then these films go out as before."
+ msgstr "Esta entrada de la tele no ofrece ahora Dolby Vision, o la salida nativa de Dolby Vision está apagada. En muchas teles vuelve cuando la entrada deja el modo de juego. Entonces activa esto otra vez. Mientras tanto estas películas salen como hasta ahora."
++
++msgctxt "#67106"
++msgid "The data that this Dolby Vision video makes its colours with is missing from this part of the file. The colours are approximate until it comes back."
++msgstr "En esta parte del archivo faltan los datos con los que este video Dolby Vision hace sus colores. Los colores son aproximados hasta que vuelvan."
+diff --git a/system/language-overlay/resource.language.es_es/strings.po b/system/language-overlay/resource.language.es_es/strings.po
+index e1df0bc01f8511eae1169ffea4eb29954eac666b..2fe8071185376af75487dcfd19bc96c72ebf8a7e 100644
+--- a/system/language-overlay/resource.language.es_es/strings.po
++++ b/system/language-overlay/resource.language.es_es/strings.po
+@@ -3087,3 +3087,7 @@ msgstr "Las películas 3D vistas en 2D salen en Dolby Vision hacia esta pantalla
+ msgctxt "#67105"
+ msgid "This input of the TV is not offering Dolby Vision now, or native Dolby Vision output is off. On many TVs it comes back when the input leaves its game mode. Then turn this on again. Until then these films go out as before."
+ msgstr "Esta entrada de la tele no ofrece ahora Dolby Vision, o la salida nativa de Dolby Vision está apagada. En muchas teles vuelve cuando la entrada deja el modo de juego. Entonces activa esto otra vez. Mientras tanto estas películas salen como hasta ahora."
++
++msgctxt "#67106"
++msgid "The data that this Dolby Vision video makes its colours with is missing from this part of the file. The colours are approximate until it comes back."
++msgstr "En esta parte del archivo faltan los datos con los que este vídeo Dolby Vision hace sus colores. Los colores son aproximados hasta que vuelvan."
+diff --git a/system/language-overlay/resource.language.es_mx/strings.po b/system/language-overlay/resource.language.es_mx/strings.po
+index a0dca544b58328ed4941b0709e0103de0b5fc32a..51f4cbc27ae7f6f0be3ace28e5008bedbf235991 100644
+--- a/system/language-overlay/resource.language.es_mx/strings.po
++++ b/system/language-overlay/resource.language.es_mx/strings.po
+@@ -3931,3 +3931,7 @@ msgstr "Las películas 3D vistas en 2D salen en Dolby Vision hacia esta pantalla
+ msgctxt "#67105"
+ msgid "This input of the TV is not offering Dolby Vision now, or native Dolby Vision output is off. On many TVs it comes back when the input leaves its game mode. Then turn this on again. Until then these films go out as before."
+ msgstr "Esta entrada de la tele no ofrece ahora Dolby Vision, o la salida nativa de Dolby Vision está apagada. En muchas teles vuelve cuando la entrada deja el modo de juego. Entonces activa esto otra vez. Mientras tanto estas películas salen como hasta ahora."
++
++msgctxt "#67106"
++msgid "The data that this Dolby Vision video makes its colours with is missing from this part of the file. The colours are approximate until it comes back."
++msgstr "En esta parte del archivo faltan los datos con los que este video Dolby Vision hace sus colores. Los colores son aproximados hasta que vuelvan."
+diff --git a/tools/dvbridge/dvbridge_measured.c b/tools/dvbridge/dvbridge_measured.c
+index c4afb33660071d467837427acc2c847b052b04ff..e24aee2dfaddf0c6f36aed10beade0c48eb005d3 100644
+--- a/tools/dvbridge/dvbridge_measured.c
++++ b/tools/dvbridge/dvbridge_measured.c
+@@ -649,6 +649,70 @@ struct AVDOVIMetadata *dvbridge_measured_placeholder_hlg(size_t *size)
+     return dvbridge_measured_placeholder(&mastering, NULL, size);
+ }
+ 
++struct AVDOVIMetadata *dvbridge_without_scene(const struct AVDOVIMetadata *last, size_t size)
++{
++    if (!last || size < sizeof(*last) || last->num_ext_blocks < 0 ||
++        last->num_ext_blocks > AV_DOVI_MAX_EXT_BLOCKS || last->ext_block_offset > size ||
++        last->ext_block_size < sizeof(AVDOVIDmData) ||
++        (size - last->ext_block_offset) / last->ext_block_size < (size_t)last->num_ext_blocks)
++        return NULL;
++    AVDOVIMetadata *m = av_memdup(last, size);
++    if (!m)
++        return NULL;
++    int kept = 0;
++    for (int i = 0; i < m->num_ext_blocks; ++i) {
++        const AVDOVIDmData *e = av_dovi_get_ext(m, i);
++        const int level = e->level;
++        if ((level >= 1 && level <= 5) || level == 8 || level == 10)
++            continue;
++        if (kept != i)
++            memcpy(av_dovi_get_ext(m, kept), e, m->ext_block_size);
++        ++kept;
++    }
++    m->num_ext_blocks = kept;
++    av_dovi_get_color(m)->scene_refresh_flag = 0;
++    return m;
++}
++
++struct AVDOVIMetadata *dvbridge_ipt_placeholder(const struct AVMasteringDisplayMetadata *mastering,
++                                                const struct AVContentLightMetadata *light, bool narrow, size_t *size)
++{
++    AVMasteringDisplayMetadata unknown = {0};
++    unknown.has_luminance = 1;
++    unknown.max_luminance = (AVRational){4000, 1};
++    unknown.min_luminance = (AVRational){0, 1};
++    if (!size)
++        return NULL;
++    AVDOVIMetadata *base = dvbridge_profile81_metadata(0, 0, 0, NULL, mastering, light, false, size);
++    if (!base)
++        base = dvbridge_profile81_metadata(0, 0, 0, NULL, &unknown, light, false, size);
++    AVDOVIMetadata *m = dvbridge_without_scene(base, *size);
++    av_free(base);
++    if (!m)
++        return NULL;
++    AVDOVIRpuDataHeader *h = av_dovi_get_header(m);
++    h->vdr_rpu_profile = 0;
++    h->bl_video_full_range_flag = 1;
++    AVDOVIDataMapping *map = av_dovi_get_mapping(m);
++    for (int c = 0; narrow && c < 3; ++c) {
++        /* the composer takes a code of 10 bits as code / 1024 and gives 1 as 4095 / 4096 */
++        const double range = c ? 896 : 876, one = 1 << h->coef_log2_denom;
++        map->curves[c].poly_coef[0][0] = (int64_t)floor(-64 / range * one);
++        map->curves[c].poly_coef[0][1] = (int64_t)floor(1024 / range * 4095 / 4096 * one);
++    }
++    /* as every RPU of profile 5 has them (dovi_tool writes the same): the matrix of IPT to L'M'S', and that of the
++     * crosstalk of 2 % between them */
++    static const int ycc[9] = {8192, 799, 1681, 8192, -933, 1091, 8192, 267, -5545};
++    AVDOVIColorMetadata *col = av_dovi_get_color(m);
++    for (int i = 0; i < 9; ++i) {
++        col->ycc_to_rgb_matrix[i] = (AVRational){ycc[i], 8192};
++        col->rgb_to_lms_matrix[i] = (AVRational){i % 4 ? -349 : 17081, 16384};
++    }
++    col->ycc_to_rgb_offset[0] = (AVRational){0, 1 << 28};
++    col->signal_color_space = 2;
++    return m;
++}
++
+ bool dvbridge_measured_apply(struct AVDOVIMetadata *m, size_t size, const struct dvbridge_measured_l1 *l1)
+ {
+     if (!m || !l1 || size < sizeof(*m) || m->num_ext_blocks < 0 || m->num_ext_blocks > AV_DOVI_MAX_EXT_BLOCKS ||
+diff --git a/tools/dvbridge/dvbridge_measured.h b/tools/dvbridge/dvbridge_measured.h
+index dbeab9038308270aa109de58670aab53134d374a..43dcb8a5d015e9951ee0650a027c347dfe5ff7fe 100644
+--- a/tools/dvbridge/dvbridge_measured.h
++++ b/tools/dvbridge/dvbridge_measured.h
+@@ -184,6 +184,18 @@ struct AVDOVIMetadata *dvbridge_measured_placeholder(const struct AVMasteringDis
+  * 1 from that
+  * peak until the picture is measured. */
+ struct AVDOVIMetadata *dvbridge_measured_placeholder_hlg(size_t *size);
++/* Hades: what a picture in IPT-PQ-c2 (the base layer of profiles 5, 10.0 and 20.0) is composed with while the metadata
++ * of its own (RPU) are missing: those of the last picture that had them, without what they say of its scene (the
++ * blocks of levels 1 to 5, 8 and 10; the ones that say something of the whole film stay). NULL without memory or
++ * for metadata that cannot be read. */
++struct AVDOVIMetadata *dvbridge_without_scene(const struct AVDOVIMetadata *last, size_t size);
++/* ... and where none ever came: the matrices of IPT-PQ-c2, which are the same in every such film, and the codes taken
++ * as they are, in full range; or, narrow, from the narrow range of BT.2100 to the full one, as the RPU of the 3D films
++ * made for the Vision Pro does (profile 20; that of dovi_tool's tests gives these very coefficients). The source range
++ * is that of the mastering display, or up to 4000 cd/m2 where none is known, so that nothing is clipped. The colours
++ * are approximate: what the film's own curves did to them is not known. */
++struct AVDOVIMetadata *dvbridge_ipt_placeholder(const struct AVMasteringDisplayMetadata *mastering,
++                                                const struct AVContentLightMetadata *light, bool narrow, size_t *size);
+ /* The metadata of a picture made from those, as it is presented: its level 1 block, its scene refresh and its level
+  * 5 block (added, or replaced) from l1. false: they cannot take it (no level 1 block, no room). */
+ bool dvbridge_measured_apply(struct AVDOVIMetadata *metadata, size_t size, const struct dvbridge_measured_l1 *l1);
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
+index 21fc69e01b0e23d751813b454cd40f01a7d1d530..b31644a6e4a5ed07872ed04438cd3bfc007261cb 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
+@@ -68,6 +68,7 @@ void VideoPicture::Reset()
+   doviVideo = 0;
+   doviConvert = false;
+   doviBaseIsPicture = false;
++  doviBaseNever = false;
+   doviBaseTransfer = 0;
+   doviBaseRefused = false;
+   doviConvertSdr = false;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+index 7b4ef8d0d6dc2b46ff243eceaa28235c6cc9a613..75d30fecc77a8c2bc6b8d7fa844c4eaf38eb5227 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+@@ -126,6 +126,9 @@ public:
+   //! (DVBRIDGE::BaseLayerIsKnownPicture(): not profile 5), which may be shown where nothing
+   //! reconstructed can be (DVBRIDGE::ConversionShowsBase())
+   bool doviBaseIsPicture = false;
++  //! Hades: ... it is no picture by itself, and no way of drawing shows it
++  //! (DVBRIDGE::BaseLayerNeverShown()): the picture is drawn with its metadata or not at all
++  bool doviBaseNever = false;
+   //! Hades: the transfer of the base layer of the stream (DVBRIDGE::BaseLayerTransferOf(): SDR in
+   //! BT.1886 for profile 8.2, HLG for profile 8.4, else PQ), which the bridge composes as ETSI GS
+   //! CCM 001 says, or not at all
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index 8cb1b813f17ed0371546140007cd1ef7358b9f4b..e544bf659a0ff8c2df9593cf70bd995680d7a673 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -80,6 +80,10 @@ namespace
+ // Consecutive Dolby Vision pictures without their RPU after which the stream leaves native output
+ // (a single one is not drawn; many would end in DisableNativeDVOutput(), until a later video).
+ constexpr unsigned int DV_MISSING_RPU_MAX = 12;
++// Hades: ... where its base layer is no picture by itself (DVBRIDGE::BaseLayerNeverShown()) and an
++// RPU was read before: it is composed the same way on either output, so that a gap of less than two
++// seconds is not worth two changes of the output
++constexpr unsigned int DV_MISSING_RPU_MAX_NEVER = 48;
+ 
+ // Consecutive pictures with Dolby Vision metadata after which a stream that left native output
+ // because the metadata was missing returns to it (2 s at 24 fps). It doubles each time the stream
+@@ -1494,6 +1498,9 @@ void CDVDVideoCodecFFmpeg::Dispose()
+   m_dvOrderLogged = false;
+   m_dvOrdinary = false;
+   m_dvMissingRpu = 0;
++  m_dvRpuRead = false;
++  m_dvLastOwn.Reset();
++  m_dvWithoutOwn.Reset();
+   m_dvPresentRpu = 0;
+   m_dvLate = 0;
+   m_dvLateInRow = 0;
+@@ -2099,6 +2106,33 @@ void CDVDVideoCodecFFmpeg::MakeMeasuredMetadata(VideoPicture* picture)
+   }
+ }
+ 
++// Hades: a picture whose base layer is no picture by itself (profiles 5, 10.0 and 20.0) and whose metadata
++// (RPU) have been missing for a while: composed with the curves and the matrices of the last picture
++// that had them, or as IPT-PQ-c2 is where none of the stream had, and with nothing of a scene
++void CDVDVideoCodecFFmpeg::ComposeWithoutOwnMetadata(VideoPicture* picture)
++{
++  if (!m_dvWithoutOwn.Data())
++  {
++    size_t size = m_dvLastOwn.Size();
++    AVDOVIMetadata* made =
++        m_dvLastOwn.Data()
++            ? dvbridge_without_scene(reinterpret_cast<const AVDOVIMetadata*>(m_dvLastOwn.Data()), size)
++            : nullptr;
++    if (!made)
++      made = dvbridge_ipt_placeholder(
++          picture->hasDisplayMetadata ? &picture->displayMetadata : nullptr,
++          picture->hasLightMetadata ? &picture->lightMetadata : nullptr,
++          m_hints.dovi.dv_profile == 20, &size);
++    if (made)
++      m_dvWithoutOwn.Assign(reinterpret_cast<const uint8_t*>(made), size);
++    av_free(made);
++  }
++  if (!m_dvWithoutOwn.Data())
++    return;
++  picture->doviMetadata = m_dvWithoutOwn;
++  picture->doviRpuRepeated = true;
++}
++
+ void CDVDVideoCodecFFmpeg::CheckNativeDVPicture(VideoPicture* picture)
+ {
+   // Hades: an HLG picture that is not to go out natively (no native output was had for the video)
+@@ -2124,26 +2158,47 @@ void CDVDVideoCodecFFmpeg::CheckNativeDVPicture(VideoPicture* picture)
+     m_dvDecoderTold = true;
+     DVBRIDGE::DecoderTook(m_pHardware != nullptr, picture->doviFromCpu, m_hints);
+   }
++  // Hades: a base layer that is no picture by itself is never shown as it is: what its ordinary
++  // output shows is that picture composed (DVBRIDGE::BaseLayerNeverShown())
++  m_dvRpuRead = m_dvRpuRead || picture->doviMetadata.Data() != nullptr;
++  picture->doviBaseNever = DVBRIDGE::BaseLayerNeverShown(
++      m_hints.dovi.dv_profile, m_hints.dovi.dv_bl_signal_compatibility_id, m_dvRpuRead,
++      picture->color_space == AVCOL_SPC_BT2020_NCL &&
++          picture->color_transfer == AVCOL_TRC_SMPTE2084 && picture->color_range != 1);
++  const bool own = picture->doviMetadata.Data() != nullptr && !picture->doviRpuRepeated;
++  if (picture->doviBaseNever && own)
++  {
++    m_dvLastOwn = picture->doviMetadata;
++    m_dvWithoutOwn.Reset();
++  }
+   // Pictures without Dolby Vision metadata cannot be drawn natively (a single one is only not
+   // drawn). When the metadata stays missing, this stream uses the ordinary output, and it
+   // returns to native output as soon as the metadata is steadily back. Native output is not
+   // disabled. A picture that carries the previous RPU again (its access unit had
+   // none) is still drawn with it, but counts as missing: a stretch without RPUs must not go on
+-  // with stale metadata. Except where the base layer is no picture by itself (profile 5, in
+-  // IPTPQc2): it has no ordinary rendition, so the previous RPU is the best there is.
+-  const bool repeatedIsMissing = !DVBRIDGE::BaseLayerIsNoPicture(
+-      m_hints.dovi.dv_profile, m_hints.dovi.dv_bl_signal_compatibility_id);
+-  if (!picture->doviMetadata.Data() || (picture->doviRpuRepeated && repeatedIsMissing))
++  // with stale metadata.
++  if (!own)
+   {
++    const unsigned int most = picture->doviBaseNever && m_dvLastOwn.Data()
++                                  ? DV_MISSING_RPU_MAX_NEVER
++                                  : DV_MISSING_RPU_MAX;
+     m_dvPresentRpu = 0;
+-    if (!m_dvOrdinary && ++m_dvMissingRpu == DV_MISSING_RPU_MAX)
+-    {
+-      CLog::Log(LOGWARNING, "DV: {} consecutive pictures came without their own Dolby Vision "
+-                            "metadata (RPU); ordinary output until the metadata is back",
+-                DV_MISSING_RPU_MAX);
++    if (!m_dvOrdinary && ++m_dvMissingRpu == most)
++    {
++      CLog::Log(LOGWARNING,
++                "DV: {} consecutive pictures came without their own Dolby Vision metadata (RPU); "
++                "ordinary output until the metadata is back{}",
++                most,
++                !picture->doviBaseNever ? ""
++                : m_dvLastOwn.Data()
++                    ? ": the base layer is no picture by itself, and it is composed as the last "
++                      "one that had its metadata (its colours are approximate)"
++                    : ": the base layer is no picture by itself, none of this stream had them, and "
++                      "it is composed as IPT-PQ-c2 (its colours are approximate)");
+       if (m_dvRpuReturns)
+         m_dvRpuBack = std::min(m_dvRpuBack * 2, DV_RPU_BACK_MAX);
+       m_dvOrdinary = true;
++      DVBRIDGE::MetadataMissing(true, picture->doviBaseNever);
+     }
+   }
+   else
+@@ -2161,8 +2216,22 @@ void CDVDVideoCodecFFmpeg::CheckNativeDVPicture(VideoPicture* picture)
+       ++m_dvRpuReturns;
+       m_dvOrdinary = false;
+       m_dvBackAfterReset = false;
++      DVBRIDGE::MetadataMissing(false, picture->doviBaseNever);
+     }
+   }
++  // Hades: ... whose ordinary output is that it is rebuilt, as where native output is not to be had.
++  // The first pictures without metadata of their own keep those of the last one, which FFmpeg gives
++  // them (none after a seek), or are not drawn where none ever came; from then on what those say of
++  // their scene is left out: it is another one by now
++  if (picture->doviBaseNever)
++  {
++    if (!own && (m_dvOrdinary || m_dvMissingRpu >= DV_MISSING_RPU_MAX ||
++                 (m_dvLastOwn.Data() && !picture->doviMetadata.Data())))
++      ComposeWithoutOwnMetadata(picture);
++    if (m_dvOrdinary && m_dvConvert)
++      picture->doviNoNative = true;
++    return;
++  }
+   if (!m_dvOrdinary)
+     return;
+   // The Dolby Vision metadata goes, and the changed hdrType makes RenderManager reconfigure the
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+index 5080df541568f04519ccbc804deb3dd2b6eb77d9..70b52671ca2bc66bd7842c59ee3cb2ba7778d3da 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+@@ -104,6 +104,12 @@ protected:
+   bool m_dvOrderLogged{false};
+   bool m_dvOrdinary{false}; //!< RPU missing: ordinary output until the metadata is back
+   unsigned int m_dvMissingRpu{0}; //!< consecutive DV pictures without their RPU
++  bool m_dvRpuRead{false}; //!< Hades: an RPU was read since the stream opened (BaseLayerNeverShown())
++  //! Hades: of a stream whose base layer is never shown, the metadata of the last picture that had
++  //! its own, and those that its pictures get where theirs have been missing for a while
++  CDVMetadataBuffer m_dvLastOwn;
++  CDVMetadataBuffer m_dvWithoutOwn;
++  void ComposeWithoutOwnMetadata(VideoPicture* picture);
+   unsigned int m_dvPresentRpu{0}; //!< consecutive DV pictures with their RPU, while ordinary
+   unsigned int m_dvRpuBack{48}; //!< pictures with their RPU needed to return to native output
+   unsigned int m_dvRpuReturns{0}; //!< returns to native output after the RPU was missing
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index c05c942e118e994cd83410babfde258f1e0e8cd2..324df089f503c1fe3d7cee1f09098cec73bccc1b 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -1587,6 +1587,32 @@ constexpr ConversionGivenUp ConversionGivenUpOf(int profile, int compatibility)
+                                                          : ConversionGivenUp::STOPPED;
+ }
+ 
++/*!
++ * \brief Hades: whether the base layer of a picture is never shown by itself, in any way of drawing
++ *        (VideoPicture::doviBaseNever)
++ *
++ * For a stream set up for native output or for the reconstruction. Where its base layer is no
++ * picture by itself (BaseLayerIsNoPicture()), a picture that comes without its metadata (RPU) is
++ * drawn as the last one that had them, or not at all where none had: the last one drawn stays. A
++ * stream that goes on without them plays on: after 12 pictures it is composed without what those
++ * metadata say of their scene, and where they do not come back it leaves native output for the
++ * ordinary one of such a stream, rebuilt, and says that its colours are approximate
++ * (CDVDVideoCodecFFmpeg::CheckNativeDVPicture(), MetadataMissing()).
++ * Before, its decoder said after 12 such pictures that they were HDR10, and in an output mode for
++ * native output the first of them already went to Kodi's own way: green and purple.
++ *
++ * But for one of profile 5 or 10 of which no RPU was ever read, and whose pictures say themselves
++ * that they are what HDR10 is (YCbCr of BT.2020, PQ, limited range), which none in IPTPQc2 says: a
++ * video coded again as HDR10 whose file kept the record of its source. It plays as that, as before.
++ * \param rpuRead an RPU of the stream was read since its decoder opened
++ * \param saysHdr10 what the picture says of its own colours
++ */
++constexpr bool BaseLayerNeverShown(int profile, int compatibility, bool rpuRead, bool saysHdr10)
++{
++  return BaseLayerIsNoPicture(profile, compatibility) &&
++         (profile == 20 || rpuRead || !saysHdr10);
++}
++
+ /*!
+  * \brief Hades: what CWinSystemGbmGLESContext::RenderDVConversion() returns where nothing of the
+  *        picture was to be drawn into the window in this frame
+@@ -2308,6 +2334,12 @@ DecoderShortfall DecoderShortfallNow();
+ //! next video (NewVideo())
+ void BaseLayerRefused();
+ bool BaseLayerRefusedNow();
++//! Hades: the pictures of the video that plays have come without their metadata (RPU) for so long that
++//! it went to its ordinary output, or they are back (its decoder): for the player information; and
++//! where its base layer is no picture by itself (approximate) the person is told, once a video, that
++//! the colours are approximate
++void MetadataMissing(bool missing, bool approximate);
++bool MetadataMissingNow();
+ 
+ /*!
+  * \brief Hades: whether Kodi's DRM PRIME decoder can decode a stream that no decoder of this build
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index bf09cee600308d1f72a0fdadebc844720e01f34a..efe1094feef577019f679f076cbda1b6bb1588c8 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -2663,6 +2663,7 @@ void CLinuxRendererGLES::AddVideoPicture(const VideoPicture &picture, int index)
+   buf.doviEpoch = picture.doviSourceEpoch;
+   buf.doviVideo = picture.doviVideo;
+   buf.doviBaseIsPicture = picture.doviBaseIsPicture;
++  buf.doviBaseNever = picture.doviBaseNever;
+   buf.doviBaseTransfer = picture.doviBaseTransfer;
+ #endif
+   buf.doviPts = picture.doviSourcePts == AV_NOPTS_VALUE ? DVD_NOPTS_VALUE :
+@@ -4031,6 +4032,18 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+     AfterRenderHook(index);
+     return false;
+   }
++  // Hades: neither rebuilt nor sent natively, and its base layer is never shown by itself: nothing
++  // below draws it, in false colours (DVBRIDGE::BaseLayerNeverShown()). A picture that came without
++  // its metadata is counted by the decoder; one that has them, here
++  if (m_buffers[index].doviBaseNever && (!m_dvRequested || m_hdr10Tunnel))
++  {
++    if (m_buffers[index].doviMetadata.Data() &&
++        m_dvConvertGiveUp.Drawn(-1, m_buffers[index].doviSerial))
++      DVBRIDGE::ConversionFailed(DVConversionFailure(false).c_str(),
++                                 DVBRIDGE::ConversionGiveUpCause::PICTURES);
++    AfterRenderHook(index);
++    return false;
++  }
+   if (m_plainMap)
+   {
+     // Hades: mapped to SDR by the bridge. A picture that cannot be mapped shows the last one that
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index 2c78bd32440d3d4b35b26c10333b3b1952a31d0e..eb56f5f7c935183612d0b4c87fdf575f9b60b573 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -684,6 +684,8 @@ protected:
+     //! that cannot be reconstructed (DVConversionShowsBase(), DVBRIDGE::ConversionRepeats())
+     uintptr_t doviEpoch = 0;
+     bool doviBaseIsPicture{false};
++    //! Hades: VideoPicture::doviBaseNever: not drawn by Kodi's own shaders (Render())
++    bool doviBaseNever{false};
+     //! Hades: VideoPicture::doviVideo, for the bridge (CDVBridgeGLES::Layer::video)
+     unsigned int doviVideo{0};
+     //! Hades: VideoPicture::doviBaseTransfer, for the bridge (CDVBridgeGLES::Layer::baseTransfer)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 62b5ea94915c8823f886742e9f37d87df91e3dc4..454c88f2766d00d0a04d8c54084b9efe5ccb70c9 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -4035,6 +4035,10 @@ std::string g_dvHdr10PlusOver;
+ std::atomic<bool> g_dvHdr10PlusWhyTold{false};
+ // Hades: a picture of it was refused for its base layer (DVBRIDGE::BaseLayerRefused())
+ std::atomic<bool> g_dvBaseRefused{false};
++// Hades: the pictures of the video come without their metadata (DVBRIDGE::MetadataMissing()), and the
++// person was told
++std::atomic<bool> g_dvMetadataMissing{false};
++std::atomic<bool> g_dvMetadataMissingTold{false};
+ // Hades: ... and, for the labels named as in the CoreELEC builds (guilib/guiinfo/CoreELECLabels.h,
+ // the properties hades.src.*), what the stream is as the demuxer says it and its Dolby Vision
+ // configuration record (DVBRIDGE::VideoStreamOpened())
+@@ -4266,6 +4270,8 @@ void DVBRIDGE::NewVideo()
+   }
+   g_dvDecoderShortfall = static_cast<int>(DecoderShortfall::NONE);
+   g_dvBaseRefused = false;
++  g_dvMetadataMissing = false;
++  g_dvMetadataMissingTold = false;
+   if (auto* window = dynamic_cast<CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem()))
+   {
+     window->VideoStarted(window->DVNewVideo());
+@@ -4427,6 +4433,7 @@ bool DVBRIDGE::StreamOutputMayBeHlg()
+ void DVBRIDGE::VideoStreamOpened(const CDVDStreamInfo& stream)
+ {
+   g_dvStreamProfile = static_cast<int>(stream.dovi.dv_profile);
++  g_dvMetadataMissing = false; // (its decoder begins to count again)
+   // Hades: 3D, which native output never carries (StreamIs3D())
+   g_dvStreamStereo = KODI::UTILS::STEREO3D::IsStereo(stream.stereo_mode);
+   g_dvStreamCompatibility = static_cast<int>(stream.dovi.dv_bl_signal_compatibility_id);
+@@ -4499,6 +4506,20 @@ bool DVBRIDGE::BaseLayerRefusedNow()
+   return g_dvBaseRefused;
+ }
+ 
++void DVBRIDGE::MetadataMissing(bool missing, bool approximate)
++{
++  g_dvMetadataMissing = missing;
++  if (missing && approximate && !g_dvMetadataMissingTold.exchange(true))
++    CGUIDialogKaiToast::QueueNotification(
++        CGUIDialogKaiToast::Warning, "Dolby Vision",
++        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(67106), 12000);
++}
++
++bool DVBRIDGE::MetadataMissingNow()
++{
++  return g_dvMetadataMissing;
++}
++
+ void DVBRIDGE::DecoderTook(bool hardware, bool cpuPictures, const CDVDStreamInfo& stream)
+ {
+   // What decides whether VAAPI decodes a stream (VAAPI.cpp): the hardware decoder "vaapi" is there
