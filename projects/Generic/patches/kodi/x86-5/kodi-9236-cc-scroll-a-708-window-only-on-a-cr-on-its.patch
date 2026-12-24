@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Fri, 11 Dec 2026 11:34:37 +0000
+Subject: [PATCH] [VideoPlayer] CC: Scroll a 708 window only on a CR on its
+ last row
+
+process_cr() rolled a window anchored at the bottom up on every CR,
+whichever row the pen was on. In a window of two or more rows, the CR
+that ended the first line pushed it out of the window, so only the
+last line of each caption stayed on the screen. A CR moves the pen to
+the next row, and scrolls the window only when the pen is on the last
+row, as ccextractor and VLC do.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+(cherry picked from commit 7f9e0895ae020749b0545669fe18edb0da62af72)
+---
+ .../DVDCodecs/Overlay/contrib/cc_decoder708.cpp  |  8 ++++++--
+ .../DVDCodecs/Overlay/test/TestCCDecoder708.cpp  | 16 ++++++++++++++++
+ 2 files changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp
+index 0dd98ad9ea93156e198a51f02390eee7a88ba224..e5008790039cf04c123e4bf95f6a3de753cfa610 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.cpp
+@@ -410,6 +410,9 @@ void process_cr (cc708_service_decoder *decoder)
+   if (decoder->current_window == -1)
+     return;
+ 
++  const bool lastRow = decoder->windows[decoder->current_window].pen_row + 1 >=
++                       decoder->windows[decoder->current_window].row_count;
++
+   switch (decoder->windows[decoder->current_window].attribs.print_dir)
+   {
+   case pd_left_to_right:
+@@ -434,8 +437,9 @@ void process_cr (cc708_service_decoder *decoder)
+     break;
+   }
+ 
+-  if (decoder->windows[decoder->current_window].anchor_point == anchorpoint_bottom_left ||
+-      decoder->windows[decoder->current_window].anchor_point == anchorpoint_bottom_center)
++  if (lastRow &&
++      (decoder->windows[decoder->current_window].anchor_point == anchorpoint_bottom_left ||
++       decoder->windows[decoder->current_window].anchor_point == anchorpoint_bottom_center))
+   {
+     rollupWindow(decoder, decoder->current_window);
+     updateScreen(decoder);
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/TestCCDecoder708.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/TestCCDecoder708.cpp
+index 1699c2b5f0174095a5c2d029b7604b0f5f366319..15905bc8509342ceecd8d513891728768098884f 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/TestCCDecoder708.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test/TestCCDecoder708.cpp
+@@ -122,3 +122,19 @@ TEST(TestCCDecoder708, AnEmptyScreenIsReportedWithoutText)
+   service.Send(Command(DLW, {0x01}));
+   EXPECT_EQ(service.m_screens, (std::vector<std::string>{"HELLO\r\n", ""}));
+ }
++
++TEST(TestCCDecoder708, BothRowsOfABottomWindowAreShown)
++{
++  CService1 service;
++  service.Send(Concat({DefineWindow(DF0, true, anchorpoint_bottom_center, BOTTOM, 2),
++                       Text("LINE ONE"), CarriageReturn, Text("LINE TWO")}));
++  EXPECT_EQ(service.m_screens, std::vector<std::string>{"LINE ONE\r\nLINE TWO\r\n"});
++}
++
++TEST(TestCCDecoder708, ACarriageReturnOnTheLastRowScrolls)
++{
++  CService1 service;
++  service.Send(Concat({DefineWindow(DF0, true, anchorpoint_bottom_center, BOTTOM, 2), Text("ONE"),
++                       CarriageReturn, Text("TWO"), CarriageReturn, Text("THREE")}));
++  EXPECT_EQ(service.m_screens, (std::vector<std::string>{"TWO\r\n", "TWO\r\nTHREE\r\n"}));
++}
