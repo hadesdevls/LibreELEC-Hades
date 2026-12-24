@@ -135,6 +135,12 @@ public:
 
   void Effect(std::unique_ptr<CPcmMix> processor) { ReplacePcmMix(std::move(processor)); }
 
+  CPcmControl& Controls(const CActiveAESink& sink)
+  {
+    m_pcmControl = std::make_unique<CPcmControl>(sink);
+    return PcmControl();
+  }
+
   bool Device(const AEAudioFormat& device)
   {
     m_sinkFormat = device;
@@ -850,4 +856,181 @@ TEST(AudioMix, PendingPcmReturnsBeforeItsPoolCloses)
     }
     EXPECT_EQ(available, pool.m_freeSamples.size());
   }
+}
+
+namespace
+{
+constexpr AE::PEQ::Limits LIMITS{6, 20, 0.1, 20, 18, -60, 0};
+
+class Opening final : public CActiveAESink
+{
+public:
+  Opening() : CActiveAESink(nullptr) {}
+  void Set(uint64_t number, const AEAudioFormat& format)
+  {
+    m_pcmGeneration.store(0);
+    m_pcmOpening.store(std::make_shared<const SinkPcmOpening>(number, "PCM", "PCM", format));
+    m_pcmGeneration.store(number);
+  }
+};
+
+AE::PEQ::Import::Result ReadChoice(const CPcmControl::Ticket& ticket,
+                                  const std::string& text = "Channel: L\nPreamp: -6 dB")
+{
+  if (!ticket)
+    return AE::PEQ::InputError::UNREADABLE;
+  std::istringstream input(text);
+  return ticket->Load(input, text.size());
+}
+
+bool ApplyChoice(CPcmControl& owner, int account = 0,
+                 const std::string& text = "Channel: L\nPreamp: -6 dB")
+{
+  auto ticket = owner.Begin(account, LIMITS);
+  const auto result = ReadChoice(ticket, text);
+  auto* candidate = std::get_if<AE::PEQ::Import::Candidate>(&result);
+  return candidate && owner.Confirm(account, ticket, *candidate);
+}
+} // namespace
+
+TEST(AudioMix, ImportBelongsToOneAccountAndOpening)
+{
+  Opening sink;
+  CPcmControl owner(sink);
+  auto format = Stereo(AE_FMT_FLOAT);
+  sink.Set(1, format);
+  EXPECT_FALSE(owner.Bind(0));
+  owner.Publish(format, format, AE_QUALITY_MID, 10);
+  EXPECT_FALSE(owner.Bind(-1));
+  const auto route = owner.Bind(0);
+  ASSERT_TRUE(route);
+  EXPECT_EQ(1u, route->opening);
+  EXPECT_EQ(48000u, route->sampleRate);
+  EXPECT_EQ((std::vector<AEChannel>{AE_CH_FL, AE_CH_FR}), route->layout);
+  const auto ticket = owner.Begin(0, LIMITS);
+  const auto file = ReadChoice(ticket);
+  auto* preview = std::get_if<AE::PEQ::Import::Candidate>(&file);
+  ASSERT_TRUE(preview);
+  EXPECT_FALSE(owner.Confirm(1, ticket, *preview));
+  EXPECT_FALSE(owner.Pending());
+  ASSERT_TRUE(owner.Bind(1));
+  EXPECT_FALSE(owner.Confirm(1, ticket, *preview));
+  ASSERT_TRUE(owner.Bind(0));
+  EXPECT_FALSE(owner.Confirm(0, ticket, *preview));
+  auto queued = owner.Begin(0, LIMITS);
+  auto old = ReadChoice(queued);
+  auto* prior = std::get_if<AE::PEQ::Import::Candidate>(&old);
+  ASSERT_TRUE(prior);
+  sink.Set(2, format);
+  EXPECT_FALSE(owner.Confirm(0, queued, *prior));
+  EXPECT_FALSE(owner.Begin(0, LIMITS));
+  ASSERT_TRUE(owner.Bind(0));
+  EXPECT_FALSE(owner.Confirm(0, queued, *prior));
+  ASSERT_TRUE(ApplyChoice(owner));
+  EXPECT_FALSE(owner.Selected(1));
+  EXPECT_FALSE(owner.Disable(1));
+  EXPECT_FALSE(owner.Undo(1));
+  EXPECT_TRUE(owner.Selected(0));
+  EXPECT_TRUE(owner.CanUndo(0));
+  owner.Unbind();
+  EXPECT_FALSE(owner.Selected(0));
+  EXPECT_FALSE(owner.CanUndo(0));
+  ASSERT_TRUE(owner.Bind(0));
+  EXPECT_FALSE(owner.Undo(0));
+  EXPECT_FALSE(owner.Selected(0));
+}
+
+TEST(AudioMix, OnlyAUsablePcmRouteAcceptsAChoice)
+{
+  Opening sink;
+  CPcmControl owner(sink);
+  const auto format = Stereo(AE_FMT_FLOATP);
+  owner.Publish(format, format, AE_QUALITY_MID, 10);
+  EXPECT_FALSE(owner.Bind(0));
+  auto other = format;
+  other.m_sampleRate = 44100;
+  sink.Set(3, other);
+  EXPECT_FALSE(owner.Bind(0));
+  other = format;
+  other.m_channelLayout = CAEChannelInfo(AE_CH_LAYOUT_5_1);
+  sink.Set(4, other);
+  EXPECT_FALSE(owner.Bind(0));
+  sink.Set(5, format);
+  ASSERT_TRUE(owner.Bind(0));
+  ASSERT_TRUE(ApplyChoice(owner));
+  const auto original = owner.Selected(0);
+  ASSERT_TRUE(original);
+  owner.Publish(format, format, AE_QUALITY_MID, 10);
+  EXPECT_EQ(original, owner.Selected(0));
+  EXPECT_FALSE(ApplyChoice(owner, 0, "Preamp: 0 dB"));
+  EXPECT_EQ(original, owner.Selected(0));
+  ASSERT_TRUE(owner.Disable(0));
+  EXPECT_FALSE(owner.Selected(0));
+  ASSERT_TRUE(owner.Undo(0));
+  EXPECT_EQ(original, owner.Selected(0));
+  EXPECT_FALSE(owner.Undo(0));
+  auto raw = format;
+  raw.m_dataFormat = AE_FMT_RAW;
+  owner.Publish(format, raw, AE_QUALITY_MID, 10);
+  EXPECT_FALSE(owner.Selected(0));
+  EXPECT_FALSE(owner.Bind(0));
+  owner.Publish(format, format, AE_QUALITY_MID, 10);
+  EXPECT_FALSE(owner.Selected(0));
+  ASSERT_TRUE(owner.Bind(0));
+  EXPECT_FALSE(owner.CanUndo(0));
+  owner.Withdraw();
+  EXPECT_FALSE(owner.Begin(0, LIMITS));
+}
+
+TEST(AudioMix, SwitchingProfilesRevokesQueuedSound)
+{
+  auto format = Stereo(AE_FMT_FLOAT);
+  Opening sink;
+  sink.Set(7, format);
+  Mixer mixer;
+  CActiveAEBufferPool pool(format);
+  Input first(format, 1, mixer);
+  Input second(format, 2, mixer);
+  ASSERT_TRUE(pool.Create(10));
+  ASSERT_TRUE(mixer.Prepare(format, first, second));
+  second.Park();
+  auto& owner = mixer.Controls(sink);
+  owner.Publish(format, format, AE_QUALITY_MID, 10);
+  ASSERT_TRUE(owner.Bind(0));
+  ASSERT_TRUE(ApplyChoice(owner));
+  ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), FIRST));
+  auto* out = mixer.Step();
+  ASSERT_TRUE(out);
+  EXPECT_NEAR(FIRST * std::pow(10.0, -0.3), Sample(out->ForPcmWrite(7), 0, 0), 1.e-7);
+  EXPECT_FALSE(owner.Pending());
+  ASSERT_TRUE(owner.Bind(9));
+  EXPECT_EQ(out->pkt.get(), &out->ForPcmWrite(7));
+  ASSERT_TRUE(ApplyChoice(owner, 9, "Channel: R\nPreamp: -12 dB"));
+  ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), SECOND));
+  auto* other = mixer.Step();
+  ASSERT_TRUE(other);
+  EXPECT_EQ(SECOND, Sample(other->ForPcmWrite(7), 0, 0));
+  EXPECT_NEAR(SECOND * std::pow(10.0, -0.6), Sample(other->ForPcmWrite(7), 0, 1), 1.e-7);
+  ASSERT_TRUE(owner.Disable(9));
+  EXPECT_EQ(other->pkt.get(), &other->ForPcmWrite(7));
+  for (int i = 0; i < 8; ++i)
+  {
+    ASSERT_TRUE(ApplyChoice(owner, 9));
+    ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), FIRST));
+    auto* dry = mixer.Step();
+    ASSERT_TRUE(dry);
+    EXPECT_EQ(dry->pkt.get(), &dry->ForPcmWrite(7));
+    dry->Return();
+  }
+  EXPECT_TRUE(owner.Pending());
+  out->Return();
+  other->Return();
+  ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), FIRST));
+  auto* current = mixer.Step();
+  ASSERT_TRUE(current);
+  EXPECT_NEAR(FIRST * std::pow(10.0, -0.3), Sample(current->ForPcmWrite(7), 0, 0), 1.e-7);
+  EXPECT_FALSE(owner.Pending());
+  owner.Unbind();
+  EXPECT_EQ(current->pkt.get(), &current->ForPcmWrite(7));
+  current->Return();
 }

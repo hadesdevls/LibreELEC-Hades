@@ -4130,6 +4130,16 @@ MUTANTS = [
       {'audio-paplayer': '-'}),
     # A correction can leave the second input shorter than the first, or replace
     # it with a pause while the first input already supplies the output packet.
+    m('audio-mix-wrong-account', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp',
+      [('if (!m_output || account != m_output->account)', 'if (!m_output || account < 0)')],
+      {'audio-mix': 2}),
+    m('audio-mix-wrong-layout', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp',
+      [('opening->channels != route->device.m_channelLayout ||', '')], {'audio-mix': 2}),
+    m('audio-mix-keep-revoked', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp',
+      [('m_allowed->store(false, std::memory_order_release);', '(void)m_allowed;')], {'audio-mix': 2}),
+    m('audio-mix-reopen', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEPcmMix.cpp',
+      [('m_route == m_bound && m_sink.MatchesPcmOpening(m_output->opening);', 'm_route == m_bound;')],
+      {'audio-mix': 2}),
     m('audio-mix-pair-retry', AAS,
       [('if (samples->HasPcmPair() && m_requestedFormat.m_dataFormat != AE_FMT_RAW)',
         'if (samples->HasPcmPair() && frames == totalFrames && m_requestedFormat.m_dataFormat != AE_FMT_RAW)'),
