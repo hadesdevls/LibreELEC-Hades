@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 06:21:43 +0000
+Subject: [PATCH] check this setup: keep HDR results with the right 3D display
+
+The signal came from the last 3D picture, but its display could
+come from a later 2D picture or an earlier connection. Read all
+three properties from the same sample. If the last 3D picture has
+no display name, show the existing notice and leave the saved
+answers untouched.
+---
+ resources/lib/hades_check.py    | 26 +++++++++++++++++---------
+ resources/lib/hades_check_ui.py |  4 +---
+ 2 files changed, 18 insertions(+), 12 deletions(-)
+
+diff --git a/resources/lib/hades_check.py b/resources/lib/hades_check.py
+index f52d679..11f04af 100644
+--- a/resources/lib/hades_check.py
++++ b/resources/lib/hades_check.py
+@@ -1332,16 +1332,24 @@ def hdr3d_changes(current):
+     return change
+ 
+ 
++def hdr3d_result(snapshots):
++    '''Outcome, display key and layout from the same 3D picture. A later 2D picture may already
++    be on a different display. If there was no 3D picture, keep the last known display for the report.'''
++    display = ''
++    for sample in reversed(snapshots):
++        key = sample.get('hades.out.displaykey', '')
++        layout = sample.get('hades.out.stereo')
++        if layout:
++            hdr = sample.get('hades.out.stereo3d') in ('hdr10', 'hlg')
++            return ('hdr' if hdr else 'sdr'), key, layout
++        if not display:
++            display = key
++    return ('no3d' if snapshots else 'unknown'), display, ''
++
++
+ def hdr3d_outcome(snapshots):
+-    '''What went out while the clip played, from the last values of the player information that said it: hdr (a 3D
+-    output, the video in HDR), sdr (a 3D output, HDR did not go out), no3d (no 3D output), unknown (nothing read).'''
+-    if not snapshots:
+-        return 'unknown'
+-    shown = [s for s in snapshots if s.get('hades.out.stereo')]
+-    if not shown:
+-        return 'no3d'
+-    signal = shown[-1].get('hades.out.stereo3d', '')
+-    return 'hdr' if signal in ('hdr10', 'hlg') else 'sdr'
++    '''The outcome alone for callers that do not need display details.'''
++    return hdr3d_result(snapshots)[0]
+ 
+ 
+ def hdr3d_verdict(outcome, answer):
+diff --git a/resources/lib/hades_check_ui.py b/resources/lib/hades_check_ui.py
+index 2071f06..1e4f4a0 100644
+--- a/resources/lib/hades_check_ui.py
++++ b/resources/lib/hades_check_ui.py
+@@ -800,9 +800,7 @@ class CheckSetup:
+                 settled = self.apply_values(before, 'the settings after the card "3D: HDR"')
+         self.check_abort()
+         played = self.last_clip
+-        outcome = hc.hdr3d_outcome(snapshots)
+-        key = next((s.get('hades.out.displaykey') for s in reversed(snapshots) if s.get('hades.out.displaykey')), '')
+-        layout = next((s.get('hades.out.stereo') for s in reversed(snapshots) if s.get('hades.out.stereo')), '')
++        outcome, key, layout = hc.hdr3d_result(snapshots)
+         answer = None
+         if outcome == 'hdr':
+             # (nothing preselected: a list that something else closes answers -1, no answer, and nothing is kept)
