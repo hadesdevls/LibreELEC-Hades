@@ -440,7 +440,7 @@ namespace Hades.Installer
         }
 
         // The maker of this PC and whether it is a portable one (for the key of its boot menu)
-        static void Maker(out string maker, out bool laptop)
+        public static void Maker(out string maker, out bool laptop)
         {
             maker = "";
             laptop = false;
@@ -1024,105 +1024,44 @@ namespace Hades.Installer
     }
 
     // The question before the restart, or what was found instead (then with one button)
-    sealed class RestartForm : Form
+    sealed class RestartForm : Sheet
     {
         readonly PillButton ok = new PillButton(), cancel = new PillButton();
-        readonly Label what = new Label();
-        readonly CheckBox shortcut = new ThemedCheck();
-        readonly Label where = new Label();
-        readonly Panel top = new Panel();
+        readonly Say what = new Say();
+        readonly ThemedCheck shortcut = new ThemedCheck();
         readonly bool restarts, offers; // (what Visible says only once the form is on show)
 
         // ready: Windows restarts with the first button; offerShortcut: with the box for a shortcut on the desktop, which is off unless
-        // shortcutWanted (ticked in the window)
-        public RestartForm(string details, bool ready, bool offerShortcut, bool shortcutWanted = false)
+        // shortcutWanted (left ticked before)
+        public RestartForm(string details, bool ready, bool offerShortcut, bool shortcutWanted = false) : base(FirmwareBoot.Title, 600)
         {
-            Text = FirmwareBoot.Title;
-            Font = Ui.F(13f);
-            BackColor = Ui.Back;
-            ForeColor = Ui.Text;
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = MinimizeBox = false;
-            ShowIcon = false;
-            StartPosition = FormStartPosition.CenterParent;
-            AutoScaleMode = AutoScaleMode.None;
-            int width = 600, inner = width - 48;
-            int say = TextRenderer.MeasureText(details, Font, new Size(Ui.S(inner), 0), TextFormatFlags.WordBreak).Height;
-            say = Math.Max(Ui.S(60), say + Ui.S(6));
-            int y = Ui.S(56 + 18);
-            top.SetBounds(0, 0, Ui.S(width), Ui.S(56));
-            top.BackColor = Ui.Ink;
-            top.Paint += PaintBanner;
-            what.Text = details;
-            what.ForeColor = Ui.Text;
-            what.SetBounds(Ui.S(24), y, Ui.S(inner), say);
-            y += say;
             restarts = ready;
             offers = offerShortcut;
-            shortcut.Visible = offerShortcut;
+            what.Text = details;
+            what.ForeColor = Ui.Soft;
+            int y = Put(what, HeadFoot, Ui.S((offerShortcut ? 100 : 0) + 20 + 48 + 24));
             if (offerShortcut)
             {
-                string folder = Path.GetDirectoryName(Application.ExecutablePath);
                 // (off until the user ticks it; a shortcut that is there already shows ticked and cannot be set: nothing is made again)
                 bool made = FirmwareBoot.ShortcutMade;
                 shortcut.Text = FirmwareBoot.ShortcutText(made);
-                shortcut.ForeColor = Ui.Text;
+                shortcut.Detail = L.F("It opens this program from {0}: keep that folder where it is.", Path.GetDirectoryName(Application.ExecutablePath));
+                shortcut.Font = Ui.F(16.5f, "medium");
                 shortcut.Checked = made || shortcutWanted;
                 shortcut.Enabled = !made;
-                shortcut.SetBounds(Ui.S(22), y + Ui.S(12), Ui.S(inner), Ui.S(26));
-                y += Ui.S(12 + 26);
-                where.Text = L.F("It opens this program from {0}: keep that folder where it is.", folder);
-                where.Font = Ui.F(12f);
-                where.ForeColor = Ui.Soft;
-                int tall = TextRenderer.MeasureText(where.Text, where.Font, new Size(Ui.S(inner - 30), 0), TextFormatFlags.WordBreak).Height;
-                where.SetBounds(Ui.S(24 + 30), y, Ui.S(inner - 30), tall + Ui.S(4));
-                y += tall + Ui.S(4);
+                shortcut.SetBounds(Ui.S(Edge - 6), y + Ui.S(12), Ui.S(Inner + 12), 10);
+                shortcut.Height = Ui.S(shortcut.Needed(56));
+                Controls.Add(shortcut);
+                y = shortcut.Bottom;
             }
-            where.Visible = offerShortcut;
-            y += Ui.S(18);
-            ClientSize = new Size(Ui.S(width), y + Ui.S(40 + 22));
             ok.Text = ready ? L.T("Restart now") : L.T("OK");
             ok.DialogResult = DialogResult.OK;
-            ok.Font = Ui.F(14f, "semi");
-            ok.BackColor = Ui.Primary;
-            ok.ForeColor = Ui.PrimaryText;
             cancel.Text = L.T("Cancel");
             cancel.DialogResult = DialogResult.Cancel;
-            cancel.Font = Ui.F(14f);
-            cancel.Outline = true;
-            cancel.ForeColor = Ui.Text;
-            cancel.Visible = ready;
-            if (ready)
-            {
-                ok.SetBounds(Ui.S(width - 24 - 108 - 10 - 210), y, Ui.S(210), Ui.S(40));
-                cancel.SetBounds(Ui.S(width - 24 - 108), y, Ui.S(108), Ui.S(40));
-                // (a restart is not done with the Enter key)
-                AcceptButton = cancel;
-                CancelButton = cancel;
-            }
-            else
-            {
-                ok.SetBounds(Ui.S(width - 24 - 140), y, Ui.S(140), Ui.S(40));
-                AcceptButton = ok;
-                CancelButton = ok;
-            }
-            Controls.AddRange(new Control[] { what, shortcut, where, ok, cancel, top });
-            if (ready) ActiveControl = cancel;
-        }
-
-        protected override void OnHandleCreated(EventArgs e)
-        {
-            base.OnHandleCreated(e);
-            Ui.DarkTitleBar(Handle);
-        }
-
-        void PaintBanner(object sender, PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            Ui.DrawMark(g, Ui.Sf(36), top.Height / 2f, Ui.Sf(11), Ui.Disc, true, false);
-            Ui.Draw(g, FirmwareBoot.Title, Ui.F(17f, "semi"), new Rectangle(Ui.S(64), 0, top.Width - Ui.S(80), top.Height), Color.White,
-                                  TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+            ClientSize = new Size(Ui.S(Wide), Buttons(ok, ready ? cancel : null, y + Ui.S(20), false));
+            // (a restart is not done with the Enter key)
+            AcceptButton = CancelButton = ready ? cancel : ok;
+            ActiveControl = ready ? cancel : ok;
         }
 
         public bool Shortcut { get { return offers && shortcut.Enabled && shortcut.Checked; } }

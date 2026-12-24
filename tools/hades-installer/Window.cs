@@ -11,7 +11,6 @@ using System.Windows.Forms;
 
 namespace Hades.Installer
 {
-
     sealed class VolumeChoice
     {
         public PartitionInfo Partition;
@@ -59,49 +58,60 @@ namespace Hades.Installer
                    OtherDisksText(plan, false);
         }
 
-        readonly Panel header = new Panel();     // the band at the top; in direction B the bar at the left
-        readonly LinkLabel language = new LinkLabel();
-        readonly LinkLabel restart = new LinkLabel(); // "Restart into LibreELEC Hades..." (FirmwareBoot), above the language
-        // The same, as a button where it is seen: next to a drive that has Hades (in the notice of a USB drive, under the options of a
-        // disk inside the PC) and in the last panel; each with the box for a shortcut on the desktop, off until the user ticks it
-        readonly Panel restartRow = new Panel();
-        readonly PillButton restartButton = new PillButton();
-        readonly CheckBox restartShortcut = new ThemedCheck();
-        readonly PillButton doneRestart = new PillButton();
-        readonly CheckBox doneShortcut = new ThemedCheck();
-        bool shortcutWanted;     // what the user set those boxes to (the two say the same, and the question starts so)
-        readonly StepHead one = new StepHead(), two = new StepHead();
-        readonly Panel line1 = new Panel();
-        readonly Label imageLabel = new Label();
+        // What the window shows, one at a time next to the bar at the left
+        enum Page { Install, Options, Work, Done }
+        Page page = Page.Install;
+
+        readonly Panel rail = new Panel();               // the bar at the left: the mark, the places, the restart and the language
+        readonly RailButton railInstall = new RailButton(), railRestart = new RailButton(), railLanguage = new RailButton();
+        bool shortcutWanted;     // whether the person asked for a shortcut on the desktop (the question of the restart starts so)
+
+        // installing and updating: the image, the drives, what is asked of the one that is chosen ...
+        readonly Panel installPage = new Panel();
+        readonly Say title = new Say();
+        readonly Box imageBox = new Box();
+        readonly Say imageName = new Say(), imageLabel = new Say();
         readonly PillButton imageButton = new PillButton();
-        readonly LinkLabel download = new LinkLabel();   // "Download...": DownloadForm, the only use of the network
-        readonly RadioButton usb = new ThemedRadio();
-        readonly RadioButton inside = new ThemedRadio();
-        readonly Panel listFrame = new Panel();
-        readonly ListBox list = new ListBox();
-        readonly LinkLabel missing = new LinkLabel();
-        readonly PillButton refresh = new PillButton();
-        readonly Panel options = new Panel();
-        readonly Callout notice = new Callout();
-        readonly RadioButton beside = new ThemedRadio();
-        readonly RadioButton whole = new ThemedRadio();
-        readonly Callout explain = new Callout();
-        readonly Label volumeLabel = new Label();
+        readonly PillButton download = new PillButton();   // "Download...": DownloadForm, the only use of the network
+        readonly Box driveBox = new Box();
+        readonly Say where = new Say();
+        readonly Segments places = new Segments();
+        readonly Segment usb = new Segment();
+        readonly Segment inside = new Segment();
+        readonly DriveList list = new DriveList();
+        readonly Say empty = new Say();                  // in the place of the list when there is nothing in it
+        readonly ThemedRadio beside = new ThemedRadio();
+        readonly ThemedRadio whole = new ThemedRadio();
+        readonly Say volumeLabel = new Say();
         readonly ComboBox volumeBox = new ComboBox();
-        readonly Label sizeLabel = new Label();
+        readonly Say sizeLabel = new Say();
         readonly NumericUpDown sizeBox = new NumericUpDown();
-        readonly Label sizeUnit = new Label();
-        readonly LinkLabel remove = new LinkLabel();
-        readonly CheckBox diagnostics = new ThemedCheck();
-        readonly CheckBox secureBox = new ThemedCheck();
-        readonly SlimBar bar = new SlimBar();
-        readonly Label status = new Label();
+        readonly Say sizeUnit = new Say();
+        readonly LinkLabel missing = new LinkLabel(), details = new LinkLabel(), remove = new LinkLabel();
+        readonly PillButton refresh = new PillButton();
+        readonly RowButton moreOptions = new RowButton();
+        // ... its options ...
+        readonly Panel optionsPage = new Panel();
+        readonly PillButton back = new PillButton();
+        readonly Say optionsTitle = new Say();
+        readonly Box optionsBox = new Box();
+        readonly ThemedCheck diagnostics = new ThemedCheck();
+        readonly ThemedCheck secureBox = new ThemedCheck();
+        // ... and at the right, on black, what is going to happen, with the buttons that do it
+        readonly Hero hero = new Hero();
         readonly PillButton go = new PillButton();
         readonly PillButton update = new PillButton();
+        string status = "";      // why it cannot be done yet, or what came of it: said there too, above the buttons
+        string heroTitle = "";
+        bool updates;            // the button of the update is there: the chosen drive has Hades
+        List<HeroLine> heroLines = new List<HeroLine>();
+
         readonly Panel donePanel = new Panel();
+        readonly Hero doneHero = new Hero();
         readonly PillButton close = new PillButton();
-        readonly WorkList stages = new WorkList();
-        bool showSteps;          // the stages are on show instead of the options while a disk is worked on
+        readonly PillButton doneRestart = new PillButton();
+        readonly WorkList stages = new WorkList();       // the whole page while a disk is worked on
+        readonly ToolTip tips = new ToolTip();
         // The panel of "done" is on show. Then what is behind it is not made again, neither for a device that comes or goes
         // nor for a display of another scale: UpdateState would put back what the panel hides, and the keyboard would reach
         // it behind the panel. What was skipped is done when the panel goes (HideDone).
@@ -110,8 +120,6 @@ namespace Hades.Installer
         int disksLoaded;         // (for the tests) how many times the list of disks was made
         readonly Timer deviceTimer = new Timer();
         readonly Stopwatch clock = new Stopwatch();
-        readonly int[] stepState = new int[3];  // of the three steps: 0 not yet, 1 now, 2 done
-        readonly string[] stepSub = new string[] { "", "", "" };
         Icon bigIcon;
 
         string imagePath;
@@ -140,53 +148,41 @@ namespace Hades.Installer
 
         public MainForm(string image)
         {
-            if (!Ui.FixedScale) Ui.Scale = Ui.SystemScale();
+            if (!Ui.FixedScale) Ui.Scale = Ui.Fitted(Ui.SystemScale(), Screen.FromPoint(Cursor.Position).WorkingArea);
             Ui.Apply();
             AutoScaleMode = AutoScaleMode.None;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
-            BackColor = Ui.Back;
-            ForeColor = Ui.Text;
             Icon = Ui.AppIcon(true);
 
-            header.Paint += PaintHeader;
-            language.LinkClicked += delegate { ShowLanguages(); };
-            language.BackColor = Color.Transparent;
-            header.Controls.Add(language);
-            restart.LinkClicked += delegate { AskRestart(); };
-            restart.BackColor = Color.Transparent;
-            header.Controls.Add(restart);
-            restartButton.Outline = true;
-            restartButton.Click += delegate { AskRestart(); };
-            // (a click or the space bar, not a change that this program makes)
-            restartShortcut.Click += delegate { shortcutWanted = restartShortcut.Checked; };
-            restartRow.Controls.AddRange(new Control[] { restartButton, restartShortcut });
-            restartRow.Visible = false;
-            doneRestart.Outline = true;
-            doneRestart.Click += delegate { AskRestart(); };
-            doneShortcut.Click += delegate { shortcutWanted = doneShortcut.Checked; };
+            rail.Paint += PaintRail;
+            railInstall.Sign = "install";
+            railInstall.Click += delegate { Go(Page.Install); };
+            railRestart.Sign = "restart";
+            railRestart.Click += delegate { AskRestart(); };
+            railLanguage.Sign = "globe";
+            railLanguage.Click += delegate { ShowLanguages(); };
+            rail.Controls.AddRange(new Control[] { railInstall, railRestart, railLanguage });
 
-            one.Number = 1;
-            two.Number = 2;
+            imageBox.Paint += PaintImage;
+            download.Click += delegate { ChooseDownload(); };
             imageButton.Click += delegate { ChooseImage(); };
-            download.LinkClicked += delegate { ChooseDownload(); };
-            imageButton.Outline = true;
-            refresh.Outline = true;
+            imageBox.Controls.AddRange(new Control[] { imageName, imageLabel, download, imageButton });
 
+            usb.Sign = "usb";
+            inside.Sign = "disk";
             usb.Checked = true;
             usb.CheckedChanged += delegate { if (usb.Checked) PlaceChanged(); };
             inside.CheckedChanged += delegate { if (inside.Checked) PlaceChanged(); };
+            places.Controls.AddRange(new Control[] { usb, inside });
 
-            listFrame.Controls.Add(list);
-            list.Dock = DockStyle.Fill;
-            list.DrawMode = DrawMode.OwnerDrawFixed;
-            list.IntegralHeight = false;
-            list.BorderStyle = BorderStyle.None;
-            list.DrawItem += DrawDisk;
             list.SelectedIndexChanged += delegate { DiskChanged(); };
             missing.LinkClicked += delegate { ShowExcluded(); };
             refresh.Click += delegate { LoadDisks(); };
+            refresh.Sign = "refresh";
+            details.LinkClicked += delegate { ShowDetails(); };
+            remove.LinkClicked += delegate { StartRemove(); };
 
             beside.Checked = true;
             beside.CheckedChanged += delegate { if (beside.Checked) UpdateState(); };
@@ -199,33 +195,38 @@ namespace Hades.Installer
             sizeBox.Maximum = 9;
             sizeBox.ValueChanged += delegate { UpdateState(); };
             sizeUnit.Text = "GB";
-            remove.LinkClicked += delegate { StartRemove(); };
-            // (the row of the restart goes inside the notice of a USB drive, and here for a disk inside the PC: PlaceRestartRow)
-            options.Controls.AddRange(new Control[] { restartRow, notice, beside, whole, explain, volumeLabel, volumeBox, sizeLabel, sizeBox,
-                                                      sizeUnit, remove });
+            driveBox.Controls.AddRange(new Control[] { where, places, list, empty, beside, whole, volumeLabel, volumeBox, sizeLabel, sizeBox,
+                                                       sizeUnit, missing, details, remove, refresh });
+            moreOptions.Click += delegate { Go(Page.Options); };
+            installPage.Controls.AddRange(new Control[] { title, imageBox, driveBox, moreOptions });
 
-            // (for every way of installing and for an update: under what each of them asks)
+            back.Sign = "back";
+            back.Click += delegate { Go(Page.Install); moreOptions.Focus(); };
+            // (for every way of installing and for an update)
             // (a click or the space bar, not a change that this program makes)
-            diagnostics.Click += delegate { diagnosticsAsked = diagnostics.Checked; };
+            diagnostics.Click += delegate { diagnosticsAsked = diagnostics.Checked; UpdateState(); };
             secureBox.Click += delegate { SecureClicked(); };
+            optionsBox.Controls.AddRange(new Control[] { secureBox, diagnostics });
+            optionsPage.Controls.AddRange(new Control[] { back, optionsTitle, optionsBox });
 
-            bar.Maximum = 1000;
-            // (a status that takes more lines moves the buttons down: Flow)
-            status.TextChanged += delegate { Flow(); };
             go.Click += delegate { Start(); };
+            go.OnBlack = true;
+            update.OnBlack = true;
             update.Visible = false;
             update.Click += delegate { StartUpdate(); };
+            hero.Controls.AddRange(new Control[] { update, go });
 
-            donePanel.Visible = false;
             close.Click += delegate { Close(); };
-            donePanel.Controls.Add(close);
-            donePanel.Controls.Add(doneRestart);
-            donePanel.Controls.Add(doneShortcut);
+            close.OnBlack = true;
+            doneRestart.Click += delegate { AskRestart(); };
+            doneRestart.Sign = "restart";
+            doneHero.Controls.Add(close);
+            donePanel.Controls.Add(doneHero);
 
-            Controls.AddRange(new Control[] { donePanel, header, one, line1, imageLabel, imageButton, download, two, usb, inside, listFrame, missing,
-                                              refresh, options, stages, secureBox, diagnostics, bar, status, go, update });
-            // the header is the last stop of the Tab key: the keyboard starts where it did, not at the language link
-            header.TabIndex = Controls.Count;
+            Controls.AddRange(new Control[] { installPage, optionsPage, hero, stages, donePanel, rail });
+            // the bar is the last stop of the Tab key: the keyboard starts at what is asked
+            rail.TabIndex = Controls.Count;
+            ShowPage();
 
             deviceTimer.Interval = 1200;
             deviceTimer.Tick += delegate { deviceTimer.Stop(); DevicesChanged(); };
@@ -237,19 +238,27 @@ namespace Hades.Installer
             LoadDisks();
         }
 
-        // Where things go. Every number is in pixels of a display at 100 % and goes through Ui.S: this is run
-        // again when the window is moved to a display of another scale.
-        int X0 { get { return 216; } }   // the bar at the side
-        int Top0 { get { return 36; } }   // the top of the first step
-        const int WindowHeight = 718;
-        // How tall the window is: WindowHeight, or more where a translation needs it (Flow, BuildDone). It stays so for the language
-        // and the scale (LayoutAll and SetTexts start it again), so that the window does not jump as the choices change.
-        int windowHigh = WindowHeight;
+        // Another page, from the bar at the left or from a button of this one (not while a disk is worked on: the page of the work stays)
+        void Go(Page to)
+        {
+            if (busy) return;
+            if (done) HideDone();
+            page = to;
+            ShowPage();
+            if (to == Page.Options) back.Focus();
+        }
 
-        // a control of the content, x and y from the left of the content
-        void B(Control c, int x, int y, int w, int h) { c.SetBounds(Ui.S(X0 + x), Ui.S(y), Ui.S(w), Ui.S(h)); }
-        // a control inside another one
-        static void R(Control c, int x, int y, int w, int h) { c.SetBounds(Ui.S(x), Ui.S(y), Ui.S(w), Ui.S(h)); }
+        // What is on show, by the page
+        void ShowPage()
+        {
+            Page now = busy ? Page.Work : done ? Page.Done : page;
+            installPage.Visible = now == Page.Install;
+            optionsPage.Visible = now == Page.Options;
+            hero.Visible = now == Page.Install || now == Page.Options;
+            stages.Visible = now == Page.Work;
+            donePanel.Visible = now == Page.Done;
+            railInstall.Here = true;
+        }
 
         protected override void OnHandleCreated(EventArgs e)
         {
@@ -257,7 +266,7 @@ namespace Hades.Installer
             Ui.DarkTitleBar(Handle);
             if (!Ui.FixedScale)
             {
-                float now = Ui.WindowScale(Handle);
+                float now = Ui.Fitted(Ui.WindowScale(Handle), Screen.FromHandle(Handle).WorkingArea);
                 if (Math.Abs(now - Ui.Scale) > 0.001f) ScaleChanged(now);
             }
             // the icon of the taskbar and of Alt+Tab, at its own size
@@ -273,34 +282,48 @@ namespace Hades.Installer
         {
             windowHigh = WindowHeight; // (as tall as the texts of this language make it: Flow, BuildDone)
             Text = L.T("LibreELEC Hades Installer");
-            language.Text = L.Names[Array.IndexOf(L.Codes, L.Language)] + "  ▾"; // (in its own language, as in the list that it opens)
-            restart.Text = L.T("Restart into LibreELEC Hades...");
-            restartButton.Text = doneRestart.Text = FirmwareBoot.Title;
-            one.Text = L.T("LibreELEC Hades image");
+            railInstall.Text = L.T("Install");
+            railRestart.Text = L.T("Restart into Hades");
+            railLanguage.Text = L.Names[Array.IndexOf(L.Codes, L.Language)]; // (in its own language, as in the list that it opens)
+            // Translators: said by a screen reader of the button that names the language in use and opens the list of the languages
+            railLanguage.AccessibleName = railLanguage.Text + ", " + L.T("change the language");
+            doneRestart.Text = L.T("Restart into Hades");
+            title.Text = L.T("Install or update Hades");
             imageButton.Text = L.T("Choose another...");
             download.Text = L.T("Download...");
-            two.Text = L.T("Where do you want it?");
-            usb.Text = L.T("On a USB drive (recommended)");
-            inside.Text = Native.Uefi ? L.T("On a secondary internal disk")
-                                      : L.T("On an internal disk (this PC does not start by UEFI)");
-            refresh.Text = L.T("Refresh list");
-            beside.Text = L.T("Make room without erasing anything");
-            whole.Text = L.T("Use the whole disk (everything is erased)");
+            where.Text = L.T("Where do you want it?");
+            usb.Text = "USB";
+            // Translators: the disks inside the PC, as one of the two places to put Hades; the other one is "USB"
+            inside.Text = L.T("Internal disk");
+            list.AccessibleName = where.Text;
+            refresh.AccessibleName = L.T("Refresh list");
+            tips.SetToolTip(refresh, refresh.AccessibleName);
+            beside.Text = L.T("Make room on the disk");
+            beside.Detail = L.T("Nothing is erased");
+            whole.Text = L.T("Use the whole disk");
+            whole.Detail = L.T("Everything on it is erased");
             volumeLabel.Text = L.T("Partition to shrink:");
+            volumeBox.AccessibleName = volumeLabel.Text;
             sizeLabel.Text = L.T("Space for Hades:");
-            remove.Text = L.T("Remove LibreELEC Hades from an internal disk...");
-            update.Text = L.T("Update LibreELEC Hades  (keeps your settings)");
+            sizeBox.AccessibleName = sizeLabel.Text;
+            details.Text = L.T("What this means");
+            remove.Text = L.T("Remove LibreELEC Hades...");
+            moreOptions.Text = optionsTitle.Text = L.T("More options");
+            back.AccessibleName = L.T("Back");
+            tips.SetToolTip(back, back.AccessibleName);
+            secureBox.Text = L.T("Start with Secure Boot");
+            diagnostics.Text = L.T("Save diagnostics");
+            update.Text = L.T("Update");
             close.Text = L.T("Close");
-            header.Invalidate();
         }
 
         // The list of the languages, each by its name in its own language, under the link that names the one in use
         void ShowLanguages()
         {
-            if (busy) return; // (the link is only dimmed then, and does nothing: what is done to a disk says all its steps in one language)
+            if (busy) return; // (the button is off then: what is done to a disk says all its steps in one language)
             if (languages != null) languages.Dispose();
             languages = LanguageMenu();
-            languages.Show(language, new Point(0, 0), ToolStripDropDownDirection.AboveRight);
+            languages.Show(railLanguage, new Point(railLanguage.Width, railLanguage.Height), ToolStripDropDownDirection.AboveRight);
         }
 
         ContextMenuStrip languages;
@@ -311,7 +334,7 @@ namespace Hades.Installer
             var menu = new ContextMenuStrip();
             menu.Renderer = new ToolStripProfessionalRenderer(new Ui.MenuColors());
             menu.BackColor = Ui.Surface;
-            menu.Font = Ui.F(13f);
+            menu.Font = Ui.Plain(16f); // (the names are in every alphabet)
             menu.ShowImageMargin = false;
             menu.ShowCheckMargin = true;
             for (int i = 0; i < L.Codes.Length; ++i)
@@ -338,10 +361,11 @@ namespace Hades.Installer
             List<string> guarded = Disks.Protected();
             foreach (DiskInfo d in excluded)
                 d.Excluded = Disks.Classify(d, Where, plan == null ? 0 : plan.Size, keep, guarded) ?? d.Excluded;
-            if (donePanel.Visible)
+            if (done)
             {
+                doneSkippedState = true;
                 BuildDone();
-                return; // nothing else is on show, and nothing else will be
+                return;
             }
             list.Invalidate();
             // the volumes: their names in the list; and why one can give nothing is asked again
@@ -372,7 +396,7 @@ namespace Hades.Installer
         {
             if (m.Msg == 0x02E0 && !Ui.FixedScale) // WM_DPICHANGED: the window is now on a display of another scale
             {
-                float now = (m.WParam.ToInt64() & 0xFFFF) / 96f;
+                float now = Ui.Fitted((m.WParam.ToInt64() & 0xFFFF) / 96f, Screen.FromHandle(Handle).WorkingArea);
                 if (Math.Abs(now - Ui.Scale) > 0.001f)
                 {
                     ScaleChanged(now);
@@ -385,6 +409,8 @@ namespace Hades.Installer
                 return;
             }
             base.WndProc(ref m);
+            // WM_SETTINGCHANGE, WM_SYSCOLORCHANGE: Windows went to its dark or its light mode, or to or from high contrast
+            if ((m.Msg == 0x001A || m.Msg == 0x0015) && !Ui.FixedScale) LookChanged();
             if (m.Msg == 0x0219 && !busy) // a device came or went
             {
                 deviceTimer.Stop();
@@ -412,12 +438,22 @@ namespace Hades.Installer
             list.Invalidate();
         }
 
+        void LookChanged()
+        {
+            bool dark = Ui.WindowsIsDark(), contrast = SystemInformation.HighContrast;
+            if (!IsHandleCreated || (dark == Ui.Dark && contrast == Ui.Contrast && !contrast)) return;
+            Ui.Dark = dark;
+            Ui.Apply();
+            Ui.DarkTitleBar(Handle);
+            ScaleChanged(Ui.Scale);
+            Invalidate(true);
+        }
+
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             if (busy)
             {
-                MessageBox.Show(this, L.T("The disk is being worked on. Wait until it finishes: if it is interrupted, the disk is left half done."),
-                                Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                Note.Show(this, Text, L.T("The disk is being worked on. Wait until it finishes: if it is interrupted, the disk is left half done."));
                 e.Cancel = true;
             }
             base.OnFormClosing(e);
@@ -600,7 +636,7 @@ namespace Hades.Installer
             catch (Exception e)
             {
                 Log.Line("disks: " + e);
-                status.Text = L.F("The disks of this PC could not be read: {0}", e.Message);
+                Say(L.F("The disks of this PC could not be read: {0}", e.Message));
             }
             for (int i = 0; i < list.Items.Count; ++i)
                 if (((DiskInfo)list.Items[i]).SameAs(selected)) list.SelectedIndex = i;
@@ -746,67 +782,93 @@ namespace Hades.Installer
             }
             sb.AppendLine().Append(L.F("To keep a disk from ever being offered on this PC, write its serial number in\r\n{0} (one per line).",
                                        @"C:\ProgramData\Hades\discos-protegidos.txt"));
-            MessageBox.Show(this, sb.ToString(), L.T("Disks"), MessageBoxButtons.OK, MessageBoxIcon.Information);
+            Note.Show(this, L.T("Disks"), sb.ToString());
+        }
+
+        // What the two ways of using an internal disk mean, in full
+        void ShowDetails()
+        {
+            Note.Show(this, beside.Checked ? beside.Text : whole.Text, beside.Checked ? BesideText(plan) : WholeText(plan));
+        }
+
+        // The status: why it cannot be done yet, or what came of what was done. While a disk is worked on, what is being done now.
+        void Say(string text)
+        {
+            if (Tell(text)) Flow();
+        }
+
+        // (whether the words of the black panel changed: where things go can change with them)
+        bool Tell(string text)
+        {
+            status = text;
+            if (busy) { stages.Say(text); return false; }
+            var lines = new List<HeroLine>(heroLines);
+            // (what is wrong where the list would be is not said twice)
+            if (text.Length > 0 && !(list.Items.Count == 0 && text == empty.Text)) lines.Add(new HeroLine("note", text, !go.Enabled && !update.Enabled));
+            return hero.Tell(heroTitle, lines, HeroFoot);
+        }
+
+        // The image as people know it: "LibreELEC Hades 3.0", from the name of the file of a release; any other file by its name
+        static string ImageTitle(string path)
+        {
+            string name = Path.GetFileName(path);
+            var m = System.Text.RegularExpressions.Regex.Match(name, @"^LibreELEC-Hades-(\d+(?:\.\d+)*(?:-rc\d+)?)-Generic\.x86_64\.img(?:\.gz)?$");
+            return m.Success ? "LibreELEC Hades " + m.Groups[1].Value : name;
         }
 
         void UpdateState()
         {
-            string name = imagePath == null ? "" : Path.GetFileName(imagePath) + "\r\n";
-            Color color = Ui.Text;
+            Color color = Ui.Faint;
             bool usable = false;
             // (what the signed list says comes first: an image whose signature does not hold is never written, whatever its
             // .sha256 says; one that is not signed is written only after its question, AskUnsigned)
             bool signedOk = origin != null && origin.Result == Origin.Verified;
             bool noMatch = origin != null && origin.Result == Origin.NoMatch && (imageState == "ok" || imageState == "unchecked");
+            imageName.Text = imagePath == null ? L.T("There is no image yet") : ImageTitle(imagePath);
+            tips.SetToolTip(imageName, imagePath ?? "");
             if (noMatch)
             {
-                imageLabel.Text = name + (origin.What == Found.Withdrawn
+                imageLabel.Text = origin.What == Found.Withdrawn
                     ? L.T("A release that LibreELEC Hades has withdrawn: it is not written")
-                    : L.T("Not the image that LibreELEC Hades signed: it is not written"));
+                    : L.T("Not the image that LibreELEC Hades signed: it is not written");
                 color = Ui.Danger;
             }
             else switch (imageState)
             {
                 case "ok":
-                    imageLabel.Text = name + (signedOk ? L.F("{0}, signed by LibreELEC Hades, and complete",
-                                                             Words.Size(plan.Size))
-                                                       : L.F("{0}, complete, but not signed by LibreELEC Hades", Words.Size(plan.Size)));
-                    color = signedOk ? Ui.Ok : Ui.Warn;
+                    imageLabel.Text = signedOk ? L.T("Signed by Hades and complete") : L.T("Complete, but not signed by Hades");
+                    if (!signedOk) color = Ui.WarmText;
                     usable = true;
                     break;
                 case "checking":
-                    imageLabel.Text = name + L.T("Checking the image...");
+                    imageLabel.Text = L.T("Checking the image...");
                     break;
                 case "unchecked":
-                    imageLabel.Text = name + L.F("{0}, not signed, and without its .sha256 file: it cannot be checked", Words.Size(plan.Size));
-                    color = Ui.Warn;
+                    imageLabel.Text = L.T("Not signed, and without its .sha256 file: it cannot be checked");
+                    color = Ui.WarmText;
                     usable = true;
                     break;
                 default:
-                    imageLabel.Text = name + ImageTrouble();
-                    color = Ui.Danger;
+                    imageLabel.Text = ImageTrouble();
+                    if (imageState != "none") color = Ui.Danger;
                     break;
             }
             imageLabel.ForeColor = color;
+            // (with no image, the button to get one is the main one)
+            download.Outline = imageState != "none";
+            download.BackColor = Ui.Primary;
+            download.ForeColor = Ui.PrimaryText;
 
             var disk = list.SelectedItem as DiskInfo;
             var choice = volumeBox.SelectedItem as VolumeChoice;
             bool internalPlace = Where == Place.Internal;
             bool besideMode = internalPlace && beside.Checked;
-            options.Visible = !(busy && showSteps);
-            stages.Visible = busy && showSteps;
-            notice.Visible = !internalPlace;
-            beside.Visible = whole.Visible = explain.Visible = internalPlace;
-            // (not for a disk that has Hades already: nothing is put next to it, so there is no partition to shrink, and the row of the
-            // restart is there instead)
-            volumeLabel.Visible = volumeBox.Visible = sizeLabel.Visible = sizeBox.Visible = sizeUnit.Visible =
-                besideMode && disk != null && !disk.HasHades;
+            bool has = disk != null && disk.HasHades;
+            beside.Visible = whole.Visible = details.Visible = internalPlace;
+            // (not for a disk that has Hades already: nothing is put next to it, so there is no partition to shrink)
+            volumeLabel.Visible = volumeBox.Visible = sizeLabel.Visible = sizeBox.Visible = sizeUnit.Visible = besideMode && disk != null && !has;
             // (on a USB drive: when the chosen one has Hades, to make it a normal drive again)
-            remove.Visible = internalPlace || (disk != null && disk.HasHades);
-            remove.Text = internalPlace ? L.T("Remove LibreELEC Hades from an internal disk...")
-                                        : L.T("Remove LibreELEC Hades from this drive...");
-            explain.Text = beside.Checked ? BesideText(plan) : WholeText(plan);
-            // (as tall as its text: Flow)
+            remove.Visible = internalPlace || has;
             missing.Text = internalPlace ? L.T("Don't see your disk?")
                                          : L.T("Don't see your drive?");
 
@@ -814,19 +876,6 @@ namespace Hades.Installer
             // certificate), and then as the user sets it
             bool canSecure = plan != null && plan.SecureState == 1;
             bool wantSecure = canSecure && (secureAsked ?? diskSecure);
-            if (Pc.SecureBoot == 1)
-                notice.Text = wantSecure
-                    ? L.T("This PC has Secure Boot turned on. Hades will start with it, using a key of its own: the first time, a blue " +
-                          "screen asks you to accept that key (this installer tells you how when it is done).")
-                    : L.T("This PC has Secure Boot turned on. Without the Secure Boot option below Hades does not start. Tick that option " +
-                          "(recommended if you use Secure Boot), or, only if you want, turn Secure Boot off in the BIOS and back on afterwards.");
-            else if (disk != null && disk.HasHades)
-                notice.Text = L.T("This drive already has Hades. \"Update\" replaces only the system and keeps your settings and add-ons. " +
-                                  "\"Install from scratch\" erases the whole drive, with everything Hades has stored on it.");
-            else
-                notice.Text = L.T("The whole drive is erased and is left for Hades alone. Windows and the disks of this PC are not touched. " +
-                                  "It is the safest way to try it, and the drive can be taken to another PC.");
-            PlaceRestartRow(disk != null && disk.HasHades, internalPlace);
 
             string problem = null;
             if (busy) problem = null;
@@ -842,14 +891,13 @@ namespace Hades.Installer
             else if (internalPlace && (plan == null || !plan.Scanned)) problem = "";
             else if (wantSecure && (scanning || plan == null || !plan.Scanned))
                 problem = L.T("Reading the image to prepare Secure Boot...");
-            // (each of these is one line of the window: it has to fit)
             else if (internalPlace && !besideMode && disk.Kept != null)
             {
                 problem = disk.Kept.Length > 0
                     ? L.F("That disk cannot be used whole: it holds this program, the image or your files ({0}). Make room on it instead.", disk.Kept)
                     : L.T("That disk cannot be used whole: it holds this program, the image or your files. Make room on it instead.");
             }
-            else if (besideMode && disk.HasHades) problem = Operations.AlreadyThere;
+            else if (besideMode && has) problem = Operations.AlreadyThere;
             // (a disk that holds what must be kept is not told to be used whole, which it cannot be)
             else if (besideMode && !plan.StorageAnywhere)
                 problem = disk.Kept == null
@@ -860,37 +908,26 @@ namespace Hades.Installer
                     ? L.T("That disk has no NTFS partition with a drive letter to take space from: it can only be used whole.")
                     : L.T("That disk has no NTFS partition with a drive letter to take space from, and it cannot be used whole.");
             else if (besideMode && choice.Spare <= 0) problem = choice.Problem ?? "";
-            if (!busy && !donePanel.Visible) status.Text = problem ?? "";
+            string said = status;
+            if (!busy) said = problem ?? "";
             if (besideMode && choice != null && choice.Spare > 0 && problem == null && !busy)
-                status.Text = L.F("{0}: can give up to {1}. Hades will use {2} GB for your data and 1 GB for the system.",
-                                  choice.Partition.Letter, Words.Size(choice.Spare), sizeBox.Value);
+                said = L.F("{0}: can give up to {1}. Hades will use {2} GB for your data and 1 GB for the system.",
+                           choice.Partition.Letter, Words.Size(choice.Spare), sizeBox.Value);
 
             // a disk that already has Hades: updating it comes first, and installing anew is the other button
-            bool has = disk != null && disk.HasHades;
+            updates = has;
             update.Visible = has;
             update.Enabled = !busy && has && usable && plan != null && plan.Scanned;
-            update.BackColor = Ui.Green;
-            // (where the two buttons go: Flow)
-            go.Text = has ? (!internalPlace ? L.T("Install from scratch  (erases the drive)")
-                             : besideMode ? L.T("Make room and install")
-                             : L.T("Erase the disk and install from scratch"))
-                      : !internalPlace ? L.T("Install LibreELEC Hades on the chosen drive")
-                      : besideMode ? L.T("Make room and install LibreELEC Hades on the chosen disk")
-                      : L.T("Erase the chosen disk and install LibreELEC Hades");
+            go.Outline = has;
+            go.Text = has ? L.T("Install from scratch...") : besideMode ? L.T("Make room and install") : L.T("Install");
             go.Enabled = !busy && problem == null;
-            go.BackColor = Ui.Primary;
             // (with an image that cannot be used, what is wrong with it is said next to the image)
-            if (has && usable && !busy && !donePanel.Visible && (problem == null || problem.Length == 0 || besideMode))
-                status.Text = scanning || plan == null || !plan.Scanned
-                    ? L.T("Reading the image...")
-                    : L.T("This drive already has Hades. Updating replaces the system and keeps your settings and add-ons.");
-            imageButton.Enabled = refresh.Enabled = list.Enabled = usb.Enabled = !busy;
-            // (the two links stay enabled while a disk is worked on, only dimmed: Windows would draw them in a grey that cannot be
-            // read; what they do is refused while busy, SwitchLanguage and StartRemove)
-            language.LinkColor = language.VisitedLinkColor = busy ? Ui.TextOffOnInk : Ui.InkSoft;
-            restart.LinkColor = restart.VisitedLinkColor = language.LinkColor;
-            remove.LinkColor = remove.VisitedLinkColor = busy ? Ui.TextOff : (Ui.Dark ? Ui.WarmText : Color.FromArgb(40, 80, 170));
-            download.LinkColor = download.VisitedLinkColor = remove.LinkColor;
+            if (has && usable && !busy && (problem == null || problem.Length == 0 || besideMode))
+                said = scanning || plan == null || !plan.Scanned ? L.T("Reading the image...") : "";
+            imageButton.Enabled = download.Enabled = refresh.Enabled = list.Enabled = usb.Enabled = !busy;
+            railInstall.Enabled = railRestart.Enabled = railLanguage.Enabled = !busy;
+            missing.Enabled = details.Enabled = remove.Enabled = moreOptions.Enabled = !busy;
+
             // The box of the diagnostics. An image from before them has no switch to turn on: the box is off
             // and says why. One that has them on already writes them on whatever is asked: the box is on,
             // cannot be changed, and says so. Else it is what the user set it to, and until then what the
@@ -899,34 +936,61 @@ namespace Hades.Installer
             bool always = plan != null && plan.SwitchOn;
             if (!busy) diagnostics.Checked = always || (switchable && (diagnosticsAsked ?? diskDiagnostics));
             diagnostics.Enabled = !busy && switchable;
-            diagnostics.Text = always
-                ? L.T("Save diagnostics there (this image always does)")
+            diagnostics.Detail = always
+                ? L.T("This image always saves them.")
                 : switchable || plan == null
-                ? L.T("Save diagnostics there, to find out why something does not work (see README.txt)")
-                : L.T("Save diagnostics there (this image cannot: a more recent one is needed)");
+                ? L.T("Hades writes on its drive what happens as it runs, to find out why something does not work.")
+                : L.T("This image cannot: a more recent one is needed.");
             if (!busy) secureBox.Checked = wantSecure;
             secureBox.Enabled = !busy && canSecure;
-            secureBox.Text = plan == null || plan.SecureState == 0
-                ? L.T("Start with Secure Boot (if this PC keeps Secure Boot on): checking the image...")
-                : canSecure ? L.T("Start with Secure Boot (if this PC keeps Secure Boot on)")
-                : L.T("Start with Secure Boot (this image cannot: a more recent one is needed)");
+            secureBox.Detail = plan == null || plan.SecureState == 0
+                ? L.T("Checking the image...")
+                : canSecure ? L.T("Only if this PC keeps Secure Boot turned on.")
+                : L.T("This image cannot: a more recent one is needed.");
+            var on = new List<string>();
+            if (secureBox.Checked) on.Add(secureBox.Text);
+            if (diagnostics.Checked) on.Add(diagnostics.Text);
+            moreOptions.Detail = on.Count > 0 ? L.List(on.ToArray()) : L.T("Secure Boot and diagnostics");
             inside.Enabled = !busy && Native.Uefi;
             beside.Enabled = whole.Enabled = volumeBox.Enabled = sizeBox.Enabled = !busy;
-            Flow();
+            empty.Text = !Native.Uefi && list.Items.Count > 0 ? "" : usable && list.Items.Count == 0 ? Disks.NothingToOffer(excluded, Where) : "";
 
-            // where the user is in the three steps: the headings and the bar at the side say it
-            bool ready = usable && disk != null && problem == null;
-            stepState[0] = usable ? 2 : 1;
-            stepState[1] = !usable ? 0 : ready ? 2 : 1;
-            stepState[2] = busy ? 1 : ready ? 1 : 0;
-            if (donePanel.Visible) stepState[0] = stepState[1] = stepState[2] = 2;
-            stepSub[0] = imagePath == null ? "" : Path.GetFileName(imagePath);
-            stepSub[1] = disk == null ? (internalPlace ? L.T("Choose a disk") : L.T("Choose a drive")) : disk.Title;
-            stepSub[2] = donePanel.Visible ? L.T("Done") : busy ? L.T("Working...")
-                         : ready ? L.T("Ready") : "";
-            one.SetState(stepState[0]);
-            two.SetState(stepState[1]);
-            header.Invalidate();
+            // what is going to happen, on the black panel
+            // (what cannot be done yet is all that it says then)
+            bool ready = usable && !noMatch && disk != null, blocked = problem != null && !has;
+            heroLines = new List<HeroLine>();
+            if (!ready) heroTitle = "LibreELEC Hades";
+            else if (has)
+            {
+                heroTitle = L.T("Update this Hades");
+                heroLines.Add(new HeroLine("ok", L.T("Your settings and your add-ons stay as they are")));
+                heroLines.Add(new HeroLine("shield", L.T("Windows and the other disks of this PC are not touched")));
+            }
+            else if (besideMode)
+            {
+                heroTitle = L.T("Hades next to your files");
+                heroLines.Add(new HeroLine("ok", choice != null ? L.F("What you keep on {0}: stays there", choice.Partition.Letter)
+                                                                : L.T("What you keep on this disk stays there")));
+                heroLines.Add(new HeroLine("shield", L.T("Windows still starts first")));
+            }
+            else
+            {
+                heroTitle = L.F("Hades on your {0}", disk.ShownName);
+                heroLines.Add(new HeroLine(internalPlace ? "disk" : "usb", internalPlace ? L.T("What is on this disk now is erased")
+                                                                                         : L.T("What is on this drive now is erased")));
+                heroLines.Add(new HeroLine("shield", L.T("Windows and the other disks of this PC are not touched")));
+            }
+            if (blocked) heroLines.Clear();
+            else if (ready && Pc.SecureBoot == 1)
+                heroLines.Add(wantSecure
+                    ? new HeroLine("ok", L.T("Hades will start with Secure Boot: the first time, a blue screen asks you to accept its key, and this " +
+                                             "program tells you how"))
+                    : new HeroLine("note", canSecure
+                          ? L.T("Secure Boot is turned on in this PC: turn on “Start with Secure Boot” in More options, and Hades starts with it")
+                          : L.T("Secure Boot is turned on in this PC: to start Hades, turn it off in the BIOS. You can turn it back on afterwards"), true));
+            Tell(busy ? status : said);
+            ShowPage();
+            Flow();
             // Secure Boot needs the image read through, once (where the boot loader and the kernel are)
             if (wantSecure && usable && !busy && plan != null && !plan.Scanned && !scanning) Scan();
         }

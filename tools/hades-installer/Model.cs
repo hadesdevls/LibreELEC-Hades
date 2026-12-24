@@ -131,6 +131,12 @@ namespace Hades.Installer
             get { long n = 0; foreach (VolumeInfo v in Volumes) n += v.Used; return n; }
         }
 
+        // Whether to draw it as a stick (it is only a drawing: what Windows says does not tell a stick from a disk in a USB box)
+        public bool Stick { get { return Removable && Size < (250L << 30) && Name.IndexOf("SSD", StringComparison.OrdinalIgnoreCase) < 0; } }
+
+        // (what a screen reader says of it in a list)
+        public override string ToString() { return Title + ", " + Detail + ", " + MainForm.SerialLine(this); }
+
         // The name to show: a disk that Windows gives no name is called by its number
         public string ShownName { get { return Name.Length > 0 ? Name : L.F("Drive {0}", Number); } }
 

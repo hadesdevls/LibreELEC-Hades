@@ -257,6 +257,8 @@ namespace Hades.Installer
         public string Version, Arch, Notes;
         public long Serial, MinSerial;
         public ReleaseFile File, Image;
+        // (what a screen reader says of it in the list)
+        public override string ToString() { return "LibreELEC Hades " + Version; }
     }
 
     static class Channel
@@ -1069,18 +1071,17 @@ namespace Hades.Installer
     // "Download...": the releases that the channel offers (asked for when the window opens), the folder to keep
     // the image in, and the download with its progress. It ends with OK and ImagePath when the image is there, whole, with
     // the signed list of releases (and the policy that gave the keys) next to it, so that Release.Check verifies it.
-    sealed class DownloadForm : Form
+    sealed class DownloadForm : Sheet
     {
-        readonly Panel top = new Panel();
-        readonly Label say = new Label();
-        readonly Panel frame = new Panel();
+        readonly Say say = new Say();
         readonly ListBox list = new ListBox();
         readonly Callout note = new Callout();
         readonly LinkLabel page = new LinkLabel();
-        readonly Label folderLabel = new Label(), folderPath = new Label();
+        readonly Box place = new Box();
+        readonly Say folderLabel = new Say(), folderPath = new Say();
         readonly PillButton folderButton = new PillButton();
         readonly SlimBar bar = new SlimBar();
-        readonly Label status = new Label();
+        readonly Say status = new Say();
         readonly PillButton go = new PillButton(), cancel = new PillButton();
         readonly Channel.Opener open;
         readonly string baseUrl;
@@ -1098,89 +1099,65 @@ namespace Hades.Installer
 
         // open, baseUrl: where the channel is (the tests serve one of their own); folder: where the image goes (null: the
         // folder of the downloads)
-        public DownloadForm(Channel.Opener open, string baseUrl, string folder)
+        public DownloadForm(Channel.Opener open, string baseUrl, string folder) : base(L.T("Download LibreELEC Hades"), 640)
         {
             this.open = open;
             this.baseUrl = baseUrl;
             this.folder = folder ?? Channel.DownloadsFolder();
-            Font = Ui.F(13f);
-            BackColor = Ui.Back;
-            ForeColor = Ui.Text;
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = MinimizeBox = false;
-            ShowIcon = false;
-            StartPosition = FormStartPosition.CenterParent;
-            AutoScaleMode = AutoScaleMode.None;
-            Text = L.T("Download");
-            const int width = 600, inner = width - 48;
-            ClientSize = new Size(Ui.S(width), Ui.S(544));
-            top.SetBounds(0, 0, Ui.S(width), Ui.S(56));
-            top.BackColor = Ui.Ink;
-            top.Paint += PaintBanner;
-            say.SetBounds(Ui.S(24), Ui.S(72), Ui.S(inner), Ui.S(46));
-            frame.SetBounds(Ui.S(24), Ui.S(122), Ui.S(inner), Ui.S(168));
-            frame.BackColor = Ui.Hair;
-            frame.Padding = new Padding(1);
-            frame.Controls.Add(list);
-            list.Dock = DockStyle.Fill;
+            int y = HeadFoot, w = Ui.S(Inner), x = Ui.S(Edge);
+            say.SetBounds(x, y, w, Ui.S(46));
+            say.ForeColor = Ui.Soft;
+            y += Ui.S(46 + 10);
+            list.SetBounds(x, y, w, Ui.S(60 * 3 - 8));
             list.DrawMode = DrawMode.OwnerDrawFixed;
             list.IntegralHeight = false;
             list.BorderStyle = BorderStyle.None;
-            list.BackColor = Ui.Back;
-            list.ItemHeight = Ui.S(40);
+            list.BackColor = Ui.Surface;
+            list.ForeColor = Ui.Text;
+            list.ItemHeight = Ui.S(60);
             list.DrawItem += DrawRelease;
             list.SelectedIndexChanged += delegate { Chosen(); };
-            note.SetBounds(Ui.S(24), Ui.S(300), Ui.S(inner), Ui.S(56));
-            note.BackColor = Ui.CalloutBack;
-            note.ForeColor = Ui.Text;
-            note.Padding = new Padding(Ui.S(14), Ui.S(6), Ui.S(8), Ui.S(4));
-            page.SetBounds(Ui.S(24), Ui.S(300), Ui.S(inner), Ui.S(24));
-            page.LinkColor = page.VisitedLinkColor = Ui.Dark ? Ui.WarmText : Color.FromArgb(40, 80, 170);
-            page.ActiveLinkColor = Ui.Text;
+            list.HandleCreated += delegate { Ui.DarkScroll(list); };
+            y = list.Bottom + Ui.S(10);
+            note.SetBounds(x, y, w, Ui.S(62));
+            note.BackColor = Ui.Surface2;
+            note.ForeColor = Ui.Soft;
+            note.Font = Ui.F(15f);
+            note.Padding = new Padding(Ui.S(16), Ui.S(9), Ui.S(12), Ui.S(8));
+            page.SetBounds(x, y, w, Ui.S(24));
+            Ui.Link(page);
             page.LinkClicked += delegate { OpenPage(); };
-            folderLabel.SetBounds(Ui.S(24), Ui.S(366), Ui.S(inner), Ui.S(22));
-            folderLabel.Font = Ui.F(13f, "semi");
-            folderPath.SetBounds(Ui.S(24), Ui.S(390), Ui.S(inner - 136), Ui.S(24));
-            folderPath.ForeColor = Ui.Soft;
-            folderButton.SetBounds(Ui.S(width - 24 - 120), Ui.S(384), Ui.S(120), Ui.S(32));
+            y += Ui.S(62 + 10);
+            place.SetBounds(x, y, w, Ui.S(72));
+            place.Radius = 20;
+            place.Outlined = Ui.Contrast;
+            place.BackColor = Ui.Surface2;
+            folderLabel.SetBounds(Ui.S(16), Ui.S(11), Ui.S(Inner - 180), Ui.S(24));
+            folderLabel.Font = Ui.F(15f);
+            folderLabel.ForeColor = Ui.Faint;
+            folderPath.SetBounds(Ui.S(16), Ui.S(36), Ui.S(Inner - 180), Ui.S(24));
+            folderPath.ForeColor = Ui.Text;
+            folderButton.SetBounds(Ui.S(Inner - 14 - 134), Ui.S(14), Ui.S(134), Ui.S(44));
+            folderButton.Font = Ui.F(16f, "medium");
             folderButton.Outline = true;
-            folderButton.ForeColor = Ui.Text;
             folderButton.Click += delegate { ChooseFolder(); };
-            bar.SetBounds(Ui.S(24), Ui.S(428), Ui.S(inner), Ui.S(14));
-            status.SetBounds(Ui.S(24), Ui.S(446), Ui.S(inner), Ui.S(24));
-            status.AutoEllipsis = true;
-            go.SetBounds(Ui.S(width - 24 - 108 - 10 - 230), Ui.S(482), Ui.S(230), Ui.S(40));
-            go.Font = Ui.F(14f, "semi");
-            go.BackColor = Ui.Primary;
-            go.ForeColor = Ui.PrimaryText;
+            place.Controls.AddRange(new Control[] { folderLabel, folderPath, folderButton });
+            y = place.Bottom + Ui.S(14);
+            bar.SetBounds(x, y, w, Ui.S(12));
+            status.SetBounds(x, y + Ui.S(16), w, Ui.S(44));
+            status.Font = Ui.F(15f);
+            y = status.Bottom + Ui.S(8);
             go.Click += delegate { Go(); };
-            cancel.SetBounds(Ui.S(width - 24 - 108), Ui.S(482), Ui.S(108), Ui.S(40));
-            cancel.Font = Ui.F(14f);
-            cancel.Outline = true;
-            cancel.ForeColor = Ui.Text;
             cancel.Click += delegate { Stop(); };
-            CancelButton = cancel;
-            AcceptButton = go;
-            Controls.AddRange(new Control[] { say, frame, note, page, folderLabel, folderPath, folderButton, bar, status, go, cancel, top });
+            Controls.AddRange(new Control[] { say, list, note, page, place, bar, status });
+            foot = y;
             Shown += delegate { Ask(); };
             ShowState();
+            CancelButton = cancel;
+            AcceptButton = go;
         }
 
-        protected override void OnHandleCreated(EventArgs e)
-        {
-            base.OnHandleCreated(e);
-            Ui.DarkTitleBar(Handle);
-        }
-
-        void PaintBanner(object sender, PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            Ui.DrawMark(g, Ui.Sf(36), top.Height / 2f, Ui.Sf(11), Ui.Disc, true, false);
-            Ui.Draw(g, L.T("Download LibreELEC Hades"), Ui.F(17f, "semi"),
-                                  new Rectangle(Ui.S(64), 0, top.Width - Ui.S(80), top.Height), Color.White,
-                                  TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
-        }
+        readonly int foot; // (pixels) where the buttons are
 
         ReleaseEntry Selected
         {
@@ -1191,8 +1168,11 @@ namespace Hades.Installer
         void ShowState()
         {
             folderLabel.Text = L.T("Save in");
-            folderPath.Text = Fit(folder, folderPath.Font, folderPath.Width);
             folderButton.Text = L.T("Change...");
+            int wide = Math.Max(Ui.S(120), Ui.ButtonWidth(folderButton));
+            folderButton.SetBounds(place.Width - Ui.S(14) - wide, Ui.S(14), wide, Ui.S(44));
+            folderLabel.Width = folderPath.Width = folderButton.Left - Ui.S(16 + 10);
+            folderPath.Text = Fit(folder, folderPath.Font, folderPath.Width);
             page.Text = L.T("Open the page of the releases on GitHub");
             bool ready = offer != null && offer.Releases.Count > 0;
             ReleaseEntry r = Selected;
@@ -1203,24 +1183,27 @@ namespace Hades.Installer
             cancel.Text = downloading ? L.T("Stop") : L.T("Close");
             cancel.Enabled = !(downloading && stop);
             list.Enabled = folderButton.Enabled = !downloading;
-            frame.Visible = ready;
-            say.Height = Ui.S(ready ? 46 : 214);
+            list.Visible = ready;
+            say.Height = ready ? list.Top - say.Top : list.Bottom - say.Top;
             page.Visible = offer != null && (offer.NoList || offer.Releases.Count == 0);
             bar.Visible = downloading;
             // the note: going back to an earlier release, else how many the policy withdrew
             string text = "";
-            note.Bar = Ui.CalloutBar;
             if (r != null && offer.Releases.IndexOf(r) > 0)
             {
                 text = L.F("{0} is not the newest release ({1}). Going back on a drive that has a newer one may lose settings that only " +
                            "the newer one knows.", r.Version, offer.Releases[0].Version);
-                note.Bar = Ui.Warn;
             }
             else if (ready && offer.Withdrawn > 0)
                 text = L.P(offer.Withdrawn, "{0} release of the list, withdrawn by LibreELEC Hades (for its security, most likely), is not offered.",
                            "{0} releases of the list, withdrawn by LibreELEC Hades (for its security, most likely), are not offered.");
             note.Text = text;
             note.Visible = text.Length > 0 && !page.Visible;
+            // (a note of more than two lines takes the room of the list, which scrolls)
+            int two = Ui.S(62), more = note.Visible ? Math.Max(0, Ui.TextHeight(note) + 1 - two) : 0;
+            list.Height = Ui.S(60 * 3 - 8) - more;
+            note.SetBounds(note.Left, list.Bottom + Ui.S(10), note.Width, two + more);
+            ClientSize = new Size(Ui.S(Wide), Buttons(go, cancel, foot, false));
         }
 
         void Ask()
@@ -1229,7 +1212,7 @@ namespace Hades.Installer
             offer = null;
             list.Items.Clear();
             say.Text = L.T("Asking GitHub for the releases of LibreELEC Hades...");
-            say.ForeColor = Ui.Text;
+            say.ForeColor = Ui.Soft;
             status.Text = "";
             work = new BackgroundWorker();
             BackgroundWorker mine = work;
@@ -1281,26 +1264,26 @@ namespace Hades.Installer
 
         void DrawRelease(object sender, DrawItemEventArgs e)
         {
-            if (e.Index < 0 || offer == null || e.Index >= offer.Releases.Count) return;
+            if (e.Index < 0 || offer == null || e.Index >= offer.Releases.Count || e.Bounds.Width <= 0) return;
             ReleaseEntry r = offer.Releases[e.Index];
             bool selected = (e.State & DrawItemState.Selected) != 0;
-            Graphics g = e.Graphics;
-            Rectangle b = e.Bounds;
-            Color back = selected ? Ui.Pick : Ui.Back, main = selected ? Ui.PickText : Ui.Text;
-            Color soft = selected ? Ui.Blend(Ui.PickText, Ui.Pick, 0.22f) : Ui.Soft;
-            using (var brush = new SolidBrush(back)) g.FillRectangle(brush, b);
-            if (selected)
-                using (var brush = new SolidBrush(Ui.FirstLight)) g.FillRectangle(brush, b.Left, b.Top, Math.Max(3, Ui.S(4)), b.Height);
-            else
-                using (var pen = new Pen(Ui.Hair)) g.DrawLine(pen, b.Left + Ui.S(16), b.Bottom - 1, b.Right - Ui.S(16), b.Bottom - 1);
-            Font big = Ui.F(14f, "semi");
-            string name = "LibreELEC Hades " + r.Version;
-            int w = TextRenderer.MeasureText(g, name, big, b.Size, TextFormatFlags.NoPadding).Width;
-            var flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis;
-            Ui.Draw(g, name, big, new Rectangle(b.Left + Ui.S(18), b.Top, b.Width - Ui.S(36), b.Height), main, flags);
-            string more = Words.Size(r.Image.Size) + (e.Index == 0 ? "  ·  " + L.T("the newest") : "");
-            Ui.Draw(g, more, Ui.F(12.5f), new Rectangle(b.Left + Ui.S(18) + w + Ui.S(14), b.Top, b.Width - w - Ui.S(50), b.Height),
-                                  e.Index == 0 && !selected ? Ui.Ok : soft, flags);
+            using (BufferedGraphics buffer = BufferedGraphicsManager.Current.Allocate(e.Graphics, e.Bounds))
+            {
+                Graphics g = buffer.Graphics;
+                g.Clear(list.BackColor);
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                Rectangle b = new Rectangle(e.Bounds.X, e.Bounds.Y, e.Bounds.Width - 1, Ui.S(52));
+                Art.Fill(g, b, Ui.Sf(18), Ui.Surface2, selected ? Ui.Primary : Ui.Hair, selected ? Ui.Sf(3) : Ui.Contrast ? 1 : 0);
+                Font big = Ui.F(17f, "medium");
+                string name = "LibreELEC Hades " + r.Version;
+                const TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis |
+                                              TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.PreserveGraphicsTranslateTransform;
+                int w = Ui.OneLine(g, name, big, flags);
+                Ui.Draw(g, name, big, new Rectangle(b.Left + Ui.S(18), b.Top, b.Width - Ui.S(36), b.Height), Ui.Text, flags);
+                string more = Words.Size(r.Image.Size) + (e.Index == 0 ? "  ·  " + L.T("the newest") : "");
+                Ui.Draw(g, more, Ui.F(15f), new Rectangle(b.Left + Ui.S(18) + w + Ui.S(14), b.Top, b.Width - w - Ui.S(50), b.Height), Ui.Faint, flags);
+                buffer.Render();
+            }
         }
 
         void Chosen()
@@ -1346,7 +1329,7 @@ namespace Hades.Installer
             downloading = true;
             stop = false;
             part = dest + ".part";
-            status.ForeColor = Ui.Text;
+            status.ForeColor = Ui.Soft;
             status.Text = L.T("Starting...");
             bar.Value = 0;
             Log.Line("download: " + r.Version + " (" + f.Name + ", " + f.Size + " bytes, " + f.Sha256 + ") into " + folder);

@@ -2161,7 +2161,14 @@ namespace Hades.Installer
                 if (!k.Visible) continue;
                 string here = where + "/" + (k.Name.Length > 0 ? k.Name : k.GetType().Name + i);
                 var label = k as Label;
-                if (label != null && label.Text.Length > 0)
+                var say = k as Say;
+                if (say != null && say.Cut)
+                {
+                    // (one line, cut on purpose where it is the name of a file; the name of a release says its version, and is whole)
+                    if (say.Text.StartsWith("LibreELEC Hades ", StringComparison.Ordinal))
+                        Ui.Fit(null, say.Text, say.Font, say.ClientSize, Installer.Say.Line, here);
+                }
+                else if (label != null && label.Text.Length > 0)
                 {
                     TextFormatFlags flags = TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl |
                                             (label.UseMnemonic ? 0 : TextFormatFlags.NoPrefix);
@@ -2366,6 +2373,9 @@ namespace Hades.Installer
                 form.EndWorking();
                 form.SelectDisk(second);
                 Pump(delegate { return true; }, 1);
+                form.ShowOptions();
+                Save(form, Path.Combine(directory, "2b-more-options.png"));
+                form.ShowInstall();
                 // (without an image nothing can be installed anywhere and the window says only that the image is
                 // missing: all that can be looked at then is that the disk is listed and its button is off)
                 // (the status names the letter as the language brackets it: "(K:)", or "（K:）" in Chinese and Japanese)
@@ -2391,12 +2401,12 @@ namespace Hades.Installer
                     form.ScaleChangedForTest(other);
                     Pump(delegate { return true; }, 1);
                     bool afterScale = form.OnlyDoneShows && form.DisksLoaded == loaded;
-                    bool laidOut = form.DoneBounds.Width == Ui.S(760) &&
-                                   form.CloseBounds == new Rectangle(Ui.S(598), Ui.S(30), Ui.S(130), Ui.S(38));
+                    bool laidOut = form.DoneBounds.Width == Ui.S(944) && form.CloseBounds.Size == new Size(Ui.S(340), Ui.S(48)) &&
+                                   form.CloseBounds.Left == Ui.S(20) && form.DoneBounds.Height - form.CloseBounds.Bottom == Ui.S(20);
                     Save(form, Path.Combine(directory, "18-done-rescaled.png"));
                     form.ScaleChangedForTest(scale);
                     Pump(delegate { return true; }, 1);
-                    laidOut &= form.DoneBounds.Width == Ui.S(760) && form.OnlyDoneShows;
+                    laidOut &= form.DoneBounds.Width == Ui.S(944) && form.OnlyDoneShows;
                     form.HideDone();
                     Pump(delegate { return true; }, 1);
                     bool afterGone = !form.DoneWaits && form.DisksLoaded == loaded + 1 && form.ListShows && !form.OnlyDoneShows;
@@ -2456,7 +2466,7 @@ namespace Hades.Installer
                     bool before = form.DiagnosticsTicked;
                     form.ClickDiagnostics();
                     always = form.SwitchAlways && !form.SwitchKnown && before && form.DiagnosticsTicked && !form.DiagnosticsCanBeSet &&
-                             form.DiagnosticsText == L.T("Save diagnostics there (this image always does)");
+                             form.DiagnosticsText == L.T("This image always saves them.");
                     Save(form, Path.Combine(directory, "12-image-always-on.png"));
                 }
                 ImageFile.Release(); // the window held the image it was given (ImageFile)
@@ -2512,10 +2522,8 @@ namespace Hades.Installer
                 File.WriteAllText(Path.Combine(directory, "6-state.txt"), "update ready: " + form.UpdateReady + "; scanning: " +
                                   form.Scanning + "; status: " + form.StatusText + "\r\n");
                 Save(form, Path.Combine(directory, "6-usb-with-hades.png"));
-                // "Restart into LibreELEC Hades" in the notice of a USB drive that has Hades, with its box for a shortcut off (ticked and fixed
-                // only where this desktop has that shortcut already); not while it is updated
-                bool made = FirmwareBoot.ShortcutMade;
-                bool restartUsb = form.RestartOffered && form.RestartInNotice && form.ShortcutBoxesTicked == made;
+                // "Restart into Hades" in the bar at the left; not while a drive is updated
+                bool restartBar = form.RestartOffered;
                 form.ShowWorking(300);
                 Save(form, Path.Combine(directory, "17-updating.png"));
                 bool restartOffWorking = !form.RestartOffered;
@@ -2551,7 +2559,7 @@ namespace Hades.Installer
                 kept.Files = 137;
                 form.ShowDone(has, Place.Usb, true, kept);
                 Save(form, Path.Combine(directory, "8-updated.png"));
-                bool restartDone = form.DoneRestartOffered && form.ShortcutBoxesTicked == made;
+                bool restartDone = form.DoneRestartOffered;
                 // (and with the choices of its boot menus carried: 3 s and HDR over HDMI on the Intel graphics)
                 kept.Boot = new BootKept();
                 kept.Boot.Old = BootMenus.FromText(Syslinux("TIMEOUT 030\n", BootMenus.Words(3), "1"), Grub("set timeout=\"03\"\n", "1"));
@@ -2568,37 +2576,26 @@ namespace Hades.Installer
                 kept.Boot.Patches = 0;
                 form.ShowDone(has, Place.Usb, true, kept);
                 Save(form, Path.Combine(directory, "8c-updated-boot-menu-before-1.0.png"));
-                // ... and with the panel gone: not for a drive without Hades; under the options of a disk inside the PC that has Hades
-                // (next to files: made up for this, and taken back), with either way of installing
+                // ... and with that page gone, a disk inside the PC that has Hades (next to files: made up for this, and taken back)
                 form.HideDone();
                 Pump(delegate { return true; }, 1);
-                form.SelectDisk(stick);
-                Pump(delegate { return true; }, 1);
-                bool restartNotWithout = !form.RestartOffered;
+                restartBar &= form.RestartOffered;
                 second.HasHades = true;
-                bool restartInside = false;
                 try
                 {
                     form.ShowInternal();
                     Pump(delegate { return !form.Scanning; }, 180);
-                    restartInside = form.SelectDisk(second);
+                    form.SelectDisk(second);
                     form.ChooseBeside();
                     Pump(delegate { return true; }, 1);
-                    restartInside &= form.RestartOffered && !form.RestartInNotice;
                     Save(form, Path.Combine(directory, "6b-internal-with-hades.png"));
-                    form.ChooseWhole();
-                    Pump(delegate { return true; }, 1);
-                    restartInside &= form.RestartOffered;
                 }
                 finally { second.HasHades = false; }
-                bool restartOk = restartUsb && restartOffWorking && restartDone && restartNotWithout && restartInside;
+                bool restartOk = restartBar && restartOffWorking && restartDone;
                 if (!restartOk) ++captureFailures;
                 File.WriteAllText(Path.Combine(directory, "32-restart-state.txt"),
-                                  (restartOk ? "ok:   " : "FAIL: ") + "\"Restart into LibreELEC Hades\" next to the drive. In the notice of a USB " +
-                                  "drive that has Hades, with its box for a shortcut off (the desktop has the shortcut already: " + made + "): " +
-                                  restartUsb + "; not while it is updated: " + restartOffWorking + "; in the panel of an update: " + restartDone +
-                                  "; not for a drive without Hades: " + restartNotWithout + "; under the options of a disk inside the PC that " +
-                                  "has Hades, both ways: " + restartInside + "\r\n");
+                                  (restartOk ? "ok:   " : "FAIL: ") + "\"Restart into Hades\". In the bar at the left: " + restartBar +
+                                  "; not while a drive is updated: " + restartOffWorking + "; in the page of an update: " + restartDone + "\r\n");
             }
             CaptureSecure(directory, stick, has);
         }

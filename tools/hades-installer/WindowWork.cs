@@ -13,24 +13,12 @@ namespace Hades.Installer
     // The work on a disk
     sealed partial class MainForm
     {
-        // A box for the shortcut on the desktop: as the user set it (off until then); ticked, and fixed, when the desktop has that
-        // shortcut already. Ticking it makes nothing by itself: the shortcut is made when the PC is restarted with it ticked.
-        void SetShortcutBox(CheckBox box)
-        {
-            bool made = FirmwareBoot.ShortcutMade;
-            box.Text = FirmwareBoot.ShortcutText(made);
-            box.Checked = made || shortcutWanted;
-            box.Enabled = !busy && !made;
-        }
-
-        // The question of the restart (FirmwareBoot), from the link, from the button next to the drive or from the last panel. Its box
-        // for the shortcut starts as the boxes of the window are, and they show afterwards what it was left at.
+        // The question of the restart (FirmwareBoot), from the bar at the left or from the last page. Its box for the shortcut starts as it was
+        // left the time before.
         void AskRestart()
         {
-            if (busy) return; // (the link is only dimmed then, and the button is off)
+            if (busy) return;
             shortcutWanted = FirmwareBoot.Ask(this, false, shortcutWanted);
-            SetShortcutBox(restartShortcut);
-            SetShortcutBox(doneShortcut);
         }
 
         // failed: asked when the work ends with an error; true when it has dealt with it (nothing more is
@@ -39,6 +27,7 @@ namespace Hades.Installer
         {
             busy = true;
             stages.Permille = 0;
+            stages.Line = status = "";
             SetStages(removing);
             UpdateState();
             clock.Restart();
@@ -46,25 +35,21 @@ namespace Hades.Installer
             worker.WorkerReportsProgress = true;
             worker.ProgressChanged += delegate(object s, ProgressChangedEventArgs e)
             {
-                bar.Value = Math.Max(0, Math.Min(1000, e.ProgressPercentage));
-                stages.Permille = bar.Value;
-                stages.Invalidate();
-                status.Text = (string)e.UserState;
+                stages.Permille = Math.Max(0, Math.Min(1000, e.ProgressPercentage));
+                Say((string)e.UserState);
             };
             worker.DoWork += work;
             worker.RunWorkerCompleted += delegate(object s, RunWorkerCompletedEventArgs e)
             {
                 busy = false;
-                showSteps = false;
                 removing = false;
                 if (e.Error != null)
                 {
                     Log.Line("failed: " + e.Error);
-                    bar.Value = 0;
                     UpdateState();
-                    status.Text = L.T("It was not completed.");
+                    Say(L.T("It was not completed."));
                     if (failed != null && failed(e.Error)) return;
-                    MessageBox.Show(this, e.Error.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    Note.Show(this, L.T("It was not completed."), e.Error.Message);
                     LoadDisks();
                     return;
                 }
@@ -85,6 +70,7 @@ namespace Hades.Installer
             {
                 stages.Stages = new[] { L.T("Deleting the Hades partitions"),
                                         L.T("Giving the space back, or leaving the disk ready for Windows") };
+                stages.Short = new[] { L.T("Deleting"), L.T("Giving the space back") };
                 stages.Cuts = new[] { 600 };
             }
             else
@@ -92,6 +78,7 @@ namespace Hades.Installer
                 stages.Stages = new[] { L.T("Preparing the drive"),
                                         L.T("Checking the image and writing it"),
                                         L.T("Reading it back and comparing it with the image") };
+                stages.Short = new[] { L.T("Prepare"), L.T("Write"), L.T("Check") };
                 stages.Cuts = new[] { 50, 600 };
             }
             stages.Warning = L.T("Do not unplug the drive or turn the PC off.");
@@ -125,7 +112,6 @@ namespace Hades.Installer
                     if (confirm.ShowDialog(this) != DialogResult.OK) return;
                 Log.Line("start beside: disk " + disk.Number + " " + disk.Name + ", volume " + choice.Partition.Letter + ", storage " + storage +
                          (secureJob != null ? ", Secure Boot" : ""));
-                showSteps = true;
                 Run(delegate { Operations.InstallBeside(disk, choice.Partition, storage, chosen, diagnose, Report, secureJob); },
                     delegate { ShowDone(disk, place, false, null, secureJob); });
                 return;
@@ -136,7 +122,6 @@ namespace Hades.Installer
             using (ConfirmForm confirm = AskErase(disk, SecureNote(false)))
                 if (confirm.ShowDialog(this) != DialogResult.OK) return;
             Log.Line("start whole " + place + ": disk " + disk.Number + " " + disk.Name + " <- " + image + (secureJob != null ? ", Secure Boot" : ""));
-            showSteps = true;
             Run(delegate { Operations.InstallWhole(disk, chosen, place, diagnose, Report, secureJob); },
                 delegate { ShowDone(disk, place, false, null, secureJob); });
         }
@@ -222,7 +207,6 @@ namespace Hades.Installer
             if (secureJob != null) secureJob.AllowNewKey = newKey;
             Log.Line("start update " + place + (take ? ", taking the partition" : "") + ": disk " + disk.Number + " " + disk.Name +
                      " <- " + image + (secureJob != null ? ", Secure Boot" + (newKey ? " with a new key" : "") : ""));
-            showSteps = true;
             Run(delegate(object s, DoWorkEventArgs e) { e.Result = Operations.Update(disk, chosen, place, diagnose, Report, take, secureJob, twin); },
                 delegate(object result) { ShowDone(disk, place, true, result as DiagKeep, secureJob); },
                 delegate(Exception error)
@@ -242,7 +226,7 @@ namespace Hades.Installer
                             else LoadDisks();
                             return true;
                         }
-                        MessageBox.Show(this, key.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        Note.Show(this, L.T("It was not completed."), key.Message);
                         LoadDisks();
                         return true;
                     }
@@ -281,7 +265,7 @@ namespace Hades.Installer
                 secureAsked = false;
                 var disk = list.SelectedItem as DiskInfo;
                 if (diskSecure && disk != null && disk.HasHades && SecureAnswer == null)
-                    MessageBox.Show(this, SecureNote(true), Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    Note.Show(this, secureBox.Text, SecureNote(true));
             }
             UpdateState();
         }
@@ -388,11 +372,10 @@ namespace Hades.Installer
             if (busy) return;
             if (disk == null || !disk.HasHades)
             {
-                MessageBox.Show(this, L.T(
+                Note.Show(this, L.T("Remove LibreELEC Hades"), L.T(
                     "In the list, choose the internal disk that has Hades (it says so under its name: \"has LibreELEC Hades\").\r\n\r\n" +
                     "Removing it deletes the Hades partitions and gives their space back to the partition that it came from. " +
-                    "If the whole disk was for Hades, it is left empty and ready for Windows."),
-                                L.T("Remove LibreELEC Hades"), MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    "If the whole disk was for Hades, it is left empty and ready for Windows."));
                 return;
             }
             Place place = Where;
@@ -405,7 +388,7 @@ namespace Hades.Installer
             string refused = Operations.PlanRemoval(disk, image, out how, out system, out storage, out storageLabel);
             if (refused != null)
             {
-                MessageBox.Show(this, refused, L.T("Remove LibreELEC Hades"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Note.Show(this, L.T("Remove LibreELEC Hades"), refused);
                 return;
             }
             List<string> deleted = RemovalLines(disk, system, storage, how, storageLabel);
@@ -415,14 +398,12 @@ namespace Hades.Installer
             Log.Line("start uninstall: " + place + " disk " + disk.Number + " " + disk.Name + ", " + how + ": partitions " +
                      string.Join(", ", (how == Operations.Removal.WholeDisk ? disk.Partitions : new List<PartitionInfo> { system, storage })
                                            .ConvertAll(delegate(PartitionInfo p) { return "#" + p.Number + " (" + p.Size + " bytes)"; })));
-            showSteps = removing = true;
+            removing = true;
             Run(delegate(object s, DoWorkEventArgs e) { e.Result = Operations.Uninstall(disk, image, Report, place, null, how); },
                 delegate(object result)
                 {
-                    bar.Value = 0;
                     UpdateState();
-                    status.Text = (string)result;
-                    MessageBox.Show(this, (string)result, Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    Note.Show(this, L.T("LibreELEC Hades is removed"), (string)result);
                     LoadDisks();
                 });
         }

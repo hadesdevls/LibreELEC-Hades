@@ -25,24 +25,24 @@ namespace Hades.Installer
         public void ShowWorking(int permille, bool removal = false)
         {
             busy = true;
-            showSteps = true;
             stages.Permille = permille;
             SetStages(removal);
-            bar.Value = permille;
             UpdateState();
-            // (what Operations says: the stage and its own byte count, as the step that is marked)
+            // (what Operations says: the stage and its own byte count)
             long total = 3000L << 20, part = permille < 600 ? (permille - 50) * total / 550 : (permille - 600) * total / 400;
-            if (removal) { status.Text = stages.Stages[stages.Stage]; return; }
-            status.Text = permille < 600 ? L.F("Writing...  {0} of {1}", Words.Size(part), Words.Size(total))
-                                         : L.F("Verifying...  {0} of {1}", Words.Size(part), Words.Size(total));
+            if (removal) { Say(""); return; }
+            Say(permille < 600 ? L.F("Writing...  {0} of {1}", Words.Size(part), Words.Size(total))
+                               : L.F("Verifying...  {0} of {1}", Words.Size(part), Words.Size(total)));
         }
         public void EndWorking()
         {
             busy = false;
-            showSteps = false;
-            bar.Value = 0;
+            status = "";
             UpdateState();
         }
+        // (for the screenshots) the page of the options, and back
+        public void ShowOptions() { Go(Page.Options); }
+        public void ShowInstall() { Go(Page.Install); }
         // (for the tests) a device that came or went, and a display of another scale, as the window takes them from Windows
         public void DevicesChangedForTest() { DevicesChanged(); }
         public void ScaleChangedForTest(float scale) { ScaleChanged(scale); }
@@ -53,14 +53,14 @@ namespace Hades.Installer
             get
             {
                 foreach (Control c in Controls)
-                    if (c != donePanel && c != header && c.Visible) return false;
+                    if (c != donePanel && c != rail && c.Visible) return false;
                 return donePanel.Visible && close.Visible;
             }
         }
         public int DisksLoaded { get { return disksLoaded; } }
         public Rectangle DoneBounds { get { return donePanel.Bounds; } }
-        public Rectangle CloseBounds { get { return close.Bounds; } }
-        public bool ListShows { get { return listFrame.Visible && list.Items.Count > 0; } }
+        public Rectangle CloseBounds { get { return donePanel.RectangleToClient(close.RectangleToScreen(close.ClientRectangle)); } }
+        public bool ListShows { get { return list.Visible && list.Items.Count > 0; } }
         public bool GoReady { get { return go.Enabled; } }
 #if HADES_TESTS
         public void PressGo() { go.PerformClick(); }
@@ -79,7 +79,7 @@ namespace Hades.Installer
         public void ChooseImageForTest(string path) { SetImage(path); LoadDisks(); }
         public bool SwitchKnown { get { return plan != null && plan.SwitchOffset >= 0; } }
         public bool SwitchAlways { get { return plan != null && plan.SwitchOn; } }
-        public string DiagnosticsText { get { return diagnostics.Text; } }
+        public string DiagnosticsText { get { return diagnostics.Detail; } }
         public DiskInfo FirstOffered() { return list.Items.Count > 0 ? (DiskInfo)list.Items[0] : null; }
         public List<DiskInfo> ExcludedDisks { get { return excluded; } }
         public int Offered { get { return list.Items.Count; } }
@@ -88,24 +88,18 @@ namespace Hades.Installer
         // SecureAnswer)
         public bool SecureTicked { get { return secureBox.Checked; } }
         public bool SecureCanBeSet { get { return secureBox.Enabled; } }
-        public string SecureText { get { return secureBox.Text; } }
-        public string NoticeText { get { return notice.Text; } }
+        public string SecureText { get { return secureBox.Detail; } }
+        public string NoticeText { get { return hero.AccessibleName; } }
         public bool SecureKnown { get { return plan != null && plan.SecureState == 1; } }
         public void ClickSecure()
         {
             if (secureBox.Enabled) InvokeOnClick(secureBox, EventArgs.Empty);
             UpdateState();
         }
-        public bool UpdateReady { get { return update.Visible && update.Enabled; } }
-        // "Restart into LibreELEC Hades" next to the chosen drive and in the last panel: whether it is on show and can be pressed, whether it
-        // lies on the notice, and what its boxes for a shortcut show
-        public bool RestartOffered { get { return restartRow.Visible && restartButton.Visible && restartButton.Enabled; } }
-        public bool RestartInNotice
-        {
-            get { return notice.Visible && restartRow.Parent == notice && notice.ClientRectangle.Contains(restartRow.Bounds); }
-        }
+        public bool UpdateReady { get { return updates && update.Enabled; } }
+        // "Restart into Hades": in the bar at the left and in the last page
+        public bool RestartOffered { get { return railRestart.Visible && railRestart.Enabled; } }
         public bool DoneRestartOffered { get { return donePanel.Visible && doneRestart.Visible && doneRestart.Enabled; } }
-        public bool ShortcutBoxesTicked { get { return restartShortcut.Checked || doneShortcut.Checked; } }
-        public string StatusText { get { return status.Text; } }
+        public string StatusText { get { return status; } }
     }
 }

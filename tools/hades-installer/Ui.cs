@@ -1,11 +1,10 @@
-// LibreELEC Hades installer for Windows: the look (colours, scale, the mark) and the few controls drawn here.
+// LibreELEC Hades installer for Windows: the look (colours, scale, typeface, texts, the mark and the eclipse).
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026-present Hades
 using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.Drawing.Text;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -22,20 +21,24 @@ namespace Hades.Installer
         public static float Scale = 1f;     // the display's DPI / 96 (the tests set it to draw 150 % and 200 %)
 #pragma warning disable 649 // (set only by the tests, which the published program does not carry: there it stays false)
         public static bool FixedScale;      // the tests: the scale is theirs, not the display's
+        public static bool FixedContrast;   // ... and so is whether the colours are those of high contrast
 #pragma warning restore 649
         public static bool Dark;            // Windows' "app mode" (the tests set it)
 
         public static int S(int px) { return (int)Math.Round(px * Scale); }
         public static float Sf(float px) { return px * Scale; }
 
-        // the colours of the mode that is on (Apply)
-        public static Color Back, Surface, Text, Soft, Faint, Hair, Ink, InkText, InkSoft, Primary, PrimaryText, PrimaryHover,
-                            Warm, WarmText, Ok, Warn, Danger, CalloutBack, CalloutBar, Field, Disabled, DisabledText,
-                            Pick, PickText, Green, Disc, TextOff;
-        public static readonly Color TextOffOnInk = Color.FromArgb(128, 134, 150);
+        // The colours of the mode that is on (Apply). Back: the window; Rail: the bar at the left; Surface: a panel; Surface2: what lies on
+        // a panel; Hair: the line around them. Text, Soft, Faint: the words, from the ones that matter most to the ones that matter least.
+        // Quiet and QuietHover: a button that is not the main one. Primary and PrimaryText: what is active, chosen or the main button.
+        // Focus: the ring around what the keyboard is on. WarmText: the warm of the brand as a colour of words.
+        public static Color Back, Rail, Surface, Surface2, Hair, Text, Soft, Faint, Quiet, QuietHover, Primary, PrimaryText, PrimaryHover,
+                            Focus, WarmText, Danger, Disabled, DisabledText, Field, On, OnKnob, Off, OffKnob;
+        // Those of the black panels, which are black in the light mode too
+        public static Color Hero, HeroText, HeroSoft, HeroFaint, HeroWarm, HeroQuiet, HeroQuietHover, HeroHair;
+        public static bool Contrast;        // Windows' high contrast: the colours are those that the person chose there, and no picture
 
         // The brand, from the script that draws its pictures (packages/mediacenter/kodi/brand/src/make-brand-images.py).
-        public static readonly Color Silver = Color.FromArgb(219, 230, 255);
         public static readonly Color FirstLight = Color.FromArgb(255, 222, 179);
 
         // Windows' choice for the apps (Settings, Personalization, Colors): the value is 0 for dark. Where it is
@@ -53,76 +56,189 @@ namespace Hades.Installer
             catch (Exception) { return false; }
         }
 
+        // An own colour with a part of another laid over it, as one colour (the controls are not transparent)
+        static Color Over(Color under, Color ink, double part) { return Blend(under, ink, (float)part); }
+
         public static void Apply()
         {
-            Disc = Color.FromArgb(5, 5, 8);
-            Ink = Color.FromArgb(10, 11, 16);
-            InkText = Color.White;
-            InkSoft = Color.FromArgb(165, 173, 190);
-            Warm = FirstLight;
-            Green = Color.FromArgb(22, 132, 74);
+            Contrast = FixedScale ? FixedContrast : SystemInformation.HighContrast;
+            if (Contrast)
+            {
+                Back = Rail = Surface = Surface2 = Field = Hero = Off = SystemColors.Window;
+                Text = Soft = Faint = Hair = WarmText = Danger = HeroText = HeroSoft = HeroFaint = HeroWarm = HeroHair = OffKnob = SystemColors.WindowText;
+                Quiet = QuietHover = HeroQuiet = HeroQuietHover = Disabled = SystemColors.Window;
+                Primary = PrimaryHover = Focus = On = SystemColors.Highlight;
+                PrimaryText = OnKnob = SystemColors.HighlightText;
+                DisabledText = SystemColors.GrayText;
+                return;
+            }
+            Color ivory = Color.FromArgb(247, 246, 242), night = Color.FromArgb(11, 11, 13);
+            Hero = Color.Black;
+            HeroText = ivory;
+            HeroSoft = Color.FromArgb(214, 216, 221);
+            HeroFaint = Color.FromArgb(156, 161, 171);
+            HeroWarm = FirstLight;
+            HeroQuiet = Over(Color.Black, Color.White, 0.12);
+            HeroQuietHover = Over(Color.Black, Color.White, 0.20);
+            HeroHair = Over(Color.Black, Color.White, 0.09);
             if (!Dark)
             {
-                Back = Color.White;
-                Surface = Color.FromArgb(244, 245, 248);
-                Text = Color.FromArgb(22, 24, 32);
-                Soft = Color.FromArgb(92, 98, 112);
-                Faint = Color.FromArgb(108, 114, 128);
-                TextOff = Color.FromArgb(108, 114, 128);
-                Hair = Color.FromArgb(218, 222, 230);
-                Primary = Color.FromArgb(16, 18, 26);
-                PrimaryText = Color.White;
-                PrimaryHover = Color.FromArgb(44, 48, 62);
-                WarmText = Color.FromArgb(150, 92, 10);
-                Ok = Color.FromArgb(18, 120, 50);
-                Warn = Color.FromArgb(160, 100, 0);
-                Danger = Color.FromArgb(176, 32, 32);
-                CalloutBack = Color.FromArgb(255, 248, 228);
-                CalloutBar = Color.FromArgb(232, 170, 80);
-                Field = Color.White;
-                Disabled = Color.FromArgb(218, 222, 230);
-                DisabledText = Color.FromArgb(92, 98, 112);
-                Pick = Color.FromArgb(16, 18, 26);
-                PickText = Color.White;
+                Back = Color.FromArgb(239, 238, 233);
+                Rail = Color.FromArgb(229, 228, 222);
+                Surface = Color.White;
+                Surface2 = Color.FromArgb(244, 243, 239);
+                Hair = Over(Color.White, night, 0.10);
+                Text = night;
+                Soft = Color.FromArgb(69, 71, 78);
+                Faint = Color.FromArgb(94, 97, 106);
+                Quiet = Over(Color.White, night, 0.07);
+                QuietHover = Over(Color.White, night, 0.14);
+                Primary = night;
+                PrimaryText = ivory;
+                PrimaryHover = Over(night, ivory, 0.18);
+                Focus = Color.FromArgb(176, 112, 20);
+                WarmText = Color.FromArgb(125, 77, 6);
+                Danger = Color.FromArgb(166, 30, 30);
+                Disabled = Over(Color.White, night, 0.07);
+                DisabledText = Color.FromArgb(110, 112, 120);
+                Field = Color.FromArgb(244, 243, 239);
+                On = night;
+                OnKnob = FirstLight;
+                Off = Over(Color.White, night, 0.22);
+                OffKnob = Color.White;
             }
             else
             {
-                Back = Color.FromArgb(15, 16, 21);
-                Surface = Color.FromArgb(24, 26, 34);
-                Text = Color.FromArgb(234, 237, 244);
-                Soft = Color.FromArgb(152, 160, 176);
-                Faint = Color.FromArgb(132, 140, 156);
-                TextOff = Color.FromArgb(132, 140, 156);
-                Hair = Color.FromArgb(46, 50, 62);
-                Primary = Color.FromArgb(226, 233, 248);
-                PrimaryText = Color.FromArgb(10, 11, 16);
-                PrimaryHover = Color.White;
-                WarmText = Color.FromArgb(240, 190, 120);
-                Ok = Color.FromArgb(84, 200, 124);
-                Warn = Color.FromArgb(236, 176, 64);
-                Danger = Color.FromArgb(240, 100, 100);
-                CalloutBack = Color.FromArgb(44, 38, 26);
-                CalloutBar = Color.FromArgb(232, 170, 80);
-                Field = Color.FromArgb(30, 32, 42);
-                Disabled = Color.FromArgb(52, 56, 68);
-                DisabledText = Color.FromArgb(150, 158, 174);
-                Pick = Color.FromArgb(226, 233, 248);
-                PickText = Color.FromArgb(10, 11, 16);
+                Back = night;
+                Rail = Color.FromArgb(16, 17, 20);
+                Surface = Color.FromArgb(21, 22, 26);
+                Surface2 = Color.FromArgb(29, 31, 36);
+                Hair = Over(Surface, Color.White, 0.09);
+                Text = ivory;
+                Soft = Color.FromArgb(198, 201, 208);
+                Faint = Color.FromArgb(156, 161, 171);
+                Quiet = Over(Surface, Color.White, 0.09);
+                QuietHover = Over(Surface, Color.White, 0.17);
+                Primary = ivory;
+                PrimaryText = night;
+                PrimaryHover = Over(ivory, night, 0.10);
+                Focus = FirstLight;
+                WarmText = FirstLight;
+                Danger = Color.FromArgb(255, 150, 140);
+                Disabled = Over(Surface, Color.White, 0.06);
+                DisabledText = Color.FromArgb(140, 145, 155);
+                Field = Color.FromArgb(29, 31, 36);
+                On = FirstLight;
+                OnKnob = night;
+                Off = Over(Surface, Color.White, 0.20);
+                OffKnob = ivory;
             }
         }
 
         static readonly Dictionary<string, Font> fonts = new Dictionary<string, Font>();
 
-        // size: in pixels at 100 %. "" is Segoe UI; "semi" its semibold; "light" its light.
-        public static Font F(float size, string kind = "")
+        // The typeface of the window is that of the build, Jost (look/*.ttf, which make-fonts.py makes), carried in the program and given to
+        // Windows for this program alone, from memory: nothing is installed. It has the letters of the languages written in Latin and
+        // Cyrillic; Chinese, Japanese and Korean, and any text with a letter that it does not have (the name of a drive, of a file), are
+        // drawn with Segoe UI, for which Windows brings the rest.
+        static readonly System.Drawing.Text.PrivateFontCollection own = new System.Drawing.Text.PrivateFontCollection();
+        static Dictionary<string, FontFamily> families;
+
+        [DllImport("gdi32.dll")]
+        static extern IntPtr AddFontMemResourceEx(IntPtr font, uint size, IntPtr reserved, out uint count);
+
+        public static readonly string[] FontFiles = { "jost-regular.ttf", "jost-medium.ttf", "jost-semibold.ttf", "jost-digits.ttf" };
+
+        static void LoadFonts()
         {
-            string key = kind + "|" + Math.Round(size * Scale, 2).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            families = new Dictionary<string, FontFamily>();
+            var piece = new byte[4096];
+            try
+            {
+                foreach (string name in FontFiles)
+                    using (System.IO.Stream st = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("Hades.Installer." + name))
+                    {
+                        // (what the two take stays theirs while the program runs)
+                        int size = (int)st.Length;
+                        IntPtr p = Marshal.AllocCoTaskMem(size);
+                        for (int n = 0, r; n < size && (r = st.Read(piece, 0, piece.Length)) > 0; n += r) Marshal.Copy(piece, 0, IntPtr.Add(p, n), r);
+                        uint count;
+                        AddFontMemResourceEx(p, (uint)size, IntPtr.Zero, out count); // (for the text that GDI draws: TextRenderer)
+                        own.AddMemoryFont(p, size);                                  // (for the objects Font of .NET)
+                    }
+                foreach (FontFamily f in own.Families) families[f.Name] = f;
+            }
+            catch (Exception) { families.Clear(); } // (Segoe UI draws everything then)
+        }
+
+        // Whether Jost has that letter. (Ranges that it has whole, from its table of letters: the self-test compares them with it.)
+        public static bool Covers(char c)
+        {
+            return c < 0x7F || (c >= 0xA0 && c <= 0x17E) || (c >= 0x410 && c <= 0x451) || Others.IndexOf(c) >= 0;
+        }
+
+        public const string Others = "\u0401\u0218\u0219\u021A\u021B\u2013\u2014\u2018\u2019\u201A\u201C\u201D\u201E\u2022\u2026\u2039\u203A\u20AC\u2122";
+
+        public static bool Covers(string text)
+        {
+            if (text != null) foreach (char c in text) if (!Covers(c)) return false;
+            return true;
+        }
+
+        static bool OwnLetters { get { return L.Language != "ja" && L.Language != "ko" && !L.Language.StartsWith("zh", StringComparison.Ordinal); } }
+
+        // The typeface that Windows has for the letters of the language. Segoe UI has no Chinese, Japanese or Korean ones: where Windows is in
+        // another language, it takes each from the first font that has it, and one word is drawn in two.
+        static string Windows
+        {
+            get
+            {
+                return L.Language == "zh_cn" ? "Microsoft YaHei UI" : L.Language == "zh_tw" ? "Microsoft JhengHei UI" :
+                       L.Language == "ja" ? "Yu Gothic UI" : L.Language == "ko" ? "Malgun Gothic" : "Segoe UI";
+            }
+        }
+
+        // size: in pixels at 100 %. "": the regular weight; "medium", "semi": heavier; "light": the large digits of the progress.
+        public static Font F(float size, string kind = "") { return F(size, kind, OwnLetters); }
+
+        static Font F(float size, string kind, bool jost)
+        {
+            string windows = Windows;
+            string key = (jost ? "j" : windows) + kind + "|" + Math.Round(size * Scale, 2).ToString(System.Globalization.CultureInfo.InvariantCulture);
             Font f;
             if (fonts.TryGetValue(key, out f)) return f;
-            string name = kind == "semi" ? "Segoe UI Semibold" : kind == "light" ? "Segoe UI Light" : "Segoe UI";
-            f = new Font(name, size * Scale, FontStyle.Regular, GraphicsUnit.Pixel);
+            if (jost && families == null) LoadFonts();
+            FontFamily family;
+            string name = "Hades Jost" + (kind == "semi" ? " SemiBold" : kind == "medium" ? " Medium" : kind == "light" ? " Light" : "");
+            if (jost && families.TryGetValue(name, out family)) f = new Font(family, size * Scale, FontStyle.Regular, GraphicsUnit.Pixel);
+            else
+            {
+                // (Segoe UI is drawn larger than Jost at the same size: a little smaller, so that both look the same)
+                bool heavy = kind == "semi" || kind == "medium", bold = heavy && windows != "Segoe UI" && windows != "Yu Gothic UI"; // (no semibold there)
+                name = windows + (heavy && !bold ? " Semibold" : kind != "light" ? "" : windows == "Malgun Gothic" ? " Semilight" : " Light");
+                f = new Font(name, size * Scale * 0.93f, bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel);
+                if (f.Name != name) // (a Windows without it)
+                {
+                    f.Dispose();
+                    f = new Font(heavy ? "Segoe UI Semibold" : kind == "light" ? "Segoe UI Light" : "Segoe UI", size * Scale * 0.93f, FontStyle.Regular, GraphicsUnit.Pixel);
+                }
+            }
             fonts[key] = f;
             return f;
+        }
+
+        // ... for the boxes that Windows draws itself (a list that drops down, what is typed): it has every letter there
+        public static Font Plain(float size) { return F(size, "", false); }
+
+        // The font to draw that text with: the one given, or its twin of Windows where the text has a letter that Jost has not. (What it is
+        // comes from the font itself: 27 at 100 % and 18 at 150 % are the same one.)
+        public static Font For(string text, Font font)
+        {
+            if (Covers(text)) return font;
+            string name = font.Name;
+            if (!name.StartsWith("Hades Jost", StringComparison.Ordinal)) return font;
+            return F(font.Size / Scale, name.EndsWith("SemiBold", StringComparison.Ordinal) ? "semi" : name.EndsWith("Medium", StringComparison.Ordinal) ? "medium" :
+                                        name.EndsWith("Light", StringComparison.Ordinal) ? "light" : "", false);
         }
 
         // Where the tests of the window (--capture) gather the texts that do not fit where they are drawn; null otherwise.
@@ -133,6 +249,7 @@ namespace Hades.Installer
         // A text drawn in a rectangle (TextRenderer.DrawText), and, for the tests, whether it fits there
         public static void Draw(IDeviceContext g, string text, Font font, Rectangle r, Color color, TextFormatFlags flags)
         {
+            font = For(text, font);
             TextRenderer.DrawText(g, text, font, r, color, flags);
             if (Overflows != null) Fit(g, text, font, r.Size, flags, "drawn at " + r.X + "," + r.Y);
         }
@@ -153,6 +270,7 @@ namespace Hades.Installer
         {
             flags &= ~(TextFormatFlags.EndEllipsis | TextFormatFlags.PathEllipsis | TextFormatFlags.WordEllipsis | TextFormatFlags.ModifyString);
             var room = new Size(width, int.MaxValue);
+            font = For(text, font);
             return g != null ? TextRenderer.MeasureText(g, text, font, room, flags) : TextRenderer.MeasureText(text, font, room, flags);
         }
 
@@ -215,21 +333,7 @@ namespace Hades.Installer
         // How wide (pixels) a PillButton has to be for its text on one line
         public static int ButtonWidth(PillButton b)
         {
-            return OneLine(null, b.Text, b.Font, PillButton.TextFlags) + S(20);
-        }
-
-        // How wide (pixels) a radio button or a check box (Toggle) has to be for its text on one line, and how tall (unscaled) one
-        // set at h has to be for its text at its width: h where it fits on one line, the height of its lines where not
-        public static int ToggleWidth(Control c)
-        {
-            return Toggle.TextLeft + OneLine(null, c.Text, c.Font, Toggle.TextFlags);
-        }
-
-        public static int ToggleHeight(Control c, int h)
-        {
-            int room = c.Width - Toggle.TextLeft;
-            if (string.IsNullOrEmpty(c.Text) || room <= 0 || OneLine(null, c.Text, c.Font, Toggle.TextFlags) <= room) return h;
-            return Math.Max(h, (int)Math.Ceiling(LinesHeight(null, c.Text, c.Font, room, Toggle.TextFlags) / Scale));
+            return OneLine(null, b.Text, b.Font, PillButton.TextFlags) + S(b.Sign != null ? 36 + 31 : 36);
         }
 
         // How wide (pixels) a label has to be for its text on one line, as Windows draws it in a label
@@ -252,7 +356,7 @@ namespace Hades.Installer
         {
             TextFormatFlags flags = TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl |
                                     (label.UseMnemonic ? TextFormatFlags.Default : TextFormatFlags.NoPrefix);
-            return TextRenderer.MeasureText(label.Text, label.Font, new Size(label.ClientSize.Width - label.Padding.Horizontal, int.MaxValue),
+            return TextRenderer.MeasureText(label.Text, For(label.Text, label.Font), new Size(label.ClientSize.Width - label.Padding.Horizontal, int.MaxValue),
                                             flags).Height + label.Padding.Vertical;
         }
 
@@ -281,80 +385,57 @@ namespace Hades.Installer
             return p;
         }
 
-        // A line with the letters spaced apart (tracking: a part of the size of the font).
-        public static float DrawTracked(Graphics g, string text, Font f, Color c, float x, float y, float tracking)
-        {
-            using (var b = new SolidBrush(c))
-            using (var fmt = new StringFormat(StringFormat.GenericTypographic))
-            {
-                fmt.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces;
-                g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-                foreach (char ch in text)
-                {
-                    string s = ch.ToString();
-                    g.DrawString(s, f, b, x, y, fmt);
-                    float w = ch == ' ' ? f.Size * 0.28f : g.MeasureString(s, f, 1000, fmt).Width;
-                    x += w + tracking * f.Size;
-                }
-            }
-            return x;
-        }
+        // The eclipse of the build (look/eclipse.jpg, which make-eclipse.py draws with the program of the brand) with the centre of its disc at
+        // cx, cy and that radius, in a rectangle that is black where the light does not reach. The part that a control shows is made
+        // once for its size and kept by it.
+        const float PictureX = 780, PictureY = 505, PictureRadius = 214;
 
-        // The mark: a dark disc, the thin ring of light around it, thick where the light breaks through and a hair on
-        // the far side, that point, and the glow. The same drawing as the pictures of the build, in vector form (the
-        // script of the brand computes it per pixel; this is its outline). disc: the colour of the disc, which is the
-        // colour of what is behind the mark.
-        public static void DrawMark(Graphics g, float cx, float cy, float r, Color disc, bool glow, bool streak)
+        public static Bitmap Eclipse(int width, int height, float cx, float cy, float radius)
         {
-            SmoothingMode before = g.SmoothingMode;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            const double first = -0.72; // radians: upper right
-            float ux = (float)Math.Cos(first), uy = (float)Math.Sin(first);
-            if (glow)
+            var piece = new Bitmap(Math.Max(1, width), Math.Max(1, height), System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+            using (Graphics g = Graphics.FromImage(piece))
             {
-                using (var path = new GraphicsPath())
+                g.Clear(Color.Black);
+                try
                 {
-                    float gr = r * 3.0f;
-                    path.AddEllipse(cx - gr, cy - gr, 2 * gr, 2 * gr);
-                    using (var pg = new PathGradientBrush(path))
+                    using (System.IO.Stream st = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("Hades.Installer.eclipse.jpg"))
+                    using (Image whole = Image.FromStream(st, false, false))
                     {
-                        pg.CenterPoint = new PointF(cx + ux * r * 0.8f, cy + uy * r * 0.8f);
-                        pg.CenterColor = Color.FromArgb(Dark ? 70 : 64, Silver);
-                        pg.SurroundColors = new[] { Color.FromArgb(0, Silver) };
-                        pg.SetBlendTriangularShape(0.5f, 1f);
-                        g.FillPath(pg, path);
+                        float k = radius / PictureRadius;
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        // (only the part that shows is read out of the picture)
+                        var to = RectangleF.Intersect(new RectangleF(cx - PictureX * k, cy - PictureY * k, whole.Width * k, whole.Height * k),
+                                                      new RectangleF(0, 0, width, height));
+                        var from = new RectangleF((to.X - cx) / k + PictureX, (to.Y - cy) / k + PictureY, to.Width / k, to.Height / k);
+                        g.DrawImage(whole, to, from, GraphicsUnit.Pixel);
                     }
                 }
+                catch (Exception e) { Log.Line("the picture of the panels: " + e.Message); } // (black, then)
             }
-            using (var lg = new LinearGradientBrush(new PointF(cx + ux * r, cy + uy * r), new PointF(cx - ux * r, cy - uy * r),
-                                                    Color.FromArgb(255, 253, 247), Color.FromArgb(104, 112, 132)))
-                g.FillEllipse(lg, cx - r, cy - r, 2 * r, 2 * r);
-            float r0 = 0.94f * r, off = 0.05f * r;
-            using (var b = new SolidBrush(disc))
-                g.FillEllipse(b, cx - ux * off - r0, cy - uy * off - r0, 2 * r0, 2 * r0);
-            float px = cx + ux * r * 0.97f, py = cy + uy * r * 0.97f;
-            using (var path = new GraphicsPath())
+            return piece;
+        }
+
+        // Whether Windows is set to show less motion (Settings, Accessibility, Visual effects, Animation effects)
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool SystemParametersInfo(uint action, uint wparam, out int value, uint how);
+
+        public static bool LessMotion
+        {
+            get
             {
-                float hr = Math.Max(r * 0.42f, 3f);
-                path.AddEllipse(px - hr, py - hr, 2 * hr, 2 * hr);
-                using (var pg = new PathGradientBrush(path))
-                {
-                    pg.CenterColor = Color.FromArgb(235, FirstLight);
-                    pg.SurroundColors = new[] { Color.FromArgb(0, FirstLight) };
-                    g.FillPath(pg, path);
-                }
+                int on = 1;
+                try { if (!SystemParametersInfo(0x1042, 0, out on, 0)) on = 1; } catch (Exception) { } // SPI_GETCLIENTAREAANIMATION
+                return on == 0;
             }
-            float bead = Math.Max(r * 0.075f, 1.1f);
-            using (var b = new SolidBrush(Color.FromArgb(255, 252, 240)))
-                g.FillEllipse(b, px - bead, py - bead, 2 * bead, 2 * bead);
-            if (streak)
-            {
-                float len = r * 1.9f;
-                using (var lg = new LinearGradientBrush(new PointF(px, py), new PointF(px + len, py), Color.FromArgb(120, 255, 244, 224), Color.FromArgb(0, 255, 244, 224)))
-                using (var pen = new Pen(lg, Math.Max(1f, r * 0.018f)))
-                    g.DrawLine(pen, px, py, px + len, py);
-            }
-            g.SmoothingMode = before;
+        }
+
+        // The scale to draw at on a display of that scale with that room (its work area): its own, or the most at which the whole
+        // window shows. (A window larger than the display had its buttons out of reach.) Never under 80 %.
+        public static float Fitted(float scale, Rectangle room)
+        {
+            float most = Math.Min(room.Width / 1130f, room.Height / 732f);
+            return Math.Max(0.8f, Math.Min(scale, most));
         }
 
         [DllImport("user32.dll")] static extern uint GetDpiForSystem();
@@ -407,6 +488,23 @@ namespace Hades.Installer
             try { SetWindowTheme(c.Handle, "DarkMode_CFD", null); } catch (Exception) { }
         }
 
+        // The colours of a link
+        public static void Link(LinkLabel link)
+        {
+            link.LinkColor = link.VisitedLinkColor = Contrast ? SystemColors.HotTrack : WarmText;
+            link.ActiveLinkColor = Text;
+            link.DisabledLinkColor = DisabledText;
+            link.LinkBehavior = LinkBehavior.HoverUnderline;
+            link.BackColor = Color.Transparent;
+        }
+
+        // The scroll bar of a list, dark in the dark mode (as above)
+        public static void DarkScroll(Control c)
+        {
+            if (!c.IsHandleCreated) return;
+            try { SetWindowTheme(c.Handle, Dark && !Contrast ? "DarkMode_Explorer" : "Explorer", null); } catch (Exception) { }
+        }
+
         // The title bar of the dark mode (Windows 10 1903 and later; elsewhere the call is refused and nothing happens).
         [DllImport("dwmapi.dll")]
         static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
@@ -417,6 +515,11 @@ namespace Hades.Installer
             {
                 int on = Dark ? 1 : 0;
                 if (DwmSetWindowAttribute(handle, 20, ref on, 4) != 0) DwmSetWindowAttribute(handle, 19, ref on, 4);
+                // ... and of the colour of the window, with its words in the colour of the words (Windows 11; elsewhere refused as well)
+                if (Contrast) return;
+                int bar = ColorTranslator.ToWin32(Rail), words = ColorTranslator.ToWin32(Text);
+                DwmSetWindowAttribute(handle, 35, ref bar, 4);
+                DwmSetWindowAttribute(handle, 36, ref words, 4);
             }
             catch (Exception) { }
         }
@@ -435,375 +538,5 @@ namespace Hades.Installer
             public override Color ImageMarginGradientMiddle { get { return Surface; } }
             public override Color ImageMarginGradientEnd { get { return Surface; } }
         }
-    }
-
-    // A numbered heading of a step: a circle with its number (or a tick, once the step is done) and its name.
-    sealed class StepHead : Control
-    {
-        public int Number;
-        public int State; // 0 not yet, 1 now, 2 done
-        public bool Numbered = true;
-
-        public StepHead()
-        {
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
-                     ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
-            BackColor = Color.Transparent;
-        }
-
-        public void SetState(int state)
-        {
-            if (state == State) return;
-            State = state;
-            Invalidate();
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            float d = Ui.Sf(24);
-            float x = 0;
-            if (Numbered)
-            {
-                var box = new RectangleF(1, (Height - d) / 2f, d - 2, d - 2);
-                if (State == 2)
-                {
-                    using (var b = new SolidBrush(Ui.Ok)) g.FillEllipse(b, box);
-                    using (var pen = new Pen(Color.White, Math.Max(1.6f, Ui.Sf(2f))))
-                    {
-                        pen.StartCap = pen.EndCap = LineCap.Round;
-                        pen.LineJoin = LineJoin.Round;
-                        g.DrawLines(pen, new[] { new PointF(box.Left + box.Width * 0.27f, box.Top + box.Height * 0.53f),
-                                                 new PointF(box.Left + box.Width * 0.44f, box.Top + box.Height * 0.69f),
-                                                 new PointF(box.Left + box.Width * 0.73f, box.Top + box.Height * 0.33f) });
-                    }
-                }
-                else
-                {
-                    if (State == 1) using (var b = new SolidBrush(Ui.Primary)) g.FillEllipse(b, box);
-                    else using (var pen = new Pen(Ui.Faint, Math.Max(1f, Ui.Sf(1.4f)))) g.DrawEllipse(pen, box);
-                    TextRenderer.DrawText(g, Number.ToString(), Ui.F(12.5f, "semi"), Rectangle.Round(box),
-                                          State == 1 ? Ui.PrimaryText : Ui.Soft,
-                                          TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-                }
-                x = d + Ui.Sf(10);
-            }
-            Ui.Draw(g, Text, Ui.F(15f, "semi"), new Rectangle((int)x, 0, Width - (int)x, Height), Ui.Text,
-                                  TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
-        }
-    }
-
-    // The big buttons: the colour is the BackColor that the window sets, the text the ForeColor; off, it is grey.
-    sealed class PillButton : Button
-    {
-        bool hover, down;
-        public bool Outline;    // a quiet button: its colour is the surface, with a hairline
-        public const TextFormatFlags TextFlags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
-                                                 TextFormatFlags.NoPadding;
-
-        public PillButton()
-        {
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
-            FlatStyle = FlatStyle.Flat;
-            FlatAppearance.BorderSize = 0;
-        }
-
-        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
-        protected override void OnMouseLeave(EventArgs e) { hover = down = false; Invalidate(); base.OnMouseLeave(e); }
-        protected override void OnMouseDown(MouseEventArgs e) { down = true; Invalidate(); base.OnMouseDown(e); }
-        protected override void OnMouseUp(MouseEventArgs e) { down = false; Invalidate(); base.OnMouseUp(e); }
-        protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Ui.Back);
-            Color fill = Outline ? Ui.Surface : Enabled ? BackColor : Ui.Disabled;
-            if (Enabled && hover) fill = Mix(fill, Ui.Dark ? Color.White : Color.FromArgb(70, 76, 96), 0.18f);
-            if (Enabled && down) fill = Mix(fill, Color.Black, 0.18f);
-            var r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
-            using (GraphicsPath p = Ui.Round(r, Ui.Sf(8)))
-            using (var b = new SolidBrush(fill))
-            {
-                g.FillPath(b, p);
-                if (Outline) using (var pen = new Pen(Ui.Hair)) g.DrawPath(pen, p);
-            }
-            // (on one line; a translation that does not fit there goes on two where the button is tall enough: Ui.Folds)
-            Ui.DrawFolded(g, Text, Font, new Rectangle(Ui.S(10), 0, Width - Ui.S(20), Height), Enabled ? ForeColor : Ui.DisabledText, TextFlags);
-            if (Focused && ShowFocusCues)
-                using (GraphicsPath p = Ui.Round(new RectangleF(Ui.Sf(3), Ui.Sf(3), Width - Ui.Sf(7), Height - Ui.Sf(7)), Ui.Sf(6)))
-                using (var pen = new Pen(Color.FromArgb(150, ForeColor)) { DashStyle = DashStyle.Dot })
-                    g.DrawPath(pen, p);
-        }
-
-        static Color Mix(Color a, Color b, float t)
-        {
-            return Color.FromArgb((int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
-        }
-    }
-
-    // A text on a tinted ground with a bar at its left: the notices and the explanations.
-    sealed class Callout : Label
-    {
-        public Color Bar = Ui.CalloutBar;
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            base.OnPaint(e);
-            using (var b = new SolidBrush(Bar))
-                e.Graphics.FillRectangle(b, 0, 0, Math.Max(3, Ui.S(4)), Height);
-        }
-    }
-
-    // The progress, thin and round.
-    sealed class SlimBar : Control
-    {
-        int value;
-        public int Maximum = 1000;
-
-        public SlimBar() { SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true); }
-
-        public int Value
-        {
-            get { return value; }
-            set { if (this.value != value) { this.value = value; Invalidate(); } }
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Ui.Back);
-            var r = new RectangleF(0, Height / 2f - Ui.Sf(4), Width - 1, Ui.Sf(8));
-            using (GraphicsPath p = Ui.Round(r, Ui.Sf(4)))
-            using (var b = new SolidBrush(Ui.Hair))
-                g.FillPath(b, p);
-            float w = r.Width * Math.Max(0, Math.Min(Maximum, value)) / Maximum;
-            if (w >= 1)
-                using (GraphicsPath p = Ui.Round(new RectangleF(r.Left, r.Top, w, r.Height), Ui.Sf(4)))
-                using (var b = new LinearGradientBrush(new RectangleF(r.Left, r.Top, Math.Max(w, 2), r.Height), Ui.Primary,
-                                                       Ui.Dark ? Ui.FirstLight : Color.FromArgb(150, 92, 10), LinearGradientMode.Horizontal))
-                    g.FillPath(b, p);
-        }
-    }
-
-    // Short words in rounded boxes, wrapped over the width: the keys of the boot menu.
-    sealed class Chips : Control
-    {
-        public string[] Items = new string[0];
-
-        public Chips()
-        {
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
-        }
-
-        // where each chip goes, and the height that they take
-        public int Flow(Graphics g, List<Rectangle> into)
-        {
-            Font f = Ui.F(12.5f, "semi");
-            int x = 0, y = 0, h = Ui.S(28), gap = Ui.S(8);
-            foreach (string s in Items)
-            {
-                int w = TextRenderer.MeasureText(g, s, f, new Size(1000, 100), TextFormatFlags.NoPadding).Width + Ui.S(22);
-                if (x > 0 && x + w > Width) { x = 0; y += h + gap; }
-                if (into != null) into.Add(new Rectangle(x, y, w, h));
-                x += w + gap;
-            }
-            return y + h;
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Ui.Back);
-            var at = new List<Rectangle>();
-            Flow(g, at);
-            for (int i = 0; i < at.Count; ++i)
-            {
-                Rectangle r = at[i];
-                using (GraphicsPath p = Ui.Round(new RectangleF(r.Left + 0.5f, r.Top + 0.5f, r.Width - 1, r.Height - 1), r.Height / 2f))
-                {
-                    using (var b = new SolidBrush(Ui.Surface)) g.FillPath(b, p);
-                    using (var pen = new Pen(Ui.Hair)) g.DrawPath(pen, p);
-                }
-                TextRenderer.DrawText(g, Items[i], Ui.F(12.5f, "semi"), r, Ui.Text,
-                                      TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-            }
-        }
-    }
-
-    // One step of "how to start it": its number, what to do, and a line more.
-    sealed class StepCard : Control
-    {
-        public int Number;
-        public string Title = "", Body = "";
-
-        const TextFormatFlags TitleFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
-                                           TextFormatFlags.NoPadding;
-        const TextFormatFlags BodyFlags = TextFormatFlags.WordBreak | TextFormatFlags.NoPadding;
-
-        public StepCard()
-        {
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
-        }
-
-        // How much taller (pixels) than the line next to the number the title is: nothing where it fits on that line; where a
-        // translation does not, the height of its other lines (it is centred on the number, and the text under it goes down)
-        int TitleMore(IDeviceContext g)
-        {
-            return Math.Max(0, Ui.LinesHeight(g, Title, Ui.F(13.5f, "semi"), Width - Ui.S(54), TitleFlags) - Ui.S(28));
-        }
-
-        // How tall (unscaled) the card has to be, at its width, for its title and its text: at least h
-        public int Needed(int h)
-        {
-            int more = TitleMore(null);
-            int body = string.IsNullOrEmpty(Body) ? 0
-                     : TextRenderer.MeasureText(Body, Ui.F(12.5f), new Size(Width - Ui.S(28), int.MaxValue), BodyFlags).Height;
-            return Math.Max(h, (int)Math.Ceiling((Ui.S(58) + more - more / 2 + body) / Ui.Scale));
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Ui.Back);
-            using (GraphicsPath p = Ui.Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), Ui.Sf(10)))
-            {
-                using (var b = new SolidBrush(Ui.Surface)) g.FillPath(b, p);
-                using (var pen = new Pen(Ui.Hair)) g.DrawPath(pen, p);
-            }
-            var box = new RectangleF(Ui.Sf(14), Ui.Sf(14), Ui.Sf(28), Ui.Sf(28));
-            using (var b = new SolidBrush(Ui.Primary)) g.FillEllipse(b, box);
-            TextRenderer.DrawText(g, Number.ToString(), Ui.F(14f, "semi"), Rectangle.Round(box), Ui.PrimaryText,
-                                  TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-            int more = TitleMore(g), up = more / 2;
-            Ui.DrawFolded(g, Title, Ui.F(13.5f, "semi"), new Rectangle(Ui.S(50), Ui.S(14) - up, Width - Ui.S(54), Ui.S(28) + more), Ui.Text,
-                          TitleFlags);
-            Ui.Draw(g, Body, Ui.F(12.5f), new Rectangle(Ui.S(14), Ui.S(52) + more - up, Width - Ui.S(28), Height - Ui.S(58) - (more - up)),
-                    Ui.Soft, BodyFlags);
-        }
-    }
-
-    // What is being done to the disk while it is being done: the three stages, the one that runs now, and the warning.
-    // It follows the progress that the operations report (writing is the first part of the bar, reading it back the rest).
-    sealed class WorkList : Control
-    {
-        public int Permille;
-        public string[] Stages = new string[0];
-        public string Warning = "";
-
-        public WorkList()
-        {
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
-        }
-
-        public int[] Cuts = new[] { 50, 600 };   // where in the progress each stage after the first one starts
-        public int Stage { get { int n = 0; foreach (int c in Cuts) if (Permille >= c) ++n; return n; } }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Ui.Back);
-            int row = Ui.S(40), now = Stage;
-            for (int i = 0; i < Stages.Length; ++i)
-            {
-                float cy = Ui.Sf(20) + i * row, d = Ui.Sf(24);
-                var box = new RectangleF(Ui.Sf(8), cy - d / 2f, d, d);
-                bool done = i < now || Permille >= 1000;
-                if (done)
-                {
-                    using (var b = new SolidBrush(Ui.Ok)) g.FillEllipse(b, box);
-                    using (var pen = new Pen(Color.White, Math.Max(1.6f, Ui.Sf(2f))) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
-                        g.DrawLines(pen, new[] { new PointF(box.Left + d * 0.27f, box.Top + d * 0.53f), new PointF(box.Left + d * 0.44f, box.Top + d * 0.69f),
-                                                 new PointF(box.Left + d * 0.73f, box.Top + d * 0.33f) });
-                }
-                else if (i == now)
-                {
-                    using (var b = new SolidBrush(Ui.Primary)) g.FillEllipse(b, box);
-                    using (var b = new SolidBrush(Ui.FirstLight)) g.FillEllipse(b, box.Left + d * 0.36f, box.Top + d * 0.36f, d * 0.28f, d * 0.28f);
-                }
-                else using (var pen = new Pen(Ui.Faint, Math.Max(1f, Ui.Sf(1.4f)))) g.DrawEllipse(pen, box);
-                Ui.Draw(g, Stages[i], Ui.F(14f, i == now && !done ? "semi" : ""), new Rectangle(Ui.S(48), (int)(cy - Ui.Sf(12)), Width - Ui.S(56), Ui.S(24)),
-                                      done || i == now ? Ui.Text : Ui.Faint,
-                                      TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
-            }
-            Ui.Draw(g, Warning, Ui.F(13f, "semi"), new Rectangle(Ui.S(8), Stages.Length * row + Ui.S(10), Width - Ui.S(16), Ui.S(24)), Ui.Warn,
-                                  TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
-        }
-    }
-
-    // Radio buttons and check boxes drawn here, so that the disabled ones keep a colour that can be read in both modes
-    // (Windows draws them in its grey, which nearly disappears on a dark ground).
-    static class Toggle
-    {
-        public const TextFormatFlags TextFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding |
-                                                 TextFormatFlags.EndEllipsis;
-        // where the text starts (pixels): after the box and a gap
-        public static int TextLeft { get { return (int)(Ui.Sf(16) + Ui.Sf(9)); } }
-
-        public static void Paint(Graphics g, Control c, bool radio, bool isChecked)
-        {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(c.Parent != null ? c.Parent.BackColor : Ui.Back);
-            bool on = c.Enabled;
-            Color edge = on ? Ui.Soft : Ui.TextOff;
-            float d = Ui.Sf(16), x = Ui.Sf(1), y = (c.Height - d) / 2f;
-            var box = new RectangleF(x, y, d, d);
-            using (var pen = new Pen(edge, Math.Max(1.2f, Ui.Sf(1.5f))))
-            using (var fill = new SolidBrush(isChecked && !radio ? (on ? Ui.Primary : Ui.TextOff) : Ui.Back))
-            {
-                if (radio) { g.FillEllipse(fill, box); g.DrawEllipse(pen, box); }
-                else
-                {
-                    using (GraphicsPath p = Ui.Round(box, Ui.Sf(3))) { g.FillPath(fill, p); g.DrawPath(pen, p); }
-                }
-            }
-            if (isChecked)
-            {
-                if (radio)
-                    using (var b = new SolidBrush(on ? Ui.Primary : Ui.TextOff))
-                        g.FillEllipse(b, x + d * 0.27f, y + d * 0.27f, d * 0.46f, d * 0.46f);
-                else
-                    using (var pen = new Pen(Ui.PrimaryText, Math.Max(1.5f, Ui.Sf(2f))) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
-                        g.DrawLines(pen, new[] { new PointF(x + d * 0.24f, y + d * 0.52f), new PointF(x + d * 0.43f, y + d * 0.71f), new PointF(x + d * 0.77f, y + d * 0.30f) });
-            }
-            var text = new Rectangle(TextLeft, 0, c.Width - TextLeft, c.Height);
-            // (on one line; a translation that does not fit there goes on more where the window made the control tall enough:
-            // Ui.ToggleHeight)
-            string shown;
-            Rectangle at;
-            TextFormatFlags lines;
-            bool folded = Ui.Folds(g, c.Text, c.Font, text, TextFlags, out shown, out at, out lines);
-            if (folded) Ui.Draw(g, shown, c.Font, at, on ? Ui.Text : Ui.TextOff, lines);
-            else Ui.Draw(g, c.Text, c.Font, text, on ? Ui.Text : Ui.TextOff, TextFlags);
-            if (c.Focused && ((c is RadioButton && ((RadioButton)c).Checked) || c is CheckBox))
-            {
-                if (folded) ControlPaint.DrawFocusRectangle(g, new Rectangle(at.Left - 2, at.Top - 1, at.Width + 4, at.Height + 2));
-                else
-                {
-                    Size s = TextRenderer.MeasureText(g, c.Text, c.Font, new Size(text.Width, c.Height), TextFormatFlags.NoPadding);
-                    ControlPaint.DrawFocusRectangle(g, new Rectangle(text.Left - 2, (c.Height - s.Height) / 2 - 1, Math.Min(s.Width, text.Width) + 4, s.Height + 2));
-                }
-            }
-        }
-    }
-
-    sealed class ThemedRadio : RadioButton
-    {
-        public ThemedRadio() { SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true); }
-        protected override void OnPaint(PaintEventArgs e) { Toggle.Paint(e.Graphics, this, true, Checked); }
-        protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
-    }
-
-    sealed class ThemedCheck : CheckBox
-    {
-        public ThemedCheck() { SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true); }
-        protected override void OnPaint(PaintEventArgs e) { Toggle.Paint(e.Graphics, this, false, Checked); }
-        protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
     }
 }
