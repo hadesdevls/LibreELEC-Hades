@@ -1,0 +1,1051 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Fri, 11 Dec 2026 21:24:34 +0000
+Subject: [PATCH] [SMB] List servers announced over mDNS under smb://
+
+On POSIX platforms "Windows network (SMB)" only listed servers found
+with WS-Discovery. Windows answers that out of the box, but Samba does
+not: a Linux server needs wsdd, and most NAS need an extra option. Those
+servers usually announce _smb._tcp over mDNS/DNS-SD instead (Avahi on
+Linux, Bonjour on macOS), and only showed up under "Zeroconf browser".
+
+Add the _smb._tcp services to the smb:// list. Resolving takes up to a
+timeout per service, so the list must not wait for it: CSMBZeroconfServers
+resolves them in a job and the list shows what the last pass found. A
+service is resolved once while it stays announced, as on Android 13 and
+older a resolve that gets no answer never ends, and the system refuses
+every other resolve until it does. When a pass finds different servers,
+a sources update for smb:// refreshes an open list. Services found or
+lost after the first listing start a new pass. A server is skipped if
+its address and port are listed already, or if its address is
+link-local IPv6 or scoped. Its name is only compared with the
+WS-Discovery hosts that aren't computer names, such as a host name in
+XAddrs, which are also compared by their cached address. A computer is
+compared by the address WS-Discovery found it at.
+
+Start the zeroconf browser with the network services, so the services
+are known before the list is first opened. The AirTunes server no
+longer stops it when an AirPlay audio stream ends on these builds:
+that cleared the found services, and the next pass emptied the list.
+Windows keeps its own network browsing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit fbc65f72e0276e8bda0752c3fad00093bec0ecfa)
+
+Hades: the sources update is the message of this tree, whose
+announcements are not typed yet, and the listing keeps the one
+libsmbclient context there is here.
+---
+ xbmc/network/AirTunesServer.cpp               |   5 +
+ xbmc/network/NetworkServices.cpp              |   6 +
+ xbmc/platform/posix/filesystem/CMakeLists.txt |   6 +-
+ .../posix/filesystem/SMBDirectory.cpp         | 132 +++++-
+ .../posix/filesystem/SMBZeroconfServers.cpp   | 214 ++++++++++
+ .../posix/filesystem/SMBZeroconfServers.h     | 133 ++++++
+ .../posix/filesystem/test/CMakeLists.txt      |   3 +-
+ .../test/TestSMBZeroconfServers.cpp           | 383 ++++++++++++++++++
+ 8 files changed, 875 insertions(+), 7 deletions(-)
+ create mode 100644 xbmc/platform/posix/filesystem/SMBZeroconfServers.cpp
+ create mode 100644 xbmc/platform/posix/filesystem/SMBZeroconfServers.h
+ create mode 100644 xbmc/platform/posix/filesystem/test/TestSMBZeroconfServers.cpp
+
+diff --git a/xbmc/network/AirTunesServer.cpp b/xbmc/network/AirTunesServer.cpp
+index 0b22dda35864e2c84f0b31271849f0aea5a22793..ac4745209bc92ce40d1137fc59263fc047090117 100644
+--- a/xbmc/network/AirTunesServer.cpp
++++ b/xbmc/network/AirTunesServer.cpp
+@@ -568,7 +568,12 @@ void  CAirTunesServer::AudioOutputFunctions::audio_destroy(void *cls, void *sess
+   // no need to browse for dacp services while we don't receive
+   // any airtunes streams...
+   CZeroconfBrowser::GetInstance()->RemoveServiceType(ZEROCONF_DACP_SERVICE);
++#if defined(HAS_ZEROCONF) && defined(HAS_FILESYSTEM_SMB) && !defined(TARGET_WINDOWS)
++  // ...but keep the browser running: it also finds the SMB servers of smb://
++  // (CNetworkServices::Start)
++#else
+   CZeroconfBrowser::GetInstance()->Stop();
++#endif
+   CAirTunesServer::EnableActionProcessing(false);
+ }
+ 
+diff --git a/xbmc/network/NetworkServices.cpp b/xbmc/network/NetworkServices.cpp
+index f054b9a9817de982d8cf638eb9678667e7457823..89459df22c69fbd2f11e65b507b2984184df40d5 100644
+--- a/xbmc/network/NetworkServices.cpp
++++ b/xbmc/network/NetworkServices.cpp
+@@ -46,6 +46,7 @@
+ 
+ #ifdef HAS_ZEROCONF
+ #include "network/Zeroconf.h"
++#include "network/ZeroconfBrowser.h"
+ #endif // HAS_ZEROCONF
+ 
+ #ifdef HAS_UPNP
+@@ -585,6 +586,11 @@ void CNetworkServices::Start()
+   StartAirPlayServer();
+   StartRss();
+   StartWSDiscovery();
++
++#if defined(HAS_ZEROCONF) && defined(HAS_FILESYSTEM_SMB) && !defined(TARGET_WINDOWS)
++  // smb:// also lists the SMB servers announced over mDNS, find them before it is opened
++  CZeroconfBrowser::GetInstance()->Start();
++#endif
+ }
+ 
+ void CNetworkServices::Stop(bool bWait)
+diff --git a/xbmc/platform/posix/filesystem/CMakeLists.txt b/xbmc/platform/posix/filesystem/CMakeLists.txt
+index 37da2732d086675d3abdf2da340cf0bfe19c6624..43d33fff485f5775beaed676160753883e1761ec 100644
+--- a/xbmc/platform/posix/filesystem/CMakeLists.txt
++++ b/xbmc/platform/posix/filesystem/CMakeLists.txt
+@@ -10,12 +10,14 @@ if(TARGET ${APP_NAME_LC}::SmbClient)
+                       SMBFile.cpp
+                       SMBWSDiscovery.cpp
+                       SMBWSDiscoveryListener.cpp
+-                      SMBWSDiscoveryUtils.cpp)
++                      SMBWSDiscoveryUtils.cpp
++                      SMBZeroconfServers.cpp)
+   list(APPEND HEADERS SMBDirectory.h
+                       SMBFile.h
+                       SMBWSDiscovery.h
+                       SMBWSDiscoveryListener.h
+-                      SMBWSDiscoveryUtils.h)
++                      SMBWSDiscoveryUtils.h
++                      SMBZeroconfServers.h)
+ endif()
+ 
+ core_add_library(platform_posix_filesystem)
+diff --git a/xbmc/platform/posix/filesystem/SMBDirectory.cpp b/xbmc/platform/posix/filesystem/SMBDirectory.cpp
+index 9ad74024e83cc8554abde5268e7eb7e28ac9df9f..c5b551843e38a5f8675cb8823aecf95e82a634f1 100644
+--- a/xbmc/platform/posix/filesystem/SMBDirectory.cpp
++++ b/xbmc/platform/posix/filesystem/SMBDirectory.cpp
+@@ -23,6 +23,7 @@
+ #include "FileItemList.h"
+ #include "PasswordManager.h"
+ #include "ServiceBroker.h"
++#include "network/DNSNameCache.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+ #include "settings/AdvancedSettings.h"
+@@ -33,9 +34,24 @@
+ #include "utils/log.h"
+ 
+ #include "platform/posix/filesystem/SMBWSDiscovery.h"
++#include "platform/posix/filesystem/SMBZeroconfServers.h"
++
++#if defined(HAS_ZEROCONF)
++#include "interfaces/AnnouncementManager.h"
++#include "jobs/JobManager.h"
++#include "network/ZeroconfBrowser.h"
++#include "utils/Variant.h"
++#endif
+ 
+ #include <cerrno>
++#include <functional>
+ #include <mutex>
++#include <optional>
++#include <set>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
+ 
+ #include <fmt/format.h>
+ #include <libsmbclient.h>
+@@ -74,6 +90,108 @@ bool CanDiscoverServers()
+   return false;
+ }
+ 
++#if defined(HAS_ZEROCONF)
++constexpr std::string_view SMB_SERVICE_TYPE = "_smb._tcp.";
++
++//! Get the SMB services announced over mDNS/DNS-SD
++std::vector<SMBZeroconfService> FindZeroconfServices()
++{
++  CZeroconfBrowser& browser = *CZeroconfBrowser::GetInstance();
++  // Started with the network services, this only matters if it was stopped since
++  browser.Start();
++
++  std::vector<SMBZeroconfService> services;
++  for (const auto& service : browser.GetFoundServices())
++  {
++    if (service.GetType() == SMB_SERVICE_TYPE)
++      services.push_back({service.GetName(), service.GetDomain()});
++  }
++  return services;
++}
++
++//! Resolve an SMB service, up to a timeout
++std::optional<SMBZeroconfServer> ResolveZeroconfService(const SMBZeroconfService& smbService)
++{
++  CZeroconfBrowser::ZeroconfService service(smbService.name, std::string(SMB_SERVICE_TYPE),
++                                            smbService.domain);
++  if (!CZeroconfBrowser::GetInstance()->ResolveService(service))
++  {
++    CLog::LogF(LOGDEBUG, "Could not resolve SMB server '{}'", smbService.name);
++    return std::nullopt;
++  }
++  return SMBZeroconfServer{service.GetName(), service.GetIP(), service.GetPort()};
++}
++
++CSMBZeroconfServers& GetZeroconfServers()
++{
++  static CSMBZeroconfServers servers(
++      FindZeroconfServices, ResolveZeroconfService,
++      [](std::function<void()> work)
++      {
++        if (const auto jobManager = CServiceBroker::GetJobManager(); jobManager)
++          jobManager->Submit(std::move(work));
++      },
++      []
++      {
++        // Refreshes smb:// if it is open
++        if (const auto announcer = CServiceBroker::GetAnnouncementManager(); announcer)
++          announcer->Announce(ANNOUNCEMENT::Sources, "OnUpdated", CVariant{"smb://"});
++      });
++  // From the first listing on, services found or lost later update it, also while it is open
++  [[maybe_unused]] static const bool watching = []
++  {
++    CZeroconfBrowser::GetInstance()->SetServicesChangedCallback(
++        [] { GetZeroconfServers().Refresh(); });
++    return true;
++  }();
++  return servers;
++}
++
++/*!
++ * \brief Add the SMB servers announced over mDNS/DNS-SD that are not listed yet.
++ *
++ * Samba with Avahi, macOS and most NAS announce _smb._tcp, but only answer WS-Discovery
++ * if that is installed or enabled separately. They are resolved in the background, so this
++ * adds the servers resolved so far.
++ */
++void AddZeroconfServers(CFileItemList& items)
++{
++  // The endpoints WS-Discovery listed
++  std::set<SMBEndpoint> listed;
++  const auto dnsCache = CServiceBroker::GetDNSNameCache();
++  for (const auto& item : items)
++  {
++    const CURL url(item->GetPath());
++    const std::string& host = url.GetHostName();
++    std::string address;
++    // A computer is listed by the address WS-Discovery found it at, even if the DNS cache has
++    // another one for its name
++    const bool computer =
++        WSDiscovery::CWSDiscoveryPosix::IsInitialized() &&
++        dynamic_cast<WSDiscovery::CWSDiscoveryPosix&>(CServiceBroker::GetWSDiscovery())
++            .GetCached(host, address);
++    if (!computer && !(dnsCache && dnsCache->GetCached(host, address)))
++      address.clear();
++    AddListedHost(listed, host, url.HasPort() ? url.GetPort() : SMB_DEFAULT_PORT, computer,
++                  address);
++  }
++
++  for (const auto& server : SelectNewSMBServers(listed, GetZeroconfServers().GetServers()))
++  {
++    CURL serverUrl;
++    serverUrl.SetProtocol("smb");
++    serverUrl.SetHostName(server.ip);
++    if (server.port != SMB_DEFAULT_PORT)
++      serverUrl.SetPort(server.port);
++
++    const auto item = std::make_shared<CFileItem>(server.name);
++    item->SetPath(serverUrl.Get());
++    item->SetFolder(true);
++    items.Add(item);
++  }
++}
++#endif
++
+ } // Unnamed namespace
+ 
+ CSMBDirectory::CSMBDirectory(void)
+@@ -95,19 +213,25 @@ bool CSMBDirectory::GetDirectory(const CURL& url, CFileItemList& items)
+   smb.Init();
+   lock.unlock(); // OpenDir is locked
+ 
+-  // if url provided does not having anything except smb protocol
+-  // Do a WS-Discovery search to find possible smb servers to mimic smbv1 behaviour
++  // if url provided does not having anything except smb protocol, list the smb servers
++  // found with WS-Discovery and mDNS to mimic smbv1 behaviour
+   std::string strRoot = url.Get();
+   if (strRoot == "smb://")
+   {
++    bool listed = false;
+     if (CanDiscoverServers())
+     {
+       WSDiscovery::CWSDiscoveryPosix& WSInstance =
+           dynamic_cast<WSDiscovery::CWSDiscoveryPosix&>(CServiceBroker::GetWSDiscovery());
+-      return WSInstance.GetServerList(items);
++      listed = WSInstance.GetServerList(items);
+     }
+ 
+-    return false;
++#if defined(HAS_ZEROCONF)
++    AddZeroconfServers(items);
++    listed = true;
++#endif
++
++    return listed;
+   }
+ 
+   std::string strAuth;
+diff --git a/xbmc/platform/posix/filesystem/SMBZeroconfServers.cpp b/xbmc/platform/posix/filesystem/SMBZeroconfServers.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f1e425fb584d4cb5d6c6d1926cbdce307d8d1be
+--- /dev/null
++++ b/xbmc/platform/posix/filesystem/SMBZeroconfServers.cpp
+@@ -0,0 +1,214 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "SMBZeroconfServers.h"
++
++#include <algorithm>
++#include <cctype>
++#include <charconv>
++#include <map>
++#include <mutex>
++#include <string_view>
++#include <system_error>
++#include <utility>
++
++using namespace XFILE;
++
++namespace
++{
++bool IsLinkLocalIPv6(std::string_view ip)
++{
++  // fe80::/10, in the first group of an IPv6 address
++  const size_t colon = ip.find(':');
++  if (colon == std::string_view::npos || colon == 0 || colon > 4)
++    return false;
++
++  unsigned int group = 0;
++  const auto [end, error] = std::from_chars(ip.data(), ip.data() + colon, group, 16);
++  return error == std::errc{} && end == ip.data() + colon && (group & 0xffc0) == 0xfe80;
++}
++
++std::string ToLower(std::string text)
++{
++  std::ranges::transform(text, text.begin(),
++                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++  return text;
++}
++} // unnamed namespace
++
++namespace XFILE
++{
++void AddListedHost(std::set<SMBEndpoint>& listed,
++                   const std::string& host,
++                   int port,
++                   bool computer,
++                   const std::string& address)
++{
++  if (!computer)
++    listed.emplace(ToLower(host), port);
++  if (!address.empty())
++    listed.emplace(address, port);
++}
++
++std::vector<SMBZeroconfServer> SelectNewSMBServers(std::set<SMBEndpoint>& listed,
++                                                   const std::vector<SMBZeroconfServer>& servers)
++{
++  const auto portOf = [](const SMBZeroconfServer& server)
++  { return server.port > 0 ? server.port : SMB_DEFAULT_PORT; };
++
++  // A server with the name of a listed host is that host, so its address is listed too, also
++  // for the other services at that address
++  for (const auto& server : servers)
++  {
++    if (listed.contains({ToLower(server.name), portOf(server)}))
++      listed.emplace(server.ip, portOf(server));
++  }
++
++  std::vector<SMBZeroconfServer> selected;
++  for (SMBZeroconfServer server : servers)
++  {
++    server.port = portOf(server);
++
++    if (server.ip.empty() || server.ip.find('%') != std::string::npos ||
++        IsLinkLocalIPv6(server.ip) || !listed.emplace(server.ip, server.port).second)
++      continue;
++
++    selected.emplace_back(std::move(server));
++  }
++  return selected;
++}
++
++struct CSMBZeroconfServers::State
++{
++  Finder find;
++  Resolver resolve;
++  std::function<void()> changed;
++
++  std::mutex mutex;
++  std::vector<SMBZeroconfServer> servers;
++  bool resolving = false;
++  bool again = false;
++
++  // Only used by the running pass
++  std::map<SMBZeroconfService, SMBZeroconfServer> resolved;
++
++  void Pass();
++};
++
++void CSMBZeroconfServers::State::Pass()
++{
++  std::map<SMBZeroconfService, SMBZeroconfServer> current;
++  for (const auto& service : find())
++  {
++    if (current.contains(service))
++      continue;
++
++    if (const auto known = resolved.find(service); known != resolved.end())
++      current.emplace(service, known->second);
++    else if (std::optional<SMBZeroconfServer> server = resolve(service))
++      current.emplace(service, std::move(*server));
++  }
++  resolved = std::move(current);
++
++  // In the order of the services, so by name
++  std::vector<SMBZeroconfServer> found;
++  found.reserve(resolved.size());
++  for (const auto& [service, server] : resolved)
++    found.emplace_back(server);
++  {
++    std::lock_guard lock(mutex);
++    if (found == servers)
++      return;
++    servers = std::move(found);
++  }
++  changed();
++}
++
++CSMBZeroconfServers::CSMBZeroconfServers(Finder find,
++                                         Resolver resolve,
++                                         Runner run,
++                                         std::function<void()> changed)
++  : m_run(std::move(run)),
++    m_state(std::make_shared<State>())
++{
++  m_state->find = std::move(find);
++  m_state->resolve = std::move(resolve);
++  m_state->changed = std::move(changed);
++}
++
++std::vector<SMBZeroconfServer> CSMBZeroconfServers::GetServers()
++{
++  std::vector<SMBZeroconfServer> servers;
++  {
++    std::lock_guard lock(m_state->mutex);
++    servers = m_state->servers;
++    if (m_state->resolving)
++      return servers;
++    m_state->resolving = true;
++  }
++  StartPass();
++  return servers;
++}
++
++void CSMBZeroconfServers::Refresh()
++{
++  {
++    std::lock_guard lock(m_state->mutex);
++    if (m_state->resolving)
++    {
++      m_state->again = true;
++      return;
++    }
++    m_state->resolving = true;
++  }
++  StartPass();
++}
++
++void CSMBZeroconfServers::StartPass()
++{
++  // Allows the next pass if the work is dropped without running
++  struct Guard
++  {
++    explicit Guard(std::shared_ptr<State> passState) : state(std::move(passState)) {}
++    Guard(const Guard&) = delete;
++    Guard& operator=(const Guard&) = delete;
++
++    std::shared_ptr<State> state;
++    bool ran = false;
++
++    ~Guard()
++    {
++      if (ran)
++        return;
++      std::lock_guard lock(state->mutex);
++      state->resolving = false;
++      state->again = false;
++    }
++  };
++  const auto guard = std::make_shared<Guard>(m_state);
++
++  m_run(
++      [guard]
++      {
++        guard->ran = true;
++        const std::shared_ptr<State>& state = guard->state;
++        while (true)
++        {
++          state->Pass();
++
++          // Checked and ended under one lock, so a Refresh() in between can't get lost
++          std::lock_guard lock(state->mutex);
++          if (!std::exchange(state->again, false))
++          {
++            state->resolving = false;
++            break;
++          }
++        }
++      });
++}
++} // namespace XFILE
+diff --git a/xbmc/platform/posix/filesystem/SMBZeroconfServers.h b/xbmc/platform/posix/filesystem/SMBZeroconfServers.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d3cd85848acbf2a5753bd182344223cc8ea088c4
+--- /dev/null
++++ b/xbmc/platform/posix/filesystem/SMBZeroconfServers.h
+@@ -0,0 +1,133 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <compare>
++#include <functional>
++#include <memory>
++#include <optional>
++#include <set>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace XFILE
++{
++//! The SMB port, for a server that announces none
++constexpr int SMB_DEFAULT_PORT = 445;
++
++//! An SMB service announced over mDNS/DNS-SD (_smb._tcp), before it is resolved
++struct SMBZeroconfService
++{
++  std::string name;
++  std::string domain;
++
++  auto operator<=>(const SMBZeroconfService&) const = default;
++};
++
++//! An SMB server announced over mDNS/DNS-SD (_smb._tcp) and resolved
++struct SMBZeroconfServer
++{
++  std::string name;
++  std::string ip;
++  int port = 0;
++
++  auto operator<=>(const SMBZeroconfServer&) const = default;
++};
++
++//! An IP address (or host) and port listed under smb://
++using SMBEndpoint = std::pair<std::string, int>;
++
++/*!
++ * \brief Add a host WS-Discovery listed to the endpoints listed under smb://.
++ *
++ * A computer is listed by the address WS-Discovery found it at only, as an mDNS server's name
++ * needn't match the computer name, and an unrelated service can have the same name. Another
++ * host, such as a host name in WS-Discovery XAddrs, is listed by its name in lower case, and by
++ * its cached address if there is one: that can be another address of the server than mDNS
++ * gives, such as an IPv6 address.
++ *
++ * \param[in,out] listed The endpoints listed already
++ * \param host The host in the listed URL
++ * \param port The port in the listed URL, or SMB_DEFAULT_PORT
++ * \param computer Whether host is the name of a computer WS-Discovery found
++ * \param address For a computer, the address WS-Discovery found it at; for another host, the
++ *                address cached for it. Empty if there is none.
++ */
++void AddListedHost(std::set<SMBEndpoint>& listed,
++                   const std::string& host,
++                   int port,
++                   bool computer,
++                   const std::string& address);
++
++/*!
++ * \brief Choose the resolved servers to add to the smb:// list.
++ *
++ * A server is skipped if its address and port are listed already, by WS-Discovery or by an
++ * earlier server. Its name is only compared with the host names listed by AddListedHost. A
++ * server is also skipped if its address is link-local IPv6 or scoped, as a URL can't carry the
++ * scope.
++ *
++ * \param[in,out] listed The endpoints listed already, host names in lower case. The chosen
++ *                       servers are added.
++ * \param servers The resolved servers
++ * \return The servers to list, with a port of 0 replaced by SMB_DEFAULT_PORT
++ */
++std::vector<SMBZeroconfServer> SelectNewSMBServers(std::set<SMBEndpoint>& listed,
++                                                   const std::vector<SMBZeroconfServer>& servers);
++
++/*!
++ * \brief The SMB servers announced over mDNS, resolved in the background.
++ *
++ * Resolving can take up to a timeout per service, so listing smb:// must not wait for it.
++ * GetServers() returns the servers the last pass found and starts a new pass, unless one is
++ * running. When a pass finds different servers, the changed callback runs, so an open list
++ * can be refreshed.
++ *
++ * A pass resolves the announced services it has no address for, and drops the services that
++ * are no longer announced. A service keeps its address while it stays announced, so it is
++ * resolved once: on Android 13 and older, a resolve that gets no answer never ends, and the
++ * system refuses every other resolve until it does.
++ */
++class CSMBZeroconfServers
++{
++public:
++  //! Gets the announced SMB services
++  using Finder = std::function<std::vector<SMBZeroconfService>()>;
++  //! Resolves one service, can block up to a timeout, nullopt if it fails
++  using Resolver = std::function<std::optional<SMBZeroconfServer>(const SMBZeroconfService&)>;
++  //! Runs the work on another thread, or drops it
++  using Runner = std::function<void(std::function<void()>)>;
++
++  CSMBZeroconfServers(Finder find, Resolver resolve, Runner run, std::function<void()> changed);
++
++  /*!
++   * \brief Get the servers found so far, and start a new pass in the background.
++   * \return The servers the last finished pass found, by name
++   */
++  std::vector<SMBZeroconfServer> GetServers();
++
++  /*!
++   * \brief Start a new pass in the background, for a change of the announced services.
++   *
++   * If a pass is running, another one runs after it, as the running one may have missed the
++   * change.
++   */
++  void Refresh();
++
++private:
++  struct State;
++
++  void StartPass();
++
++  Runner m_run;
++  // Shared with a running pass, so the pass can outlive this object
++  std::shared_ptr<State> m_state;
++};
++} // namespace XFILE
+diff --git a/xbmc/platform/posix/filesystem/test/CMakeLists.txt b/xbmc/platform/posix/filesystem/test/CMakeLists.txt
+index 7ca73e37d19c09a707050b725d56fcfb5ed908d0..13a9281616a7356d0c47994e6fb9c6e7108a75b0 100644
+--- a/xbmc/platform/posix/filesystem/test/CMakeLists.txt
++++ b/xbmc/platform/posix/filesystem/test/CMakeLists.txt
+@@ -3,7 +3,8 @@ set(HEADERS)
+ 
+ if(TARGET ${APP_NAME_LC}::SmbClient)
+   list(APPEND SOURCES TestSMBFile.cpp
+-                      TestSMBWSDiscoveryUtils.cpp)
++                      TestSMBWSDiscoveryUtils.cpp
++                      TestSMBZeroconfServers.cpp)
+ endif()
+ 
+ if(SOURCES)
+diff --git a/xbmc/platform/posix/filesystem/test/TestSMBZeroconfServers.cpp b/xbmc/platform/posix/filesystem/test/TestSMBZeroconfServers.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..edecc17b483bedcdcaeb8d4e5f629b071964ac22
+--- /dev/null
++++ b/xbmc/platform/posix/filesystem/test/TestSMBZeroconfServers.cpp
+@@ -0,0 +1,383 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "platform/posix/filesystem/SMBZeroconfServers.h"
++
++#include <functional>
++#include <map>
++#include <memory>
++#include <optional>
++#include <set>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++using namespace XFILE;
++
++namespace
++{
++using Servers = std::vector<SMBZeroconfServer>;
++
++// The announced services, and the address each resolves to
++struct Network
++{
++  Network(std::vector<SMBZeroconfService> services, std::vector<SMBZeroconfServer> resolvable)
++    : announced(std::move(services)),
++      addresses(std::move(resolvable))
++  {
++  }
++
++  std::vector<SMBZeroconfService> announced;
++  Servers addresses;
++  std::function<void()> onFind;
++  int finds = 0;
++  std::map<std::string, int> resolves;
++
++  int Resolves(const std::string& name) const
++  {
++    const auto it = resolves.find(name);
++    return it == resolves.end() ? 0 : it->second;
++  }
++
++  CSMBZeroconfServers MakeServers(CSMBZeroconfServers::Runner run, int& changes)
++  {
++    return CSMBZeroconfServers(
++        [this]
++        {
++          ++finds;
++          std::vector<SMBZeroconfService> found = announced;
++          if (const auto then = std::exchange(onFind, nullptr))
++            then();
++          return found;
++        },
++        [this](const SMBZeroconfService& service) -> std::optional<SMBZeroconfServer>
++        {
++          ++resolves[service.name];
++          for (const auto& server : addresses)
++            if (server.name == service.name)
++              return server;
++          return std::nullopt;
++        },
++        std::move(run), [&changes] { ++changes; });
++  }
++};
++
++void RunNow(std::function<void()> work)
++{
++  work();
++}
++
++void RunQueued(std::vector<std::function<void()>>& queued)
++{
++  // The work is destroyed after it ran, like a job, which allows the next pass
++  std::vector<std::function<void()>> work = std::move(queued);
++  queued.clear();
++  for (const auto& run : work)
++    run();
++}
++} // unnamed namespace
++
++TEST(TestSMBZeroconfServers, SkipsServerListedByWSDiscovery)
++{
++  // WS-Discovery listed smb://SERVER/, which is 192.0.2.10 on the default port
++  std::set<SMBEndpoint> listed{{"192.0.2.10", SMB_DEFAULT_PORT}};
++  EXPECT_TRUE(SelectNewSMBServers(listed, {{"server", "192.0.2.10", 445}}).empty());
++  EXPECT_TRUE(SelectNewSMBServers(listed, {{"server", "192.0.2.10", 0}}).empty());
++}
++
++TEST(TestSMBZeroconfServers, KeepsSameNameAtOtherAddress)
++{
++  std::set<SMBEndpoint> listed{{"192.0.2.10", SMB_DEFAULT_PORT}};
++  EXPECT_EQ((Servers{{"SERVER", "192.0.2.11", 445}}),
++            SelectNewSMBServers(listed, {{"SERVER", "192.0.2.11", 445}}));
++}
++
++TEST(TestSMBZeroconfServers, SkipsServerListedByNameWithoutAddress)
++{
++  // WS-Discovery listed smb://diskstation/ from a host name in XAddrs, so it has no address
++  std::set<SMBEndpoint> listed{{"diskstation", SMB_DEFAULT_PORT}};
++  // In any order, another service at its address is the same server
++  EXPECT_TRUE(
++      SelectNewSMBServers(listed, {{"another", "192.0.2.10", 0}, {"DiskStation", "192.0.2.10", 0}})
++          .empty());
++  // Another port is another server
++  EXPECT_EQ((Servers{{"DiskStation", "192.0.2.10", 1445}}),
++            SelectNewSMBServers(listed, {{"DiskStation", "192.0.2.10", 1445}}));
++}
++
++TEST(TestSMBZeroconfServers, ListsHostByNameAndCachedAddress)
++{
++  // WS-Discovery listed smb://DiskStation/ from a host name in XAddrs, and opening it cached its
++  // IPv6 address, while mDNS gives its IPv4 address
++  std::set<SMBEndpoint> listed;
++  AddListedHost(listed, "DiskStation", 1445, false, "2001:db8::10");
++  EXPECT_EQ((std::set<SMBEndpoint>{{"diskstation", 1445}, {"2001:db8::10", 1445}}), listed);
++  EXPECT_TRUE(SelectNewSMBServers(listed, {{"DiskStation", "192.0.2.10", 1445}}).empty());
++
++  std::set<SMBEndpoint> notCached;
++  AddListedHost(notCached, "DiskStation", SMB_DEFAULT_PORT, false, "");
++  EXPECT_EQ((std::set<SMBEndpoint>{{"diskstation", SMB_DEFAULT_PORT}}), notCached);
++}
++
++TEST(TestSMBZeroconfServers, ListsComputerByAddressOnly)
++{
++  std::set<SMBEndpoint> listed;
++  AddListedHost(listed, "NAS", 1445, true, "192.0.2.10");
++  EXPECT_EQ((std::set<SMBEndpoint>{{"192.0.2.10", 1445}}), listed);
++  // A server with the computer's name at another address can be another server
++  EXPECT_EQ((Servers{{"NAS", "192.0.2.20", 1445}}),
++            SelectNewSMBServers(listed, {{"NAS", "192.0.2.20", 1445}}));
++
++  std::set<SMBEndpoint> noAddress;
++  AddListedHost(noAddress, "NAS", SMB_DEFAULT_PORT, true, "");
++  EXPECT_TRUE(noAddress.empty());
++}
++
++TEST(TestSMBZeroconfServers, KeepsEachPortOfAnAddress)
++{
++  const Servers announced{{"a", "192.0.2.10", 445}, {"b", "192.0.2.10", 1445}};
++
++  std::set<SMBEndpoint> listed;
++  EXPECT_EQ(announced, SelectNewSMBServers(listed, announced));
++
++  std::set<SMBEndpoint> listedByWSDiscovery{{"192.0.2.10", SMB_DEFAULT_PORT}};
++  EXPECT_EQ((Servers{{"b", "192.0.2.10", 1445}}),
++            SelectNewSMBServers(listedByWSDiscovery, announced));
++}
++
++TEST(TestSMBZeroconfServers, SkipsDuplicateAnnouncements)
++{
++  std::set<SMBEndpoint> listed;
++  EXPECT_EQ(
++      (Servers{{"server", "192.0.2.10", 445}}),
++      SelectNewSMBServers(listed, {{"server", "192.0.2.10", 0}, {"server-2", "192.0.2.10", 445}}));
++  EXPECT_EQ((std::set<SMBEndpoint>{{"192.0.2.10", 445}}), listed);
++}
++
++TEST(TestSMBZeroconfServers, SkipsUnusableAddresses)
++{
++  std::set<SMBEndpoint> listed;
++  EXPECT_TRUE(SelectNewSMBServers(listed, {{"empty", "", 445},
++                                           {"link-local", "fe80::1", 445},
++                                           {"upper case", "FE80::1", 445},
++                                           {"end of range", "febf::1", 445},
++                                           {"scoped", "fe80::1%wlan0", 445},
++                                           {"scoped global", "2001:db8::1%2", 445}})
++                  .empty());
++  EXPECT_TRUE(listed.empty());
++
++  EXPECT_EQ((Servers{{"global", "2001:db8::1", 445}, {"unique local", "fd00::1", 445}}),
++            SelectNewSMBServers(
++                listed, {{"global", "2001:db8::1", 445}, {"unique local", "fd00::1", 445}}));
++}
++
++TEST(TestSMBZeroconfServers, ListsAllWithoutWSDiscovery)
++{
++  std::set<SMBEndpoint> listed;
++  const Servers announced{{"mac", "192.0.2.12", 445}, {"mint", "192.0.2.11", 445}};
++  EXPECT_EQ(announced, SelectNewSMBServers(listed, announced));
++}
++
++TEST(TestSMBZeroconfServers, GetServersDoesNotWaitForResolving)
++{
++  Network network{{{"mint", "local"}}, {{"mint", "192.0.2.11", 445}}};
++  int changes = 0;
++  std::vector<std::function<void()>> queued;
++  CSMBZeroconfServers servers = network.MakeServers(
++      [&](std::function<void()> work) { queued.emplace_back(std::move(work)); }, changes);
++
++  // Nothing resolved yet: the list gets what is known, a pass is queued
++  EXPECT_TRUE(servers.GetServers().empty());
++  EXPECT_EQ(0, network.Resolves("mint"));
++  ASSERT_EQ(1U, queued.size());
++
++  // One pass at a time
++  EXPECT_TRUE(servers.GetServers().empty());
++  EXPECT_EQ(1U, queued.size());
++
++  RunQueued(queued);
++  EXPECT_EQ(1, network.Resolves("mint"));
++  EXPECT_EQ(1, changes);
++  EXPECT_EQ((Servers{{"mint", "192.0.2.11", 445}}), servers.GetServers());
++  EXPECT_EQ(1U, queued.size());
++}
++
++TEST(TestSMBZeroconfServers, ChangedOnlyWhenServersChange)
++{
++  Network network{{{"mint", "local"}, {"mac", "local"}},
++                  {{"mint", "192.0.2.11", 445}, {"mac", "192.0.2.12", 445}}};
++  int changes = 0;
++  CSMBZeroconfServers servers = network.MakeServers(RunNow, changes);
++
++  EXPECT_TRUE(servers.GetServers().empty());
++  EXPECT_EQ(1, changes);
++  const Servers sorted{{"mac", "192.0.2.12", 445}, {"mint", "192.0.2.11", 445}};
++  EXPECT_EQ(sorted, servers.GetServers());
++  EXPECT_EQ(1, changes);
++
++  // The same services in another order
++  network.announced = {{"mac", "local"}, {"mint", "local"}};
++  EXPECT_EQ(sorted, servers.GetServers());
++  EXPECT_EQ(1, changes);
++
++  // A service is no longer announced
++  network.announced = {{"mac", "local"}};
++  EXPECT_EQ(sorted, servers.GetServers());
++  EXPECT_EQ(2, changes);
++  EXPECT_EQ((Servers{{"mac", "192.0.2.12", 445}}), servers.GetServers());
++}
++
++TEST(TestSMBZeroconfServers, ResolvesEachServiceOnce)
++{
++  // Duplicates, e.g. one per network interface
++  Network network{{{"mint", "local"}, {"mint", "local"}}, {{"mint", "192.0.2.11", 445}}};
++  int changes = 0;
++  CSMBZeroconfServers servers = network.MakeServers(RunNow, changes);
++
++  servers.GetServers();
++  EXPECT_EQ(1, network.Resolves("mint"));
++
++  // Kept while it is announced, even if it would no longer resolve
++  network.addresses.clear();
++  EXPECT_EQ((Servers{{"mint", "192.0.2.11", 445}}), servers.GetServers());
++  EXPECT_EQ((Servers{{"mint", "192.0.2.11", 445}}), servers.GetServers());
++  EXPECT_EQ(1, network.Resolves("mint"));
++}
++
++TEST(TestSMBZeroconfServers, ResolvesAgainWhenAnnouncedAgain)
++{
++  Network network{{{"mint", "local"}}, {{"mint", "192.0.2.11", 445}}};
++  int changes = 0;
++  CSMBZeroconfServers servers = network.MakeServers(RunNow, changes);
++  servers.GetServers();
++
++  network.announced.clear();
++  servers.GetServers();
++  EXPECT_TRUE(servers.GetServers().empty());
++
++  // Back with a new address
++  network.announced = {{"mint", "local"}};
++  network.addresses = {{"mint", "192.0.2.21", 445}};
++  servers.GetServers();
++  EXPECT_EQ((Servers{{"mint", "192.0.2.21", 445}}), servers.GetServers());
++  EXPECT_EQ(2, network.Resolves("mint"));
++}
++
++TEST(TestSMBZeroconfServers, RetriesFailedResolves)
++{
++  Network network{{{"mint", "local"}, {"nas", "local"}}, {{"nas", "192.0.2.13", 445}}};
++  int changes = 0;
++  CSMBZeroconfServers servers = network.MakeServers(RunNow, changes);
++
++  servers.GetServers();
++  EXPECT_EQ((Servers{{"nas", "192.0.2.13", 445}}), servers.GetServers());
++
++  network.addresses.push_back({"mint", "192.0.2.11", 445});
++  servers.GetServers();
++  EXPECT_EQ((Servers{{"mint", "192.0.2.11", 445}, {"nas", "192.0.2.13", 445}}),
++            servers.GetServers());
++  EXPECT_EQ(3, network.Resolves("mint"));
++  EXPECT_EQ(1, network.Resolves("nas"));
++}
++
++TEST(TestSMBZeroconfServers, RefreshStartsPass)
++{
++  Network network{{{"mint", "local"}}, {{"mint", "192.0.2.11", 445}}};
++  int changes = 0;
++  std::vector<std::function<void()>> queued;
++  CSMBZeroconfServers servers = network.MakeServers(
++      [&](std::function<void()> work) { queued.emplace_back(std::move(work)); }, changes);
++
++  servers.Refresh();
++  ASSERT_EQ(1U, queued.size());
++  RunQueued(queued);
++  EXPECT_EQ(1, changes);
++  EXPECT_EQ((Servers{{"mint", "192.0.2.11", 445}}), servers.GetServers());
++}
++
++TEST(TestSMBZeroconfServers, RefreshDuringPassRunsAnotherPass)
++{
++  Network network{{}, {{"mint", "192.0.2.11", 445}}};
++  int changes = 0;
++  std::vector<std::function<void()>> queued;
++  CSMBZeroconfServers servers = network.MakeServers(
++      [&](std::function<void()> work) { queued.emplace_back(std::move(work)); }, changes);
++
++  servers.GetServers();
++  ASSERT_EQ(1U, queued.size());
++
++  // The pass runs and finds nothing, the service is found meanwhile
++  network.onFind = [&]
++  {
++    network.announced = {{"mint", "local"}};
++    servers.Refresh();
++    EXPECT_TRUE(queued.empty()); // no second pass at the same time
++  };
++  RunQueued(queued);
++  EXPECT_EQ(2, network.finds);
++  EXPECT_EQ(1, changes);
++  EXPECT_EQ((Servers{{"mint", "192.0.2.11", 445}}), servers.GetServers());
++
++  // Done, so the next call starts a pass
++  EXPECT_EQ(1U, queued.size());
++}
++
++TEST(TestSMBZeroconfServers, FinishedJobDoesNotEndNextPass)
++{
++  Network network{{{"mint", "local"}}, {{"mint", "192.0.2.11", 445}}};
++  int changes = 0;
++  std::vector<std::function<void()>> queued;
++  CSMBZeroconfServers servers = network.MakeServers(
++      [&](std::function<void()> work) { queued.emplace_back(std::move(work)); }, changes);
++  servers.GetServers();
++  ASSERT_EQ(1U, queued.size());
++
++  // A job is destroyed after it ran, which can be after the next pass started
++  std::vector<std::function<void()>> first = std::move(queued);
++  queued.clear();
++  first.front()();
++  servers.GetServers();
++  ASSERT_EQ(1U, queued.size());
++  first.clear();
++
++  servers.GetServers();
++  servers.Refresh();
++  EXPECT_EQ(1U, queued.size());
++}
++
++TEST(TestSMBZeroconfServers, DroppedPassAllowsNextPass)
++{
++  Network network{{{"mint", "local"}}, {{"mint", "192.0.2.11", 445}}};
++  int changes = 0;
++  int runs = 0;
++  CSMBZeroconfServers servers =
++      network.MakeServers([&](std::function<void()>) { ++runs; }, changes);
++
++  servers.GetServers();
++  servers.Refresh();
++  servers.GetServers();
++  EXPECT_EQ(3, runs);
++  EXPECT_EQ(0, network.finds);
++}
++
++TEST(TestSMBZeroconfServers, PassOutlivesServers)
++{
++  Network network{{{"mint", "local"}}, {{"mint", "192.0.2.11", 445}}};
++  int changes = 0;
++  std::vector<std::function<void()>> queued;
++  {
++    CSMBZeroconfServers servers = network.MakeServers(
++        [&](std::function<void()> work) { queued.emplace_back(std::move(work)); }, changes);
++    servers.GetServers();
++  }
++
++  RunQueued(queued);
++  EXPECT_EQ(1, changes);
++}
