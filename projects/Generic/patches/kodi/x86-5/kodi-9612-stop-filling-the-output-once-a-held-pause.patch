@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:51:14 +0000
+Subject: [PATCH] [Hades][ActiveAE] Stop filling the output once a held pause
+ begins
+
+A pause that keeps its sound is two messages for the sink: the one that
+takes the sound back, and then the one that says that the stream is
+paused. In between the sink still took the stream for one that plays.
+With "Keep audio device alive" off, a device that had just given its
+sound back was filled with silence there, up to all that it holds, and
+the sink then waited for that silence to play out before it stopped the
+output. A resume that came meanwhile waited too, up to 150 ms, and the
+sound came back that much after the picture. After some quick pauses it
+added up: 270 to 810 ms late on the simulated device with pauses of 80
+ms every 180 ms, and 3 to 10 packets of E-AC-3, AC-3 and DTS left out.
+
+Take the first message as the pause. Then the message that says so may
+find the output already stopped: it stays open for as long as it would
+have, not closed and opened again at each pause.
+
+Fixes: aee7958f7021 ("ActiveAESink: a pause of passthrough gives back what it had not written")
+Fixes: b2a1fc2e9445 ("ActiveAE: a pause keeps decoded sound, none plays over a stopped picture")
+---
+ .../Engines/ActiveAE/ActiveAESink.cpp         | 22 +++++++++++++++++--
+ .../Engines/ActiveAE/ActiveAESink.h           |  2 ++
+ 2 files changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index d8d2f050c40d644f415750e60025731b35a50388..f04c83971172cde0836409761d96c77a43ae9718 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -440,7 +440,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+             return;
+           }
+           m_sink->GetDelay(held.device);
+-          m_extHeldPause = true;
++          SetHeldPause();
+           msg->Reply(CSinkControlProtocol::ACC, &held, sizeof(held));
+           return;
+         }
+@@ -651,6 +651,10 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+           {
+             m_state = S_TOP_CONFIGURED_SILENCE;
+           }
++          // Hades: a pause that the sink had already stopped the output for (SetHeldPause()): it is
++          // closed when it would have been
++          else if (m_extPaused && m_state == S_TOP_CONFIGURED_IDLE)
++            return;
+           m_extTimeout = 0ms;
+           return;
+         }
+@@ -1860,6 +1864,20 @@ void CActiveAESink::SetStreaming(bool streaming, bool paused)
+     m_extHeldPause = false;
+ }
+ 
++// Hades: a stream is paused with its sound kept (HOLD, HOLDPCM). STREAMPAUSED comes right after, but
++// the sink may run in between: taken for a stream that streams, a device that is not kept alive was
++// filled with silence there, up to all it holds, and the sink then waited for that to play out
++// (Drain()) while the resume had come: the sound came back that much after the picture.
++void CActiveAESink::SetHeldPause()
++{
++  SetStreaming(false, true);
++  SetSilenceTimer();
++  m_extHeldPause = true;
++  // (no more of its silence either, where it was about to write some)
++  if (m_state == S_TOP_CONFIGURED_SILENCE && m_extSilenceTimer.IsTimePast())
++    m_state = S_TOP_CONFIGURED_PLAY;
++}
++
+ std::optional<std::chrono::milliseconds> CActiveAESink::HeldSilenceWait()
+ {
+   // Hades: PCM on an output that could not give back what it held (PcmPause.h)
+@@ -2035,7 +2053,7 @@ void CActiveAESink::HoldPcm(Message* msg)
+   if (!frames.empty())
+     memcpy(reply.data() + sizeof(held), frames.data(), frames.size());
+ 
+-  m_extHeldPause = true;
++  SetHeldPause();
+   // What the device kept (it could not give back, or not all: ALSA through a plugin that cannot
+   // rewind) plays out with the picture stopped, and the silence of the pause is held under it, so
+   // that at the resume the gap before the sound is never less than nothing. What the device keeps
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+index 5a41ef88efb8462fd6cdf7a1c02b9adc0c40b4ed..7cf2d0ea87b006fb33bc35f233eb66d18e564fde 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+@@ -257,6 +257,8 @@ protected:
+   //! Hades: m_extStreaming, which ends a pause that keeps its packets (m_extHeldPause), and
+   //! m_extPaused (STREAMPAUSED: not streaming, and paused)
+   void SetStreaming(bool streaming, bool paused = false);
++  //! Hades: the stream is paused with its sound kept (HOLD, HOLDPCM)
++  void SetHeldPause();
+   //! Hades: the pause that goes before the first packet after a resume (m_resumeGap)
+   void OutputResumeGap();
+   //! Hades: tells the engine, as the state changes, when the output stops and what the sink puts
