@@ -38,6 +38,7 @@ Each of these was checked on the host, with the code that the image runs, or in 
 - **DisplayPort converters** have separate checks for the output mode and the exact picture codes. A successful Standard Dolby Vision test does not qualify a converter for Low-Latency Dolby Vision.
 - **Room correction and the speakers** (level, distance and small speakers with a subwoofer) are tested with filters that I made, on a simulated output that measures when each sample plays. Nobody has listened to them yet, and files exported by REW and Convolver have not been tried.
 - **Video analyzer and chroma** still need a check on a display, including the time each frame takes on integrated graphics.
+- **The picture by hand** (the fine adjustment of a display, tables of greys, `.clf` files, its measured colors, the tone curve, the color and the times of the scenes) is checked against its own arithmetic on a software renderer, and its windows were tried in a virtual machine with an SDR output. I still need to see it on a real display, and to know what it costs on integrated graphics.
 
 ## On my PC (author)
 

@@ -35,6 +35,7 @@ What the connection, the graphics and the display allow, and how to get the most
 - **HDR10+ goes out where the graphics driver can send it with each frame,** otherwise as HDR10; [How it works](how-it-works.md#hdr10) says where. The player information says "HDR10+" while its metadata go out.
 - **The clip trim of level 8** is followed only where it was measured to bring the picture closer to a licensed player; [What has been tested](tested.md#not-tried-on-hardware-yet) lists the cases where it leaves the picture as before, and why.
 - **The video analyzer** measures a few times a second, and less often where a frame would be at risk, so a short flash can come and go between two measures.
+- **The picture by hand** changes the video, not the menus and subtitles. If you type the measured colors of a display while a film plays, the picture follows at once, but what is told to the display of its colors changes with the next video.
 - **A 3D LUT corrects the video, not the menus and subtitles,** and it is not applied where the display maps the picture itself: native Dolby Vision, and HDR that the display maps.
 - **Filmmaker Mode by itself** follows a change of display mode at the start of a video. Where the video plays in the mode of the menus (at the same refresh rate, with *Adjust display refresh rate* off, or *Video at its own rate with VRR* at *Always*), the TV keeps the content type of the menus.
 
