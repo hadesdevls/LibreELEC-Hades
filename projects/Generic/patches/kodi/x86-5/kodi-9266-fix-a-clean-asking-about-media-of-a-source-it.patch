@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Mon, 26 Oct 2026 16:15:46 +0000
+Subject: [PATCH] [Video][Database] Fix a clean asking about media of a source
+ it can't name.
+
+Media can be in a video source with no path above it in the library that
+has content set, such as an extra added from a folder of a source with
+no content. The clean found no source path for it, so it always asked
+whether to remove the media, naming nothing, and shared that answer with
+every other item it couldn't name.
+
+Check the item's parent path instead, removing the media without asking
+when that is still there and naming it when it has gone.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 5b8af56143dea26a8a09234c1a53bdd97b763126)
+
+Hades: the same change; its test gets the video sources as this tree
+does.
+---
+ xbmc/video/VideoDatabase.cpp          |  3 ++-
+ xbmc/video/test/TestVideoDatabase.cpp | 16 ++++++++++++++++
+ 2 files changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index c3868bdaaa301586e427befc76dd5926a5035cd9..cf4fb4370071cdbc4e91834b7a827d53a928071f 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -11304,7 +11304,8 @@ std::vector<int> CVideoDatabase::CleanMediaType(const std::string &mediaType, co
+                             sourcePath.empty() &&
+                             !IsDefaultVideoVersion(m_pDS2->fv(1).get_asInt())};
+ 
+-      if (sourceNotFound && sourcePath.empty())
++      // Without a source path with content set, the parent path is checked and named instead
++      if (sourcePath.empty())
+         sourcePath = parentPath;
+ 
+       int sourcePathID = GetPathId(sourcePath);
+diff --git a/xbmc/video/test/TestVideoDatabase.cpp b/xbmc/video/test/TestVideoDatabase.cpp
+index a04963483c1c292f56471e20dfa54beadd5d2035..ab2955b84aba36ac7a723e98e2e5b6b32f27950e 100644
+--- a/xbmc/video/test/TestVideoDatabase.cpp
++++ b/xbmc/video/test/TestVideoDatabase.cpp
+@@ -1348,6 +1348,22 @@ TEST_F(TestVideoDatabaseClean, KeepsThePathOfAFolderStillOnDiskThatLostItsMedia)
+   EXPECT_GT(m_db.GetPathId(film), 0);
+ }
+ 
++// No path of the source has content set, so the movie's parent path stands in for the source
++TEST_F(TestVideoDatabaseClean, RemovesAMovieThatHasGoneFromASourceWithoutContent)
++{
++  const std::string videos{Folder(m_root, "videos")};
++  CMediaSource source;
++  source.FromNameAndPaths(videos, {videos});
++  CMediaSourceSettings::GetInstance().GetSources("video")->push_back(source);
++  const std::string gone{File(Folder(videos, "Film (2010)"), "Film (2010).mkv")};
++  ASSERT_GT(AddMovie(gone), 0);
++
++  ASSERT_TRUE(XFILE::CFile::Delete(gone));
++  Clean();
++
++  EXPECT_LE(m_db.GetMovieId(gone), 0);
++}
++
+ // Media outside the paths being cleaned is not checked, so the entry of its path must stay too
+ TEST_F(TestVideoDatabaseClean, KeepsThePathOfMediaNotCleaned)
+ {
