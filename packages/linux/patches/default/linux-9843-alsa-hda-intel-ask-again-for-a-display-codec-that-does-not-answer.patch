@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 07:19:38 +0000
+Subject: [PATCH] ALSA: hda/intel: ask again for a display codec that does not
+ answer
+
+The codecs of a controller are looked for once, right after the first
+reset of the link. Issue 48 of LibreELEC Hades, and the same thing told of
+other systems on Alder Lake and Coffee Lake: a virtual machine that was
+given the graphics and the sound controller of its host has sound over
+HDMI at its first start and none from the second on ("no codecs found!",
+or only the analog codec where the PC has one), until the host is started
+again. The graphics are reset between two starts and the controller is
+not, as it has no reset of its own; the codec of the display is in the
+graphics and on a link of its own, and it does not answer the reset of the
+link any more.
+
+When i915 is bound and that codec is missing, take the link and the codec
+down completely and bring them back, up to three times and each time a
+step further: the power of the display codec taken away while the link is
+in reset; the links powered down first; and the controller taken to D3 and
+back. A codec that answered at first is kept. If nothing helps, the log
+says that there is no sound over HDMI or DisplayPort in this start. That
+takes less than 0.1 s, before any codec is used.
+
+A PC whose display codec answers does not get there. Discrete GPUs, which
+may have it at another address, only do when no codec answers at all.
+
+Tested on a model of the controller (tools/regress/linux). Not tried on a
+PC with the problem.
+---
+ sound/hda/controllers/intel.c | 107 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 107 insertions(+)
+
+diff --git a/sound/hda/controllers/intel.c b/sound/hda/controllers/intel.c
+index 5db800f..ebbbc4e 100644
+--- a/sound/hda/controllers/intel.c
++++ b/sound/hda/controllers/intel.c
+@@ -1898,6 +1898,111 @@ static int hda_init_streams(struct azx *chip)
+ 	return 0;
+ }
+ 
++/*
++ * Hades: the codec of the display does not answer
++ *
++ * From Skylake on, the codec of HDMI and DisplayPort is part of the graphics
++ * and is on a link of its own (iDisp), at address 2 of the controller of the
++ * chipset. i915 is bound and has it powered here, so it has to answer the
++ * reset of the link. It does not in a virtual machine that was given both
++ * devices, from its second start on (issue 48): the graphics are reset when
++ * the VM ends and starts, and the controller, which has no reset of its own,
++ * keeps its link running through it. The codec was looked for once, and the
++ * PC had no sound over HDMI until the host was started again.
++ *
++ * Before giving it up, take the link and the codec down completely and bring
++ * them back, each time a step further. Nothing uses the controller yet, and
++ * a PC whose display codec answers never gets here.
++ */
++#define AZX_DISPLAY_CODEC	2
++
++static bool azx_display_codec_missing(struct azx *chip)
++{
++	struct hdac_bus *bus = azx_bus(chip);
++
++	if (chip->driver_type != AZX_DRIVER_SKL || !bus->audio_component)
++		return false;
++	/* the mask of the codecs given as a parameter is what was asked for */
++	if (chip->codec_probe_mask != -1)
++		return false;
++	/* a discrete GPU has no other codec */
++	if (HDA_CONTROLLER_IN_GPU(chip->pci))
++		return !bus->codec_mask;
++	return !(bus->codec_mask & BIT(AZX_DISPLAY_CODEC));
++}
++
++/* power the HD-audio links down; they come up with the end of the reset */
++static void azx_ml_power_down(struct azx *chip)
++{
++	struct hdac_bus *bus = azx_bus(chip);
++	int count, i, timeout;
++	void __iomem *link;
++
++	if (!bus->mlcap)
++		return;
++	count = readl(bus->mlcap + AZX_REG_ML_MLCD) + 1;
++	if (count > 16)		/* no register was there to be read */
++		return;
++	for (i = 0; i < count; i++) {
++		link = bus->mlcap + AZX_ML_BASE + i * AZX_ML_INTERVAL;
++		if (readl(link + AZX_REG_ML_LCAP) & AZX_ML_HDA_LCAP_ALT)
++			continue;
++		writel(readl(link + AZX_REG_ML_LCTL) & ~AZX_ML_LCTL_SPA,
++		       link + AZX_REG_ML_LCTL);
++		for (timeout = 50; timeout; timeout--) {
++			if (!(readl(link + AZX_REG_ML_LCTL) & AZX_ML_LCTL_CPA))
++				break;
++			udelay(10);
++		}
++	}
++}
++
++static void azx_wake_display_codec(struct azx *chip)
++{
++	static const char * const steps[] = {
++		"its power was taken away",
++		"its link was powered down",
++		"the controller was in D3",
++	};
++	struct hdac_bus *bus = azx_bus(chip);
++	unsigned long found = bus->codec_mask;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(steps); i++) {
++		azx_stop_chip(chip);
++		if (i >= 1)
++			azx_ml_power_down(chip);
++		azx_enter_link_reset(chip);
++		display_power(chip, false);
++		if (i >= 2) {
++			pci_save_state(chip->pci);
++			pci_set_power_state(chip->pci, PCI_D3hot);
++			msleep(20);
++			pci_set_power_state(chip->pci, PCI_D0);
++			pci_restore_state(chip->pci);
++			azx_init_pci(chip);
++		} else {
++			usleep_range(5000, 6000);
++		}
++		display_power(chip, true);
++
++		bus->codec_mask = 0;
++		hda_intel_init_chip(chip, true);
++		if (!azx_display_codec_missing(chip)) {
++			dev_info(chip->card->dev,
++				 "the codec of the display did not answer, and does since %s\n",
++				 steps[i]);
++			break;
++		}
++	}
++	if (i == ARRAY_SIZE(steps))
++		dev_warn(chip->card->dev,
++			 "the codec of the display does not answer: no sound over HDMI or DisplayPort in this start\n");
++
++	/* one that answered at first is not lost by this: it is asked again */
++	bus->codec_mask |= found;
++}
++
+ static int azx_first_init(struct azx *chip)
+ {
+ 	int dev = chip->dev_index;
+@@ -2070,6 +2175,8 @@ static int azx_first_init(struct azx *chip)
+ 	snd_hdac_i915_set_bclk(bus);
+ 
+ 	hda_intel_init_chip(chip, (probe_only[dev] & 2) == 0);
++	if (!(probe_only[dev] & 2) && azx_display_codec_missing(chip))
++		azx_wake_display_codec(chip);
+ 
+ 	/* codec detection */
+ 	if (!azx_bus(chip)->codec_mask) {
+-- 
+2.53.0
+

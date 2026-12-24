@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 07:19:38 +0000
+Subject: [PATCH] ALSA: hda/intel: leave the link in reset when a virtual
+ machine ends
+
+The shutdown leaves the link running since 0165c4e19f6e ("ALSA: hda: Fix
+hang during shutdown due to link reset"): the reset hung a PC when a codec
+was still active. On a PC that is harmless, as the firmware starts all of
+it again. In a virtual machine that was given the graphics and the sound
+controller of its host, the graphics are reset next, and the codec of the
+display goes from under a link that runs; the controller has no reset of
+its own ("no available reset mechanism"), and in the next start of the
+virtual machine that codec does not answer (issue 48 of LibreELEC Hades).
+Users of other systems get the sound back when the controller is taken
+from the virtual machine before it ends, while the graphics still work.
+
+Do that from the inside: in a virtual machine, once every codec is
+suspended (their own shutdown does it since b98444ed597d, "ALSA: hda:
+Suspend codec at shutdown"), put the link in reset, as each runtime
+suspend of the controller does. A PC on its own shuts down as before.
+
+Tested on a model of the controller (tools/regress/linux). Not tried on a
+PC with the problem.
+---
+ sound/hda/controllers/intel.c | 25 ++++++++++++++++++++++++-
+ 1 file changed, 24 insertions(+), 1 deletion(-)
+
+diff --git a/sound/hda/controllers/intel.c b/sound/hda/controllers/intel.c
+index ebbbc4e..2265d59 100644
+--- a/sound/hda/controllers/intel.c
++++ b/sound/hda/controllers/intel.c
+@@ -2596,6 +2596,29 @@ static void azx_remove(struct pci_dev *pci)
+ 	}
+ }
+ 
++/*
++ * Hades: in a virtual machine, leave the link in reset at the shutdown
++ *
++ * The link is left running at a shutdown, as resetting it while a codec was
++ * still active hung a PC (0165c4e19f6e). That does no harm where the firmware
++ * starts the devices again. In a virtual machine that was given the graphics
++ * and the controller of its host, the graphics are reset next and the
++ * controller is not, as it has no reset of its own: the codec of the display
++ * goes away from under a link that is running, and does not answer any more in
++ * the next start of the VM (issue 48). Taking the controller away from the VM
++ * before it ends is what its users found to work.
++ *
++ * The codecs are suspended by their own shutdown since b98444ed597d, before
++ * this one. That is asked here, and then this is what each runtime suspend of
++ * the controller does.
++ */
++static bool azx_reset_link_at_shutdown(struct azx *chip)
++{
++	return chip->driver_type == AZX_DRIVER_SKL &&
++		boot_cpu_has(X86_FEATURE_HYPERVISOR) &&
++		!azx_bus(chip)->codec_powered;
++}
++
+ static void azx_shutdown(struct pci_dev *pci)
+ {
+ 	struct snd_card *card = pci_get_drvdata(pci);
+@@ -2610,7 +2633,7 @@ static void azx_shutdown(struct pci_dev *pci)
+ 	hda = container_of(chip, struct hda_intel, chip);
+ 	cancel_delayed_work_sync(&hda->probe_work);
+ 	if (chip->running)
+-		__azx_shutdown_chip(chip, true);
++		__azx_shutdown_chip(chip, !azx_reset_link_at_shutdown(chip));
+ }
+ 
+ /* PCI IDs */
+-- 
+2.53.0
+

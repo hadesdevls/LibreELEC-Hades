@@ -21,6 +21,10 @@
 #           clock than before, the whole rates to the unit, and DisplayPort as it was but for 90 MHz. And the other way:
 #           each mutant of hdmi_clock.py, caught by a check. `hdmi_clock.py <source> table` writes the clock of each mode
 #           before and now, and vblank_rate.py (not a stage) reads on a PC the rate that its output really has.
+#   displaycodec  the codec of the display that does not answer an Intel controller (linux-9843) and the link at the
+#           shutdown of a virtual machine (linux-9844): the functions of the patched intel.c, compiled with a model of
+#           the controller, its links and a codec that comes back after the power, the link, D3 or nothing
+#           (hda_display_codec.py). Ten variants, each caught by a check.
 #   pconpolicy  Dolby Vision through a DisplayPort to HDMI converter on i915 (intel_dv_pcon_policy.h: linux-9976,
 #           9890, 9900, 9901): the header, which only the patches make, from every part of them for it in the order of
 #           scripts/unpack and with -F0, built on the host with a test (pcon_policy_test.c) of the ports that can
@@ -82,7 +86,7 @@
 #           such a controller still takes, none of which writes. And the other way: one mutant for each check marked
 #           "raid-check:" in the header, and the test must fail on every one.
 # usage: run-linux.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
-# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus, intelhdmi, hdmiclock, pconid, lspconls, dphdr and dcetunnel; pconpolicy,
+# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus, intelhdmi, displaycodec, hdmiclock, pconid, lspconls, dphdr and dcetunnel; pconpolicy,
 # pconcommon, sealrules and raidrules need only the recipe and a C compiler. Writes only under $REGRESS_WORK/linux.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -129,7 +133,7 @@ kernel_archive() {
     mkdir "$subset/source" &&
       tar -xf "$tb" --strip-components=1 -C "$subset/source" --wildcards \
           '*/drivers/gpu/drm/amd/display/*' '*/drivers/gpu/drm/amd/include/*' '*/include/linux/hdmi.h' \
-          '*/sound/hda/codecs/hdmi/'{hdmi.c,intelhdmi.c,eld.c,hdmi_local.h} \
+          '*/sound/hda/codecs/hdmi/'{hdmi.c,intelhdmi.c,eld.c,hdmi_local.h} '*/sound/hda/controllers/intel.c' \
           '*/drivers/gpu/drm/i915/display/intel_'{audio,ddi,dp,hdmi,lspcon,color,display_driver}.c \
           '*/drivers/gpu/drm/i915/display/intel_display_types.h' '*/drivers/gpu/drm/drm_edid.c' &&
       tar -cf "$subset/part" -C "$subset" source &&
@@ -140,6 +144,22 @@ kernel_archive() {
   fi
   sha256sum -c --status "$archive.sha256" || { echo "kernel subset differs"; return 1; }
   echo "$archive"
+}
+
+stage_displaycodec() {
+  local T=$RG_W/le-displaycodec S=$RG_W/displaycodec L=$RG_W/logs/displaycodec.log tb
+  rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item displaycodec FAILED "no kernel recipe"; return 1; }
+  tb=$(kernel_archive "$T") || { rg_item displaycodec FAILED "$tb"; return 1; }
+  rg_fresh "$S"
+  tar -xf "$tb" --strip-components=1 -C "$S" --wildcards '*/sound/hda/controllers/intel.c' ||
+    { rg_item displaycodec FAILED "unpack $tb"; return 1; }
+  rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/hda_display_codec.py" "$S"
+  if [ "$(rg_exit "$L")" = 0 ] && [ "$(rg_last "$L")" = 'PASS: display codec of an Intel controller' ] &&
+     [ "$(rg_san "$L")" = 0 ] && ! grep -aq '^FAIL' "$L" && [ "$(grep -ac ': caught by [1-9]' "$L")" = 10 ]; then
+    rg_item displaycodec PASSED "the display codec that does not answer, and the link at the shutdown of a virtual machine"
+  else
+    rg_item displaycodec FAILED "exit $(rg_exit "$L"), $(rg_last "$L")"
+  fi
 }
 
 stage_intelhdmi() {
@@ -732,4 +752,4 @@ stage_raidrules() {
   rg_rm "$T" "$D"
 }
 
-rg_main "dcnhdr10plus intelhdmi hdmiclock pconpolicy pconcommon pconid lspconls dphdr dcetunnel sealrules raidrules" "$@"
+rg_main "dcnhdr10plus intelhdmi displaycodec hdmiclock pconpolicy pconcommon pconid lspconls dphdr dcetunnel sealrules raidrules" "$@"
