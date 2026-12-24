@@ -1467,7 +1467,8 @@ stage_lut3d() {
   v=$(rg_pass "$O/tree.check" '^LUT3D-CHECK PASSED: 0 failed$')
   rg_item lut3d-reference "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/tree.check") checks against the LUT applied in Python; sdr $(grep -a -m1 'sdr (tint)' "$O/tree.check" | grep -o 'at most [^ ]* apart'); ll $(grep -a -m1 '^ok:   ll (tint)' "$O/tree.check" | grep -o 'at most [^ ]* apart')"
   # the mutants: <name> <edit file> <file under tools/dvbridge> <FAIL lines of the test> <of the check>
-  for m in "3dl-order mut-lut-3dl-order.py dvbridge_lut.c 0 3" "range mut-lut-range.py dvbridge_lut.c 0 2"            "bars mut-lut-bars.py dvbridge_render.c 2 0" "codes mut-lut-codes.py dvbridge_render.c 0 1"            "tunnel mut-lut-tunnel.py dvbridge_render.c 2 0" "retry mut-lut-retry.py dvbridge_render.c 3 0"            "curve mut-lut-curve.py dvbridge_lut.c 0 4" "curve-channel mut-lut-curve-channel.py dvbridge_lut.c 0 4"            "cal-fields mut-lut-cal-fields.py dvbridge_lut.c 2 4"; do
+  for m in "3dl-order mut-lut-3dl-order.py dvbridge_lut.c 0 3" "range mut-lut-range.py dvbridge_lut.c 3 2"            "bars mut-lut-bars.py dvbridge_render.c 2 0" "codes mut-lut-codes.py dvbridge_render.c 0 1"            "tunnel mut-lut-tunnel.py dvbridge_render.c 2 0" "retry mut-lut-retry.py dvbridge_render.c 3 0"            "curve mut-lut-curve.py dvbridge_lut.c 5 4" "curve-channel mut-lut-curve-channel.py dvbridge_lut.c 5 4"            "cal-fields mut-lut-cal-fields.py dvbridge_lut.c 2 4" \
+           "half mut-lut-half.py dvbridge_render.c 2 0" "half-key mut-lut-half-key.py dvbridge_render.c 2 0" "shows mut-lut-shows.py dvbridge_lut.c 2 0"; do
     set -- $m
     n=$((n + 1))
     if mutant "lut3d-$1" "$TS/$2" "$3"; then
@@ -1485,7 +1486,7 @@ stage_lut3d() {
     got="$(grep -a -c '^FAIL' "$O/m-no9983.log") $(grep -a -c '^FAIL' "$O/m-no9983.check")"
     if [ "$got" = "8 0" ]; then ok=$((ok + 1)); else echo "mutant no9983: $got lines FAIL (test, check), 8 0 expected"; fi
   else echo "mutant no9983: libplacebo did not build"; fi
-  rg_item lut3d-mutants "$([ $ok = $n ] && echo PASSED || echo FAILED)" "$ok of $n mutants failed as expected (lines FAIL of the test and of the check: a .3dl in its file's order 0 and 3, video levels left out 0 and 2, the bars of Low-Latency 2 and 0, codes before the LUT 0 and 1, HDR over the tunnel 2 and 0, no retry without a LUT that fails 3 and 0, the 1D LUT left out 0 and 4, its green read from the curve of red 0 and 4, the red of a .cal from the column of RGB_G 2 and 4, libplacebo without libplacebo-9983 8 and 0)"
+  rg_item lut3d-mutants "$([ $ok = $n ] && echo PASSED || echo FAILED)" "$ok of $n mutants failed as expected (lines FAIL of the test and of the check: a .3dl in its file's order 0 and 3, video levels left out 3 and 2, the bars of Low-Latency 2 and 0, codes before the LUT 0 and 1, HDR over the tunnel 2 and 0, no retry without a LUT that fails 3 and 0, the 1D LUT left out 5 and 4, its green read from the curve of red 5 and 4, the red of a .cal from the column of RGB_G 2 and 4, the half taken from the whole output 2 and 0, a kept picture taken for its half 2 and 0, a LUT that nothing is seen through taken 2 and 0, libplacebo without libplacebo-9983 8 and 0)"
 }
 
 # The 3D LUT of a display in the video shaders of Kodi's own renderer, the way SDR videos that Kodi draws itself take it
@@ -1529,7 +1530,8 @@ stage_lutsdr() {
            "atlas mut-lutsdr-atlas.py tools/dvbridge/dvbridge_lut_atlas.c 12 15" \
            "shaper mut-lutsdr-shaper.py system/shaders/GLES/2.0/gles_lut3d.frag 0 1" \
            "apply mut-lutsdr-apply.py system/shaders/GLES/2.0/gles_lut3d.frag 8 0" \
-           "beyond mut-lutsdr-beyond.py system/shaders/GLES/2.0/gles_lut3d.frag 3 2"            "curve mut-lutsdr-curve.py system/shaders/GLES/2.0/gles_lut3d.frag 0 4"            "curve-row mut-lutsdr-curve-row.py system/shaders/GLES/2.0/gles_lut3d_curve.frag 0 1"; do
+           "beyond mut-lutsdr-beyond.py system/shaders/GLES/2.0/gles_lut3d.frag 3 2"            "curve mut-lutsdr-curve.py system/shaders/GLES/2.0/gles_lut3d.frag 0 4"            "curve-row mut-lutsdr-curve-row.py system/shaders/GLES/2.0/gles_lut3d_curve.frag 0 1" \
+           "half mut-lutsdr-half.py system/shaders/GLES/2.0/gles_lut3d.frag 8 0"; do
     set -- $m
     n=$((n + 1))
     if lutsdr_copy "$RG_W/mut/lutsdr-$1" && rg_edit "$RG_W/mut/lutsdr-$1/$3" "$TS/$2" > "$RG_W/mut/lutsdr-$1.edit.log" 2>&1; then
@@ -1540,7 +1542,7 @@ stage_lutsdr() {
     echo "mutant $1: $got lines FAIL (test, check), $4 $5 expected"
     if [ "$got" = "$4 $5" ]; then ok=$((ok + 1)); fi
   done
-  rg_item lutsdr-mutants "$([ $ok = $n ] && echo PASSED || echo FAILED)" "$ok of $n mutants failed as expected (lines FAIL of the test and of the check: the input range of a LUT left out 0 and 2, a tetrahedron of other corners 11 and 15, the slices of the table out of place 12 and 15, Nuke's shaper left out 0 and 1, a shader told not to apply the LUT applying it 8 and 0, what is beyond black and white of a limited output lost 3 and 2, the 1D LUT left out 0 and 4, its points read from the first row of their texture 0 and 1)"
+  rg_item lutsdr-mutants "$([ $ok = $n ] && echo PASSED || echo FAILED)" "$ok of $n mutants failed as expected (lines FAIL of the test and of the check: the input range of a LUT left out 0 and 2, a tetrahedron of other corners 11 and 15, the slices of the table out of place 12 and 15, Nuke's shaper left out 0 and 1, a shader told not to apply the LUT applying it 8 and 0, what is beyond black and white of a limited output lost 3 and 2, the 1D LUT left out 0 and 4, its points read from the first row of their texture 0 and 1, the comparison left out of the shader 8 and 0)"
 }
 
 # An 8-bit HLG picture sent as Dolby Vision (dvbridge_gl_widen.c; Kodi's VAAPI renderer, WidenForBridge()): the HLG

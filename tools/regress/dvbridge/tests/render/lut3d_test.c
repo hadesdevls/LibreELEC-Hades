@@ -19,6 +19,11 @@
 //     as without, over the whole picture;
 //   - a LUT set and then taken away gives the picture of none, to the bit;
 //   - a LUT whose shader cannot be made: the picture is drawn without it, and the renderer says so;
+//   - to compare (dvbridge_render_set_lut_half()): the left half of the place of the picture without the LUT and the
+//     right one with it, each to the bit of the picture drawn whole that way; native Dolby Vision, the same bytes;
+//   - dvbridge_lut_at(): what the shader draws, for every kind of file;
+//   - dvbridge_lut_shows(): every good LUT lets a picture be seen; one of zeros, of one value, upside down or that
+//     takes the greys to black does not, and why is said;
 //   - the time of a render with the LUT and without it (informative).
 //
 // Usage: lut3d_test <chart-pq.yuv> <chroma location> <LUT folder> <out folder> [<picture folder of ref_dump>]
@@ -233,12 +238,30 @@ static struct dvbridge_lut* Parse(const char* dir, const char* name, struct dvbr
 
 // ------------------------------------------------------------------------------------------------- drawing
 static const struct dvbridge_view WHOLE = {0, 0, (float)W, (float)H, 0, 0, W, H};
+static struct dvbridge_view g_view = {0, 0, (float)W, (float)H, 0, 0, W, H}; // where DrawPlain() draws it
+static uint64_t g_picture; // and the name that the player gives to it, or none
+
+// a picture that is `left` in the columns of its place before the one in the middle, and `right` in the others, to the
+// bit (what is outside of its place is not of the renderer: its two textures keep there what they had)
+static int Halves(const float* got, const float* left, const float* right)
+{
+  const size_t x = (size_t)g_view.dst_x, half = (size_t)g_view.dst_width / 2;
+  for (size_t y = (size_t)g_view.dst_y; y < (size_t)(g_view.dst_y + g_view.dst_height); ++y)
+  {
+    const size_t at = (y * W + x) * 4, mid = at + half * 4;
+    if (memcmp(got + at, left + at, half * 16) ||
+        memcmp(got + mid, right + mid, ((size_t)g_view.dst_width - half) * 16))
+      return 0;
+  }
+  return 1;
+}
 
 static int DrawPlain(struct gl* g, struct dvbridge_renderer* r, const struct pl_frame* source,
                      const struct dvbridge_plain* plain, const struct dvbridge_lut* lut, float* out, int codes)
 {
   dvbridge_render_set_lut(r, lut);
-  if (!dvbridge_render_plain(r, source, plain, WHOLE, W, H))
+  dvbridge_render_set_picture(r, g_picture);
+  if (!dvbridge_render_plain(r, source, plain, g_view, W, H))
     return 0;
   pl_tex tex = dvbridge_render_hdr10_texture(r);
   const GLuint t = tex ? pl_opengl_unwrap(g->gl->gpu, tex, NULL, NULL, NULL) : 0;
@@ -313,6 +336,45 @@ int main(int argc, char** argv)
             L.cal && L.caltv && L.steep && L.long1d && L.id1d && L.shaper,
         "every good LUT file read");
   Check(refusedAll, "every file that cannot be read exactly refused, with why");
+  // ... and whether a picture is seen through each
+  {
+    struct dvbridge_lut* const good[] = {L.id17, L.id33, L.id65, L.tint, L.crlf, L.video, L.nuke, L.unif, L.madvr,
+                                         L.madvrpq, L.cal, L.caltv, L.long1d, L.id1d, L.shaper};
+    int shows = 1;
+    char why[256];
+    for (size_t i = 0; i < sizeof(good) / sizeof(*good); ++i)
+      if (good[i] && !dvbridge_lut_shows(good[i], why, sizeof why))
+      {
+        printf("not seen through a good one (%zu): %s\n", i, why);
+        shows = 0;
+      }
+    Check(shows, "a picture is seen through every good LUT");
+    // (a projector in HDR that keeps half of the signal; and the files gone wrong)
+    static const struct
+    {
+      const char* what;
+      const char* text;
+      int shows;
+    } files[] = {
+        {"white at half of the signal", "LUT_1D_SIZE 3\n0 0 0\n0.3 0.3 0.3\n0.5 0.5 0.5\n", 1},
+        {"zeros", "LUT_1D_SIZE 3\n0 0 0\n0 0 0\n0 0 0\n", 0},
+        {"one value", "LUT_1D_SIZE 3\n0.6 0.6 0.6\n0.6 0.6 0.6\n0.6 0.6 0.6\n", 0},
+        {"upside down", "LUT_1D_SIZE 3\n1 1 1\n0.5 0.5 0.5\n0 0 0\n", 0},
+        {"greys at black", "LUT_1D_SIZE 6\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0.01 0.01 0.01\n1 1 1\n", 0},
+        {"a table of zeros", "LUT_3D_SIZE 2\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n", 0},
+    };
+    for (size_t i = 0; i < sizeof(files) / sizeof(*files); ++i)
+    {
+      struct dvbridge_lut* lut = dvbridge_lut_parse(files[i].text, strlen(files[i].text), "a.cube", FULL, why, sizeof why);
+      why[0] = 0;
+      const int seen = lut && dvbridge_lut_shows(lut, why, sizeof why);
+      char what[400];
+      snprintf(what, sizeof what, "%s: a picture is %sseen through it%s%s", files[i].what, files[i].shows ? "" : "not ",
+               why[0] ? ": " : "", why);
+      Check(lut && seen == files[i].shows && (seen || why[0]), what);
+      dvbridge_lut_free(&lut);
+    }
+  }
   if (!L.id17 || !L.id33 || !L.id65 || !L.tint || !L.crlf || !L.video || !L.nuke || !L.unif || !L.madvr ||
       !L.madvrpq || !L.cal || !L.caltv || !L.steep || !L.long1d || !L.id1d || !L.shaper)
   {
@@ -469,6 +531,17 @@ int main(int argc, char** argv)
     Check(d0 && d1 && !applied0 && applied1 && !dvbridge_render_lut_failed(r), what);
     if (!d0 || !d1)
       continue;
+    // what is worked out of the LUT without a GPU (what the page of Kodi draws of a file) is what is drawn
+    double furthest = 0.0;
+    for (size_t i = 0; i < N; i += 7)
+    {
+      float at[3];
+      dvbridge_lut_at(way->lut, off + i * 4, at);
+      for (int c = 0; c < 3; ++c)
+        furthest = fmax(furthest, fabs((double)at[c] - (double)with[i * 4 + c]));
+    }
+    snprintf(what, sizeof what, "%s: what dvbridge_lut_at() works out is what is drawn (at most %.2g apart)", way->name, furthest);
+    Check(furthest <= 1.0 / 65536.0, what);
     snprintf(name, sizeof name, "%s-off", way->name);
     const int w0 = Write(out, name, off);
     snprintf(name, sizeof name, "%s-lut", way->name);
@@ -498,6 +571,30 @@ int main(int argc, char** argv)
       }
     }
   }
+
+  // --- to compare: the left half without it, of a picture that fills the output and of one in a place of its own
+  for (int k = 0; k < 2 && dvbridge_render_hdr10_mapping(r, &sdr); ++k)
+  {
+    const char* what = k ? "a picture in a place of its own" : "a picture that fills the output";
+    char said[256];
+    g_view = (struct dvbridge_view){0, 0, (float)W, (float)H, k ? 200 : 0, k ? 100 : 0, k ? 2000 : W, k ? 1124 : H};
+    // (a picture that has a name is taken as it was drawn where nothing changed: whether it is compared has)
+    g_picture = k ? 4242 : 0;
+    const int d0 = DrawPlain(&g, r, &b.frame, &plain, NULL, off, 0) && DrawPlain(&g, r, &b.frame, &plain, L.tint, with, 0);
+    dvbridge_render_set_lut_half(r, true);
+    const int d1 = DrawPlain(&g, r, &b.frame, &plain, L.tint, again, 0);
+    snprintf(said, sizeof said, "%s: its left half without the LUT and its right half with it, to the bit", what);
+    Check(d0 && d1 && dvbridge_render_lut_applied(r) && !Halves(off, with, with) && Halves(again, off, with), said);
+    const int d2 = DrawPlain(&g, r, &b.frame, &plain, NULL, again, 0);
+    snprintf(said, sizeof said, "%s: without a LUT there is nothing to compare, the same picture", what);
+    Check(d2 && Halves(again, off, off), said);
+    dvbridge_render_set_lut_half(r, false);
+    const int d3 = DrawPlain(&g, r, &b.frame, &plain, L.tint, again, 0);
+    snprintf(said, sizeof said, "%s: and then all of it with the LUT again, to the bit", what);
+    Check(d3 && Halves(again, with, with), said);
+  }
+  g_view = WHOLE;
+  g_picture = 0;
 
   // --- kept as 10-bit codes (a 10-bit window in full range): the LUT before the quantization
   {
@@ -615,6 +712,10 @@ int main(int argc, char** argv)
         Check(d0 && drawn && !dvbridge_render_lut_applied(d) && Same(off, with),
               "native Dolby Vision (TV-led) with a LUT set: not applied, the same bytes as without (the tunnel is "
               "bit-exact)");
+        dvbridge_render_set_lut_half(d, true);
+        DRAW_DV(L.tint, with, area);
+        Check(d0 && drawn && Same(off, with), "native Dolby Vision (TV-led), asked to compare: the same bytes");
+        dvbridge_render_set_lut_half(d, false);
         // Low-Latency: to a display of 700 cd/m2 in BT.2020, and with its black (mask_low_latency() lifts it)
         for (int k = 0; k < 2; ++k)
         {
@@ -642,6 +743,12 @@ int main(int argc, char** argv)
           snprintf(name, sizeof name, "%s-lut", tag);
           Write(out, name, with);
           printf("active %s: %u %u %u %u\n", tag, area[0], area[1], area[2], area[3]);
+          dvbridge_render_set_lut_half(d, true);
+          DRAW_DV(L.tint, again, area);
+          dvbridge_render_set_lut_half(d, false);
+          snprintf(what, sizeof what, "%s: to compare, its left half without the LUT and its right half with it, to the bit",
+                   tag);
+          Check(drawn && dvbridge_render_lut_applied(d) && Halves(again, off, with), what);
           DRAW_DV(L.id33, again, area);
           const struct apart ia = Apart(off, again);
           printf("identity %s 33 points: %zu of %zu floats differ (at most %.3g), codes of 10 bits %zu, of 12 bits "

@@ -24,6 +24,8 @@
 //     lutsdr_check.py, which applies the LUT to the picture drawn without it in float64;
 //   - an identity LUT gives every byte of RGBA8 and every code of RGB10_A2 of the picture without it;
 //   - a shader made with the LUT but told not to apply it (a capture) gives the picture without it, to the bit;
+//   - told from which column on to apply it (to compare), what is left of it is the picture without it and the rest the
+//     one with it, to the bit;
 //   - the shaders put together without a LUT have nothing of it; with one, its call comes after the clamp of the
 //     output and before the dither;
 //   - the table: every grid point of the 2D texture as dvbridge_lut_point() gives it; one larger than the GPU takes is
@@ -334,6 +336,7 @@ struct lutgl
   GLuint curveTex; // its 1D LUT (0: none)
   struct dvbridge_lut_atlas atlas;
   int apply;
+  float from; // the column from which on it is applied (CLut3dGLES::SetFrom())
 };
 
 static int LutUpload(const struct dvbridge_lut* lut, struct lutgl* g, char* why, size_t whySize)
@@ -405,8 +408,8 @@ static void LutBind(GLuint p, const struct lutgl* g, int limited)
   glUniform2fv(glGetUniformLocation(p, "m_lut3dIn"), 1, g->atlas.in);
   glUniform4fv(glGetUniformLocation(p, "m_lut3dShaper"), 1, g->atlas.shaper);
   glUniform2fv(glGetUniformLocation(p, "m_lut3dOut"), 1, g->atlas.out);
-  glUniform3f(glGetUniformLocation(p, "m_lut3dSignal"), limited ? (940.0f - 64.0f) / 1023.0f : 1.0f,
-              limited ? 64.0f / 1023.0f : 0.0f, g->apply ? 1.0f : 0.0f);
+  glUniform4f(glGetUniformLocation(p, "m_lut3dSignal"), limited ? (940.0f - 64.0f) / 1023.0f : 1.0f,
+              limited ? 64.0f / 1023.0f : 0.0f, g->apply ? 1.0f : 0.0f, g->from);
   if (g->curveTex)
   {
     glActiveTexture(GL_TEXTURE0 + CURVE_UNIT);
@@ -965,6 +968,16 @@ static void Way(const struct way* w, int all)
               w->name, quiet ? Differ(quiet, off, n) : n);
         free(quiet);
         g.apply = 1;
+        // ... and from the middle of the picture on (to compare)
+        g.from = 0.5f * (float)W;
+        float* half = Picture(w, &g, GL_RGBA32F, &w2, &h2, NULL);
+        int right = half != NULL;
+        for (size_t p = 0; right && p < n; ++p)
+          right = !memcmp(half + p * 4, ((float)(p % (size_t)W) + 0.5f < g.from ? off : got) + p * 4, 4 * sizeof(float));
+        Check(right && !SameBits(off, got, n), "%s: from the middle on: the picture without the LUT left of it and with it right of it, to the bit",
+              w->name);
+        free(half);
+        g.from = 0.0f;
         // the time of a picture with it and without it (informative: the software renderer)
         if (all)
           Time(w, &g, W, H);

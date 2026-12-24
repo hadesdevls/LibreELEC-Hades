@@ -5,5 +5,5 @@
 # even where it is told not to (a picture drawn elsewhere than into the window). That picture must differ from the one
 # without the LUT, on every way.
 PAIRS = [
-    ("  if (m_lut3dSignal.z < 0.5)\n    return signal;\n", ""),
+    ("  if (m_lut3dSignal.z < 0.5 || gl_FragCoord.x < m_lut3dSignal.w)", "  if (gl_FragCoord.x < m_lut3dSignal.w)"),
 ]
