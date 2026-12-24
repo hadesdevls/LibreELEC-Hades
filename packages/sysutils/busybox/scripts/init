@@ -2682,10 +2682,48 @@ hades_sb_proof() {
 # is read back from there. Where the two cannot be made to agree in this start (a copy that cannot be read, a client
 # that fails, as where the policy cannot be put back), HADES_UPDATE_UNSURE says why, and no update is installed in this
 # start (hades_update_gate): it waits in the update folder.
+# It is kept as the other decisions of the boot partition (hades_decision: hades-update-anchor and its second copy, not
+# signed here, since the policy carries the signatures of the root keys). The file of before 3.0 is still read where that is
+# not there, and written, for a system of before 3.0 that somebody goes back to; where it says something else (that system
+# took a newer policy), the client looks at it first. Where neither copy is whole, no update is installed in this start,
+# and they are written again from what the client says, or taken away where it has nothing to keep.
 HADES_UPDATE_ANCHOR=/flash/hades-update-anchor.json
 HADES_UPDATE_UNSURE=""
+
+# the anchor to the file $1, and to $1.old the file of before 3.0 where it is another one: 0; 1: there is none; 2: it
+# cannot be read
+hades_anchor_read() {
+  rm -f "$1.old"
+  hades-verity get /flash hades-update-anchor >"$1" 2>/dev/null
+  case $? in
+    0)
+      [ ! -f "$HADES_UPDATE_ANCHOR" ] || [ "$(md5sum <"$1")" = "$(md5sum <"$HADES_UPDATE_ANCHOR")" ] ||
+        cp "$HADES_UPDATE_ANCHOR" "$1.old"
+      return 0 ;;
+    1) ;;
+    *) rm -f "$1"; return 2 ;;
+  esac
+  rm -f "$1"
+  [ -f "$HADES_UPDATE_ANCHOR" ] || return 1
+  cp "$HADES_UPDATE_ANCHOR" "$1" && [ "$(md5sum <"$1")" = "$(md5sum <"$HADES_UPDATE_ANCHOR")" ] && return 0
+  rm -f "$1"
+  return 2
+}
+
+# the file $1 kept as the anchor, and read back
+hades_anchor_keep() {
+  hades_flash_open hades-verity put /flash hades-update-anchor <"$1" 2>/dev/null
+  hades_flash_open hades_anchor_keep_old "$1"
+  [ "$(hades-verity get /flash hades-update-anchor 2>/dev/null | md5sum)" = "$(md5sum <"$1")" ]
+}
+
+hades_anchor_keep_old() {
+  cp "$1" "$HADES_UPDATE_ANCHOR.new" && sync && mv -f "$HADES_UPDATE_ANCHOR.new" "$HADES_UPDATE_ANCHOR"
+  rm -f "$HADES_UPDATE_ANCHOR.new"
+}
+
 hades_update_anchor() {
-  local kept="$HADES_UPDATE_TRUST/policy.json" dir=/tmp/hades-anchor log=/tmp/hades-anchor.log q w sum said
+  local kept="$HADES_UPDATE_TRUST/policy.json" dir=/tmp/hades-anchor log=/tmp/hades-anchor.log q w sum said there why=""
   [ "$LIVE" = "yes" ] && return 0
   [ -n "$disk" ] || return 0
   # (a link in the place of the folder would have the client read another policy: moved aside, and the policy put back
@@ -2700,44 +2738,51 @@ hades_update_anchor() {
       return 0
     fi
   fi
-  [ -f "$kept" ] || [ -f "$HADES_UPDATE_ANCHOR" ] || return 0
+  hades_anchor_read /tmp/hades-anchor-in
+  there=$?
+  [ -f "$kept" ] || [ $there != 1 ] || return 0
   [ -f "/sysroot$HADES_UPDATE_CLIENT" ] && [ -x /sysroot/usr/bin/python3 ] || return 0
   # (the two the same: nothing to do. Only for a policy kept that is a regular file and not a link, as the client reads
   # it: a link to a copy of the boot partition's bytes is not read by the client, which would then trust the keys of the
   # image, with no floor and nothing revoked; and only for two that could both be read)
-  if [ -f "$kept" ] && [ ! -L "$kept" ] && [ -f "$HADES_UPDATE_ANCHOR" ] && sum=$(md5sum <"$kept" 2>/dev/null) &&
-     [ "$sum" = "$(md5sum <"$HADES_UPDATE_ANCHOR" 2>/dev/null)" ]; then
+  if [ -f "$kept" ] && [ ! -L "$kept" ] && [ $there = 0 ] && sum=$(md5sum <"$kept" 2>/dev/null) &&
+     [ "$sum" = "$(md5sum </tmp/hades-anchor-in 2>/dev/null)" ] && [ ! -e /tmp/hades-anchor-in.old ]; then
+    # (the first start of 3.0: from the file of before to the two copies)
+    [ -e /flash/hades-update-anchor ] && [ -e /flash/hades-update-anchor.2 ] || hades_anchor_keep /tmp/hades-anchor-in
     return 0
   fi
   rm -rf "$dir"
   rm -f "$log"
   if ! ( umask 077 && mkdir -p "$HADES_UPDATE_TRUST" ) || ! mkdir -m 0700 "$dir"; then
     HADES_UPDATE_UNSURE="the trust of the updates could not be checked against its copy in the boot partition (a folder could not be made)"
-  elif [ -f "$HADES_UPDATE_ANCHOR" ] &&
-       ! { cp "$HADES_UPDATE_ANCHOR" "$dir/anchor-in" && [ "$(md5sum <"$dir/anchor-in")" = "$(md5sum <"$HADES_UPDATE_ANCHOR")" ]; }; then
-    HADES_UPDATE_UNSURE="the copy of the trust of the updates in the boot partition could not be read"
   else
+    [ $there != 2 ] || why="the copy of the trust of the updates in the boot partition cannot be read"
     # (the storage is the same in the system that runs: the same paths)
     w=$HADES_SB_WORK
     HADES_SB_WORK=$dir
-    hades_in_sysroot "$log" /usr/bin/python3 -I "$HADES_UPDATE_CLIENT" anchor /tmp/anchor-in /tmp/anchor-out ||
-      HADES_UPDATE_UNSURE="the trust of the updates could not be checked against its copy in the boot partition"
+    for q in /tmp/hades-anchor-in.old /tmp/hades-anchor-in; do
+      [ -f "$q" ] || [ "$q" = /tmp/hades-anchor-in ] || continue
+      rm -f "$dir/anchor-in" "$dir/anchor-out"
+      if [ -f "$q" ] && ! cp "$q" "$dir/anchor-in"; then
+        HADES_UPDATE_UNSURE="the copy of the trust of the updates in the boot partition could not be read"
+        break
+      fi
+      hades_in_sysroot "$log" /usr/bin/python3 -I "$HADES_UPDATE_CLIENT" anchor /tmp/anchor-in /tmp/anchor-out ||
+        HADES_UPDATE_UNSURE="the trust of the updates could not be checked against its copy in the boot partition"
+    done
     HADES_SB_WORK=$w
   fi
   said=$(tail -n 1 "$log" 2>/dev/null | sed 's/^hades_update: //')
   if [ -z "$HADES_UPDATE_UNSURE" ] && [ -f "$dir/anchor-out" ]; then
-    sum=$(md5sum <"$dir/anchor-out" | awk '{ print $1 }')
-    if mount -o remount,rw /flash; then
-      cp "$dir/anchor-out" "$HADES_UPDATE_ANCHOR.new" && sync && mv -f "$HADES_UPDATE_ANCHOR.new" "$HADES_UPDATE_ANCHOR"
-      rm -f "$HADES_UPDATE_ANCHOR.new"
-      sync
-      mount -o remount,ro /flash
-    fi
-    [ "$(hades_md5_of "$HADES_UPDATE_ANCHOR")" = "$sum" ] ||
+    hades_anchor_keep "$dir/anchor-out" ||
       said="the policy kept could not be written to the boot partition, whose copy stays as it was: tried again at the next start"
+  elif [ -z "$HADES_UPDATE_UNSURE" ] && [ $there = 2 ]; then
+    # (nothing to write in the place of two copies that say nothing: the next start is as one without them)
+    hades_flash_open hades-verity drop /flash hades-update-anchor
   fi
   rm -rf "$dir"
-  rm -f "$log"
+  rm -f "$log" /tmp/hades-anchor-in /tmp/hades-anchor-in.old
+  [ -z "$why" ] || HADES_UPDATE_UNSURE=${HADES_UPDATE_UNSURE:-$why}
   if [ -n "$HADES_UPDATE_UNSURE" ]; then
     hades_update_say "$HADES_UPDATE_UNSURE: no update is installed in this start${said:+ ($said)}"
   else

@@ -25,7 +25,8 @@
 #   ui       Settings > LibreELEC > Updates (modules/updates.py) with ui_test.py, the same way; without 9200, 9201, 9610
 #            and 9612 (and 9613, 9730, 9731 and the patches made on top of them) it must fail
 #   init     what the init of the initramfs adds to an update (init_test.sh, with the busybox of the initramfs of the
-#            build folder): every check, and each of its mutations caught; the init of REGRESS_UPDATE_BEFORE must fail
+#            build folder and the hades-verity of the tree): every check, and each of its mutations caught; the init of
+#            REGRESS_UPDATE_BEFORE must fail
 #   channel  the root keys in the image (channel_test.sh on packages/sysutils/hades-update-channel); the package at
 #            REGRESS_UPDATE_BEFORE must fail
 #   compat   the clients of the published releases 1.2 to 1.3.2 (REGRESS_UPDATE_PUBLISHED: each rebuilt from the commit
@@ -232,11 +233,13 @@ stage_init() {
   : "${REGRESS_LE_BUILD:?set REGRESS_LE_BUILD to a LibreELEC build folder}"
   bb=$REGRESS_LE_BUILD/initramfs/usr/bin/busybox
   [ -x "$bb" ] || { rg_item init FAILED "no busybox of the initramfs ($bb)"; return 1; }
-  rg_le_tree "$T" packages/sysutils/busybox/scripts/init
+  rg_le_tree "$T" packages/sysutils/busybox/scripts/init packages/sysutils/hades-verity/src/hades-verity.c
+  gcc -O2 -std=gnu11 -Wall -Wextra -Werror -o "$T/hades-verity" "$T/packages/sysutils/hades-verity/src/hades-verity.c" ||
+    { rg_item init FAILED "hades-verity does not compile"; return 1; }
   git -C "$REGRESS_LE_GIT" show "$BEFORE:packages/sysutils/busybox/scripts/init" > "$T/init.before" ||
     { rg_item init FAILED "no init at $BEFORE"; return 1; }
   L=$RG_W/logs/init.log
-  rg_log "$L" bash "$HERE/init_test.sh" "$bb" "$T/packages/sysutils/busybox/scripts/init"
+  rg_log "$L" bash "$HERE/init_test.sh" "$bb" "$T/packages/sysutils/busybox/scripts/init" "$T/hades-verity"
   v=$(rg_pass "$L" '^[1-9][0-9]* of [1-9][0-9]* mutations caught$' '^  FAIL|NOT caught|^INIT FAILED')
   rg_item init "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -c '^  ok ' "$L") checks"
   L=$RG_W/logs/init-before.log
