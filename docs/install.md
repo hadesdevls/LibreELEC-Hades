@@ -17,6 +17,8 @@ A USB drive of 8 GB or more is enough; a USB SSD runs more smoothly than a stick
 
 Run `LibreELEC-Hades-Installer.exe`. It lists your drives with their model, size and serial number, asks you to type a word before it touches anything, writes the image, and checks what it wrote. It can also update LibreELEC Hades on a drive without touching your settings, [move it to another disk](#move-to-another-disk) with everything it has (since 3.0), download a release (*Download...*, the newest or an earlier one that has not been withdrawn, kept only when it matches the signed list), restart the PC once into LibreELEC Hades, and remove LibreELEC Hades. It speaks 15 languages.
 
+The program alone is enough. Since 3.0, with no image next to it, its main button is *Download and install* (*Download and update* on a drive that has LibreELEC Hades): it gets the newest release, checks its signature and its checksum, and goes on with the drive that you chose, with the same question before anything is erased.
+
 ## With Linux
 
 `LibreELEC-Hades-Installer.py` is one Python program (Python 3.8 or newer, nothing else to install). Since 3.0, started with nothing else (`python3 LibreELEC-Hades-Installer.py`, without sudo) it opens a window where Python has Tk (`python3-tk`, `python3-tkinter` or `tk`, by the distribution), and a menu in the terminal where it has not. The window runs as you: only what works on a drive has the rights of root, and your system asks for them. What follows are its commands; those that write to a drive or read a whole one need root (sudo).

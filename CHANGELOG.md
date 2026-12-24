@@ -123,7 +123,7 @@ The system file is checked as it is read, one setting says how much protection y
 **The installers**
 
 - **All you need is still the image,** and any program that writes disk images will do. The installers make it easier.
-- **The installer for Windows** has a new window with two parts, install and tools. It says what you will have with the graphics card and the display of this PC, how fast the drive reads and writes, and what to do when it ends.
+- **The installer for Windows** has a new window with two parts, install and tools. It says what you will have with the graphics card and the display of this PC, how fast the drive reads and writes, and what to do when it ends. With no image next to it, one button downloads the newest release, checks it and goes on with the drive that you chose, with the same question before anything is erased.
 - **The installer for Linux** has a window too, or a menu in the terminal. It runs as you and asks for the rights of root only for what works on a drive.
 - **Both can now:** leave the language, the network and the Wi-Fi ready before the first start; keep part of a USB drive as a space for films that Windows sees; move LibreELEC Hades to a larger disk with all it has; copy your settings to a file with a password and put them back; check a drive and repair it; save its diagnostics on this PC; and overwrite what a drive held before you give it away.
 - **An update keeps every choice** that you made of the boot menu, the seal and Secure Boot.

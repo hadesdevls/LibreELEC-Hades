@@ -697,6 +697,253 @@ namespace Hades.Installer
                 Channel.TestRoots = null;
                 if (Directory.Exists(dir)) Directory.Delete(dir, true);
             }
+            OneTouch(directory);
+        }
+
+        // "Download and install" and "Download and update", in the window with no image next to the program: what comes after the button is
+        // what the same drive has with the image there, with the same question before anything is written; and what is not to go on, does not.
+        static void OneTouch(string directory)
+        {
+            string dir = Path.Combine(directory, "one-touch"), name = "LibreELEC-Hades-2.0-Generic.x86_64.img.gz";
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+            Directory.CreateDirectory(dir);
+            byte[] packed, raw = SameImage();
+            using (var to = new MemoryStream())
+            {
+                using (var gz = new System.IO.Compression.GZipStream(to, System.IO.Compression.CompressionMode.Compress)) gz.Write(raw, 0, raw.Length);
+                packed = to.ToArray();
+            }
+            byte[][] images;
+            Server s = Channel3(out images);
+            byte[] list = Catalog(Entry("1.4", 1040099, images[0]), Entry("2.0", 2000099, packed));
+            s.Files[Base + "hades-releases.json"] = list;
+            s.Files[Base + "hades-releases.json.sig"] = CatalogSignature(RelSeed, list);
+            string address = "https://github.com/hadesdevls/LibreELEC-Hades/releases/download/v" + name;
+            s.Files[address] = packed;
+
+            PartitionInfo system, storage;
+            var data = new MainForm.TestData();
+            data.Spare = 700L << 30;
+            DiskInfo stick = Make(3, "USB Flash Drive 32GB", 7, 29, 'X'), other = Make(4, "Samsung T7", 7, 931, 'Y'), usb = HadesDisk(5, '\0', out system, out storage),
+                     inner = Make(1, "WD Blue SN580 1TB", 17, 931, 'Z');
+            usb.BusType = 7;
+            usb.HasHades = true;
+            data.Disks.AddRange(new[] { stick, other, usb, inner });
+            var windows = new List<DownloadForm>();
+            var ways = new List<bool>();
+            data.Download = delegate(bool atOnce)
+            {
+                ways.Add(atOnce);
+                var form = new DownloadForm(s.Open, Base, dir, atOnce);
+                windows.Add(form);
+                return form;
+            };
+            MainForm.TestData before = MainForm.Test;
+            var orders = new List<string>();
+            string asked = "";
+            bool yes = true;
+            Action<DownloadForm> there = null;      // what the person does in the window of the download (null: nothing)
+            int waits = 0;                          // ... and for how long the window has waited for them, where it should not
+            var person = new System.Windows.Forms.Timer { Interval = 40 };
+            person.Tick += delegate
+            {
+                foreach (System.Windows.Forms.Form f in Forms())
+                {
+                    var question = f as ConfirmForm;
+                    var download = f as DownloadForm;
+                    if (question != null && question.Visible)
+                    {
+                        asked += "[" + question.Said + "]";
+                        if (yes) question.AnswerYes(); else question.Close();
+                    }
+                    if (download != null && download.Visible && there != null) there(download);
+                    // (it would be open for ever, and this test with it)
+                    else if (download != null && download.Visible && download.Answered && !download.Downloading && ++waits > 100) { asked += "[the download waits]"; download.ClickCancel(); }
+                }
+            };
+            Release.TestKeys = new[] { Ed25519.PublicKey(RelSeed) };
+            Channel.TestRoots = new[] { Ed25519.PublicKey(RootSeed) };
+            MainForm.Test = data;
+            Operations.Asked = delegate(string what) { orders.Add(what); };
+            person.Start();
+            string image = Path.Combine(dir, name);
+            Action clean = delegate
+            {
+                ImageFile.Release();
+                foreach (string f in Directory.GetFiles(dir)) File.Delete(f);
+                orders.Clear();
+                windows.Clear();
+                ways.Clear();
+                asked = "";
+                waits = 0;
+                yes = true;
+                there = null;
+            };
+            // one run: the window without an image (or with it), a drive, the button, and what came of it
+            Func<string, DiskInfo, string, Action<MainForm>, string> run = delegate(string with, DiskInfo disk, string place, Action<MainForm> then)
+            {
+                using (var form = new MainForm(with))
+                {
+                    form.Show();
+                    Pump(delegate { return !form.Scanning; }, 60);
+                    if (place.Length > 0) form.ShowInternal();
+                    if (disk != null) form.SelectDisk(disk);
+                    if (place == "whole") form.ChooseWhole();
+                    Pump(delegate { return !form.Scanning && (form.GoReady || form.UpdateReady); }, 60);
+                    bool update = form.UpdateReady;
+                    string button = update ? form.UpdateText : form.GoText;
+                    orders.Clear();
+                    asked = "";
+                    if (update) form.PressUpdate(); else form.PressGo();
+                    if (then != null) then(form);
+                    Pump(delegate { return orders.Count > 0; }, then == null ? 20 : 2);
+                    Pump(delegate { return true; }, 1);
+                    return button + ": " + string.Join("; ", orders.ToArray()) + "; " + asked;
+                }
+            };
+            try
+            {
+                foreach (var way in new[] { new { Disk = stick, Place = "" }, new { Disk = usb, Place = "" }, new { Disk = inner, Place = "whole" } })
+                {
+                    clean();
+                    string got = run(null, way.Disk, way.Place, null);
+                    bool once = ways.Count == 1 && ways[0];
+                    string by = run(image, way.Disk, way.Place, null);
+                    bool verified = File.Exists(image) && Release.Check(image, Engine.FileHash(image, null, null), Release.PublisherKeys()).Result == Origin.Verified;
+                    string word = way.Disk == usb ? "Update" : "Install", want = way.Disk == usb ? "Download and update" : "Download and install";
+                    Check("one touch: \"" + want + "\" on " + way.Disk.Name + " downloads the newest release and asks the very same as with the image there: " + got.Replace("\r\n", " / "),
+                          once && verified && got.StartsWith(want + ": ") && by.StartsWith(word + ": ") && got.Substring(want.Length) == by.Substring(word.Length) &&
+                          got.Contains(" <- " + name) && asked.Length > 0 && ways.Count == 1);
+                }
+
+                clean();
+                yes = false;
+                string no = run(null, stick, "", null);
+                Check("... a \"no\" to that question writes nothing, and the image is there for the next time", no.EndsWith("]") && no.StartsWith("Download and install: ; [") && File.Exists(image));
+
+                // nothing was chosen yet (there are two drives): the window waits for the drive, with the image there
+                clean();
+                string later = run(null, null, "", delegate(MainForm form)
+                {
+                    Pump(delegate { return !form.Scanning && form.GoText == "Install"; }, 60);
+                    Pump(delegate { return false; }, 1);
+                    Check("... with no drive chosen, it is downloaded and the window waits for one, without asking anything: " + form.GoText + ", " + form.StatusText,
+                          File.Exists(image) && asked.Length == 0 && orders.Count == 0 && form.GoText == "Install" && !form.GoReady && form.ListShows && form.StatusText.Contains("Choose a drive"));
+                    form.SelectDisk(other);
+                    Pump(delegate { return form.GoReady; }, 30);
+                    form.PressGo();
+                });
+                Check("... and with one chosen then, it is asked about and written: " + (orders.Count > 0 ? orders[0] : "nothing"),
+                      orders.Count == 1 && orders[0].StartsWith("whole Usb disk 4 ") && later.Contains("Samsung T7"));
+
+                // room on a disk: how much is for Hades has still to be chosen, so nothing is asked yet
+                clean();
+                run(null, inner, "beside", delegate(MainForm form)
+                {
+                    Pump(delegate { return !form.Scanning && form.GoText != "Download and install" && form.GoReady; }, 60);
+                    Pump(delegate { return false; }, 1);
+                    Check("... where the space for Hades is still to be chosen, the window waits for it: " + form.GoText + ", " + form.SizeControl.Value + " GB",
+                          asked.Length == 0 && orders.Count == 0 && form.GoText == "Make room and install" && form.SizeControl.Visible && form.SizeControl.Value == 64);
+                    // (a number that may not be, typed and not left, with no window in between: the nearest is asked about, and used)
+                    Type(form.SizeControl.Box, "3");
+                    form.PressGo();
+                    Pump(delegate { return orders.Count > 0; }, 20);
+                    Check("... and what is chosen there is asked about and done: " + string.Join("; ", orders.ToArray()),
+                          orders.Count == 1 && orders[0].StartsWith("beside disk 1 volume Z storage " + (8L << 30) + " ") && asked.Contains("8.1 GB smaller"));
+                });
+
+                // something else was chosen while the image was looked at
+                clean();
+                string changed = run(null, stick, "", delegate(MainForm form) { form.SelectDisk(other); });
+                Check("... with another drive chosen while the image is looked at, nothing is asked by itself about either", changed == "Download and install: ; " && File.Exists(image));
+                clean();
+                changed = run(null, stick, "", delegate(MainForm form) { form.Go(Page.Tools); });
+                Check("... nor from another page", changed == "Download and install: ; ");
+                clean();
+                changed = run(null, stick, "", delegate(MainForm form) { data.Disks.Remove(stick); form.DevicesChangedForTest(); });
+                data.Disks.Insert(0, stick);
+                Check("... nor when the drive was taken out", changed == "Download and install: ; ");
+
+                // stopped half way: the window of the download stays, and then the one of the program, as they were
+                clean();
+                HoldStream held = null;
+                Channel.Opener slow = delegate(string url, long from)
+                {
+                    if (url != address) return s.Open(url, from);
+                    var a = new Channel.Answer { Ranged = true, Body = held = new HoldStream(packed, packed.Length / 3) };
+                    HoldStream h = held;
+                    a.Abort = delegate { h.Dropped.Set(); };
+                    return a;
+                };
+                Func<bool, DownloadForm> quick = data.Download;
+                data.Download = delegate(bool atOnce) { ways.Add(atOnce); return new DownloadForm(slow, Base, dir, atOnce); };
+                string stopped = "", left = "";
+                there = delegate(DownloadForm form)
+                {
+                    if (stopped.Length == 0 && form.Downloading && File.Exists(image + ".part")) { stopped = "stopped"; form.ClickCancel(); }
+                    else if (stopped.Length > 0 && !form.Downloading) { left = form.StatusText + (File.Exists(image + ".part") ? " BUT the part is there" : ""); form.ClickCancel(); }
+                };
+                string after = "";
+                string half = run(null, stick, "", delegate(MainForm form) { after = form.GoText + ", " + form.GoReady; });
+                Check("... it can be stopped half way: nothing is kept, nothing is asked, and the window is as it was: " + left + " " + after,
+                      left == "Stopped. Nothing was kept." && half == "Download and install: ; " && after == "Download and install, True" && Directory.GetFiles(dir).Length == 0);
+                data.Download = quick;
+
+                // no network: it says so, and goes on from there by itself once there is
+                clean();
+                s.Broken = true;
+                string trouble = "";
+                there = delegate(DownloadForm form)
+                {
+                    if (!form.Answered || form.Downloading || trouble.Length > 0) return;
+                    trouble = form.Said;
+                    s.Broken = false;
+                    form.Start();
+                };
+                string back = run(null, stick, "", null);
+                Check("... with no network it says so, and \"Try again\" goes on to the end: " + trouble, trouble.Contains("could not be reached") && ways.Count == 1 &&
+                      back.StartsWith("Download and install: whole Usb disk 3 <- " + name));
+
+                // what comes is not what the signed list says, or the list is not signed: it is not kept, and nothing is asked
+                clean();
+                byte[] wrong = (byte[])packed.Clone();
+                wrong[wrong.Length / 2] ^= 1;
+                s.Files[address] = wrong;
+                string refused = "";
+                there = delegate(DownloadForm form)
+                {
+                    if (!form.Answered || form.Downloading || refused.Length > 0) return;
+                    refused = form.StatusText + form.Said;
+                    form.ClickCancel();
+                };
+                string bad = run(null, stick, "", null);
+                Check("... what is not the image of the signed list is not kept, and nothing is asked: " + refused, refused.Contains("NOT the image of the signed list") &&
+                      bad == "Download and install: ; " && Directory.GetFiles(dir).Length == 0);
+                s.Files[address] = packed;
+                clean();
+                s.Files[Base + "hades-releases.json.sig"] = CatalogSignature(OtherSeed, list);
+                refused = "";
+                there = delegate(DownloadForm form)
+                {
+                    if (!form.Answered || form.Downloading || refused.Length > 0) return;
+                    refused = form.StatusText + form.Said;
+                    form.ClickCancel();
+                };
+                bad = run(null, stick, "", null);
+                Check("... with a list that LibreELEC Hades did not sign nothing is downloaded: " + refused, refused.Contains("NOT signed by LibreELEC Hades") &&
+                      bad == "Download and install: ; " && Directory.GetFiles(dir).Length == 0);
+                s.Files[Base + "hades-releases.json.sig"] = CatalogSignature(RelSeed, list);
+            }
+            finally
+            {
+                person.Dispose();
+                Operations.Asked = null;
+                MainForm.Test = before;
+                Release.TestKeys = null;
+                Channel.TestRoots = null;
+                ImageFile.Release();
+                if (Directory.Exists(dir)) Directory.Delete(dir, true);
+            }
         }
 
         // A body that waits, after so many bytes, until the answer is dropped (a download caught half way, for a picture)
@@ -762,6 +1009,16 @@ namespace Hades.Installer
                     a.Abort = delegate { h.Dropped.Set(); };
                     return a;
                 };
+                // (the window with no image next to the program, which downloads it with its main button)
+                using (var form = new MainForm(null))
+                {
+                    form.Show();
+                    form.SelectFirst();
+                    Save(form, Path.Combine(directory, "1b-no-image" + (form.UpdateReady ? "-with-hades" : "") + ".png"));
+                    form.ShowInternal();
+                    form.SelectFirst();
+                    Save(form, Path.Combine(directory, "1c-no-image-internal.png"));
+                }
                 using (var form = new DownloadForm(open, Base, dir))
                 {
                     form.Show();

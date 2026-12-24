@@ -185,7 +185,7 @@ namespace Hades.Installer
             rail.Controls.AddRange(new Control[] { railInstall, railTools, railRestart, railLanguage });
 
             imageBox.Paint += PaintImage;
-            download.Click += delegate { ChooseDownload(); };
+            download.Click += delegate { if (ChooseDownload()) LoadDisks(); };
             imageButton.Click += delegate { ChooseImage(); };
             imageBox.Controls.AddRange(new Control[] { imageName, imageLabel, download, imageButton });
 
@@ -226,11 +226,11 @@ namespace Hades.Installer
             films.Click += delegate { Go(Page.Films); };
             optionsPage.Controls.AddRange(new Control[] { back, optionsTitle, ready, films, optionsBox });
 
-            go.Click += delegate { Start(); };
+            go.Click += delegate { if (Missing) DownloadAnd(Next.Install); else Start(); };
             go.OnBlack = true;
             update.OnBlack = true;
             update.Visible = false;
-            update.Click += delegate { StartUpdate(); };
+            update.Click += delegate { if (Missing) DownloadAnd(Next.Update); else StartUpdate(); };
             hero.Controls.AddRange(new Control[] { update, go });
 
             close.Click += delegate { Close(); };
@@ -346,7 +346,6 @@ namespace Hades.Installer
             films.Text = L.T("Space for films");
             secureBox.Text = L.T("Start with Secure Boot");
             diagnostics.Text = L.T("Save diagnostics");
-            update.Text = L.T("Update");
             close.Text = L.T("Close");
             ToolWords();
         }
@@ -504,16 +503,51 @@ namespace Hades.Installer
             return best;
         }
 
-        // An image downloaded from the releases of LibreELEC Hades (DownloadForm), with the signed list that vouches for it next to it
-        void ChooseDownload()
+        // An image downloaded from the releases of LibreELEC Hades (DownloadForm), with the signed list that vouches for it next to it.
+        // atOnce: the newest one, without choosing. Whether there is one now.
+        bool ChooseDownload(bool atOnce = false)
         {
-            if (busy) return;
-            using (var form = new DownloadForm())
+            if (busy) return false;
+            using (DownloadForm form = Test != null && Test.Download != null ? Test.Download(atOnce) : new DownloadForm(atOnce))
             {
-                if (form.ShowDialog(this) != DialogResult.OK || form.ImagePath == null) return;
+                if (form.ShowDialog(this) != DialogResult.OK || form.ImagePath == null) return false;
                 SetImage(form.ImagePath);
-                LoadDisks();
+                return true;
             }
+        }
+
+        // There is no image next to the program: its main button downloads it first
+        bool Missing { get { return imageState == "none"; } }
+
+        // "Download and install", "Download and update": the download, and then what the button would have done with the image there, on the
+        // drive that was chosen when it was pressed. What comes down is looked at as any other image, and the question about that drive
+        // comes as always (GoOn). With no drive chosen, or where the space for Hades has still to be chosen, the window waits for that.
+        void DownloadAnd(Next then)
+        {
+            var disk = list.SelectedItem as DiskInfo;
+            if (!ChooseDownload(true)) return;
+            if (disk != null) { next = then; nextDisk = disk; }
+            LoadDisks();
+            if (disk == null) list.Focus();
+        }
+
+        // What comes once the image that was downloaded has been looked at, and on which drive. It is forgotten when something else was
+        // chosen meanwhile, or another window is open.
+        enum Next { Nothing, Install, Update }
+        Next next;
+        DiskInfo nextDisk;
+
+        // The step after a download, when all that it needs is known. waiting: something is still being looked at
+        void GoOn(bool waiting)
+        {
+            if (next == Next.Nothing) return;
+            var disk = list.SelectedItem as DiskInfo;
+            bool same = !busy && !done && page == Page.Install && CanFocus && disk != null && disk.SameAs(nextDisk) &&
+                        (next == Next.Update ? updates : !updates && (Where == Place.Usb || whole.Checked));
+            if (same && waiting) return;
+            bool updating = next == Next.Update;
+            next = Next.Nothing;
+            if (same && (updating ? update : go).Enabled) BeginInvoke(updating ? (Action)StartUpdate : Start);
         }
 
         void ChooseImage()
@@ -531,6 +565,7 @@ namespace Hades.Installer
 
         void SetImage(string path)
         {
+            next = Next.Nothing;
             imagePath = path;
             plan = null;
             imageState = "";
@@ -721,7 +756,7 @@ namespace Hades.Installer
             list.EndUpdate();
             loading = false;
             DiskChanged();
-            if (repairs && update.Enabled && ((DiskInfo)list.SelectedItem).SameAs(selected)) BeginInvoke((Action)StartUpdate);
+            if (repairs && update.Enabled && !Missing && ((DiskInfo)list.SelectedItem).SameAs(selected)) BeginInvoke((Action)StartUpdate);
             if (read.Failed != null)
             {
                 Log.Line("disks: " + read.Failed);
@@ -940,10 +975,6 @@ namespace Hades.Installer
                     break;
             }
             imageLabel.ForeColor = color;
-            // (with no image, the button to get one is the main one)
-            download.Outline = imageState != "none";
-            download.BackColor = Ui.Primary;
-            download.ForeColor = Ui.PrimaryText;
 
             var disk = list.SelectedItem as DiskInfo;
             var choice = volumeBox.SelectedItem as VolumeChoice;
@@ -952,7 +983,8 @@ namespace Hades.Installer
             bool has = disk != null && disk.HasHades;
             beside.Visible = whole.Visible = details.Visible = internalPlace;
             // (not for a disk that has Hades already: nothing is put next to it, so there is no partition to shrink)
-            volume.Visible = size.Visible = besideMode && disk != null && !has;
+            // (how much a partition can give is known with the image)
+            volume.Visible = size.Visible = besideMode && disk != null && !has && !Missing;
             // (on a USB drive: when the chosen one has Hades, to make it a normal drive again)
             remove.Visible = internalPlace || has;
             missing.Text = internalPlace ? L.T("Don't see your disk?")
@@ -1013,10 +1045,11 @@ namespace Hades.Installer
             // a disk that already has Hades: updating it comes first, and installing anew is the other button
             updates = has;
             update.Visible = has;
-            update.Enabled = !busy && reading == 0 && has && usable && plan != null && plan.Scanned;
+            update.Text = Missing ? L.T("Download and update") : L.T("Update");
+            update.Enabled = !busy && reading == 0 && has && (Missing || usable && plan != null && plan.Scanned);
             go.Outline = has;
-            go.Text = has ? L.T("Install from scratch...") : besideMode ? L.T("Make room and install") : L.T("Install");
-            go.Enabled = !busy && reading == 0 && problem == null;
+            go.Text = has ? L.T("Install from scratch...") : Missing ? L.T("Download and install") : besideMode ? L.T("Make room and install") : L.T("Install");
+            go.Enabled = !busy && reading == 0 && (problem == null || Missing && !has);
             // (with an image that cannot be used, what is wrong with it is said next to the image)
             if (has && usable && !busy && (problem == null || problem.Length == 0 || besideMode))
                 said = scanning || plan == null || !plan.Scanned ? L.T("Reading the image...") : "";
@@ -1062,13 +1095,17 @@ namespace Hades.Installer
             moreOptions.Detail = on.Count > 0 ? L.List(on.ToArray()) : L.T("First start, space for films, Secure Boot and diagnostics");
             inside.Enabled = !busy && Uefi;
             beside.Enabled = whole.Enabled = volume.Enabled = size.Enabled = !busy;
-            empty.Text = list.Items.Count > 0 ? "" : reading > 0 ? L.T("Looking at the drives of this PC...") : usable ? Disks.NothingToOffer(excluded, Where) : "";
+            empty.Text = list.Items.Count > 0 ? "" : reading > 0 ? L.T("Looking at the drives of this PC...") : usable || Missing ? Disks.NothingToOffer(excluded, Where) : "";
 
             // what is going to happen, on the black panel
             // (what cannot be done yet is all that it says then)
             bool able = usable && !noMatch && disk != null, blocked = problem != null && !has;
             heroLines = new List<HeroLine>();
-            if (!able) heroTitle = "LibreELEC Hades";
+            if (!able)
+            {
+                heroTitle = "LibreELEC Hades";
+                if (Missing) heroLines.Add(new HeroLine("shield", L.T("Hades is downloaded and its signature is checked. Nothing is erased without asking you first")));
+            }
             else if (has)
             {
                 heroTitle = L.T("Update this Hades");
@@ -1089,7 +1126,7 @@ namespace Hades.Installer
                                                                                          : L.T("What is on this drive now is erased")));
                 heroLines.Add(new HeroLine("shield", L.T("Windows and the other disks of this PC are not touched")));
             }
-            if (blocked) heroLines.Clear();
+            if (blocked && !Missing) heroLines.Clear();
             if (able && !blocked && !has && wantAnswers)
                 heroLines.Add(takesAnswers ? new HeroLine("ready", L.F("Left ready: {0}", L.List(left)))
                                            : new HeroLine("note", Setup.TooOld, true));
@@ -1109,6 +1146,8 @@ namespace Hades.Installer
             else Flow();
             // Secure Boot and what is left ready need the image read through, once (where the boot loader, the kernel and the answers are)
             if ((wantSecure || wantAnswers || page == Page.Setup) && usable && !busy && plan != null && !plan.Scanned && !scanning) Scan();
+            GoOn(imageState == "checking" || scanning || reading > 0 ||
+                 usable && plan != null && !plan.Scanned && (internalPlace || has || wantSecure || wantAnswers));
         }
 
         // Why the image cannot be used, when it cannot.
@@ -1148,6 +1187,7 @@ namespace Hades.Installer
             public Mover.Offer Move;   // where it can move to
             public KeyDrive Key;       // what the page of the code reads of it
             public string KeyLetters;  // the code that it makes, always the same one
+            public Func<bool, DownloadForm> Download; // the window of the download, of a channel of the tests (null: that of the releases)
             public Action<string, bool> KeyWork; // in the place of what writes it, or takes it off (KeyJob.Do); null: nothing
         }
         public static TestData Test;

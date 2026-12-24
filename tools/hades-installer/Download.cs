@@ -1070,7 +1070,9 @@ namespace Hades.Installer
 
     // "Download...": the releases that the channel offers (asked for when the window opens), the folder to keep
     // the image in, and the download with its progress. It ends with OK and ImagePath when the image is there, whole, with
-    // the signed list of releases (and the policy that gave the keys) next to it, so that Release.Check verifies it.
+    // the signed list of releases (and the policy that gave the keys) next to it, so that Release.Check verifies it. "Download and
+    // install" (atOnce) is the same window with its buttons pressed: the newest release that is offered is downloaded as soon as it is
+    // known, into the folder of the downloads, until the person stops it; what fails is said here, with the button that goes on from there.
     sealed class DownloadForm : Sheet
     {
         readonly Say say = new Say();
@@ -1089,18 +1091,20 @@ namespace Hades.Installer
         string folder;
         BackgroundWorker work;    // asking or downloading
         bool asked, downloading;
+        readonly bool atOnce;     // the newest release is downloaded as soon as the channel says which it is
         volatile bool stop;       // Cancel was clicked during a download
         bool closeAfterStop;      // ... or the window was closed
         Channel.Answer current;   // the answer that the download reads now, dropped at once when it is stopped
         string part;              // the part of the download (dest + ".part"), removed when the window goes without the image
         public string ImagePath;  // the image, when the window ends with OK
 
-        public DownloadForm() : this(Channel.Open, Channel.BaseUrl, null) { }
+        public DownloadForm(bool atOnce) : this(Channel.Open, Channel.BaseUrl, null, atOnce) { }
 
         // open, baseUrl: where the channel is (the tests serve one of their own); folder: where the image goes (null: the
         // folder of the downloads)
-        public DownloadForm(Channel.Opener open, string baseUrl, string folder) : base(L.T("Download LibreELEC Hades"), 640)
+        public DownloadForm(Channel.Opener open, string baseUrl, string folder, bool atOnce = false) : base(L.T("Download LibreELEC Hades"), 640)
         {
+            this.atOnce = atOnce;
             this.open = open;
             this.baseUrl = baseUrl;
             this.folder = folder ?? Channel.DownloadsFolder();
@@ -1257,6 +1261,7 @@ namespace Hades.Installer
                     list.SelectedIndex = 0;
                 }
                 ShowState();
+                if (atOnce && Selected != null) Go();
             };
             work.RunWorkerAsync();
             ShowState();

@@ -88,6 +88,8 @@ namespace Hades.Installer
         public Rectangle CloseBounds { get { return donePanel.RectangleToClient(close.RectangleToScreen(close.ClientRectangle)); } }
         public bool ListShows { get { return list.Visible && list.Items.Count > 0; } }
         public bool GoReady { get { return go.Enabled; } }
+        public string GoText { get { return go.Text; } }
+        public string UpdateText { get { return updates ? update.Text : ""; } }
         // the partition that gives the room, and how much of it is for Hades: the controls themselves
         public Choice VolumeControl { get { return volume; } }
         public Amount SizeControl { get { return size; } }

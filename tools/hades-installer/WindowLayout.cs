@@ -55,7 +55,7 @@ namespace Hades.Installer
             imageName.Cut = true;
             imageLabel.Font = Ui.F(15f);
             imageButton.Font = download.Font = Ui.F(16f, "medium");
-            imageButton.Outline = refresh.Outline = back.Outline = true;
+            imageButton.Outline = download.Outline = refresh.Outline = back.Outline = true;
             where.Font = Ui.F(19f, "medium");
             where.ForeColor = Ui.Text;
             places.BackColor = Ui.Surface;
@@ -129,7 +129,7 @@ namespace Hades.Installer
             if (done || !made) return;
             var disk = list.SelectedItem as DiskInfo;
             bool internalPlace = Where == Place.Internal, has = disk != null && disk.HasHades;
-            bool volumes = internalPlace && beside.Checked && disk != null && !has;
+            bool volumes = internalPlace && beside.Checked && disk != null && !has && !Missing;
 
             int y = T(title, 0, 0, Main, 34) + 10;
 

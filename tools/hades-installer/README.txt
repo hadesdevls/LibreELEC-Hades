@@ -13,10 +13,13 @@ In this folder
   SHA256SUMS, SHA256SUMS.sig     the list of the files of the release and its signature: with them the
                                  installer checks that the image is the one LibreELEC Hades published
   LEEME.txt                      this same text, in Spanish
-  If you only have the installer, its link "Download..." (next to "Choose another...") gets the image
-  from the releases of LibreELEC Hades on GitHub: the newest, or an earlier one that has not been
-  withdrawn. It keeps it in your Downloads folder (or another one that you choose), with the signed list
-  of the releases next to it, and only once it matches that list.
+  If you only have the installer, its main button is "Download and install" ("Download and update" on a
+  drive that has Hades): it gets the newest image from the releases of LibreELEC Hades on GitHub, checks
+  it, and goes on with the drive that you chose, with the same question as always before it erases
+  anything. You can stop it at any moment. "Download..." (next to "Choose another...") gets the newest or
+  an earlier one that has not been withdrawn, and changes the folder. Both keep it in your Downloads
+  folder unless you choose another, with the signed list of the releases next to it, and only once it
+  matches that list.
 
 What you need
   - Windows 10 or 11.
@@ -91,7 +94,8 @@ Starting Hades from Windows, without the key
 
 Updating to a new version
   1. Put the new image (.img.gz and its .sha256, with SHA256SUMS and SHA256SUMS.sig of its release) in
-     this folder, or pick it with "Choose another...", or get it with "Download...".
+     this folder, or pick it with "Choose another...", or get it with "Download...". With only the
+     installer in the folder, "Download and update" does this step and the ones below.
   2. Open the installer and choose the drive or the disk that already has Hades (it has the mark
      "Hades"). The button "Update" appears.
   3. Updating replaces only the system. Your settings, your add-ons and whatever you have saved stay as
@@ -262,8 +266,8 @@ What the installer never does
   - It does not change the keys of Secure Boot or the boot entries of the PC (only, with the Secure Boot box
     ticked, the three variables that ask shim to offer the key of Hades, which it can delete again, and the
     list with which Hades recognizes its drive, from which removing Hades takes the drive off again).
-  - It sends nothing anywhere. It uses the network only when you click "Download...", and then only to
-    fetch from GitHub the signed list of the releases and the image that you choose.
+  - It sends nothing anywhere. It uses the network only when you click one of its "Download"
+    buttons, and then only to fetch from GitHub the signed list of the releases and the image.
   - It does not read your passwords, your documents or your browser, and it leaves nothing running or
     installed.
   What it does is written to LibreELEC-Hades-Installer.log, next to the program. That file names the
