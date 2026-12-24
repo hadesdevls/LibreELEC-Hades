@@ -1,0 +1,419 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 05:19:47 +0000
+Subject: [PATCH] [Hades][Video] Open the menu of a disc image without reading
+ it
+
+The context menu of a video offers to choose the playlist of a Blu-ray,
+and since that is offered for an image whose playlist hasn't been chosen
+yet too, the menu had to know whether the image is a Blu-ray. It read
+its volume for that, up to four times, while the interface waited: on a
+server whose disk is asleep, or that is off, the menu of any .iso took
+seconds to open, a DVD's too, where it had opened at once.
+
+A job reads it now. The menu waits for it up to 150 ms, which a local
+disk and a server that is awake answer in, and opens without the entry
+otherwise; the next menu of that video has it. The answer is kept for
+the session, unless the image couldn't be read. An image served by an
+add-on or by the internet isn't read for a menu, as before.
+
+Fixes: 4108d33c3bb5 ("[Video][Bluray] Decouple context menu 'Choose Playlist' from automatically playing the choice. This allows selection separately to playback.")
+---
+ xbmc/video/CMakeLists.txt                 |   2 +
+ xbmc/video/DiscImageProbe.cpp             | 120 +++++++++++++++++++
+ xbmc/video/DiscImageProbe.h               |  57 ++++++++++
+ xbmc/video/test/CMakeLists.txt            |   1 +
+ xbmc/video/test/TestDiscImageProbe.cpp    | 133 ++++++++++++++++++++++
+ xbmc/video/windows/GUIWindowVideoBase.cpp |   5 +-
+ 6 files changed, 316 insertions(+), 2 deletions(-)
+ create mode 100644 xbmc/video/DiscImageProbe.cpp
+ create mode 100644 xbmc/video/DiscImageProbe.h
+ create mode 100644 xbmc/video/test/TestDiscImageProbe.cpp
+
+diff --git a/xbmc/video/CMakeLists.txt b/xbmc/video/CMakeLists.txt
+index 250e00f183d459e8bfd79b608cc4626da0fd6dfc..873ae96c4401c17e62ba4a11cef43464467f7d4c 100644
+--- a/xbmc/video/CMakeLists.txt
++++ b/xbmc/video/CMakeLists.txt
+@@ -1,5 +1,6 @@
+ set(SOURCES Bookmark.cpp
+             ContextMenus.cpp
++            DiscImageProbe.cpp
+             FilenameAttributes.cpp
+             GUIViewStateVideo.cpp
+             PlayerController.cpp
+@@ -27,6 +28,7 @@ set(SOURCES Bookmark.cpp
+ 
+ set(HEADERS Bookmark.h
+             ContextMenus.h
++            DiscImageProbe.h
+             Episode.h
+             FilenameAttributes.h
+             GUIViewStateVideo.h
+diff --git a/xbmc/video/DiscImageProbe.cpp b/xbmc/video/DiscImageProbe.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f768fe43b4dab12b6162a030e3bc2acc0c37849
+--- /dev/null
++++ b/xbmc/video/DiscImageProbe.cpp
+@@ -0,0 +1,120 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "DiscImageProbe.h"
++
++#include "FileItem.h"
++#include "ServiceBroker.h"
++#include "filesystem/File.h"
++#include "jobs/JobManager.h"
++#include "threads/CriticalSection.h"
++#include "threads/Event.h"
++#include "utils/DiscsUtils.h"
++#include "utils/StringUtils.h"
++#include "utils/URIUtils.h"
++
++#include <map>
++#include <mutex>
++#include <utility>
++
++using namespace KODI::VIDEO;
++
++namespace
++{
++constexpr size_t MAX_ANSWERS{1000};
++
++std::optional<bool> ProbeImage(const std::string& path)
++{
++  if (::UTILS::DISCS::IsBlurayDiscImage(path))
++    return true;
++  // An image that isn't there now, as when its server is off, may be a Blu-ray
++  if (!XFILE::CFile::Exists(path, false))
++    return std::nullopt;
++  return false;
++}
++
++// An image an add-on or the internet serves isn't read for a menu. Asking can look a name up, so it
++// is the job's to do.
++bool IsReadForMenu(const std::string& path)
++{
++  return !URIUtils::IsPlugin(path) && (!URIUtils::IsRemote(path) || URIUtils::IsOnLAN(path));
++}
++
++struct Answer
++{
++  CEvent done{true}; // stays set, as several may wait for it
++  std::optional<bool> isBluray;
++};
++} // namespace
++
++struct CDiscImageProbe::Answers
++{
++  CCriticalSection section;
++  std::map<std::string, std::shared_ptr<Answer>, std::less<>> images;
++};
++
++CDiscImageProbe::CDiscImageProbe(Probe probe)
++  : m_probe(std::move(probe)),
++    m_answers(std::make_shared<Answers>())
++{
++}
++
++CDiscImageProbe::~CDiscImageProbe() = default;
++
++CDiscImageProbe& CDiscImageProbe::GetInstance()
++{
++  static CDiscImageProbe instance{ProbeImage};
++  return instance;
++}
++
++bool CDiscImageProbe::IsBluray(const CFileItem& item, std::chrono::milliseconds wait)
++{
++  const std::string& path{item.GetDynPath()};
++  if (!URIUtils::IsDiscImage(path))
++    return false;
++
++  const std::string key{StringUtils::Format("{}|{}|{}", path, item.GetSize(),
++                                            item.GetDateTime().GetAsDBDateTime())};
++
++  std::shared_ptr<Answer> answer;
++  bool isNew{false};
++  {
++    std::unique_lock lock(m_answers->section);
++    if (const auto it{m_answers->images.find(key)}; it != m_answers->images.end())
++      answer = it->second;
++    else
++    {
++      if (m_answers->images.size() >= MAX_ANSWERS)
++        m_answers->images.clear();
++      answer = std::make_shared<Answer>();
++      m_answers->images.emplace(key, answer);
++      isNew = true;
++    }
++  }
++
++  if (isNew)
++  {
++    CServiceBroker::GetJobManager()->Submit(
++        [answers = m_answers, probe = m_probe, answer, key, path]
++        {
++          answer->isBluray = IsReadForMenu(path) ? probe(path) : false;
++          if (!answer->isBluray)
++          {
++            // Ask again next time
++            std::unique_lock lock(answers->section);
++            if (const auto it{answers->images.find(key)};
++                it != answers->images.end() && it->second == answer)
++              answers->images.erase(it);
++          }
++          answer->done.Set();
++        },
++        CJob::PRIORITY_DEDICATED);
++  }
++
++  return answer->done.Wait(wait) && answer->isBluray.value_or(false);
++}
+diff --git a/xbmc/video/DiscImageProbe.h b/xbmc/video/DiscImageProbe.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b423d66187e65aedcd7c3dd5c9e59e3abbefe8d
+--- /dev/null
++++ b/xbmc/video/DiscImageProbe.h
+@@ -0,0 +1,57 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <chrono>
++#include <functional>
++#include <memory>
++#include <optional>
++#include <string>
++
++class CFileItem;
++
++namespace KODI::VIDEO
++{
++/*!
++ \brief Hades: tells whether a disc image is a Blu-ray while a menu opens.
++
++ Only its volume says so, and reading that takes as long as the place holding the image takes to
++ answer: seconds, where a disk has to spin up first. So the image is read by a job, the menu waits
++ for it no longer than nobody would notice, and what the job finds is kept for the menus after it.
++ */
++class CDiscImageProbe
++{
++public:
++  /*! \brief How long a menu may wait, long enough for a local disk and for a server on the LAN */
++  static constexpr std::chrono::milliseconds MENU_WAIT{150};
++
++  /*! \brief Whether the image at the path is a Blu-ray, nothing where it couldn't be read */
++  using Probe = std::function<std::optional<bool>(const std::string& path)>;
++
++  explicit CDiscImageProbe(Probe probe);
++  ~CDiscImageProbe();
++
++  static CDiscImageProbe& GetInstance();
++
++  /*!
++   \brief Whether the item is known to be the image of a Blu-ray
++   \param item the item, whose image is read once per session while its size and date stay
++   \param wait how long to wait where the image is still to be read
++   \return true if it is, false if it isn't, isn't known in time, or is served by an add-on or the
++   internet, whose images aren't read for a menu
++   */
++  bool IsBluray(const CFileItem& item, std::chrono::milliseconds wait = MENU_WAIT);
++
++private:
++  struct Answers;
++
++  Probe m_probe;
++  std::shared_ptr<Answers> m_answers;
++};
++} // namespace KODI::VIDEO
+diff --git a/xbmc/video/test/CMakeLists.txt b/xbmc/video/test/CMakeLists.txt
+index 643667a4cba96b10d5f3901b20fc4bc69bf18321..27470bfc1de6881f8a0d5229959e50d8c63258cc 100644
+--- a/xbmc/video/test/CMakeLists.txt
++++ b/xbmc/video/test/CMakeLists.txt
+@@ -1,4 +1,5 @@
+ set(SOURCES TestBookmark.cpp
++            TestDiscImageProbe.cpp
+             TestFilenameAttributes.cpp
+             TestGUIWindowVideoBase.cpp
+             TestPlayerControllerActions.cpp
+diff --git a/xbmc/video/test/TestDiscImageProbe.cpp b/xbmc/video/test/TestDiscImageProbe.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..93082776328a965cd076942de38569ebda3a0d0c
+--- /dev/null
++++ b/xbmc/video/test/TestDiscImageProbe.cpp
+@@ -0,0 +1,133 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "FileItem.h"
++#include "ServiceBroker.h"
++#include "jobs/JobManager.h"
++#include "threads/Event.h"
++#include "video/DiscImageProbe.h"
++
++#include <atomic>
++#include <chrono>
++#include <memory>
++#include <optional>
++#include <string>
++
++#include <gtest/gtest.h>
++
++using namespace KODI::VIDEO;
++using namespace std::chrono_literals;
++
++namespace
++{
++CFileItem Image()
++{
++  return CFileItem{"smb://nas/Films/Film.iso", false};
++}
++
++//! With a job manager of its own, as the images are read by jobs
++class TestDiscImageProbe : public ::testing::Test
++{
++protected:
++  void SetUp() override
++  {
++    m_previousJobManager = CServiceBroker::GetJobManager();
++    CServiceBroker::RegisterJobManager(std::make_shared<CJobManager>());
++  }
++
++  void TearDown() override
++  {
++    CServiceBroker::GetJobManager()->CancelJobs();
++    CServiceBroker::UnregisterJobManager();
++    if (m_previousJobManager)
++      CServiceBroker::RegisterJobManager(m_previousJobManager);
++  }
++
++private:
++  std::shared_ptr<CJobManager> m_previousJobManager;
++};
++} // namespace
++
++TEST_F(TestDiscImageProbe, AnImageIsReadOnceForAllItsMenus)
++{
++  std::atomic<int> reads{0};
++  CDiscImageProbe probe{[&reads](const std::string& path) -> std::optional<bool>
++                        {
++                          ++reads;
++                          return path.ends_with("Film.iso");
++                        }};
++  EXPECT_TRUE(probe.IsBluray(Image(), 10s));
++  EXPECT_TRUE(probe.IsBluray(Image(), 10s));
++  EXPECT_EQ(1, reads);
++
++  const CFileItem dvd{"/media/Films/DVD.iso", false};
++  EXPECT_FALSE(probe.IsBluray(dvd, 10s));
++  EXPECT_FALSE(probe.IsBluray(dvd, 10s));
++  EXPECT_EQ(2, reads);
++
++  // Another image under the same name
++  CFileItem replaced{Image()};
++  replaced.SetSize(1234);
++  EXPECT_TRUE(probe.IsBluray(replaced, 10s));
++  EXPECT_EQ(3, reads);
++
++  EXPECT_FALSE(probe.IsBluray(CFileItem{"smb://nas/Films/Film.mkv", false}, 10s));
++  EXPECT_EQ(3, reads);
++}
++
++// As one on a disk that has to spin up: the menu opens without it, and the next one has it
++TEST_F(TestDiscImageProbe, ASlowImageHoldsUpNoMenu)
++{
++  std::atomic<int> reads{0};
++  CEvent spunUp{true};
++  CEvent asked{true};
++  CDiscImageProbe probe{[&](const std::string&) -> std::optional<bool>
++                        {
++                          ++reads;
++                          asked.Set();
++                          spunUp.Wait(5s);
++                          return true;
++                        }};
++  const auto start{std::chrono::steady_clock::now()};
++  EXPECT_FALSE(probe.IsBluray(Image(), 20ms));
++  EXPECT_FALSE(probe.IsBluray(Image(), 20ms));
++  EXPECT_LT(std::chrono::steady_clock::now() - start, 2s);
++
++  ASSERT_TRUE(asked.Wait(10s));
++  spunUp.Set();
++  EXPECT_TRUE(probe.IsBluray(Image(), 10s));
++  EXPECT_EQ(1, reads);
++}
++
++// As when its server is off: what isn't known isn't kept
++TEST_F(TestDiscImageProbe, AnImageThatCannotBeReadIsAskedForAgain)
++{
++  std::atomic<int> reads{0};
++  CDiscImageProbe probe{[&reads](const std::string&) -> std::optional<bool>
++                        {
++                          if (++reads == 1)
++                            return std::nullopt;
++                          return true;
++                        }};
++  EXPECT_FALSE(probe.IsBluray(Image(), 10s));
++  EXPECT_TRUE(probe.IsBluray(Image(), 10s));
++  EXPECT_EQ(2, reads);
++}
++
++TEST_F(TestDiscImageProbe, AnImageOfTheInternetIsNotRead)
++{
++  std::atomic<int> reads{0};
++  CDiscImageProbe probe{[&reads](const std::string&) -> std::optional<bool>
++                        {
++                          ++reads;
++                          return true;
++                        }};
++  EXPECT_FALSE(probe.IsBluray(CFileItem{"https://203.0.113.7/Film.iso", false}, 10s));
++  EXPECT_FALSE(probe.IsBluray(CFileItem{"plugin://plugin.video.test/Film.iso", false}, 10s));
++  EXPECT_EQ(0, reads);
++}
+diff --git a/xbmc/video/windows/GUIWindowVideoBase.cpp b/xbmc/video/windows/GUIWindowVideoBase.cpp
+index e47bcca2c0f550d74a90162158cd725b46b7ddcf..e42d6e789db040956923aef66bf24460a7fdde06 100644
+--- a/xbmc/video/windows/GUIWindowVideoBase.cpp
++++ b/xbmc/video/windows/GUIWindowVideoBase.cpp
+@@ -52,7 +52,6 @@
+ #include "settings/dialogs/GUIDialogContentSettings.h"
+ #include "storage/MediaManager.h"
+ #include "utils/ArtUtils.h"
+-#include "utils/DiscsUtils.h"
+ #include "utils/FileExtensionProvider.h"
+ #include "utils/FileUtils.h"
+ #include "utils/GroupUtils.h"
+@@ -61,6 +60,7 @@
+ #include "utils/Variant.h"
+ #include "utils/guilib/GUIContentUtils.h"
+ #include "utils/log.h"
++#include "video/DiscImageProbe.h"
+ #include "video/VideoDatabase.h"
+ #include "video/VideoFileItemClassify.h"
+ #include "video/VideoInfoScanner.h"
+@@ -1321,7 +1321,8 @@ void CGUIWindowVideoBase::GetContextButtons(int itemNumber, CContextButtons &but
+       // Either a resolved bluray:// playlist, or a disc (BDMV folder or ISO) for which a
+       // playlist has not been chosen yet
+       if (!item->IsFolder() && (URIUtils::IsBlurayPath(item->GetDynPath()) ||
+-                                VIDEO::IsBDFile(*item) || ::UTILS::DISCS::IsBlurayDiscImage(*item)))
++                                VIDEO::IsBDFile(*item) ||
++                                VIDEO::CDiscImageProbe::GetInstance().IsBluray(*item)))
+       {
+         buttons.Add(CONTEXT_BUTTON_CHOOSE_PLAYLIST,
+                     VIDEO::UTILS::CanSaveDiscPlaylist(*item) ? 13484 : 13424);
