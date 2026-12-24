@@ -37,7 +37,7 @@
 #              checks, and three mutants of the filter exactly theirs
 #   diagstate  what the diagnostics say of how LibreELEC Hades is set up (diag_state_test.sh: state.sh): the seal, the
 #              menu of systems, the phones by level, the settings that were changed; and no name, key, password or
-#              address of anybody. Four mutants must fail exactly their checks
+#              address of anybody. Six mutants must fail exactly their checks
 #   savedstarts the folders of the starts that the diagnostics saved, as the report of the settings and the copy to a
 #              USB drive read them (saved_starts_test.sh): the filter of this version is set in folder.sh only, a start
 #              saved with it is in the report and is something to copy, one of an earlier filter is left out; and four
@@ -426,8 +426,8 @@ stage_diagstate() {
   v=$(rg_pass "$L" '^DIAGSTATE: 4 checks passed, 0 failed$' '^  FAIL ')
   rg_item diagstate "$(rg_say "$v")" "$(rg_rest "$v")"
   # the mutants, <name>@<what is in it once>@<what takes its place>@<how many checks fail>@<which, and they only>: a phone
-  # with its name, a password of digits said as a number, any text said, a setting as it came that is listed, and an
-  # encrypted storage said not to be
+  # with its name, a password of digits said as a number, any text said, a setting as it came that is listed, an
+  # encrypted storage said not to be, and what GRUB says of the screen with the first bytes of its variable
   while IFS=@ read -r m old new n ids; do
     rg_fresh "$M"
     python3 -I - "$T/$SD/state.sh" "$M/state.sh" "$old" "$new" <<'PY' || { rg_item "diagstate.mut.$m" FAILED "its text is not in state.sh once"; continue; }
@@ -447,6 +447,7 @@ digits@ && id !~ /(pin|password|token|name|user|address|server|workgroup|uuid|co
 texts@(id in text && v != "\001")@(v != "\001")@2@[13]
 asitcame@ && !/default="true"/@@1@3
 notencrypted@echo "encrypted storage: ${crypt:-no}"@echo "encrypted storage: no"@1@2
+attributes@tail -c +5 "$f"@cat "$f"@1@2
 MUT
   rg_rm "$RG_W/diagstate"
 }

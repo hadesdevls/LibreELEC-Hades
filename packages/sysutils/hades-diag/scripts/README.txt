@@ -66,10 +66,11 @@ WHAT IS WRITTEN HERE
       whether the clock of the PC keeps local time, as Windows does, or UTC, and a verdict that changed
       in this start; and what the kernel keeps time with), the interrupts of the devices and which of them
       share one (interrupts.txt), how LibreELEC Hades is set up (what the protection of the system
-      found, the menu of systems, the last update that was not installed, the free space, how many
-      phones are let in to Hades in your browser, the keyboards and remote controls, and which settings
-      of the media centre were changed: with their value where it is a number, yes or no, or names your
-      hardware, and without it for anything that somebody wrote, such as a password or an address), and
+      found, the menu of systems, the screens and the modes that the firmware had for the boot menu,
+      the last update that was not installed, the free space, how many phones are let in to Hades in
+      your browser, the keyboards and remote controls, and which settings of the media centre were
+      changed: with their value where it is a number, yes or no, or names your hardware, and without it
+      for anything that somebody wrote, such as a password or an address), and
       Bluetooth (bluetooth.txt: the controllers and their firmware, the settings, and of each paired
       device its kind, its state and the connection that it asked for; never a key, and its name only as
       a marker, below). The first of the two also has:

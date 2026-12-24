@@ -34,6 +34,10 @@ echo "on the boot partition: hades-unsealed=$(there /flash/hades-unsealed) hades
 
 echo "== menu of systems and starts"
 echo "menu: $(one /dev/.hades_systems)"
+# (GRUB, grub-9034: the outputs, screens and modes that the firmware had for the boot menu and the one that it took: a
+# variable of the firmware, UTF-16 behind 4 bytes of attributes, that is gone at the next start)
+screen=$(for f in "$R"/sys/firmware/efi/efivars/HadesScreen-*; do [ -r "$f" ] && tail -c +5 "$f" | head -c 2400; done 2>/dev/null | tr -d '\000' | tr -c ' -~' ' ')
+echo "screen of the boot menu: ${screen:-not said}"
 [ -e "$R/run/hades-bootnext" ] && echo "asked for in this start: $(one /run/hades-bootnext)"
 [ -r "$R/run/kodi-failed-notice/count" ] && echo "times in a row that the media centre stopped at its start: $(one /run/kodi-failed-notice/count)"
 

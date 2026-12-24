@@ -30,13 +30,15 @@ check() { if [ "$2" = 0 ]; then echo "  ok   $1"; PASS=$((PASS + 1)); else echo 
 R=$T/r
 mkdir -p "$R"/dev "$R"/run/hades "$R"/run/kodi-failed-notice "$R"/flash "$R"/sys/kernel/security/hades "$R"/proc/bus/input \
   "$R"/storage/.cache/hades-web "$R"/storage/.cache/hades-update "$R"/storage/.hades-update/backups "$R"/storage/.update \
-  "$R"/storage/.kodi/userdata "$R"/sys/kernel/debug/dri/0/crtc-1
+  "$R"/storage/.kodi/userdata "$R"/sys/kernel/debug/dri/0/crtc-1 "$R"/sys/firmware/efi/efivars
 echo 'not sealed: hades-unsealed' > "$R/dev/.hades_seal"
 echo 'level=2 seal=off notices=on ask=0' > "$R/dev/.hades_protection"
 printf 'tpm not given: PCR\nSECRETline\n' > "$R/dev/.hades_key"
 echo 'open pin' > "$R/dev/.hades_crypt"
 printf 'refused 2\n[{"path": "/storage/.config/SECRET.sh"}]\n' > "$R/dev/.hades_autorun"
 echo 'menu=on text=off default=windows system=hades' > "$R/dev/.hades_systems"
+said='outputs 1; screens 2560x1440; modes 1024x768 2560x1440; mode 1024x768 to 2560x1440'
+{ printf '\006\000\000\000'; printf '%s\000' "$said" | sed 's/./&\x00/g'; } > "$R/sys/firmware/efi/efivars/HadesScreen-7410c8ab-8ce5-449f-b1dc-3491368a4b6b"
 echo 3 > "$R/run/kodi-failed-notice/count"
 printf 'hades-update-result-1 space 412\nThe update of SECRET was not installed\n' > "$R/storage/.cache/hades-update/last-update-result"
 : > "$R/flash/hades-unsealed"; echo 'key=SECRETSECRETSECRETSECR' > "$R/flash/hades-key.txt"
@@ -79,6 +81,7 @@ encrypted storage: open pin
 key of this computer: tpm not given: PCR
 what starts by itself: refused 2
 menu: menu=on text=off default=windows system=hades 
+screen of the boot menu: outputs 1; screens 2560x1440; modes 1024x768 2560x1440; mode 1024x768 to 2560x1440
 times in a row that the media centre stopped at its start: 3 
 an update that was not installed: hades-update-result-1 space 412
 turned on: yes; the page answers: active
@@ -105,7 +108,7 @@ grep -q 'audiooutput.channels' "$O" && n=1
 [ "$(sed -n '/^== settings/,$p' "$O" | grep -c .)" = 14 ] || n=1
 check "3 each setting that was changed, with its value where it is a number, yes or no, or names hardware" $n
 run "$T/none" "$O.none"; rc=$?
-[ $rc = 0 ] && grep -q -x 'encrypted storage: no' "$O.none" && [ "$(grep -c '^== ' "$O.none")" = "$(grep -c '^== ' "$O")" ] && [ ! -s "$O.none.err" ] && [ ! -s "$O.err" ]
+[ $rc = 0 ] && grep -q -x 'encrypted storage: no' "$O.none" && grep -q -x 'screen of the boot menu: not said' "$O.none" && [ "$(grep -c '^== ' "$O.none")" = "$(grep -c '^== ' "$O")" ] && [ ! -s "$O.none.err" ] && [ ! -s "$O.err" ]
 st=$?; cat "$O.none.err" "$O.err"
 check "4 with none of it there: every section, and no error" $st
 echo "DIAGSTATE: $PASS checks passed, $FAILS failed"
