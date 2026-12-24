@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Ellis <malard@gmail.com>
+Date: Mon, 16 Nov 2026 19:26:04 +0000
+Subject: [PATCH] [UPnP][CUPnPPlayer] Keep the next playlist item when it
+ cannot be queued (#30517)
+
+QueueNextFile() returned false when the request to queue the next file
+could not be sent to the renderer. The application takes false to mean
+the item cannot be played and moves the playlist past it, so the item was
+skipped once the current one ended.
+
+Return true without recording a queued file, as is already done when the
+next file has the URI that is playing. The item then opens the ordinary
+way when the current one ends.
+
+Co-authored-by: Claude Fable 5.2 <noreply@anthropic.com>
+(cherry picked from commit 954876d79cce97faea5aa6a874390027e1b1ca71)
+---
+ xbmc/network/upnp/UPnPPlayer.cpp | 11 +++++++----
+ 1 file changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/network/upnp/UPnPPlayer.cpp b/xbmc/network/upnp/UPnPPlayer.cpp
+index b2e352a3929a9cf3f6b5770326207c7fec4a2d07..9e8f109b821c8dfb6f4076701017f8e4bcf78129 100644
+--- a/xbmc/network/upnp/UPnPPlayer.cpp
++++ b/xbmc/network/upnp/UPnPPlayer.cpp
+@@ -366,10 +366,13 @@ bool CUPnPPlayer::QueueNextFile(const CFileItem& file)
+       return true;
+   }
+ 
+-  // Not waited on: this runs on the application thread, and a refusal only means the next file is
+-  // opened the ordinary way once this one ends.
+-  NPT_CHECK_LABEL_WARNING(
+-      m_delegate->SendSetNextAVTransportURI(action, uri.c_str(), metadata.c_str()), failed);
++  // Not waited on: this runs on the application thread. A request that is refused, or that could
++  // not be sent, only means the next file is opened the ordinary way once this one ends.
++  if (NPT_FAILED(m_delegate->SendSetNextAVTransportURI(action, uri.c_str(), metadata.c_str())))
++  {
++    m_logger->warn("QueueNextFile({}) could not send the file to the renderer", file.GetPath());
++    return true;
++  }
+   m_delegate->EndAction(*action);
+   {
+     std::unique_lock lock(m_queueSection);
