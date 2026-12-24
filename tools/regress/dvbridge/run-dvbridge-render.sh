@@ -2378,7 +2378,9 @@ stage_llhdr10plus() {
 # zink (trims_gpu_test.c)
 # against that reference, HDR10, Low-Latency and SDR, levels 2 and 8; two mutants of the GLSL (the range of level 8
 # left out, chroma weight and saturation gain on an HDR10 output) and one of its variables (chroma weight and
-# saturation gain not on a Low-Latency output) must fail it. The decoder's tables are a private input found by their
+# saturation gain not on a Low-Latency output) must fail it. The colour of an SDR output, against IPT-PQ computed in
+# the test: the chroma weight as a share of the intensity, its way out of the gamut or over the peak clipped a channel
+# at a time, on a Low-Latency output too, left out of the GLSL and kept in its saturation gain must fail as well. The decoder's tables are a private input found by their
 # SHA256 (inputs-dvbridge-trims.tsv): missing or different, the stage fails before it builds anything.
 stage_trims() {
   local K L F O v m n name file test g
@@ -2403,7 +2405,9 @@ stage_trims() {
            cm40-l2:dvbridge_placebo.c:t l8-tie-none:dvbridge_placebo.c:t l8-nearest:dvbridge_placebo.c:t \
            l2-tie-none:dvbridge_placebo.c:t l2-tie-last:dvbridge_placebo.c:t \
            l3-min-refused:dvbridge_placebo.c:t l8-as-l2:dvbridge_trims.h:t linear:dvbridge_trims.h:t \
-           glsl-range:dvbridge_trims.h:g glsl-chroma-pq:dvbridge_trims.h:g chroma-sdr-only:dvbridge_trims.h:g; do
+           glsl-range:dvbridge_trims.h:g glsl-chroma-pq:dvbridge_trims.h:g chroma-sdr-only:dvbridge_trims.h:g \
+           cw-times-i:dvbridge_trims.h:t cw-clipped:dvbridge_trims.h:t cw-peak-clipped:dvbridge_trims.h:t \
+           cw-low-latency:dvbridge_trims.h:t glsl-cw-unused:dvbridge_trims.h:g glsl-cw-twice:dvbridge_trims.h:g; do
     name=${m%%:*}; file=${m#*:}; test=${file#*:}; file=${file%%:*}
     g=""; [ "$test" = g ] && g=gpu
     if mutant "trims-$name" "$TS/mut-trims-$name.py" "$file" &&

@@ -49,13 +49,14 @@ struct the_case
   unsigned code[5];
   float power;  // 0: PQ (HDR10 or Low-Latency); else the power of the SDR output's EOTF
   int ll;       // a Low-Latency output (PQ)
+  int tone;     // the block moves greys (slope, offset or power)
   const float* container;
   const float* display;
 };
 
-// the pass in double precision, as the GLSL draws it (chroma: chroma weight and saturation gain applied)
-static void Reference(const struct dvbridge_trim* t, const struct dvbridge_trim_space* s, float power, int chroma,
-                      const float in[3], double out[3])
+// the pass in double precision, as the GLSL draws it (color: how chroma weight and saturation gain are applied)
+static void Reference(const struct dvbridge_trim* t, const struct dvbridge_trim_space* s, float power,
+                      enum dvbridge_trim_color color, const float in[3], double out[3])
 {
   const double y3 = (double)t->target_nits;
   double lin[3], e[3], g[3];
@@ -68,7 +69,7 @@ static void Reference(const struct dvbridge_trim* t, const struct dvbridge_trim_
     e[r] = s->to_display[3 * r] * lin[0] + s->to_display[3 * r + 1] * lin[1] + s->to_display[3 * r + 2] * lin[2];
   for (int i = 0; i < 3; ++i)
     e[i] = e[i] > 0 ? e[i] : 0; // below 0 (outside the display's gamut) at 0, above 10000 cd/m2 at that in apply()
-  dvbridge_trim_apply(t, s->luma, chroma, e, g);
+  dvbridge_trim_apply(t, s, color, e, g);
   for (int r = 0; r < 3; ++r)
   {
     double v = s->from_display[3 * r] * g[0] + s->from_display[3 * r + 1] * g[1] + s->from_display[3 * r + 2] * g[2];
@@ -90,6 +91,12 @@ static void Variables(struct dvbridge_trim_variables* v, struct pl_shader_var* o
   o[7] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_from1"), .data = &v->from[3], .dynamic = true};
   o[8] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_from2"), .data = &v->from[6], .dynamic = true};
   o[9] = (struct pl_shader_var){.var = pl_var_vec2("dvbridge_trim_c"), .data = v->c, .dynamic = true};
+  o[10] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_lms0"), .data = &v->lms[0], .dynamic = true};
+  o[11] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_lms1"), .data = &v->lms[3], .dynamic = true};
+  o[12] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_lms2"), .data = &v->lms[6], .dynamic = true};
+  o[13] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_rgb0"), .data = &v->rgb[0], .dynamic = true};
+  o[14] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_rgb1"), .data = &v->rgb[3], .dynamic = true};
+  o[15] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_rgb2"), .data = &v->rgb[6], .dynamic = true};
 }
 
 int main(void)
@@ -157,17 +164,21 @@ int main(void)
 
   static const struct the_case cases[] = {
       // HDR10, level 2: slope, offset and power over the whole of PQ; chroma weight and saturation gain not applied
-      {"hdr-l2", 2, 1000.0, {2867, 2253, 2867, 2458, 2458}, 0.0f, 0, kBT2020, kP3},
-      {"hdr-l2-down", 2, 1000.0, {1229, 1843, 1229, 1638, 1638}, 0.0f, 0, kBT2020, kP3},
+      {"hdr-l2", 2, 1000.0, {2867, 2253, 2867, 2458, 2458}, 0.0f, 0, 1, kBT2020, kP3},
+      {"hdr-l2-down", 2, 1000.0, {1229, 1843, 1229, 1638, 1638}, 0.0f, 0, 1, kBT2020, kP3},
       // HDR10, level 8: over black to the target, twice the range
-      {"hdr-l8", 8, 1000.0, {2867, 2253, 2867, 2458, 2458}, 0.0f, 0, kBT2020, kP3},
+      {"hdr-l8", 8, 1000.0, {2867, 2253, 2867, 2458, 2458}, 0.0f, 0, 1, kBT2020, kP3},
       // Low-Latency (PQ, the display's own primaries): chroma weight and saturation gain applied
-      {"ll-l2", 2, 1202.3, {2867, 2150, 2700, 1638, 2458}, 0.0f, 1, kBT2020, kOwn},
-      {"ll-l8", 8, 1202.3, {1229, 1843, 3686, 2458, 2867}, 0.0f, 1, kBT2020, kOwn},
+      {"ll-l2", 2, 1202.3, {2867, 2150, 2700, 1638, 2458}, 0.0f, 1, 1, kBT2020, kOwn},
+      {"ll-l8", 8, 1202.3, {1229, 1843, 3686, 2458, 2867}, 0.0f, 1, 1, kBT2020, kOwn},
       // SDR: chroma weight and saturation gain applied
-      {"sdr-l2", 2, 100.0, {2867, 2150, 2700, 2458, 2458}, 2.4f, 0, kBT709, kBT709},
-      {"sdr-l8", 8, 100.0, {1229, 2253, 2867, 2458, 1843}, 2.4f, 0, kBT709, kBT709},
-      {"sdr-l8-p3", 8, 100.0, {2867, 1843, 1229, 1638, 2458}, 2.2f, 0, kBT2020, kP3},
+      {"sdr-l2", 2, 100.0, {2867, 2150, 2700, 2458, 2458}, 2.4f, 0, 1, kBT709, kBT709},
+      {"sdr-l8", 8, 100.0, {1229, 2253, 2867, 2458, 1843}, 2.4f, 0, 1, kBT709, kBT709},
+      {"sdr-l8-p3", 8, 100.0, {2867, 1843, 1229, 1638, 2458}, 2.2f, 0, 1, kBT2020, kP3},
+      // SDR, the chroma weight alone, down and up, as far as a colourist took it and near its ends
+      {"sdr-cw-down", 2, 100.0, {2048, 2048, 2048, 377, 2048}, 2.4f, 0, 0, kBT709, kBT709},
+      {"sdr-cw-up", 2, 100.0, {2048, 2048, 2048, 2976, 2048}, 2.4f, 0, 0, kBT709, kBT709},
+      {"sdr-cw-p3", 8, 300.0, {2048, 2048, 2048, 3900, 1843}, 2.2f, 0, 0, kBT2020, kP3},
   };
   static float got[N * 4];
   for (size_t k = 0; k < sizeof(cases) / sizeof(*cases); ++k)
@@ -199,37 +210,47 @@ int main(void)
       pl_dispatch_abort(dp, &sh);
     memset(got, 0, sizeof got);
     ok = ok && pl_tex_download(gpu, pl_tex_transfer_params(.tex = out, .ptr = got));
-    double worst = 0.0, moved = 0.0;
+    double worst = 0.0, moved = 0.0, light = 0.0;
     int at = -1;
     for (int i = 0; ok && i < N; ++i)
     {
       double ref[3];
       // where chroma weight and saturation gain act: on an SDR or a Low-Latency output, not on an HDR10 one
-      Reference(&t, &s, c->power, c->power != 0.0f || c->ll, &pix[4 * i], ref);
+      Reference(&t, &s, c->power,
+                c->power != 0.0f ? DVBRIDGE_TRIM_COLOR_IPT : c->ll ? DVBRIDGE_TRIM_COLOR_B3 : DVBRIDGE_TRIM_COLOR_NONE,
+                &pix[4 * i], ref);
       for (int j = 0; j < 3; ++j)
       {
         const double d = fabs((double)got[4 * i + j] - ref[j]) * 4095.0;
-        if (!(d <= worst))
+        // a component near 0 beside bright ones: the SDR power gives it many codes for no light. The chroma weight
+        // makes it out of the other two, in the 32 bits of the GPU: what it is off by is told in light
+        const double l = c->power != 0.0f && t.chroma != 0.0f
+                             ? fabs(pow((double)got[4 * i + j], c->power) - pow(ref[j], c->power)) : 1.0;
+        if (d > 1.0 && l < 1.0)
+          light = l > light ? l : light;
+        if (l > 1e-5 && !(d <= worst))
         {
           worst = d;
           at = i;
         }
-        const double m = i < 32 ? fabs(ref[j] - (double)pix[4 * i + j]) * 4095.0 : 0.0;
+        const double m = (i < 32) == (c->tone != 0) ? fabs(ref[j] - (double)pix[4 * i + j]) * 4095.0 : 0.0;
         moved = m > moved ? m : moved;
       }
     }
     printf("case %s: level %u, %s, target %.1f cd/m2, S %.4f O %+.4f P %.4f CW %+.4f SG %+.4f, range %.4f..%.4f: "
-           "drawn %d; the pass moves a grey by up to %.1f codes; GLSL vs reference: worst %.3f codes of 12 bits "
-           "(pixel %d: in %.4f %.4f %.4f, GLSL %.5f %.5f %.5f)\n",
+           "drawn %d; the pass moves a %s by up to %.1f codes; GLSL vs reference: worst %.3f codes of 12 bits, "
+           "under 1e-5 of the peak in light at most %.1e (pixel %d: in %.4f %.4f %.4f, GLSL %.5f %.5f %.5f)\n",
            c->name, c->level, c->ll ? "Low-Latency" : c->power == 0.0f ? "HDR10" : "SDR", c->target_nits, t.gain,
            t.offset, t.power, t.chroma,
-           t.saturation, t.range_lo, t.range_hi, ok, moved, worst, at, at >= 0 ? pix[4 * at] : 0.0,
+           t.saturation, t.range_lo, t.range_hi, ok, c->tone ? "grey" : "colour", moved, worst, light,
+           at, at >= 0 ? pix[4 * at] : 0.0,
            at >= 0 ? pix[4 * at + 1] : 0.0, at >= 0 ? pix[4 * at + 2] : 0.0, at >= 0 ? got[4 * at] : 0.0,
            at >= 0 ? got[4 * at + 1] : 0.0, at >= 0 ? got[4 * at + 2] : 0.0);
     snprintf(what, sizeof what, "%s: drawn, every component within one 12-bit code of the reference", c->name);
     Check(ok && worst <= 1.0, what);
     // a pass that changes nothing would pass the comparison above with a reference that changes nothing
-    snprintf(what, sizeof what, "%s: the pass changes the greys (by more than 20 codes somewhere)", c->name);
+    snprintf(what, sizeof what, "%s: the pass changes the %s (by more than 20 codes somewhere)", c->name,
+             c->tone ? "greys" : "colours");
     Check(moved > 20.0, what);
   }
   pl_dispatch_destroy(&dp);

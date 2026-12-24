@@ -24,7 +24,11 @@
 // offset takes below 0 taken as 0, the rest of the block kept (as the licensed decoder, measured in 2.0); the minimum
 // above 0 kept as the sum; a block whose sums break ST 2094-10 6.1.9 otherwise refused as before (a black shot, an
 // average above the maximum).
-// Prints "case", "decode" and "core" lines, "ok:"/"FAIL:" lines and "PASSED|FAILED".
+// 5. The colour of the reference (dvbridge_trim_apply()) by the output: SDR, a chroma weight moves the intensity of
+// IPT-PQ by CW times the saturation and nothing else (computed here on its own, from BT.709 and DCI-P3 to CIE XYZ and
+// the cones), greys stay where they are, what leaves the gamut comes back with its hue, and no step along a ramp of
+// 12 bits, dark and saturated ones too; Low-Latency, equation (9) of ST 2094-10 as before; HDR10, none.
+// Prints "case", "decode", "core" and "colour" lines, "ok:"/"FAIL:" lines and "PASSED|FAILED".
 // Usage: trims_test
 #include <libavutil/dovi_meta.h>
 #include <libavutil/mem.h>
@@ -229,7 +233,7 @@ static void Level3(void)
 // model's worst at any point is 1.28)
 static void Core(void)
 {
-  const double luma[3] = {0.2627, 0.6780, 0.0593}; // not used: no chroma on these greys
+  const struct dvbridge_trim_space none = {0}; // not used: no colour on these greys
   for (size_t k = 0; k < sizeof(kCoreSegments) / sizeof(*kCoreSegments); ++k)
   {
     const struct core_segment* s = &kCoreSegments[k];
@@ -247,7 +251,7 @@ static void Core(void)
       const double e = dvbridge_trim_pq_to_nits(p->y0 / 4095.0) / y3;
       const double in[3] = {e, e, e};
       double out[3];
-      dvbridge_trim_apply(&t, luma, false, in, out);
+      dvbridge_trim_apply(&t, &none, DVBRIDGE_TRIM_COLOR_NONE, in, out);
       const double y = dvbridge_trim_nits_to_pq(out[0] * y3) * 4095.0;
       if (fabs(y - p->y) > worst)
       {
@@ -261,6 +265,171 @@ static void Core(void)
     snprintf(what, sizeof what, "core %s: the reference within 1.5 codes of the decoder's table", s->name);
     Check(read && worst <= 1.5, what);
   }
+}
+
+// 5. the colour, against IPT-PQ computed here: linear RGB in cd/m2 to I, P, T and the least of the three L'M'S'
+static void Cones(const double rgb2xyz[9], const double c[3], double k[3])
+{
+  double x[3], l[3];
+  for (int r = 0; r < 3; ++r)
+    x[r] = rgb2xyz[3 * r] * c[0] + rgb2xyz[3 * r + 1] * c[1] + rgb2xyz[3 * r + 2] * c[2];
+  l[0] = 0.4002 * x[0] + 0.7075 * x[1] - 0.0807 * x[2];
+  l[1] = -0.2280 * x[0] + 1.1500 * x[1] + 0.0612 * x[2];
+  l[2] = 0.9184 * x[2];
+  for (int i = 0; i < 3; ++i)
+    k[i] = 0.96 * l[i] + 0.02 * l[(i + 1) % 3] + 0.02 * l[(i + 2) % 3];
+}
+static void Ipt(const double rgb2xyz[9], const double c[3], double o[4])
+{
+  double k[3];
+  Cones(rgb2xyz, c, k);
+  for (int i = 0; i < 3; ++i)
+    k[i] = dvbridge_trim_nits_to_pq(k[i]);
+  o[0] = 0.4 * k[0] + 0.4 * k[1] + 0.2 * k[2];
+  o[1] = 4.455 * k[0] - 4.851 * k[1] + 0.396 * k[2];
+  o[2] = 0.8056 * k[0] + 0.3572 * k[1] - 1.1628 * k[2];
+  o[3] = fmin(k[0], fmin(k[1], k[2]));
+}
+// the linear RGB (cd/m2) of a colour with d more in each L'M'S', which is d more in I and the same P and T
+static void Moved(const double rgb2xyz[9], const double c[3], double d, double o[3])
+{
+  double m[9], back[9], k[3];
+  for (int i = 0; i < 3; ++i)
+  {
+    const double one[3] = {i == 0, i == 1, i == 2};
+    Cones(rgb2xyz, one, k);
+    for (int r = 0; r < 3; ++r)
+      m[3 * r + i] = k[r];
+  }
+  dvbridge_trim_inverse(m, back);
+  Cones(rgb2xyz, c, k);
+  for (int i = 0; i < 3; ++i)
+    k[i] = dvbridge_trim_pq_to_nits(dvbridge_trim_nits_to_pq(k[i]) + d);
+  for (int r = 0; r < 3; ++r)
+    o[r] = back[3 * r] * k[0] + back[3 * r + 1] * k[1] + back[3 * r + 2] * k[2];
+}
+
+static void Colour(void)
+{
+  // IEC 61966-2-1 and SMPTE RP 431-2 with D65, to XYZ
+  static const double kXyz[2][9] = {
+      {0.4123908, 0.3575843, 0.1804808, 0.2126390, 0.7151687, 0.0721923, 0.0193308, 0.1191948, 0.9505322},
+      {0.4865709, 0.2656677, 0.1982173, 0.2289746, 0.6917385, 0.0792869, 0.0, 0.0451134, 1.0439444}};
+  static const float kXy[2][8] = {{0.640f, 0.330f, 0.300f, 0.600f, 0.150f, 0.060f, 0.3127f, 0.3290f},
+                                  {0.680f, 0.320f, 0.265f, 0.690f, 0.150f, 0.060f, 0.3127f, 0.3290f}};
+  static const unsigned kWeight[] = {377, 982, 1638, 2458, 2976, 3686};
+  double law = 0, hue = 0, grey = 0, back = 0, over = 0, step = 0, sg = 0, b3 = 0, none = 0;
+  unsigned inside = 0, outside = 0, black = 0;
+  for (int g = 0; g < 2; ++g)
+  {
+    struct dvbridge_trim_space s;
+    if (!dvbridge_trim_space(kXy[g], kXy[g], &s))
+    {
+      Check(0, "colour: the space of the display");
+      return;
+    }
+    for (size_t w = 0; w < sizeof(kWeight) / sizeof(*kWeight); ++w)
+    {
+      struct dvbridge_trim t, gain;
+      memset(&t, 0, sizeof t);
+      memset(&gain, 0, sizeof gain);
+      const unsigned code[5] = {2048, 2048, 2048, kWeight[w], 2048}, both[5] = {2048, 2048, 2048, kWeight[w], 2458};
+      dvbridge_trim_decode(&t, 2, dvbridge_trim_pq12(100.0), code);
+      dvbridge_trim_decode(&gain, 2, dvbridge_trim_pq12(100.0), both);
+      const double cw = kWeight[w] / 4096.0 - 0.5, y3 = (double)t.target_nits;
+      for (int n = 0; n < 17 * 17 * 17; ++n)
+      {
+        const double v[3] = {pow(n % 17 / 16.0, 2.4), pow(n / 17 % 17 / 16.0, 2.4), pow(n / 289 / 16.0, 2.4)};
+        double o[3], a[3], b[3], p[4], q[4];
+        dvbridge_trim_apply(&t, &s, DVBRIDGE_TRIM_COLOR_IPT, v, o);
+        for (int i = 0; i < 3; ++i)
+        {
+          a[i] = v[i] * y3;
+          b[i] = o[i] * y3;
+          over = fmax(over, fmax(o[i] - 1.0, -o[i]));
+        }
+        Ipt(kXyz[g], a, p);
+        Ipt(kXyz[g], b, q);
+        const double sat = hypot(p[1], p[2]), high = fmax(o[0], fmax(o[1], o[2]));
+        double e[3];
+        Moved(kXyz[g], a, cw * sat, e);
+        if (n % 17 == n / 17 % 17 && n % 17 == n / 289)
+          for (int i = 0; i < 3; ++i)
+            grey = fmax(grey, fabs(o[i] - v[i]));
+        else if (p[3] + cw * sat <= 0) // a cone would go below black: there is no such colour, it ends in black
+          ++black;
+        else if (fmin(e[0], fmin(e[1], e[2])) >= 0 && fmax(e[0], fmax(e[1], e[2])) <= y3)
+        {
+          ++inside;
+          law = fmax(law, fmax(fabs(q[0] - p[0] - cw * sat), hypot(q[1] - p[1], q[2] - p[2])));
+        }
+        else if (sat > 0.05 && hypot(q[1], q[2]) > 0.01)
+        {
+          ++outside;
+          hue = fmax(hue, fabs(remainder(atan2(q[2], q[1]) - atan2(p[2], p[1]), 2 * M_PI)) * 180.0 / M_PI);
+          back = high < 1.0 - 1e-9 ? fmax(back, fabs(q[0] - fmax(0.0, p[0] + cw * sat))) : back;
+        }
+        // the saturation gain is (9) on what the chroma weight left, without the weight in it
+        dvbridge_trim_apply(&gain, &s, DVBRIDGE_TRIM_COLOR_IPT, v, a);
+        const double y = s.luma[0] * o[0] + s.luma[1] * o[1] + s.luma[2] * o[2];
+        // Low-Latency: (9) with the weight; HDR10: the pixel as it came
+        double ll[3], hdr[3];
+        dvbridge_trim_apply(&gain, &s, DVBRIDGE_TRIM_COLOR_B3, v, ll);
+        dvbridge_trim_apply(&gain, &s, DVBRIDGE_TRIM_COLOR_NONE, v, hdr);
+        const double yv = s.luma[0] * v[0] + s.luma[1] * v[1] + s.luma[2] * v[2];
+        for (int i = 0; i < 3; ++i)
+        {
+          const double f = o[i] > 0 && y > 0 ? o[i] * pow(o[i] / y, 2458 / 4096.0 - 0.5) : o[i];
+          const double l = v[i] > 0 && yv > 0 ? v[i] * pow((1 + cw) * v[i] / yv, 2458 / 4096.0 - 0.5) : v[i];
+          sg = fmax(sg, fabs(a[i] - f));
+          b3 = fmax(b3, fabs(ll[i] - l));
+          none = fmax(none, fabs(hdr[i] - v[i]));
+        }
+      }
+      // a ramp of 12-bit codes of one channel, the others at a share of it: no colour moves by much more from one
+      // code to the next than it did before (in IPT-PQ, codes of 12 bits)
+      for (int m = 0; m < 24; ++m)
+      {
+        double was[4] = {0}, came[4] = {0};
+        for (int c = 0; c <= 4095; ++c)
+        {
+          const double top = pow(c / 4095.0, 2.4), side = m / 6 == 0 ? 0 : m / 6 == 1 ? 0.002 : m / 6 == 2 ? 0.05 : 0.4;
+          double v[3], o[3], a[3], b[3], p[4], q[4];
+          for (int i = 0; i < 3; ++i)
+            v[i] = (((m % 6 + 1) >> i) & 1) ? top : side * top;
+          dvbridge_trim_apply(&t, &s, DVBRIDGE_TRIM_COLOR_IPT, v, o);
+          for (int i = 0; i < 3; ++i)
+          {
+            a[i] = v[i] * y3;
+            b[i] = o[i] * y3;
+          }
+          Ipt(kXyz[g], a, p);
+          Ipt(kXyz[g], b, q);
+          if (c)
+            step = fmax(step, 4095.0 * (hypot(q[0] - was[0], hypot(q[1] - was[1], q[2] - was[2])) -
+                                        2.0 * hypot(p[0] - came[0], hypot(p[1] - came[1], p[2] - came[2]))));
+          memcpy(was, q, sizeof was);
+          memcpy(came, p, sizeof came);
+        }
+      }
+    }
+  }
+  printf("colour: %u colours stay inside: I and P, T within %.2e of I + CW S; %u at the edge: hue within %.2f degrees, "
+         "I within %.4f; %u end in black; grey %.2e; outside [0, 1] %.2e; ramps of 12 bits: %.2f codes over twice "
+         "their own step; SG %.2e, "
+         "Low-Latency (9) %.2e, HDR10 %.2e\n", inside, law, outside, hue, back, black, grey, over, step, sg, b3, none);
+  Check(inside > 10000 && law < 2e-4, "colour: the chroma weight moves I by CW S, and P and T not at all");
+  Check(outside > 10000 && hue < 6.0 && back < 0.004, "colour: at the edge of the gamut the hue and the intensity stay");
+  Check(grey < 1e-6, "colour: a grey stays");
+  Check(over <= 0.0, "colour: nothing outside the display");
+  Check(step < 2.0, "colour: no step along a ramp of 12-bit codes");
+  Check(sg < 1e-9, "colour: the saturation gain comes after, without the chroma weight in it");
+  Check(b3 < 1e-9, "colour: Low-Latency takes both as ST 2094-10 Annex B.3 writes them");
+  Check(none < 1e-6, "colour: HDR10 takes neither");
+  Check(dvbridge_trim_color_of(2.4f, false) == DVBRIDGE_TRIM_COLOR_IPT &&
+            dvbridge_trim_color_of(0.0f, true) == DVBRIDGE_TRIM_COLOR_B3 &&
+            dvbridge_trim_color_of(0.0f, false) == DVBRIDGE_TRIM_COLOR_NONE,
+        "colour: which output takes which");
 }
 
 int main(void)
@@ -341,6 +510,7 @@ int main(void)
   Decode();
   Core();
   Level3();
+  Colour();
   printf("%s: %d failed\n", g_failures ? "FAILED" : "PASSED", g_failures);
   return g_failures ? 1 : 0;
 }
