@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sat, 14 Nov 2026 18:47:24 +0000
+Subject: [PATCH] [Video][Scanner] Find a Blu-ray's external subtitles as it is
+ added.
+
+A Blu-ray folder, image or playlist gets its stream details from its
+playlist files, which the scan reads as it chooses the disc's playlist,
+so the scan never probes it, and only a probe looked for the external
+subtitles beside a video. A rip in "Film (2010)", with
+"Film (2010).en.srt" beside its BDMV folder, was added with no
+subtitle, though the player loads that subtitle as it plays the disc.
+
+Where a video's stream details are present and not from an nfo, and it
+is a Blu-ray playlist or index, the scan now looks for its external
+subtitles as it adds it, where the player looks for them: in the folder
+holding the disc's BDMV folder or image, named after that folder or
+image, or after the playlist. That folder is listed with the flags a
+probed video's is: read from the directory cache where the scan has
+just listed it, as it has an image's folder, and listed afresh
+otherwise, as a folder rip's is. In the library, the disc's subtitle
+languages now include those of the files beside it, as a video file's
+do. A DVD is left as it is, as the player loads no external subtitles
+for one.
+
+A stack of Blu-rays, whose streams are those of its first disc's
+playlist, gets that disc's subtitles in the same way, which the player
+loads as it plays the disc.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 68988aaa3e4572cd9fb60e97b9105fdd2f5a4f85)
+---
+ xbmc/video/VideoInfoScanner.cpp          | 47 +++++++++++++----
+ xbmc/video/test/TestVideoInfoScanner.cpp | 64 ++++++++++++++++++++++++
+ 2 files changed, 101 insertions(+), 10 deletions(-)
+
+diff --git a/xbmc/video/VideoInfoScanner.cpp b/xbmc/video/VideoInfoScanner.cpp
+index 927a83ec191ecb0a22542279feb47ff0e6e67938..dcb2f6379277e1991510067404e21fe2db87a665 100644
+--- a/xbmc/video/VideoInfoScanner.cpp
++++ b/xbmc/video/VideoInfoScanner.cpp
+@@ -2332,18 +2332,19 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       // NFO - Library import (ImportFromXML)
+       // MEDIA - Bluray (ResolveBlurayPlaylist())
+       // EXTERNAL - Plugin content (CVideoTagLoaderPlugin)
++
++      // The folder the subtitles are looked for in is read from the cache where the scan has just
++      // listed it, but not one holding a disc folder, which it finds by name, nor that of a video it
++      // is given, as a refresh is.
++      std::string subtitleFolder;
++      std::string videoName;
++      CUtil::GetVideoBasePathAndFileName(pItem->GetSubtitleAnchorPath(), subtitleFolder, videoName);
++      const int listingFlags{m_listedFolders.contains(subtitleFolder) ? DIR_FLAG_READ_CACHE
++                                                                      : DIR_FLAG_DEFAULTS};
+       if (!movieDetails.HasStreamDetails())
+       {
+-        // The folder the subtitles are looked for in is read from the cache where the scan has
+-        // just listed it, but not that of a disc, which it finds by name, nor that of a video it is
+-        // given, as a refresh is. The episodes of a file are added one after the other, and the file
+-        // is probed for the first of them only: each still has its own external subtitles.
+-        std::string subtitleFolder;
+-        std::string videoName;
+-        CUtil::GetVideoBasePathAndFileName(pItem->GetSubtitleAnchorPath(), subtitleFolder,
+-                                           videoName);
+-        const int listingFlags{m_listedFolders.contains(subtitleFolder) ? DIR_FLAG_READ_CACHE
+-                                                                        : DIR_FLAG_DEFAULTS};
++        // The episodes of a file are added one after the other, and the file is probed for the
++        // first of them only: each still has its own external subtitles.
+         if (m_lastProbed && m_lastProbed->first == path)
+         {
+           CDVDFileInfo::AddExternalSubtitles(*pItem, m_lastProbed->second, listingFlags);
+@@ -2363,6 +2364,32 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       }
+       else if (movieDetails.HasNFOStreamDetails())
+         CLog::LogF(LOGDEBUG, "Filestream details from NFO file for {}", CURL::GetRedacted(path));
++      else if (URIUtils::IsBlurayPath(path) || URIUtils::IsBDFile(path))
++      {
++        // A bluray's streams are read from its playlist, so it isn't probed, but the player loads
++        // its external subtitles too. A dvd's aren't looked for, as the player loads none.
++        CDVDFileInfo::AddExternalSubtitles(*pItem, movieDetails.m_streamDetails, listingFlags);
++        CLog::LogF(LOGDEBUG, "Filestream details from the playlist of bluray {}",
++                   CURL::GetRedacted(path));
++      }
++      else if (const std::string firstPart{URIUtils::IsStack(path)
++                                               ? CStackDirectory::GetFirstStackedFile(path)
++                                               : std::string{}};
++               URIUtils::IsBlurayPath(firstPart) || URIUtils::IsBDFile(firstPart))
++      {
++        // A stack of blurays has the streams of its first disc's playlist, and the subtitles the
++        // player loads as it plays that disc
++        CFileItem firstDisc{*pItem};
++        firstDisc.SetDynPath(firstPart);
++        CUtil::GetVideoBasePathAndFileName(firstDisc.GetSubtitleAnchorPath(), subtitleFolder,
++                                           videoName);
++        CDVDFileInfo::AddExternalSubtitles(
++            firstDisc, movieDetails.m_streamDetails,
++            m_listedFolders.contains(subtitleFolder) ? DIR_FLAG_READ_CACHE : DIR_FLAG_DEFAULTS);
++        movieDetails.m_streamDetails = firstDisc.GetVideoInfoTag()->m_streamDetails;
++        CLog::LogF(LOGDEBUG, "Filestream details from the playlists of bluray stack {}",
++                   CURL::GetRedacted(path));
++      }
+       else
+         CLog::LogF(LOGDEBUG, "Filestream details already present for {}", CURL::GetRedacted(path));
+     }
+diff --git a/xbmc/video/test/TestVideoInfoScanner.cpp b/xbmc/video/test/TestVideoInfoScanner.cpp
+index 6cbb7e49b31d3d4234870c85c8db46e0a9344f90..65fcd1c22a9b0f6791493374fda1ab945ba505ac 100644
+--- a/xbmc/video/test/TestVideoInfoScanner.cpp
++++ b/xbmc/video/test/TestVideoInfoScanner.cpp
+@@ -915,6 +915,70 @@ TEST_F(TestVideoInfoScanner, AnNfoEntryOfAStackOnTheMoviesFileIsSkipped)
+ }
+ #endif
+ 
++// A bluray's streams are read from its playlist as the scan chooses it, so the disc isn't probed.
++// Its subtitles are looked for all the same, as the player looks for them: beside the folder
++// holding the disc, named by that folder.
++TEST_F(TestVideoInfoScanner, ABlurayRipHasTheSubtitleBesideIt)
++{
++  CServiceBroker::GetSettingsComponent()->GetSettings()->SetBool(
++      CSettings::SETTING_MYVIDEOS_EXTRACTFLAGS, true);
++  const std::string folder{Folder(m_root, "Film (2010)")};
++  const std::string disc{BlurayRip(folder)};
++  File(folder, "Film (2010).en.srt", "1\n00:00:00,000 --> 00:00:01,000\nHello\n");
++  // The disc's main playlist, with the streams the scan has read from it
++  const auto playlist{std::make_shared<CFileItem>(URIUtils::GetBlurayPlaylistPath(disc, 0), false)};
++  playlist->GetVideoInfoTag()->SetTitle("Film");
++  auto* video{new CStreamDetailVideo()};
++  video->m_iWidth = 1920;
++  playlist->GetVideoInfoTag()->m_streamDetails.AddStream(video);
++  CFileItemList playlists;
++  playlists.Add(playlist);
++
++  TestScanner scanner{m_settings};
++  ASSERT_EQ(CInfoScanner::InfoRet::ADDED, scanner.AddPlaylists(playlists));
++
++  CVideoInfoTag tag;
++  ASSERT_TRUE(m_db.GetMovieInfo({}, tag, m_db.GetMovieId(playlist->GetDynPath())));
++  ASSERT_TRUE(m_db.GetStreamDetails(tag));
++  EXPECT_EQ(1920, tag.m_streamDetails.GetVideoWidth());
++  EXPECT_EQ(1, tag.m_streamDetails.GetSubtitleStreamCount());
++  EXPECT_EQ("eng", tag.m_streamDetails.GetSubtitleLanguage(1));
++}
++
++// A stack of bluray rips has the streams of its first disc's playlist, and the subtitle the player
++// loads as it plays that disc: beside the folder holding the disc, named by that folder
++TEST_F(TestVideoInfoScanner, ABlurayStackHasItsFirstDiscsSubtitle)
++{
++  CServiceBroker::GetSettingsComponent()->GetSettings()->SetBool(
++      CSettings::SETTING_MYVIDEOS_EXTRACTFLAGS, true);
++  const std::string first{Folder(m_root, "Film (2010) Disc 1")};
++  const std::string second{Folder(m_root, "Film (2010) Disc 2")};
++  const std::string firstDisc{BlurayRip(first)};
++  const std::string secondDisc{BlurayRip(second)};
++  File(first, "Film (2010) Disc 1.en.srt", "1\n00:00:00,000 --> 00:00:01,000\nHello\n");
++  File(second, "Film (2010) Disc 2.de.srt", "1\n00:00:00,000 --> 00:00:01,000\nHallo\n");
++  // The stack of the discs' main playlists, with the streams the scan has read from the first
++  const std::string playlists{"stack://" + URIUtils::GetBlurayPlaylistPath(firstDisc, 0) + " , " +
++                              URIUtils::GetBlurayPlaylistPath(secondDisc, 0)};
++  const auto stack{std::make_shared<CFileItem>(playlists, false)};
++  stack->GetVideoInfoTag()->SetTitle("Film");
++  auto* video{new CStreamDetailVideo()};
++  video->m_iWidth = 1920;
++  stack->GetVideoInfoTag()->m_streamDetails.AddStream(video);
++  CFileItemList stacks;
++  stacks.Add(stack);
++
++  TestScanner scanner{m_settings};
++  ASSERT_EQ(CInfoScanner::InfoRet::ADDED, scanner.AddPlaylists(stacks));
++
++  CVideoInfoTag tag;
++  ASSERT_TRUE(m_db.GetMovieInfo({}, tag, m_db.GetMovieId(stack->GetDynPath())));
++  ASSERT_TRUE(m_db.GetStreamDetails(tag));
++  EXPECT_EQ(1920, tag.m_streamDetails.GetVideoWidth());
++  EXPECT_EQ(1, tag.m_streamDetails.GetSubtitleStreamCount());
++  EXPECT_EQ("eng", tag.m_streamDetails.GetSubtitleLanguage(1));
++}
++
+ TEST_F(TestVideoInfoScanner, PlaylistsOfADiscAlreadyInTheLibraryKeepTheirMovie)
+ {
+   const std::string disc{File(Folder(m_root, "Film (2010)"), "FILM.iso")};
