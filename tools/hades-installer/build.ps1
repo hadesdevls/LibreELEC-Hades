@@ -79,5 +79,20 @@ foreach ($word in $words)
 {
   if ($word.Length -eq 0 -or $text.Contains($word) -or $wide.Contains($word)) { throw "The published program carries '$word', which belongs to the tests" }
 }
+# What the published program can use of the outside is a closed list, uses.txt, where each use was reviewed: the functions of Windows, the
+# parts of .NET that start programs, open addresses, read the registry or WMI or load code, and the addresses, keys, queries and programs
+# that its texts name. It is read from the program that was built (ListUses.cs), and one use more, or one less, stops the build: whoever
+# adds it writes it in uses.txt, with what it is for.
+$list = Join-Path $Out 'ListUses.exe'
+& $csc /nologo /target:exe /platform:anycpu /warn:4 /warnaserror+ /codepage:65001 "/out:$list" (Join-Path $PSScriptRoot 'ListUses.cs') | Out-Host
+if ($LASTEXITCODE -ne 0) { throw "The build of ListUses.exe failed ($LASTEXITCODE)" }
+$uses = @(& $list $published)
+if ($LASTEXITCODE -ne 0 -or $uses.Count -lt 50) { throw "ListUses.exe could not read the published program ($LASTEXITCODE)" }
+Remove-Item -LiteralPath $list
+$reviewed = @([System.IO.File]::ReadAllLines((Join-Path $PSScriptRoot 'uses.txt')) | Where-Object { $_ -and -not $_.StartsWith('#') })
+$new = @($uses | Where-Object { $reviewed -cnotcontains $_ })
+$gone = @($reviewed | Where-Object { $uses -cnotcontains $_ })
+if ($new.Count) { throw "The published program uses what is not in uses.txt, the list of what was reviewed:`n  $($new -join "`n  ")" }
+if ($gone.Count) { throw "uses.txt lists what the published program does not use any more:`n  $($gone -join "`n  ")" }
 $published
 $withTests
