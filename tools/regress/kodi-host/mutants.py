@@ -4876,6 +4876,17 @@ MUTANTS = [
     m('audio-atempo-out-without-its-tempo', AAF,
       [('    m_samplesConsumed += samples * static_cast<double>(m_frameTempo);', '    m_samplesConsumed += samples;')],
       {'audio-units': '-'}),
+    # (3.0) the mix of 5.1 to two speakers: the level of the surrounds that the track asks for not taken, a change of
+    # level within a track not followed, the track's centre taken though it was set aside, and no room for the sum
+    m('audio-mix-surrounds-fixed', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEResampleFFMPEG.cpp',
+      [('  av_opt_set_double(m_pContext, "surround_mix_level", surroundMix, 0);\n', '')], {'audio-remap': '-'}),
+    m('audio-mix-first-levels', AAB,
+      [('if (in->centerMixLevel != m_centerMixLevel || in->surroundMixLevel != m_surroundMixLevel)', 'if (false)')],
+      {'audio-remap': '-'}),
+    m('audio-mix-centre-of-the-track', 'xbmc/cores/AudioEngine/Utils/DownmixLevels.h',
+      [('const double clev = trackLevel && useTrackLevel ?', 'const double clev = trackLevel ?')], {'audio-remap': '-'}),
+    m('audio-mix-no-room', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEResampleFFMPEG.cpp',
+      [('    av_opt_set_double(m_pContext, "rematrix_maxval", 1.0, 0);\n', '    (void)0;\n')], {'audio-remap': '-'}),
     m('audio-remapped-count-kept', AAST, [('    m_remapBuffer->nb_samples = samples;\n', '')], {'audio-remap': 2}),
     # (S1: with no output the sink waits what a packet lasts; a passthrough packet's samples are its bytes)
     m('audio-packet-bytes-as-samples', AAS, [('          CThread::Sleep(PacketDuration(*samples->pkt));',
