@@ -1,0 +1,2894 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:29:16 +0000
+Subject: [PATCH] [Hades][Bluray] Play the picture-in-picture commentary of a
+ disc
+
+Some Blu-ray discs have a commentary with video: a small window over the
+film, with a sound of its own. Kodi left out both streams. With "Show
+picture-in-picture commentary" (Settings > Player > Discs, off by default)
+they are played when the disc turns them on. Off, nothing of this is made
+and nothing more is read from the disc.
+
+The window (CDiscPipWindow) is decoded on a thread of its own, half a second
+before it is due, and given to the overlays with its time. 480i and 576i are
+made whole, a picture of each field. Its last pictures, which the demuxer
+holds, come from the bytes of the disc. What comes too late is left out, of
+the window alone; a PC that cannot play both loses the window, which is said
+in the log.
+
+The sound (CDiscPipSound) is decoded by the thread of the film's sound and
+added to the film's own samples by their time, at the levels that the
+commentary carries and those that a BD-J program sets. The audio engine has
+one stream, as before.
+
+A film whose sound passes through to the receiver goes out as the disc has
+it. The commentary is then not heard, which is said once for each film. A
+second setting, off by default, has the film's sound decoded while a
+commentary is on: once when it is turned on, and back when it is over. The
+next film is not decoded for a commentary that ended with the last one.
+
+What the player reads ahead of the secondary streams is kept from a moment
+before now, so that one that is turned on in the middle of the film is there
+at once.
+
+Only commentaries that come in the same file as the film are played. Those
+in a file of their own are read from the playlist and told in the log.
+---
+ .../resources/strings.po                      |  34 ++
+ .../resource.language.es_ar/strings.po        |  28 ++
+ .../resource.language.es_es/strings.po        |  28 ++
+ .../resource.language.es_mx/strings.po        |  28 ++
+ system/settings/settings.xml                  |  14 +
+ xbmc/cores/DataCacheCore.cpp                  |  12 +
+ xbmc/cores/DataCacheCore.h                    |  14 +
+ xbmc/cores/VideoPlayer/CMakeLists.txt         |   7 +
+ .../DVDInputStreams/DVDInputStreamBluray.cpp  | 148 +++++-
+ .../DVDInputStreams/DVDInputStreamBluray.h    |  17 +
+ xbmc/cores/VideoPlayer/DiscPip.cpp            | 259 ++++++++++
+ xbmc/cores/VideoPlayer/DiscPip.h              | 106 ++++
+ xbmc/cores/VideoPlayer/DiscPipFilm.h          | 102 ++++
+ xbmc/cores/VideoPlayer/DiscPipSound.cpp       | 465 +++++++++++++++++
+ xbmc/cores/VideoPlayer/DiscPipSound.h         | 150 ++++++
+ xbmc/cores/VideoPlayer/DiscPipWindow.cpp      | 469 ++++++++++++++++++
+ xbmc/cores/VideoPlayer/DiscPipWindow.h        | 140 ++++++
+ xbmc/cores/VideoPlayer/IVideoPlayer.h         |   4 +
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |  74 ++-
+ xbmc/cores/VideoPlayer/VideoPlayer.h          |  13 +
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp   |  52 +-
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.h     |   9 +-
+ xbmc/cores/VideoPlayer/test/TestDiscPip.cpp   | 130 +++++
+ xbmc/settings/DisplaySettings.cpp             |   2 +
+ xbmc/windowing/GraphicContext.h               |   4 +-
+ 25 files changed, 2297 insertions(+), 12 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DiscPip.cpp
+ create mode 100644 xbmc/cores/VideoPlayer/DiscPip.h
+ create mode 100644 xbmc/cores/VideoPlayer/DiscPipFilm.h
+ create mode 100644 xbmc/cores/VideoPlayer/DiscPipSound.cpp
+ create mode 100644 xbmc/cores/VideoPlayer/DiscPipSound.h
+ create mode 100644 xbmc/cores/VideoPlayer/DiscPipWindow.cpp
+ create mode 100644 xbmc/cores/VideoPlayer/DiscPipWindow.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 79a655371648e6850e5a41bf6beded6d9f7fc596..02d40b4913c28650557745b1085a9125719e9ae8 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -32725,4 +32725,38 @@ msgstr ""
+ #: xbmc/settings/HadesEqualizer.cpp
+ msgctxt "#66654"
+ msgid "{0} will use the general equalizer again. Its separate one will be deleted."
++
++#. Hades: setting: Player > Discs
++msgctxt "#66660"
++msgid "Show picture-in-picture commentary"
++msgstr ""
++
++#. Hades: help text of 66660
++msgctxt "#66661"
++msgid "Some Blu-ray discs have a commentary with video: a small window over the film, with its own sound. You turn it on in the menu of the disc, or with the commentary button of the video controls. When off, the film plays without it. The change applies to the next disc that you play."
++msgstr ""
++
++#. Hades: setting: Player > Discs
++msgctxt "#66662"
++msgid "Decode the film's sound to hear the commentary"
++msgstr ""
++
++#. Hades: help text of 66662
++msgctxt "#66663"
++msgid "For receivers and soundbars that get the film's sound untouched (passthrough). When on, that sound is decoded here while a commentary is on, so that you hear both, and it goes untouched again when the commentary ends. When off, it always goes untouched, and only the window of the commentary is shown."
++msgstr ""
++
++#. Hades: heading of the notices about the commentary of a disc
++msgctxt "#66664"
++msgid "Commentary"
++msgstr ""
++
++#. Hades: notice, once for each film
++msgctxt "#66665"
++msgid "To hear it: Settings > Player > Discs"
++msgstr ""
++
++#. Hades: heading of the notice that the commentary's sound is not heard, as the film's passes through to the receiver
++msgctxt "#66666"
++msgid "Commentary: no sound"
+ msgstr ""
+diff --git a/system/language-overlay/resource.language.es_ar/strings.po b/system/language-overlay/resource.language.es_ar/strings.po
+index cb2a066d53c218badb72fd0c4fb9f0e0525ed1b6..1950016c5430e4b9f92bfa7a1d3c524cdb979376 100644
+--- a/system/language-overlay/resource.language.es_ar/strings.po
++++ b/system/language-overlay/resource.language.es_ar/strings.po
+@@ -6462,3 +6462,31 @@ msgstr "Volver al ecualizador general"
+ msgctxt "#66654"
+ msgid "{0} will use the general equalizer again. Its separate one will be deleted."
+ msgstr "{0} volverá a usar el ecualizador general. El que tenía aparte se borrará."
++
++msgctxt "#66660"
++msgid "Show picture-in-picture commentary"
++msgstr "Mostrar el comentario en recuadro"
++
++msgctxt "#66661"
++msgid "Some Blu-ray discs have a commentary with video: a small window over the film, with its own sound. You turn it on in the menu of the disc, or with the commentary button of the video controls. When off, the film plays without it. The change applies to the next disc that you play."
++msgstr "Algunos Blu-ray tienen un comentario con video: una ventana pequeña sobre la película, con su propio sonido. Se activa en el menú del disco o con el botón de comentario de los controles de video. Si está apagado, la película se ve sin él. El cambio se aplica al siguiente disco que reproduzcas."
++
++msgctxt "#66662"
++msgid "Decode the film's sound to hear the commentary"
++msgstr "Decodificar el sonido de la película para oír el comentario"
++
++msgctxt "#66663"
++msgid "For receivers and soundbars that get the film's sound untouched (passthrough). When on, that sound is decoded here while a commentary is on, so that you hear both, and it goes untouched again when the commentary ends. When off, it always goes untouched, and only the window of the commentary is shown."
++msgstr "Para receptores y barras de sonido que reciben el sonido de la película intacto (passthrough). Si está encendido, ese sonido se decodifica aquí mientras hay un comentario activo, para que oigas los dos, y vuelve a salir intacto cuando el comentario termina. Si está apagado, sale siempre intacto y del comentario solo se ve la ventana."
++
++msgctxt "#66664"
++msgid "Commentary"
++msgstr "Comentario"
++
++msgctxt "#66665"
++msgid "To hear it: Settings > Player > Discs"
++msgstr "Para oírlo: Ajustes > Reproductor > Discos"
++
++msgctxt "#66666"
++msgid "Commentary: no sound"
++msgstr "Comentario sin sonido"
+diff --git a/system/language-overlay/resource.language.es_es/strings.po b/system/language-overlay/resource.language.es_es/strings.po
+index 8594c0d38d23121d26c5116e22fef77bf07c537e..3659a1375512cbcdd2673f5a86b94f10c873dea1 100644
+--- a/system/language-overlay/resource.language.es_es/strings.po
++++ b/system/language-overlay/resource.language.es_es/strings.po
+@@ -1234,3 +1234,31 @@ msgstr "Volver al ecualizador general"
+ msgctxt "#66654"
+ msgid "{0} will use the general equalizer again. Its separate one will be deleted."
+ msgstr "{0} volverá a usar el ecualizador general. El que tenía aparte se borrará."
++
++msgctxt "#66660"
++msgid "Show picture-in-picture commentary"
++msgstr "Mostrar el comentario en recuadro"
++
++msgctxt "#66661"
++msgid "Some Blu-ray discs have a commentary with video: a small window over the film, with its own sound. You turn it on in the menu of the disc, or with the commentary button of the video controls. When off, the film plays without it. The change applies to the next disc that you play."
++msgstr "Algunos Blu-ray tienen un comentario con vídeo: una ventana pequeña sobre la película, con su propio sonido. Se activa en el menú del disco o con el botón de comentario de los controles de vídeo. Si está apagado, la película se ve sin él. El cambio se aplica al siguiente disco que reproduzcas."
++
++msgctxt "#66662"
++msgid "Decode the film's sound to hear the commentary"
++msgstr "Decodificar el sonido de la película para oír el comentario"
++
++msgctxt "#66663"
++msgid "For receivers and soundbars that get the film's sound untouched (passthrough). When on, that sound is decoded here while a commentary is on, so that you hear both, and it goes untouched again when the commentary ends. When off, it always goes untouched, and only the window of the commentary is shown."
++msgstr "Para receptores y barras de sonido que reciben el sonido de la película intacto (passthrough). Si está encendido, ese sonido se decodifica aquí mientras hay un comentario activo, para que oigas los dos, y vuelve a salir intacto cuando el comentario termina. Si está apagado, sale siempre intacto y del comentario solo se ve la ventana."
++
++msgctxt "#66664"
++msgid "Commentary"
++msgstr "Comentario"
++
++msgctxt "#66665"
++msgid "To hear it: Settings > Player > Discs"
++msgstr "Para oírlo: Ajustes > Reproductor > Discos"
++
++msgctxt "#66666"
++msgid "Commentary: no sound"
++msgstr "Comentario sin sonido"
+diff --git a/system/language-overlay/resource.language.es_mx/strings.po b/system/language-overlay/resource.language.es_mx/strings.po
+index d2175d98d848f21f46d392a1625be70aeff38d8f..61cc4ca697defd6917579722a071cdd3be04d49f 100644
+--- a/system/language-overlay/resource.language.es_mx/strings.po
++++ b/system/language-overlay/resource.language.es_mx/strings.po
+@@ -2078,3 +2078,31 @@ msgstr "Volver al ecualizador general"
+ msgctxt "#66654"
+ msgid "{0} will use the general equalizer again. Its separate one will be deleted."
+ msgstr "{0} volverá a usar el ecualizador general. El que tenía aparte se borrará."
++
++msgctxt "#66660"
++msgid "Show picture-in-picture commentary"
++msgstr "Mostrar el comentario en recuadro"
++
++msgctxt "#66661"
++msgid "Some Blu-ray discs have a commentary with video: a small window over the film, with its own sound. You turn it on in the menu of the disc, or with the commentary button of the video controls. When off, the film plays without it. The change applies to the next disc that you play."
++msgstr "Algunos Blu-ray tienen un comentario con video: una ventana pequeña sobre la película, con su propio sonido. Se activa en el menú del disco o con el botón de comentario de los controles de video. Si está apagado, la película se ve sin él. El cambio se aplica al siguiente disco que reproduzcas."
++
++msgctxt "#66662"
++msgid "Decode the film's sound to hear the commentary"
++msgstr "Decodificar el sonido de la película para oír el comentario"
++
++msgctxt "#66663"
++msgid "For receivers and soundbars that get the film's sound untouched (passthrough). When on, that sound is decoded here while a commentary is on, so that you hear both, and it goes untouched again when the commentary ends. When off, it always goes untouched, and only the window of the commentary is shown."
++msgstr "Para receptores y barras de sonido que reciben el sonido de la película intacto (passthrough). Si está encendido, ese sonido se decodifica aquí mientras hay un comentario activo, para que oigas los dos, y vuelve a salir intacto cuando el comentario termina. Si está apagado, sale siempre intacto y del comentario solo se ve la ventana."
++
++msgctxt "#66664"
++msgid "Commentary"
++msgstr "Comentario"
++
++msgctxt "#66665"
++msgid "To hear it: Settings > Player > Discs"
++msgstr "Para oírlo: Ajustes > Reproductor > Discos"
++
++msgctxt "#66666"
++msgid "Commentary: no sound"
++msgstr "Comentario sin sonido"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 70a203906dd64a8c4df9c9ff7b4782514873c5bb..8e0994dd11344107c8e096eee8bb5ac2ba397305 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -826,6 +826,20 @@
+           </constraints>
+           <control type="list" format="string" />
+         </setting>
++        <!-- Hades: the picture-in-picture commentary of a Blu-ray (cores/VideoPlayer/DiscPip.h) -->
++        <setting id="disc.secondaryvideo" type="boolean" label="66660" help="66661">
++          <level>2</level>
++          <default>false</default>
++          <control type="toggle" />
++        </setting>
++        <setting id="disc.secondaryaudiodecode" type="boolean" parent="disc.secondaryvideo" label="66662" help="66663">
++          <level>2</level>
++          <default>false</default>
++          <dependencies>
++            <dependency type="enable" setting="disc.secondaryvideo">true</dependency>
++          </dependencies>
++          <control type="toggle" />
++        </setting>
+         <setting id="bluray.hadesbdlive" type="boolean" label="59886" help="59887">
+           <level>3</level>
+           <default>false</default>
+diff --git a/xbmc/cores/DataCacheCore.cpp b/xbmc/cores/DataCacheCore.cpp
+index def2f5636d71bca1a702d33e02115edf1802b456..385681967d3cca2fb4b8c8f43a6bbd7ddc409890 100644
+--- a/xbmc/cores/DataCacheCore.cpp
++++ b/xbmc/cores/DataCacheCore.cpp
+@@ -324,6 +324,18 @@ float CDataCacheCore::GetVideoFps()
+   return m_playerVideoInfo.fps;
+ }
+ 
++void CDataCacheCore::SetDiscCommentary(const SDiscCommentary& commentary)
++{
++  std::unique_lock lock(m_videoPlayerSection);
++  m_playerVideoInfo.discCommentary = commentary;
++}
++
++CDataCacheCore::SDiscCommentary CDataCacheCore::GetDiscCommentary()
++{
++  std::unique_lock lock(m_videoPlayerSection);
++  return m_playerVideoInfo.discCommentary;
++}
++
+ void CDataCacheCore::SetVideoDAR(float dar)
+ {
+   std::unique_lock lock(m_videoPlayerSection);
+diff --git a/xbmc/cores/DataCacheCore.h b/xbmc/cores/DataCacheCore.h
+index fad40e1b3cfec94cf1f3029162e6a6918bd479d9..b5a1f537a8d2f157ce110623e2e9b1dfdcfd1959 100644
+--- a/xbmc/cores/DataCacheCore.h
++++ b/xbmc/cores/DataCacheCore.h
+@@ -69,6 +69,19 @@ public:
+   }
+   int GetVideoDropped() const { return m_videoDropped.load(std::memory_order_relaxed); }
+   int GetVideoSkipped() const { return m_videoSkipped.load(std::memory_order_relaxed); }
++  //! Hades: the picture-in-picture commentary of the disc that plays (CDiscPip), for the player
++  //! information and the button that turns it on
++  struct SDiscCommentary
++  {
++    unsigned int offered{0}; //!< how many can be turned on now
++    unsigned int chosen{0}; //!< the one that is on, from 1; 0: none
++    bool window{false}; //!< its window is on the screen
++    bool sound{false}; //!< its sound is heard
++    bool soundPasses{false}; //!< it is not: the film's sound passes through
++    bool windowFell{false}; //!< its window was taken away, for the film to play as it should
++  };
++  void SetDiscCommentary(const SDiscCommentary& commentary);
++  SDiscCommentary GetDiscCommentary();
+   void SetVideoDAR(float dar);
+   float GetVideoDAR();
+   void SetVideoLiveBitRate(int bitRate);
+@@ -321,6 +334,7 @@ protected:
+     int liveBitRate;
+     int64_t fileBitRate; //!< Hades: SetFileBitRate()
+     SSourceRead sourceRead; //!< Hades: SetSourceRead()
++    SDiscCommentary discCommentary; //!< Hades: SetDiscCommentary()
+     int queueLevel;
+     int queueDataLevel;
+   } m_playerVideoInfo;
+diff --git a/xbmc/cores/VideoPlayer/CMakeLists.txt b/xbmc/cores/VideoPlayer/CMakeLists.txt
+index c1822e16e44e750907ae9ba31003f0b8880e7104..4417f908f852d04be511cfa960e1adb5df3ede90 100644
+--- a/xbmc/cores/VideoPlayer/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/CMakeLists.txt
+@@ -6,6 +6,9 @@ set(SOURCES AudioSinkAE.cpp
+             DVDMessageQueue.cpp
+             DVDOverlayContainer.cpp
+             DVDStreamInfo.cpp
++            DiscPip.cpp
++            DiscPipSound.cpp
++            DiscPipWindow.cpp
+             Edl.cpp
+             Edl/EdlParserFactory.cpp
+             Edl/EdlParsers/BeyondTVParser.cpp
+@@ -45,8 +48,12 @@ set(HEADERS AudioSinkAE.h
+             PtsOffsetHistory.h
+             TimelineMap.h
+             TimelineScan.h
++            DiscPip.h
+             DiscPipCope.h
++            DiscPipFilm.h
+             DiscPipLevels.h
++            DiscPipSound.h
++            DiscPipWindow.h
+             DrainProgress.h
+             FileBitRate.h
+             Edl.h
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+index 7f4b8c81428265cdcec00ce4e48ab711729c2df7..386f2e7b0ee1da00664ca8fb95a5921fe901bbb3 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -43,6 +43,8 @@
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ #include <memory>
+@@ -319,6 +321,9 @@ bool CDVDInputStreamBluray::Open()
+   m_secondViewWanted = KODI::MULTIVIEW::DiscSecondViewWanted(&notWanted);
+   const bool simulate3D = KODI::MULTIVIEW::DiscSimulate3DDisplay();
+   m_persona3D = KODI::MULTIVIEW::Persona3D(m_secondViewWanted, simulate3D);
++  // Hades: ... and whether its picture-in-picture commentary is
++  m_pipWanted = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
++      std::string(KODI::BLURAYPIP::SETTING));
+ 
+   SetupPlayerSettings();
+ 
+@@ -1006,6 +1011,8 @@ void CDVDInputStreamBluray::ProcessEvent() {
+     m_playItem = 0;
+     UpdatePlaylistInformation();
+     UpdateGraphicsRange();
++    if (m_pipWanted)
++      ReadPip();
+     // Hades: in navigation mode, how its play items join (KeepStreamsAtJoin())
+     if (m_navmode)
+       ReadConnections();
+@@ -1020,6 +1027,11 @@ void CDVDInputStreamBluray::ProcessEvent() {
+     {
+       m_clip = &m_titleInfo->clips[m_event.param];
+       UpdateClipInfo(m_event.param);
++      if (m_pipWanted && m_pip.playlist && m_pip.item != m_event.param)
++      {
++        m_pip.item = m_event.param;
++        TellPip();
++      }
+       UpdateGraphicsRange();
+       // Hades: a choice that was made before the play item was known (a menu that sets the
+       // language, then starts the playlist) is told to the player now
+@@ -1159,12 +1171,21 @@ void CDVDInputStreamBluray::ProcessEvent() {
+     break;
+   }
+ 
+-  case BD_EVENT_IG_STREAM:
+   case BD_EVENT_SECONDARY_AUDIO:
+   case BD_EVENT_SECONDARY_AUDIO_STREAM:
+   case BD_EVENT_SECONDARY_VIDEO:
+   case BD_EVENT_SECONDARY_VIDEO_SIZE:
+   case BD_EVENT_SECONDARY_VIDEO_STREAM:
++#if defined(BLURAY_GAIN_OVERALL) // (Hades: of its libbluray)
++  case BD_EVENT_SECONDARY_VIDEO_CLIP_POSITION:
++  case BD_EVENT_SECONDARY_VIDEO_CLIP_SIZE:
++  case BD_EVENT_AUDIO_GAIN:
++#endif
++    if (m_pipWanted)
++      UpdatePip(m_event);
++    break;
++
++  case BD_EVENT_IG_STREAM:
+   case BD_EVENT_PLAYMARK:
+   case BD_EVENT_KEY_INTEREST_TABLE:
+   case BD_EVENT_UO_MASK_CHANGED:
+@@ -1188,6 +1209,15 @@ void CDVDInputStreamBluray::ProcessEvent() {
+ }
+ 
+ int CDVDInputStreamBluray::Read(uint8_t* buf, int buf_size)
++{
++  const int result = ReadDisc(buf, buf_size);
++  // Hades: the last pictures of a window over the film are looked for in what was read
++  if (m_pipTail && result > 0)
++    m_pipTail->Read({buf, static_cast<size_t>(result)});
++  return result;
++}
++
++int CDVDInputStreamBluray::ReadDisc(uint8_t* buf, int buf_size)
+ {
+   int result = 0;
+   m_dispTimeBeforeRead = static_cast<int>((bd_tell_time(m_bd) / 90));
+@@ -2107,6 +2137,8 @@ bool CDVDInputStreamBluray::PosTime(int ms)
+ {
+   if(bd_seek_time(m_bd, ms * 90) < 0)
+     return false;
++  if (m_pipTail)
++    m_pipTail->Clear();
+ 
+   std::unique_lock lock(m_eventLock);
+   ProcessQueuedEvents();
+@@ -2150,6 +2182,8 @@ bool CDVDInputStreamBluray::SeekChapter(int ch)
+ {
+   if(m_titleInfo && bd_seek_chapter(m_bd, ch-1) < 0)
+     return false;
++  if (m_pipTail)
++    m_pipTail->Clear();
+ 
+   std::unique_lock lock(m_eventLock);
+   ProcessQueuedEvents();
+@@ -2186,6 +2220,8 @@ int64_t CDVDInputStreamBluray::Seek(int64_t offset, int whence)
+   else if(whence != SEEK_SET)
+     return -1;
+ 
++  if (m_pipTail)
++    m_pipTail->Clear();
+   int64_t pos = bd_seek(m_bd, offset);
+   if(pos < 0)
+   {
+@@ -2392,6 +2428,116 @@ bool CDVDInputStreamBluray::IsPresentedStream(const BLURAY_TITLE_INFO& title, in
+       });
+ }
+ 
++void CDVDInputStreamBluray::ReadPip()
++{
++  m_pip.playlist.reset();
++  m_pip.tail.reset();
++  m_pip.item = 0;
++  m_pipTail.reset();
++  const std::string path{StringUtils::Format("BDMV/PLAYLIST/{:05}.mpls", m_playlist)};
++  void* data{nullptr};
++  int64_t size{0};
++  std::optional<KODI::BLURAYPIP::Playlist> playlist;
++  if (m_playlist <= MAX_PLAYLIST_ID && bd_read_file(m_bd, path.c_str(), &data, &size) && data)
++  {
++    playlist =
++        KODI::BLURAYPIP::Parse({static_cast<const uint8_t*>(data), static_cast<size_t>(size)});
++    std::free(data);
++  }
++  if (playlist && playlist->Any())
++  {
++    size_t apart{0};
++    size_t withFilm{0};
++    bool video{false};
++    for (const auto& item : playlist->items)
++    {
++      for (const auto* streams : {&item.video, &item.audio})
++      {
++        for (const auto& s : *streams)
++        {
++          ++(s.WithFilm() ? withFilm : apart);
++          video |= s.WithFilm() && streams == &item.video;
++        }
++      }
++    }
++    CLog::Log(LOGINFO,
++              "CDVDInputStreamBluray - playlist {} has a picture-in-picture commentary: {} streams "
++              "with the film, {} in a file of their own (not shown), {} blocks of places",
++              m_playlist, withFilm, apart, playlist->blocks.size());
++    m_pip.playlist = std::make_shared<const KODI::BLURAYPIP::Playlist>(std::move(*playlist));
++    if (video)
++      m_pip.tail = m_pipTail = std::make_shared<KODI::BLURAYPIP::CTail>();
++  }
++  TellPip();
++}
++
++void CDVDInputStreamBluray::TellPip()
++{
++  m_player->OnDiscNavResult(&m_pip, BD_EVENT_SECONDARY_VIDEO);
++}
++
++void CDVDInputStreamBluray::UpdatePip(const BD_EVENT& event)
++{
++  KODI::BLURAYPIP::Choice choice{m_pip.choice};
++  switch (event.event)
++  {
++    case BD_EVENT_SECONDARY_VIDEO:
++      choice.videoOn = event.param != 0;
++      break;
++    case BD_EVENT_SECONDARY_VIDEO_SIZE:
++      choice.size = event.param;
++      break;
++    case BD_EVENT_SECONDARY_VIDEO_STREAM:
++      choice.video = event.param;
++      break;
++    case BD_EVENT_SECONDARY_AUDIO:
++      choice.audioOn = event.param != 0;
++      break;
++    case BD_EVENT_SECONDARY_AUDIO_STREAM:
++      choice.audio = event.param;
++      break;
++#if defined(BLURAY_GAIN_OVERALL)
++    case BD_EVENT_SECONDARY_VIDEO_CLIP_POSITION:
++      // (the size comes next, and with it they are in use)
++      m_pipClipPosition = event.param;
++      return;
++    case BD_EVENT_SECONDARY_VIDEO_CLIP_SIZE:
++      choice.part = {static_cast<int>(m_pipClipPosition >> 16),
++                     static_cast<int>(m_pipClipPosition & 0xFFFF),
++                     static_cast<int>(event.param >> 16), static_cast<int>(event.param & 0xFFFF)};
++      break;
++    case BD_EVENT_AUDIO_GAIN:
++    {
++      const uint32_t attenuation{event.param & 0xFFFF};
++      const float gain{attenuation == 0xFFFF ? 0.0f : std::pow(10.0f, attenuation / -2000.0f)};
++      switch (event.param >> 16)
++      {
++        case BLURAY_GAIN_OVERALL:
++          m_pipOverallGain = gain;
++          break;
++        case BLURAY_GAIN_PRIMARY:
++          m_pipFilmGain = gain;
++          break;
++        case BLURAY_GAIN_SECONDARY:
++          m_pipCommentaryGain = gain;
++          break;
++        default:
++          break;
++      }
++      choice.filmGain = m_pipOverallGain * m_pipFilmGain;
++      choice.commentaryGain = m_pipOverallGain * m_pipCommentaryGain;
++      break;
++    }
++#endif
++    default:
++      break;
++  }
++  if (choice == m_pip.choice)
++    return;
++  m_pip.choice = choice;
++  TellPip();
++}
++
+ void CDVDInputStreamBluray::UpdatePlaylistInformation()
+ {
+   // Hades: only for a disc whose second view is to be read. For any other disc nothing is
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+index 111ba5e49c8a8132b775919b5e4ba2fa65528284..840f04985f2ad9321aa861e95aeaf36a7df24da3 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "BlurayGraphicsRange.h"
++#include "BlurayPip.h"
+ #include "BlurayPreroll.h"
+ #include "BlurayStateSerializer.h"
+ #include "BlurayTitleTime.h"
+@@ -674,6 +675,22 @@ protected:
+     /*! Hades: whether the second view of a 3D disc is wanted (see IsSecondViewWanted()). */
+     bool m_secondViewWanted{false};
+ 
++    /*! Hades: the picture-in-picture commentary (disc.secondaryvideo, read once in Open()): what
++        the playlist says of it and what the disc chose. Off, nothing is read and nothing is told. */
++    bool m_pipWanted{false};
++    std::shared_ptr<KODI::BLURAYPIP::CTail> m_pipTail;
++    uint32_t m_pipClipPosition{0};
++    float m_pipOverallGain{1.0f};
++    float m_pipFilmGain{1.0f};
++    float m_pipCommentaryGain{1.0f};
++    KODI::BLURAYPIP::State m_pip;
++    int ReadDisc(uint8_t* buf, int buf_size);
++    //! Hades: ... of the playlist m_playlist, read from the disc
++    void ReadPip();
++    void TellPip();
++    //! Hades: ... as libbluray tells it: the BD_EVENT_SECONDARY_* (PSR 14) and those of BD-J
++    void UpdatePip(const BD_EVENT& event);
++
+     /*! Hades: whether a 3D disc is left to find the player and display of 3D
+         (KODI::MULTIVIEW::Persona3D(): the second view is wanted, or "Simulate a 3D display"). */
+     bool m_persona3D{false};
+diff --git a/xbmc/cores/VideoPlayer/DiscPip.cpp b/xbmc/cores/VideoPlayer/DiscPip.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e07622d354cf5c9298500b857f1d606eb84682a7
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DiscPip.cpp
+@@ -0,0 +1,259 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "DiscPip.h"
++
++#include "DVDClock.h"
++#include "DVDDemuxers/DVDDemux.h"
++#include "DVDDemuxers/DVDDemuxUtils.h"
++#include "DVDStreamInfo.h"
++#include "DiscPipWindow.h"
++#include "IVideoPlayer.h"
++#include "ServiceBroker.h"
++#include "cores/DataCacheCore.h"
++#include "dialogs/GUIDialogKaiToast.h"
++#include "resources/LocalizeStrings.h"
++#include "resources/ResourcesComponent.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
++#include "utils/log.h"
++#include "windowing/GraphicContext.h"
++#include "windowing/WinSystem.h"
++
++#include <algorithm>
++#include <cmath>
++#include <optional>
++#include <utility>
++
++using namespace KODI::BLURAYPIP;
++using KODI::DISCPIP::CCope;
++
++namespace
++{
++constexpr unsigned int NOTICE_MS{10000};
++//! What is kept of the streams from before now: a decoder begins at a key picture, and a Blu-ray
++//! has one at least every second
++constexpr double KEPT{2.5 * DVD_TIME_BASE};
++constexpr size_t MOST_KEPT{20000};
++
++//! Whether a choice is of a stream that comes with the film, somewhere in the playlist
++bool Offered(const State& state, bool on, unsigned int number, std::vector<Stream> Item::* streams)
++{
++  return state.playlist &&
++         std::ranges::any_of(state.playlist->items, [&](const Item& item)
++                             { return Chosen(item.*streams, on, number) != nullptr; });
++}
++} // unnamed namespace
++
++CDiscPip::CDiscPip(CDVDClock& clock, CDVDOverlayContainer& overlays, IDVDStreamPlayerAudio& audio)
++  : m_clock(clock),
++    m_overlays(overlays),
++    m_audio(audio),
++    m_speed(DVD_PLAYSPEED_NORMAL)
++{
++}
++
++CDiscPip::~CDiscPip()
++{
++  EndSound();
++  Tell(false, false);
++}
++
++void CDiscPip::EndSound()
++{
++  // (the film's sound has it a moment longer, to go back to its level)
++  if (m_sound)
++    m_sound->Leave();
++  m_sound.reset();
++}
++
++void CDiscPip::Choose(const State& state)
++{
++  if (state.playlist != m_state.playlist)
++    m_kept.clear(); // their times are of the other one
++  const Choice before{std::exchange(m_state, state).choice};
++  const Choice& choice{m_state.choice};
++
++  if (!before.videoOn || before.video != choice.video)
++    m_fell = false;
++  if (!Offered(m_state, choice.videoOn, choice.video, &Item::video))
++    m_window.reset();
++  else if (!m_fell)
++  {
++    const bool other{!m_window || before.video != choice.video};
++    if (!m_window)
++    {
++      CLog::Log(LOGINFO, "CDiscPip: the window of the commentary is on (video {})", choice.video);
++      m_window = std::make_unique<CDiscPipWindow>(m_clock, m_overlays);
++      SetWindowSpeed();
++    }
++    m_window->Choose(m_state);
++    if (other)
++      std::ranges::for_each(m_kept, [&](const Kept& kept) { GiveWindow(kept); });
++  }
++
++  if (!Offered(m_state, choice.audioOn, choice.audio, &Item::audio))
++    EndSound();
++  else
++  {
++    const bool other{!m_sound || before.audio != choice.audio};
++    if (!m_sound)
++    {
++      const bool decodeFilm{CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
++          std::string(SETTING_DECODE))};
++      CLog::Log(LOGINFO, "CDiscPip: the sound of the commentary is on (audio {})", choice.audio);
++      m_sound = std::make_shared<CDiscPipSound>(decodeFilm);
++      m_audio.SetDiscPip(m_sound);
++    }
++    else if (other)
++      m_sound->Flush();
++    m_sound->SetGains(choice.filmGain, choice.commentaryGain);
++    if (other && m_normal)
++      std::ranges::for_each(m_kept, [&](const Kept& kept) { GiveSound(kept); });
++  }
++}
++
++const std::shared_ptr<const CDVDStreamInfo>& CDiscPip::HintsOf(const CDemuxStream& stream)
++{
++  Known& known{m_known[stream.dvdNavId]};
++  if (!known.hints || known.uniqueId != stream.uniqueId || known.changes != stream.changes ||
++      known.hints->codec != stream.codec)
++    known = {stream.uniqueId, stream.changes, std::make_shared<const CDVDStreamInfo>(stream, true)};
++  return known.hints;
++}
++
++void CDiscPip::Add(
++    const CDemuxStream& stream, DemuxPacket* data, double titleShift, int filmWidth, int filmHeight)
++{
++  Kept kept{{std::shared_ptr<const DemuxPacket>(data, KODI::DISCPIP::FreePacket()), HintsOf(stream),
++             stream.dvdNavId, titleShift},
++            data->pts != DVD_NOPTS_VALUE ? data->pts : data->dts,
++            filmWidth,
++            filmHeight};
++  GiveWindow(kept);
++  GiveSound(kept);
++
++  m_kept.push_back(std::move(kept));
++  const double from{m_clock.GetClock() - KEPT};
++  while (!m_kept.empty() && (m_kept.size() > MOST_KEPT || m_kept.front().time == DVD_NOPTS_VALUE ||
++                             m_kept.front().time < from))
++    m_kept.pop_front();
++}
++
++bool CDiscPip::IsChosen(const Kept& kept,
++                        const std::vector<Stream> Item::* streams,
++                        bool on,
++                        unsigned int number,
++                        int& lastPid) const
++{
++  // by the streams of the play item that it is of; one with no time goes on with the one before it
++  if (kept.time == DVD_NOPTS_VALUE)
++    return lastPid == kept.packet.pid;
++  const std::optional<At> at{
++      m_state.playlist
++          ? AtTime(*m_state.playlist,
++                   std::llround((kept.time + kept.packet.titleShift) * 45000.0 / DVD_TIME_BASE))
++          : std::nullopt};
++  const Stream* chosen{at ? Chosen(m_state.playlist->items[at->item].*streams, on, number)
++                          : nullptr};
++  if (!chosen || chosen->pid != kept.packet.pid)
++    return false;
++  lastPid = kept.packet.pid;
++  return true;
++}
++
++void CDiscPip::GiveWindow(const Kept& kept)
++{
++  if (m_window &&
++      IsChosen(kept, &Item::video, m_state.choice.videoOn, m_state.choice.video, m_videoPid))
++    m_window->Add(kept.packet, kept.filmWidth, kept.filmHeight);
++}
++
++void CDiscPip::GiveSound(const Kept& kept)
++{
++  if (m_sound &&
++      IsChosen(kept, &Item::audio, m_state.choice.audioOn, m_state.choice.audio, m_audioPid))
++    m_sound->Add(kept.packet);
++}
++
++void CDiscPip::Flush()
++{
++  m_kept.clear();
++  if (m_window)
++    m_window->Flush();
++  if (m_sound)
++    m_sound->Flush();
++}
++
++void CDiscPip::SetSpeed(int speed, bool tempo)
++{
++  const bool before{std::exchange(m_normal, speed == DVD_PLAYSPEED_NORMAL ||
++                                                speed == DVD_PLAYSPEED_PAUSE || tempo)};
++  m_speed = speed;
++  if (m_window && SetWindowSpeed())
++    std::ranges::for_each(m_kept, [&](const Kept& kept) { GiveWindow(kept); });
++  if (m_sound && before != m_normal)
++  {
++    m_sound->Flush();
++    if (m_normal)
++      std::ranges::for_each(m_kept, [&](const Kept& kept) { GiveSound(kept); });
++  }
++}
++
++bool CDiscPip::SetWindowSpeed()
++{
++  return m_window->SetSpeed(m_normal                         ? CDiscPipWindow::Speed::NORMAL
++                            : m_speed > DVD_PLAYSPEED_NORMAL ? CDiscPipWindow::Speed::FORWARD
++                                                             : CDiscPipWindow::Speed::NONE);
++}
++
++void CDiscPip::Look()
++{
++  if (m_window)
++  {
++    auto& cache{CServiceBroker::GetDataCacheCore()};
++    const auto& gfx{CServiceBroker::GetWinSystem()->GetGfxContext()};
++    const CCope::Verdict verdict{m_window->Look(
++        {.dropped = cache.GetVideoDropped(),
++         .skipped = cache.GetVideoSkipped(),
++         .fps = static_cast<double>(cache.GetVideoFps()) * m_speed / DVD_PLAYSPEED_NORMAL,
++         .interlaced = cache.IsVideoInterlaced(),
++         .displayFps = static_cast<double>(gfx.GetFPS()),
++         .covered = gfx.GuiOverVideo()})};
++    if (verdict != CCope::Verdict::COPES)
++    {
++      m_fell = true;
++      m_window.reset();
++      CLog::Log(LOGWARNING,
++                "CDiscPip: the window of the commentary goes, so that the film plays as "
++                "it should: in the last seconds {}. It comes back when it is turned on "
++                "again",
++                verdict == CCope::Verdict::WINDOW_LATE
++                    ? "more than half of its pictures were not ready in time"
++                    : "the film lost pictures");
++    }
++  }
++  if (m_sound && m_sound->TakeUnheard() && !m_sound->DecodesFilm() &&
++      !std::exchange(m_noticed, true))
++  {
++    const auto& strings{CServiceBroker::GetResourcesComponent().GetLocalizeStrings()};
++    CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Info, strings.Get(66666),
++                                          strings.Get(66665), NOTICE_MS, false);
++  }
++  Tell(m_window && m_window->Shown(), m_sound && m_sound->Heard());
++}
++
++void CDiscPip::Tell(bool shown, bool heard)
++{
++  auto commentary{CServiceBroker::GetDataCacheCore().GetDiscCommentary()};
++  commentary.window = shown;
++  commentary.sound = heard;
++  commentary.soundPasses = shown && m_sound && !heard && !m_sound->DecodesFilm();
++  commentary.windowFell = m_fell && heard;
++  CServiceBroker::GetDataCacheCore().SetDiscCommentary(commentary);
++}
+diff --git a/xbmc/cores/VideoPlayer/DiscPip.h b/xbmc/cores/VideoPlayer/DiscPip.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a98d6e55312358267de2aaf3b8c8ba5220c5591c
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DiscPip.h
+@@ -0,0 +1,106 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "DVDInputStreams/BlurayPip.h"
++#include "DiscPipSound.h"
++
++#include <deque>
++#include <map>
++#include <memory>
++#include <vector>
++
++struct DemuxPacket;
++class CDemuxStream;
++class CDiscPipWindow;
++class CDVDClock;
++class CDVDOverlayContainer;
++class CDVDStreamInfo;
++class IDVDStreamPlayerAudio;
++
++/*!
++ * \brief Hades: the picture-in-picture commentary of a Blu-ray: a window over the film
++ *        (CDiscPipWindow) and a sound with that of the film (CDiscPipSound).
++ *
++ * It is made while the option is on (disc.secondaryvideo), when a playlist has such a commentary,
++ * and each part of it is there while the disc has it on. The packets that it takes have the times
++ * of the player's clock, whoever has read them: those of a stream that is in the clip of the film
++ * come from the film's demuxer, with the film's.
++ *
++ * All of it is called on the player's thread.
++ */
++class CDiscPip
++{
++public:
++  CDiscPip(CDVDClock& clock, CDVDOverlayContainer& overlays, IDVDStreamPlayerAudio& audio);
++  ~CDiscPip();
++
++  //! The playlist that plays and what the disc chose
++  void Choose(const KODI::BLURAYPIP::State& state);
++
++  /*!
++   * \brief A packet of a secondary stream, which is taken, chosen or not: one that is chosen later
++   *        is there at once, and not when what the player has read ahead is over
++   * \param packet with the times of the player's clock
++   * \param titleShift the time of the title less that of the player, for this packet
++   * \param filmWidth the size of the film's picture
++   */
++  void Add(const CDemuxStream& stream,
++           DemuxPacket* packet,
++           double titleShift,
++           int filmWidth,
++           int filmHeight);
++
++  //! What was read is not to be shown: a seek, another playlist
++  void Flush();
++  void SetSpeed(int speed, bool tempo);
++  //! Now and then: what is to be said to the user, and whether the machine copes
++  void Look();
++
++private:
++  struct Known
++  {
++    int uniqueId{-1};
++    int changes{-1};
++    std::shared_ptr<const CDVDStreamInfo> hints;
++  };
++  struct Kept
++  {
++    KODI::DISCPIP::Packet packet;
++    double time; //!< DVD_NOPTS_VALUE: it goes on with the one before it
++    int filmWidth;
++    int filmHeight;
++  };
++  const std::shared_ptr<const CDVDStreamInfo>& HintsOf(const CDemuxStream& stream);
++  bool IsChosen(const Kept& kept,
++                const std::vector<KODI::BLURAYPIP::Stream> KODI::BLURAYPIP::Item::* streams,
++                bool on,
++                unsigned int number,
++                int& lastPid) const;
++  void GiveWindow(const Kept& kept);
++  void GiveSound(const Kept& kept);
++  void EndSound();
++  bool SetWindowSpeed();
++  void Tell(bool shown, bool heard);
++
++  CDVDClock& m_clock;
++  CDVDOverlayContainer& m_overlays;
++  IDVDStreamPlayerAudio& m_audio;
++  KODI::BLURAYPIP::State m_state;
++  std::unique_ptr<CDiscPipWindow> m_window;
++  std::shared_ptr<CDiscPipSound> m_sound;
++  std::map<int, Known> m_known; //!< by PID
++  std::deque<Kept> m_kept; //!< as they were read, from a moment before now
++  int m_videoPid{-1}; //!< of the last packet that the window was given
++  int m_audioPid{-1};
++  int m_speed;
++  bool m_normal{true}; //!< that speed is one at which the film is heard, or a pause
++  bool m_fell{false}; //!< the machine did not cope: no window until it is turned on again
++  bool m_noticed{false}; //!< that the commentary is not heard was said
++};
+diff --git a/xbmc/cores/VideoPlayer/DiscPipFilm.h b/xbmc/cores/VideoPlayer/DiscPipFilm.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..cdbcdf93a710bc58d9289aa1175dde635bd9247d
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DiscPipFilm.h
+@@ -0,0 +1,102 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "threads/CriticalSection.h"
++
++#include <atomic>
++#include <memory>
++#include <mutex>
++#include <utility>
++
++/*!
++ * \brief Hades: the sound of a disc's commentary as the player of the film's sound has it
++ *        (CVideoPlayerAudio), and whether that of the film is decoded for it.
++ *
++ * That player plays one film after another. A commentary that was on when a film ended is still
++ * here, going away, when the next film opens: that one passes through if it can, from its first
++ * packet, and at its own level.
++ *
++ * What the decoder of the film was opened for goes with it (Begin()), as the commentary may be
++ * turned on or off between that and its first packet.
++ *
++ * \tparam Sound CDiscPipSound
++ */
++template<typename Sound>
++class CDiscPipFilm
++{
++public:
++  //! The commentary to add from now on (the player's thread)
++  void Set(std::shared_ptr<Sound> sound)
++  {
++    std::unique_lock lock(m_section);
++    m_sound = std::move(sound);
++    m_any = true;
++  }
++
++  //! Whether a decoder that is opened now for the film is one that decodes, for the commentary to
++  //! be heard with it (the player's thread)
++  bool Decodes()
++  {
++    if (!m_any)
++      return false;
++    std::unique_lock lock(m_section);
++    return m_sound && !m_sound->Leaving() && m_sound->DecodesFilm();
++  }
++
++  // ---- of the thread of the film's sound
++
++  //! A stream of the film begins. \param decoded what Decodes() was when its decoder was opened
++  void Begin(bool decoded)
++  {
++    std::unique_lock lock(m_section);
++    if (m_sound && m_sound->Leaving())
++      m_sound.reset();
++    m_decoded = decoded;
++    // (with none left, Mix() says that the decoder is to be another one)
++    m_any = m_sound || decoded;
++  }
++
++  //! Whether Mix() is to be called at all
++  bool Any() const { return m_any; }
++  //! Whether the film's sound is decoded for the commentary
++  bool Decoded() const { return m_decoded; }
++
++  /*!
++   * \brief Adds the commentary to a frame of the film, and lets go of one that is over
++   * \return true: Decoded() is another one now, and the decoder of the film is to be looked at
++   */
++  template<typename Frame>
++  bool Mix(Frame& frame)
++  {
++    std::shared_ptr<Sound> sound;
++    {
++      std::unique_lock lock(m_section);
++      sound = m_sound;
++    }
++    const bool over{!sound || !sound->Mix(frame)};
++    if (over)
++    {
++      std::unique_lock lock(m_section);
++      if (m_sound == sound)
++      {
++        m_sound.reset();
++        m_any = false;
++      }
++    }
++    const bool decoded{!over && sound->DecodesFilm()};
++    return std::exchange(m_decoded, decoded) != decoded;
++  }
++
++private:
++  CCriticalSection m_section;
++  std::shared_ptr<Sound> m_sound;
++  std::atomic<bool> m_any{false};
++  bool m_decoded{false};
++};
+diff --git a/xbmc/cores/VideoPlayer/DiscPipSound.cpp b/xbmc/cores/VideoPlayer/DiscPipSound.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..00dcf0e5f2f196bacabb5e94c9c78b951c3176e4
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DiscPipSound.cpp
+@@ -0,0 +1,465 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "DiscPipSound.h"
++
++#include "DVDClock.h"
++#include "DVDCodecs/Audio/DVDAudioCodec.h"
++#include "cores/AudioEngine/Utils/AEUtil.h"
++#include "utils/StringUtils.h"
++#include "utils/log.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstring>
++#include <mutex>
++#include <optional>
++#include <span>
++#include <string>
++#include <type_traits>
++#include <utility>
++
++extern "C"
++{
++#include <libavcodec/avcodec.h>
++#include <libswresample/swresample.h>
++}
++
++using namespace KODI::DISCPIP;
++
++namespace
++{
++//! A commentary that no one takes is left out from this many packets
++constexpr size_t MOST_PACKETS{2000};
++//! Two samples follow each other within this: the times of the film's sound are rounded
++constexpr double SAME_TIME{0.005 * DVD_TIME_BASE};
++
++template<typename Sample>
++void Read(const uint8_t* data, size_t stride, std::vector<double>& to, double full)
++{
++  const Sample* at{reinterpret_cast<const Sample*>(data)};
++  for (double& sample : to)
++  {
++    sample = static_cast<double>(*at) / full;
++    at += stride;
++  }
++}
++
++template<typename Sample>
++void Write(uint8_t* data, size_t stride, const std::vector<double>& from, double full)
++{
++  Sample* at{reinterpret_cast<Sample*>(data)};
++  for (const double sample : from)
++  {
++    if constexpr (std::is_floating_point_v<Sample>)
++      *at = static_cast<Sample>(sample);
++    else
++      *at = static_cast<Sample>(std::llround(std::clamp(sample * full, -full, full - 1.0)));
++    at += stride;
++  }
++}
++
++struct Format
++{
++  void (*read)(const uint8_t*, size_t, std::vector<double>&, double);
++  void (*write)(uint8_t*, size_t, const std::vector<double>&, double);
++  double full;
++};
++
++std::optional<Format> FormatOf(AEDataFormat format)
++{
++  switch (format)
++  {
++    case AE_FMT_FLOAT:
++    case AE_FMT_FLOATP:
++      return Format{Read<float>, Write<float>, 1.0};
++    case AE_FMT_S32NE:
++    case AE_FMT_S32NEP:
++      return Format{Read<int32_t>, Write<int32_t>, 2147483648.0};
++    case AE_FMT_S16NE:
++    case AE_FMT_S16NEP:
++      return Format{Read<int16_t>, Write<int16_t>, 32768.0};
++    default:
++      return std::nullopt;
++  }
++}
++
++std::string Db(float amplitude)
++{
++  return amplitude > 0.0f ? StringUtils::Format("{:.1f} dB", 20.0f * std::log10(amplitude))
++                          : "silence";
++}
++} // unnamed namespace
++
++// ------------------------------------------------------------------------------------ the decoders
++
++void FreeDecoder::operator()(AVCodecContext* context) const
++{
++  avcodec_free_context(&context);
++}
++
++void FreeFrame::operator()(AVFrame* frame) const
++{
++  av_frame_free(&frame);
++}
++
++Decoder KODI::DISCPIP::OpenDecoder(const CDVDStreamInfo& hints)
++{
++  const AVCodec* codec{avcodec_find_decoder(hints.codec)};
++  Decoder context{codec ? avcodec_alloc_context3(codec) : nullptr};
++  if (!context)
++    return nullptr;
++  if (hints.extradata)
++  {
++    context->extradata =
++        static_cast<uint8_t*>(av_mallocz(hints.extradata.GetSize() + AV_INPUT_BUFFER_PADDING_SIZE));
++    if (context->extradata)
++    {
++      std::memcpy(context->extradata, hints.extradata.GetData(), hints.extradata.GetSize());
++      context->extradata_size = static_cast<int>(hints.extradata.GetSize());
++    }
++  }
++  // (what the headers of VC-1 do not say of the size is in the container)
++  context->width = hints.width;
++  context->height = hints.height;
++  context->thread_count = 1;
++  context->pkt_timebase = AVRational{1, DVD_TIME_BASE};
++  if (avcodec_open2(context.get(), codec, nullptr) < 0)
++    return nullptr;
++  return context;
++}
++
++bool KODI::DISCPIP::Decode(AVCodecContext& context, const DemuxPacket* from)
++{
++  if (!from)
++    return avcodec_send_packet(&context, nullptr) >= 0;
++  AVPacket* packet{av_packet_alloc()};
++  // (a copy: the memory of the packet is not the decoder's to keep)
++  if (!packet || from->iSize <= 0 || av_new_packet(packet, from->iSize) < 0)
++  {
++    av_packet_free(&packet);
++    return false;
++  }
++  std::memcpy(packet->data, from->pData, static_cast<size_t>(from->iSize));
++  packet->pts = from->pts == DVD_NOPTS_VALUE ? AV_NOPTS_VALUE : std::llround(from->pts);
++  packet->dts = from->dts == DVD_NOPTS_VALUE ? AV_NOPTS_VALUE : std::llround(from->dts);
++  const int result{avcodec_send_packet(&context, packet)};
++  av_packet_free(&packet);
++  return result >= 0;
++}
++
++// ----------------------------------------------------------------------------------- CDiscPipSound
++
++CDiscPipSound::~CDiscPipSound()
++{
++  swr_free(&m_resample);
++  if (m_mixer.Limited() > 0)
++    CLog::Log(LOGINFO,
++              "CDiscPipSound: {} samples of the film and the commentary together were "
++              "lowered to stay within the scale",
++              m_mixer.Limited());
++}
++
++void CDiscPipSound::SetGains(float film, float commentary)
++{
++  const bool same{m_filmGain == film && m_commentaryGain == commentary};
++  m_filmGain = film;
++  m_commentaryGain = commentary;
++  if (!same)
++    CLog::Log(LOGINFO,
++              "CDiscPipSound: the disc's program wants the film at {} and the commentary "
++              "at {}",
++              Db(film), Db(commentary));
++}
++
++void CDiscPipSound::Add(Packet packet)
++{
++  std::unique_lock lock(m_section);
++  if (!m_leaving && m_packets.size() < MOST_PACKETS)
++    m_packets.push_back(std::move(packet));
++}
++
++void CDiscPipSound::Flush()
++{
++  std::unique_lock lock(m_section);
++  m_packets.clear();
++  ++m_flushes;
++}
++
++void CDiscPipSound::Leave()
++{
++  m_leaving = true;
++}
++
++void CDiscPipSound::Silence()
++{
++  m_samples.clear();
++  m_steps.clear();
++  m_mixing = false;
++  m_mixedSaid = false;
++  m_heard = false;
++}
++
++double CDiscPipSound::End(int rate) const
++{
++  return m_samplesPts + static_cast<double>(m_samples.size() / m_sides) * DVD_TIME_BASE / rate;
++}
++
++bool CDiscPipSound::Open(const std::shared_ptr<const CDVDStreamInfo>& hints)
++{
++  if (m_decoder && m_hints == hints)
++    return true;
++  const bool other{!m_hints || m_hints->codec != hints->codec};
++  m_hints = hints;
++  if (m_decoder && !other)
++    return true;
++  m_decoder = OpenDecoder(*hints);
++  if (!m_sound)
++    m_sound.reset(av_frame_alloc());
++  CLog::Log(m_decoder ? LOGINFO : LOGERROR, "CDiscPipSound: the commentary's sound ({}): {}",
++            avcodec_get_name(hints->codec), m_decoder ? "added to the film's" : "no decoder");
++  return m_decoder && m_sound;
++}
++
++void CDiscPipSound::ReadLevels(const DemuxPacket& packet)
++{
++  if (packet.iSize <= 0 || packet.pts == DVD_NOPTS_VALUE)
++    return;
++  const std::span<const uint8_t> frame{packet.pData, static_cast<size_t>(packet.iSize)};
++  std::optional<Levels> levels;
++  if (m_hints->codec == AV_CODEC_ID_EAC3)
++    levels = ReadEac3(frame);
++  else if (m_hints->codec == AV_CODEC_ID_DTS)
++    levels = ReadDts(frame);
++  if (levels && (m_steps.empty() || m_steps.back().levels != *levels))
++    m_steps.push_back({packet.pts, *levels});
++}
++
++void CDiscPipSound::Say(const std::vector<AEChannel>& film, const std::vector<Gains>& gains)
++{
++  Step& step{m_steps.front()};
++  if (std::exchange(step.said, true) || m_stepsSaid >= 8)
++    return;
++  ++m_stepsSaid;
++  std::string levels;
++  std::array<std::string, 2> voice;
++  for (size_t c = 0; c < film.size(); ++c)
++  {
++    const char* name{CAEChannelInfo::GetChName(film[c])};
++    levels += StringUtils::Format("{}{} {}", c > 0 ? ", " : "", name, Db(gains[c].film));
++    for (unsigned int side = 0; side < m_sides; ++side)
++    {
++      if (const float gain{gains[c].commentary[side]}; gain > 0.0f)
++        voice[side] +=
++            StringUtils::Format("{}{} {}", voice[side].empty() ? "" : ", ", name, Db(gain));
++    }
++  }
++  CLog::Log(
++      LOGINFO,
++      "CDiscPipSound: from {:.3f} s, as the disc has them, the film is at {}; the commentary{} "
++      "at {}{}{}",
++      step.pts / DVD_TIME_BASE, levels, m_sides == 2 ? ": its left" : "",
++      voice[0].empty() ? "silence" : voice[0], m_sides == 2 ? ", its right at " : "",
++      m_sides == 2 ? (voice[1].empty() ? "silence" : voice[1]) : "");
++}
++
++void CDiscPipSound::Take(const AVFrame& sound, int rate)
++{
++  const int channels{sound.ch_layout.nb_channels};
++  if (!m_resample || m_toRate != rate || m_fromRate != sound.sample_rate ||
++      m_fromChannels != channels)
++  {
++    swr_free(&m_resample);
++    // one channel stays one, to be put where the film has its voices; the others are heard as two
++    const unsigned int sides{channels == 1 ? 1u : 2u};
++    if (sides != m_sides || m_toRate != rate)
++      m_samples.clear();
++    m_sides = sides;
++    m_toRate = rate;
++    m_fromRate = sound.sample_rate;
++    m_fromChannels = channels;
++    AVChannelLayout to{};
++    av_channel_layout_default(&to, static_cast<int>(sides));
++    if (swr_alloc_set_opts2(&m_resample, &to, AV_SAMPLE_FMT_FLT, rate, &sound.ch_layout,
++                            static_cast<AVSampleFormat>(sound.format), sound.sample_rate, 0,
++                            nullptr) < 0 ||
++        swr_init(m_resample) < 0)
++    {
++      swr_free(&m_resample);
++      return;
++    }
++  }
++  if (sound.pts != AV_NOPTS_VALUE)
++  {
++    const double pts{static_cast<double>(sound.pts)};
++    // not where the sound before it ended (which may be all in the film's frames already): silence
++    // between, or it begins again
++    if (const double gap{pts - End(rate)};
++        (m_samples.empty() && !m_mixing) || gap < -SAME_TIME || gap > DVD_TIME_BASE)
++    {
++      m_samples.clear();
++      m_samplesPts = pts;
++    }
++    else if (gap > SAME_TIME)
++      m_samples.resize(m_samples.size() +
++                       m_sides * static_cast<size_t>(std::llround(gap * rate / DVD_TIME_BASE)));
++  }
++  const int most{std::max(swr_get_out_samples(m_resample, sound.nb_samples), 0)};
++  const size_t before{m_samples.size()};
++  m_samples.resize(before + m_sides * static_cast<size_t>(most));
++  uint8_t* out{reinterpret_cast<uint8_t*>(m_samples.data() + before)};
++  const int got{swr_convert(m_resample, &out, most,
++                            const_cast<const uint8_t**>(sound.extended_data), sound.nb_samples)};
++  m_samples.resize(before + m_sides * static_cast<size_t>(std::max(got, 0)));
++}
++
++void CDiscPipSound::DecodeUntil(double until, int rate)
++{
++  while (m_samples.empty() || End(rate) < until)
++  {
++    Packet packet;
++    {
++      std::unique_lock lock(m_section);
++      if (m_packets.empty())
++        return;
++      const double pts{m_packets.front().data->pts};
++      if (pts != DVD_NOPTS_VALUE && pts > until)
++        return;
++      packet = std::move(m_packets.front());
++      m_packets.pop_front();
++    }
++    if (!Open(packet.hints))
++      continue;
++    ReadLevels(*packet.data);
++    if (!Decode(*m_decoder, packet.data.get()))
++      continue;
++    while (avcodec_receive_frame(m_decoder.get(), m_sound.get()) >= 0)
++      Take(*m_sound, rate);
++  }
++}
++
++bool CDiscPipSound::Mix(DVDAudioFrame& frame)
++{
++  const bool leaving{m_leaving};
++  if (frame.nb_frames == 0 || frame.pts == DVD_NOPTS_VALUE)
++    return true;
++  if (const unsigned int flushes{m_flushes}; flushes != m_flushesSeen)
++  {
++    m_flushesSeen = flushes;
++    Silence();
++    m_mixer.Jump();
++    if (m_decoder)
++      avcodec_flush_buffers(m_decoder.get());
++  }
++
++  const std::optional<Format> format{FormatOf(frame.format.m_dataFormat)};
++  const unsigned int channels{frame.format.m_channelLayout.Count()};
++  const bool planar{AE_IS_PLANAR(frame.format.m_dataFormat)};
++  if (frame.passthrough || !format || channels == 0 || frame.planes == 0 ||
++      frame.planes > DVD_AUDIO_MAX_PLANES || frame.planes != (planar ? channels : 1))
++  {
++    // the film's sound goes out as the disc has it: nothing can be added to it. What is due by now
++    // was not heard; the rest waits, as the film's sound may be decoded from here on
++    std::unique_lock lock(m_section);
++    bool due{false};
++    while (!m_packets.empty() && (m_packets.front().data->pts == DVD_NOPTS_VALUE ||
++                                  m_packets.front().data->pts <= frame.pts + frame.duration))
++    {
++      m_packets.pop_front();
++      due = true;
++    }
++    if (due && !leaving && !(frame.passthrough && m_decodeFilm) &&
++        !std::exchange(m_unmixedSaid, true))
++    {
++      m_unheard = frame.passthrough;
++      CLog::Log(LOGINFO, "CDiscPipSound: the commentary is not heard: the film's sound goes out {}",
++                frame.passthrough ? "in passthrough, as the disc has it" : "in a format not mixed");
++    }
++    Silence();
++    return !leaving;
++  }
++
++  const int rate{static_cast<int>(frame.format.m_sampleRate)};
++  const double length{static_cast<double>(frame.nb_frames) * DVD_TIME_BASE / rate};
++  DecodeUntil(frame.pts + length, rate);
++
++  // where the frame begins in the samples: next to where the one before ended, by its time
++  // otherwise
++  const double off{frame.pts - m_samplesPts};
++  const int64_t from{
++      m_mixing && std::abs(off) <= SAME_TIME ? 0 : std::llround(off * rate / DVD_TIME_BASE)};
++  const int64_t have{static_cast<int64_t>(m_samples.size() / m_sides)};
++  const int64_t frames{static_cast<int64_t>(frame.nb_frames)};
++  const int64_t first{std::clamp<int64_t>(-from, 0, frames)}; // of the frame, with commentary
++  const int64_t last{std::clamp<int64_t>(have - from, 0, frames)};
++  const bool any{have > 0 && last > first};
++  if (any || !m_mixer.Idle())
++  {
++    std::vector<AEChannel> layout(channels);
++    for (unsigned int c = 0; c < channels; ++c)
++      layout[c] = frame.format.m_channelLayout[c];
++    while (m_steps.size() > 1 && m_steps[1].pts <= frame.pts + length / 2)
++      m_steps.pop_front();
++    std::vector<Gains> gains(channels);
++    if (!leaving)
++    {
++      gains = Route(m_steps.empty() ? Levels{} : m_steps.front().levels, layout, m_sides);
++      for (Gains& gain : gains)
++      {
++        gain.film *= m_filmGain;
++        for (float& side : gain.commentary)
++          side *= m_commentaryGain;
++      }
++      if (any && !m_steps.empty())
++        Say(layout, gains);
++    }
++    m_added.clear();
++    if (any)
++    {
++      m_added.assign(static_cast<size_t>(frames) * m_sides, 0.0f);
++      std::copy(m_samples.begin() + m_sides * (from + first),
++                m_samples.begin() + m_sides * (from + last), m_added.begin() + m_sides * first);
++    }
++
++    m_work.resize(channels);
++    const size_t sampleBytes{static_cast<size_t>(frame.framesize) / channels};
++    const size_t stride{planar ? 1u : channels};
++    const auto place{[&](uint8_t* const* data, unsigned int channel)
++                     { return planar ? data[channel] : data[0] + channel * sampleBytes; }};
++    for (unsigned int c = 0; c < channels; ++c)
++    {
++      m_work[c].resize(static_cast<size_t>(frames));
++      format->read(place(frame.data, c), stride, m_work[c], format->full);
++    }
++    m_mixer.Run(m_work, gains, static_cast<size_t>(frames), m_added, m_sides, rate);
++    // (the buffer of the decoder is not written to)
++    m_planes.resize(frame.planes);
++    for (unsigned int p = 0; p < frame.planes; ++p)
++    {
++      m_planes[p].resize(static_cast<size_t>(frames) * frame.framesize / frame.planes);
++      frame.data[p] = m_planes[p].data();
++    }
++    for (unsigned int c = 0; c < channels; ++c)
++      format->write(place(frame.data, c), stride, m_work[c], format->full);
++
++    if (any && !std::exchange(m_mixedSaid, true))
++      CLog::Log(LOGINFO, "CDiscPipSound: the commentary is added to the film's sound from {:.3f} s",
++                (frame.pts + static_cast<double>(first) * DVD_TIME_BASE / rate) / DVD_TIME_BASE);
++  }
++
++  // what the frame has taken, or what is before it, goes
++  if (const int64_t taken{std::clamp<int64_t>(from + frames, 0, have)}; taken > 0)
++  {
++    m_samples.erase(m_samples.begin(), m_samples.begin() + m_sides * taken);
++    m_samplesPts = frame.pts + length;
++  }
++  m_mixing = any && last == frames;
++  m_heard = any && !leaving;
++  return !leaving || !m_mixer.Idle() || (any && !m_mixer.Silent());
++}
+diff --git a/xbmc/cores/VideoPlayer/DiscPipSound.h b/xbmc/cores/VideoPlayer/DiscPipSound.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..cda85a1008fdbd1c795ed6067ccd4434658c5076
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DiscPipSound.h
+@@ -0,0 +1,150 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "DVDDemuxers/DVDDemuxUtils.h"
++#include "DVDStreamInfo.h"
++#include "DiscPipLevels.h"
++#include "cores/VideoPlayer/Interface/DemuxPacket.h"
++#include "threads/CriticalSection.h"
++
++#include <atomic>
++#include <cstdint>
++#include <deque>
++#include <memory>
++#include <vector>
++
++struct AVCodecContext;
++struct AVFrame;
++struct AVPacket;
++struct SwrContext;
++struct stDVDAudioFrame;
++
++namespace KODI::DISCPIP
++{
++struct FreePacket
++{
++  void operator()(DemuxPacket* packet) const { CDVDDemuxUtils::FreeDemuxPacket(packet); }
++};
++
++//! A packet of the commentary, with the times of the player's clock
++struct Packet
++{
++  std::shared_ptr<const DemuxPacket> data;
++  std::shared_ptr<const CDVDStreamInfo> hints; //!< the same object while the stream is the same
++  int pid{0};
++  double titleShift{0.0}; //!< the time of the title less that of the player
++};
++
++struct FreeDecoder
++{
++  void operator()(AVCodecContext* context) const;
++};
++struct FreeFrame
++{
++  void operator()(AVFrame* frame) const;
++};
++using Decoder = std::unique_ptr<AVCodecContext, FreeDecoder>;
++
++//! A decoder of its own for a stream of the commentary, on the thread that calls it
++Decoder OpenDecoder(const CDVDStreamInfo& hints);
++//! Gives it a copy of a packet (nullptr: there are no more)
++bool Decode(AVCodecContext& context, const DemuxPacket* packet);
++} // namespace KODI::DISCPIP
++
++/*!
++ * \brief Hades: the sound of the picture-in-picture commentary of a disc, added to that of the
++ *        film.
++ *
++ * The thread of the film's sound decodes it and adds it to the film's own samples by their time, so
++ * it is one stream for the audio engine, as before. Sound that passes through is not touched:
++ * nothing can be added to it (Unheard()).
++ *
++ * It outlives the commentary a moment: the film comes back to its level little by little.
++ */
++class CDiscPipSound
++{
++public:
++  //! \param decodeFilm the film's sound is decoded while there is a commentary to hear
++  explicit CDiscPipSound(bool decodeFilm) : m_decodeFilm(decodeFilm) {}
++  ~CDiscPipSound();
++
++  // ---- of the player's thread
++
++  //! How loud the disc's program wants the film and the commentary, as amplitudes
++  void SetGains(float film, float commentary);
++  void Add(KODI::DISCPIP::Packet packet);
++  //! What was given is not to be heard: a seek
++  void Flush();
++  //! The commentary is over, or another one comes: what is left of it fades out
++  void Leave();
++  bool Leaving() const { return m_leaving; }
++  //! Once: there was a commentary to hear and the film's sound passes through
++  bool TakeUnheard() { return m_unheard.exchange(false); }
++  bool Heard() const { return m_heard; }
++
++  // ---- of the thread of the film's sound
++
++  //! Whether the film's sound is to be decoded, until Mix() says that it is over
++  bool DecodesFilm() const { return m_decodeFilm; }
++  /*!
++   * \brief Adds the commentary to decoded sound of the film
++   * \return false: it is over, and the film's sound is as the film has it
++   */
++  bool Mix(stDVDAudioFrame& frame);
++
++private:
++  struct Step
++  {
++    double pts;
++    KODI::DISCPIP::Levels levels;
++    bool said{false};
++  };
++
++  bool Open(const std::shared_ptr<const CDVDStreamInfo>& hints);
++  void DecodeUntil(double until, int rate);
++  void Take(const AVFrame& sound, int rate);
++  void ReadLevels(const DemuxPacket& packet);
++  void Say(const std::vector<AEChannel>& film, const std::vector<KODI::DISCPIP::Gains>& gains);
++  void Silence();
++  double End(int rate) const;
++
++  const bool m_decodeFilm;
++  std::atomic<bool> m_leaving{false};
++  std::atomic<bool> m_unheard{false};
++  std::atomic<bool> m_heard{false};
++  std::atomic<unsigned int> m_flushes{0};
++  std::atomic<float> m_filmGain{1.0f};
++  std::atomic<float> m_commentaryGain{1.0f};
++
++  CCriticalSection m_section;
++  std::deque<KODI::DISCPIP::Packet> m_packets;
++
++  // of the thread of the film's sound
++  KODI::DISCPIP::Decoder m_decoder;
++  std::unique_ptr<AVFrame, KODI::DISCPIP::FreeFrame> m_sound;
++  std::shared_ptr<const CDVDStreamInfo> m_hints;
++  SwrContext* m_resample{nullptr};
++  int m_fromRate{0};
++  int m_fromChannels{0};
++  int m_toRate{0};
++  unsigned int m_sides{2}; //!< the channels of m_samples
++  unsigned int m_flushesSeen{0};
++  std::vector<float> m_samples; //!< interleaved, the first one at m_samplesPts
++  double m_samplesPts{0.0};
++  std::deque<Step> m_steps; //!< from when each level is
++  int m_stepsSaid{0};
++  KODI::DISCPIP::CMixer m_mixer;
++  std::vector<std::vector<double>> m_work;
++  std::vector<std::vector<uint8_t>> m_planes; //!< the film's samples with the commentary in them
++  std::vector<float> m_added;
++  bool m_mixing{false};
++  bool m_mixedSaid{false};
++  bool m_unmixedSaid{false};
++};
+diff --git a/xbmc/cores/VideoPlayer/DiscPipWindow.cpp b/xbmc/cores/VideoPlayer/DiscPipWindow.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f1202b37e1e02fc14f3837766f40a666c37c785d
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DiscPipWindow.cpp
+@@ -0,0 +1,469 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "DiscPipWindow.h"
++
++#include "DVDClock.h"
++#include "DVDCodecs/Overlay/DVDOverlayPip.h"
++#include "DVDOverlayContainer.h"
++#include "utils/log.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstring>
++#include <mutex>
++#include <optional>
++#include <utility>
++#include <vector>
++
++extern "C"
++{
++#include <libavcodec/avcodec.h>
++#include <libavfilter/avfilter.h>
++#include <libavfilter/buffersink.h>
++#include <libavfilter/buffersrc.h>
++#include <libavutil/pixdesc.h>
++}
++
++using namespace std::chrono_literals;
++using namespace KODI::BLURAYPIP;
++using namespace KODI::DISCPIP;
++
++namespace
++{
++//! A picture of the window is ready this long before its time. The pictures of the film take their
++//! overlays when they are decoded, a few pictures before they are shown.
++constexpr double LEAD{0.5 * DVD_TIME_BASE};
++//! ... and the last ones, which wait for something to follow them, this long
++constexpr double LAST_LEAD{0.45 * DVD_TIME_BASE};
++//! What the window may hold in packets: more is a stream that no one takes
++constexpr size_t MOST_BYTES{32 * 1024 * 1024};
++constexpr AVRational CLOCK{1, DVD_TIME_BASE};
++
++int64_t ToPlaylistTime(double time)
++{
++  return std::llround(time * 45000.0 / DVD_TIME_BASE);
++}
++
++double Now()
++{
++  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++} // unnamed namespace
++
++// ---------------------------------------------------------------------------------- CPictureFilter
++
++bool CPictureFilter::Wanted(const AVFrame& picture)
++{
++  return (picture.flags & AV_FRAME_FLAG_INTERLACED) ||
++         (picture.format != AV_PIX_FMT_YUV420P && picture.format != AV_PIX_FMT_YUVJ420P);
++}
++
++void CPictureFilter::Close()
++{
++  avfilter_graph_free(&m_graph);
++  m_in = nullptr;
++  m_out = nullptr;
++}
++
++bool CPictureFilter::Open(const AVFrame& picture)
++{
++  Close();
++  m_width = picture.width;
++  m_height = picture.height;
++  m_format = picture.format;
++  m_graph = avfilter_graph_alloc();
++  AVBufferSrcParameters* parameters{av_buffersrc_parameters_alloc()};
++  AVFilterInOut* outputs{avfilter_inout_alloc()};
++  AVFilterInOut* inputs{avfilter_inout_alloc()};
++  bool ok{false};
++  if (m_graph && parameters && outputs && inputs)
++  {
++    m_graph->nb_threads = 1;
++    parameters->format = picture.format;
++    parameters->width = picture.width;
++    parameters->height = picture.height;
++    parameters->time_base = CLOCK;
++    parameters->color_space = picture.colorspace;
++    parameters->color_range = picture.color_range;
++    m_in = avfilter_graph_alloc_filter(m_graph, avfilter_get_by_name("buffer"), "in");
++    m_out = avfilter_graph_alloc_filter(m_graph, avfilter_get_by_name("buffersink"), "out");
++    outputs->name = av_strdup("in");
++    outputs->filter_ctx = m_in;
++    inputs->name = av_strdup("out");
++    inputs->filter_ctx = m_out;
++    // each field a picture, of those that are fields: the others go through it as they are
++    ok = m_in && m_out && av_buffersrc_parameters_set(m_in, parameters) >= 0 &&
++         avfilter_init_str(m_in, nullptr) >= 0 && avfilter_init_str(m_out, nullptr) >= 0 &&
++         avfilter_graph_parse_ptr(m_graph,
++                                  "format=yuv420p|yuvj420p,"
++                                  "bwdif=mode=send_field:parity=auto:deint=interlaced",
++                                  &inputs, &outputs, nullptr) >= 0 &&
++         avfilter_graph_config(m_graph, nullptr) >= 0;
++  }
++  avfilter_inout_free(&inputs);
++  avfilter_inout_free(&outputs);
++  av_free(parameters);
++  CLog::Log(ok ? LOGINFO : LOGERROR, "CDiscPipWindow: the pictures ({}x{}, {}{}) {}", m_width,
++            m_height, av_get_pix_fmt_name(static_cast<AVPixelFormat>(m_format)),
++            picture.flags & AV_FRAME_FLAG_INTERLACED ? ", interlaced" : "",
++            ok ? "are made whole, a picture of each field"
++               : "cannot be made whole: those that need it are left out");
++  m_failed = !ok;
++  if (!ok)
++    Close();
++  return ok;
++}
++
++bool CPictureFilter::Give(AVFrame* picture)
++{
++  if (!picture)
++    return m_graph && av_buffersrc_add_frame(m_in, nullptr) >= 0;
++  const bool same{picture->width == m_width && picture->height == m_height &&
++                  picture->format == m_format};
++  if (same ? m_failed || (!m_graph && !Open(*picture)) : !Open(*picture))
++    return false;
++  return av_buffersrc_add_frame(m_in, picture) >= 0;
++}
++
++bool CPictureFilter::Take(AVFrame& picture)
++{
++  if (!m_graph || av_buffersink_get_frame(m_out, &picture) < 0)
++    return false;
++  const AVRational base{av_buffersink_get_time_base(m_out)};
++  picture.pts = av_rescale_q(picture.pts, base, CLOCK);
++  picture.duration = av_rescale_q(picture.duration, base, CLOCK);
++  return true;
++}
++
++// ---------------------------------------------------------------------------------- CDiscPipWindow
++
++CDiscPipWindow::CDiscPipWindow(CDVDClock& clock, CDVDOverlayContainer& overlays)
++  : CThread("DiscPip"),
++    m_clock(clock),
++    m_overlays(overlays),
++    m_picture(av_frame_alloc()),
++    m_whole(av_frame_alloc())
++{
++  m_cope.Begin();
++}
++
++CDiscPipWindow::~CDiscPipWindow()
++{
++  m_bStop = true;
++  m_wake.Set();
++  StopThread(true);
++  m_overlays.ClearPip();
++  CLog::Log(LOGINFO, "CDiscPipWindow: ended, {} pictures shown and {} too late for the film",
++            m_shown, m_late);
++}
++
++void CDiscPipWindow::Restart()
++{
++  m_packets.clear();
++  m_bytes = 0;
++  m_lastShown = -1.0;
++  m_cope.Begin();
++  ++m_flushes;
++}
++
++void CDiscPipWindow::Choose(const State& state)
++{
++  bool other;
++  {
++    std::unique_lock lock(m_section);
++    other = state.choice.video != m_state.choice.video;
++    m_state = state;
++    if (other)
++      Restart();
++  }
++  if (other)
++    m_overlays.ClearPip();
++  m_wake.Set();
++}
++
++void CDiscPipWindow::Add(Packet packet, int filmWidth, int filmHeight)
++{
++  {
++    std::unique_lock lock(m_section);
++    if (m_bytes > MOST_BYTES)
++    {
++      Restart();
++      CLog::Log(LOGWARNING, "CDiscPipWindow: it does not keep up, what it was given is left out");
++    }
++    m_filmWidth = filmWidth;
++    m_filmHeight = filmHeight;
++    m_bytes += static_cast<size_t>(std::max(packet.data->iSize, 0));
++    m_packets.push_back(std::move(packet));
++  }
++  if (!IsRunning() && !m_bStop)
++    Create();
++  m_wake.Set();
++}
++
++void CDiscPipWindow::Flush()
++{
++  {
++    std::unique_lock lock(m_section);
++    Restart();
++  }
++  m_overlays.ClearPip();
++  m_wake.Set();
++}
++
++bool CDiscPipWindow::SetSpeed(Speed speed)
++{
++  if (m_speed.exchange(speed) == speed)
++    return false;
++  Flush();
++  return true;
++}
++
++CCope::Verdict CDiscPipWindow::Look(const CCope::Film& film)
++{
++  std::unique_lock lock(m_section);
++  // (in fast forward pictures are left out, of the film and of the window)
++  if (m_speed != Speed::NORMAL)
++    return CCope::Verdict::COPES;
++  return m_cope.Look(Now(), film);
++}
++
++bool CDiscPipWindow::Shown() const
++{
++  std::unique_lock lock(m_section);
++  return m_lastShown >= 0.0 && m_clock.GetClock() < m_lastShown + 0.5 * DVD_TIME_BASE;
++}
++
++bool CDiscPipWindow::Open(const std::shared_ptr<const CDVDStreamInfo>& hints)
++{
++  if (m_hints == hints)
++    return m_decoder != nullptr;
++  if (m_decoder && m_hints->codec == hints->codec && m_hints->extradata == hints->extradata)
++  {
++    m_hints = hints;
++    return true;
++  }
++  // another one follows: what the one before still holds is shown first
++  DecodePacket(nullptr);
++  m_hints = hints;
++  m_decoder = OpenDecoder(*hints);
++  m_wantKey = true;
++  CLog::Log(m_decoder ? LOGINFO : LOGERROR, "CDiscPipWindow: its video ({}): {}",
++            avcodec_get_name(hints->codec), m_decoder ? "decoded apart" : "no decoder");
++  return m_decoder != nullptr;
++}
++
++void CDiscPipWindow::Process()
++{
++  // what it does is never as urgent as the film
++  SetPriority(ThreadPriority::BELOW_NORMAL);
++  double lastPts{DVD_NOPTS_VALUE};
++  bool drained{true};
++
++  while (!m_bStop)
++  {
++    Packet packet;
++    {
++      std::unique_lock lock(m_section);
++      if (const unsigned int flushes{m_flushes}; flushes != m_flushesSeen)
++      {
++        m_flushesSeen = flushes;
++        m_wantKey = true;
++        m_inTime = false;
++        drained = true;
++        lastPts = DVD_NOPTS_VALUE;
++        m_filter.Close();
++        if (m_decoder)
++          avcodec_flush_buffers(m_decoder.get());
++      }
++      if (!m_packets.empty())
++      {
++        packet = std::move(m_packets.front());
++        m_packets.pop_front();
++        m_bytes -= static_cast<size_t>(std::max(packet.data->iSize, 0));
++      }
++    }
++
++    if (!packet.data)
++    {
++      // the last pictures, which wait for something to follow them
++      if (!drained && lastPts != DVD_NOPTS_VALUE && m_clock.GetClock() > lastPts - LAST_LEAD)
++      {
++        DecodeTail(lastPts);
++        DecodePacket(nullptr);
++        drained = true;
++        continue;
++      }
++      m_wake.Wait(drained ? 1000ms : 20ms);
++      continue;
++    }
++
++    if (m_speed == Speed::NONE || packet.data->iSize <= 0 || !Open(packet.hints))
++      continue;
++    if (const double pts{packet.data->pts}; pts != DVD_NOPTS_VALUE)
++      lastPts = lastPts == DVD_NOPTS_VALUE ? pts : std::max(lastPts, pts);
++    drained = false;
++    m_shift = packet.titleShift;
++    m_last.assign(packet.data->pData, packet.data->pData + packet.data->iSize);
++    m_lastTime = packet.data->pts;
++    m_pid = packet.pid;
++    DecodePacket(&packet);
++  }
++}
++
++void CDiscPipWindow::DecodeTail(double lastPts)
++{
++  std::shared_ptr<const CTail> tail;
++  {
++    std::unique_lock lock(m_section);
++    tail = m_state.tail;
++  }
++  if (!tail || !m_hints || !m_decoder)
++    return;
++  CTail::Picture before;
++  const std::vector<CTail::Picture> pictures{
++      tail->After(static_cast<uint16_t>(m_pid), m_last, before)};
++  // the times of the stream, 33 bits of 1/90000 s, to those of the player: by the last packet that
++  // came, whose times are known in both
++  if (pictures.empty() || !before.pts || m_lastTime == DVD_NOPTS_VALUE)
++    return;
++  const auto time{[&](const std::optional<int64_t>& stream) -> double
++                  {
++                    if (!stream)
++                      return DVD_NOPTS_VALUE;
++                    int64_t since{(*stream - *before.pts) & 0x1FFFFFFFF};
++                    if (since > 0xFFFFFFFF)
++                      since -= 0x200000000;
++                    return m_lastTime + static_cast<double>(since) * DVD_TIME_BASE / 90000.0;
++                  }};
++  for (const CTail::Picture& picture : pictures)
++  {
++    DemuxPacket* data{CDVDDemuxUtils::AllocateDemuxPacket(static_cast<int>(picture.data.size()))};
++    if (!data)
++      return;
++    std::memcpy(data->pData, picture.data.data(), picture.data.size());
++    data->iSize = static_cast<int>(picture.data.size());
++    data->pts = time(picture.pts);
++    data->dts = time(picture.dts);
++    Packet packet;
++    packet.data.reset(data, FreePacket());
++    DecodePacket(&packet);
++  }
++  CLog::Log(LOGDEBUG, "CDiscPipWindow: its last {} pictures, after {:.3f} s, from the disc",
++            pictures.size(), lastPts / DVD_TIME_BASE);
++}
++
++void CDiscPipWindow::DecodePacket(const Packet* packet)
++{
++  if (!m_decoder)
++    return;
++  Decode(*m_decoder, packet ? packet->data.get() : nullptr);
++  // (what the demuxer says of a stream that begins later than the film is not its rate: 90000/1)
++  if (const AVRational rate{m_decoder->framerate}; rate.num > 0 && rate.den > 0)
++  {
++    if (const double fps{av_q2d(rate)}; fps > 5.0 && fps < 125.0)
++      m_pictureTime = DVD_TIME_BASE / fps;
++  }
++
++  while (!m_bStop && avcodec_receive_frame(m_decoder.get(), m_picture.get()) >= 0)
++  {
++    // from the first picture that needs none before it
++    if (m_wantKey && !(m_picture->flags & AV_FRAME_FLAG_KEY))
++      continue;
++    m_wantKey = false;
++    if (m_picture->best_effort_timestamp == AV_NOPTS_VALUE)
++      continue;
++    m_picture->pts = m_picture->best_effort_timestamp;
++    m_picture->duration = std::llround(m_pictureTime * (1.0 + m_picture->repeat_pict / 2.0));
++    Take(*m_picture);
++  }
++  if (packet)
++    return;
++  // there are no more: neither in the filter
++  if (m_filter.Give(nullptr))
++  {
++    while (!m_bStop && m_filter.Take(*m_whole))
++      Show(*m_whole);
++  }
++  m_filter.Close();
++  avcodec_flush_buffers(m_decoder.get());
++  m_wantKey = true;
++}
++
++void CDiscPipWindow::Take(AVFrame& picture)
++{
++  if (!m_filter.Active() && !CPictureFilter::Wanted(picture))
++  {
++    Show(picture);
++    return;
++  }
++  if (!m_filter.Give(&picture))
++    return;
++  while (!m_bStop && m_filter.Take(*m_whole))
++    Show(*m_whole);
++}
++
++bool CDiscPipWindow::WaitUntilDue(double pts)
++{
++  while (!m_bStop && m_flushesSeen == m_flushes)
++  {
++    const double early{pts - m_clock.GetClock() - LEAD};
++    if (early <= 0.0)
++      return true;
++    m_wake.Wait(std::chrono::milliseconds(
++        std::clamp(static_cast<int>(early / DVD_MSEC_TO_TIME(1)), 1, 40)));
++  }
++  return false;
++}
++
++void CDiscPipWindow::Show(const AVFrame& picture)
++{
++  const double pts{static_cast<double>(picture.pts)};
++  const double time{picture.duration > 0 ? static_cast<double>(picture.duration) : m_pictureTime};
++  if (!WaitUntilDue(pts))
++    return;
++  const bool late{pts + time < m_clock.GetClock()};
++
++  auto shown{std::shared_ptr<AVFrame>(late ? nullptr : av_frame_clone(&picture), FreeFrame())};
++  auto overlay{std::make_shared<CDVDOverlayPip>(shown)};
++  overlay->iPTSStartTime = pts;
++  overlay->iPTSStopTime = pts + time;
++
++  std::unique_lock lock(m_section);
++  // (a flush since: it is of what was left)
++  if (m_flushesSeen != m_flushes || m_bStop || !m_state.playlist)
++    return;
++  // the place it has at the middle of the picture, as the film takes its overlays
++  const std::optional<At> at{AtTime(*m_state.playlist, ToPlaylistTime(pts + m_shift + time / 2))};
++  const Block* block{at ? BlockOf(*m_state.playlist, at->item, m_state.choice.video) : nullptr};
++  const Place* place{block && block->timeline == TIMELINE_MAIN ? PlaceAt(*block, at->time)
++                                                               : nullptr};
++  if (!place || (m_speed == Speed::FORWARD && !block->inTrickPlay))
++    return;
++  m_cope.Picture(Now(), late);
++  if (!shown)
++  {
++    // (those before the first one in time are of before it was turned on)
++    m_late += m_inTime ? 1 : 0;
++    return;
++  }
++  m_inTime = true;
++  const std::optional<Rect> window{Window(*place, m_state.choice.size, picture.width,
++                                          picture.height, m_filmWidth, m_filmHeight)};
++  if (!window)
++    return;
++  overlay->x = window->x;
++  overlay->y = window->y;
++  overlay->width = window->width;
++  overlay->height = window->height;
++  overlay->lumaKey = block->lumaKey;
++  m_overlays.AddPip(overlay);
++  m_lastShown = pts;
++  ++m_shown;
++}
+diff --git a/xbmc/cores/VideoPlayer/DiscPipWindow.h b/xbmc/cores/VideoPlayer/DiscPipWindow.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b040e98e97b14521460551e0fe02bf4ecf6a3945
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DiscPipWindow.h
+@@ -0,0 +1,140 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "DVDInputStreams/BlurayPip.h"
++#include "DiscPipCope.h"
++#include "DiscPipSound.h"
++#include "threads/CriticalSection.h"
++#include "threads/Event.h"
++#include "threads/Thread.h"
++
++#include <atomic>
++#include <cstdint>
++#include <deque>
++#include <memory>
++#include <vector>
++
++struct AVFilterContext;
++struct AVFilterGraph;
++struct AVFrame;
++class CDVDClock;
++class CDVDOverlayContainer;
++
++namespace KODI::DISCPIP
++{
++//! Makes whole pictures of fields, and 4:2:0 of 8 bits of whatever is not
++class CPictureFilter
++{
++public:
++  ~CPictureFilter() { Close(); }
++  bool Active() const { return m_graph != nullptr; }
++  //! Whether a picture has to go through it
++  static bool Wanted(const AVFrame& picture);
++  /*!
++   * \param picture given to it (it is empty after that), or nullptr: there are no more
++   * \return false: this one is not to be shown
++   */
++  bool Give(AVFrame* picture);
++  //! \return false: it wants more
++  bool Take(AVFrame& picture);
++  void Close();
++
++private:
++  bool Open(const AVFrame& picture);
++
++  AVFilterGraph* m_graph{nullptr};
++  AVFilterContext* m_in{nullptr};
++  AVFilterContext* m_out{nullptr};
++  int m_width{0};
++  int m_height{0};
++  int m_format{-1};
++  bool m_failed{false}; //!< for pictures like the last one: it is not tried, nor said, again
++};
++} // namespace KODI::DISCPIP
++
++/*!
++ * \brief Hades: the window of the picture-in-picture commentary of a disc.
++ *
++ * Its video is decoded on a thread of its own, half a second before it is due, and given to the
++ * overlay container with its time. A picture of the film takes it as it takes a subtitle: by the
++ * time of the picture (OverlaySelection.h). What is shown together was made for the same moment,
++ * and a pause, a step or a change of tempo of the film is one of the window too: there is no second
++ * clock.
++ *
++ * Nothing here ever makes the film wait. What comes too late or too much is left out, of the window
++ * alone.
++ */
++class CDiscPipWindow : private CThread
++{
++public:
++  enum class Speed
++  {
++    NORMAL, //!< and a pause, and a tempo
++    FORWARD, //!< only what the disc says that goes on in it
++    NONE,
++  };
++
++  CDiscPipWindow(CDVDClock& clock, CDVDOverlayContainer& overlays);
++  ~CDiscPipWindow() override;
++
++  void Choose(const KODI::BLURAYPIP::State& state);
++  void Add(KODI::DISCPIP::Packet packet, int filmWidth, int filmHeight);
++  //! What was read is not to be shown: a seek, another playlist
++  void Flush();
++  //! \return whether what it was given is left out, as it is of the speed before
++  bool SetSpeed(Speed speed);
++  //! \param filmDropped the pictures that the film has lost so far
++  KODI::DISCPIP::CCope::Verdict Look(const KODI::DISCPIP::CCope::Film& film);
++  //! Whether it is on the screen now, more or less
++  bool Shown() const;
++
++private:
++  void Process() override;
++  bool Open(const std::shared_ptr<const CDVDStreamInfo>& hints);
++  void DecodePacket(const KODI::DISCPIP::Packet* packet);
++  void DecodeTail(double lastPts);
++  void Take(AVFrame& picture);
++  void Show(const AVFrame& picture);
++  bool WaitUntilDue(double pts);
++  void Restart();
++
++  CDVDClock& m_clock;
++  CDVDOverlayContainer& m_overlays;
++
++  mutable CCriticalSection m_section; //!< what the player's thread gives
++  KODI::BLURAYPIP::State m_state;
++  std::deque<KODI::DISCPIP::Packet> m_packets;
++  size_t m_bytes{0};
++  int m_filmWidth{0};
++  int m_filmHeight{0};
++  KODI::DISCPIP::CCope m_cope;
++  double m_lastShown{-1.0};
++  std::atomic<unsigned int> m_flushes{0};
++  std::atomic<Speed> m_speed{Speed::NORMAL};
++  CEvent m_wake;
++
++  // of its thread
++  KODI::DISCPIP::Decoder m_decoder;
++  std::shared_ptr<const CDVDStreamInfo> m_hints;
++  std::unique_ptr<AVFrame, KODI::DISCPIP::FreeFrame> m_picture;
++  std::unique_ptr<AVFrame, KODI::DISCPIP::FreeFrame> m_whole;
++  KODI::DISCPIP::CPictureFilter m_filter;
++  // of the last packet, for DecodeTail(): its bytes and its time
++  std::vector<uint8_t> m_last;
++  double m_lastTime{0.0};
++  int m_pid{0};
++  double m_pictureTime{41708.0}; //!< how long a picture lasts
++  double m_shift{0.0}; //!< the title's time less the player's
++  unsigned int m_flushesSeen{0};
++  bool m_wantKey{true};
++  bool m_inTime{false}; //!< a picture was in time since it began, or began again
++  uint64_t m_shown{0};
++  uint64_t m_late{0};
++};
+diff --git a/xbmc/cores/VideoPlayer/IVideoPlayer.h b/xbmc/cores/VideoPlayer/IVideoPlayer.h
+index 62801ed87d483904ff5971acf506555cc7406cd7..53844257d549de68f6ab9206d9f51bd2007debed 100644
+--- a/xbmc/cores/VideoPlayer/IVideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/IVideoPlayer.h
+@@ -10,6 +10,7 @@
+ 
+ #include "DVDClock.h"
+ 
++#include <memory>
+ #include <optional>
+ #include <string>
+ #include <utility>
+@@ -22,6 +23,7 @@
+ #define VideoPlayer_RDS      5
+ #define VideoPlayer_ID3 6
+ 
++class CDiscPipSound;
+ class CDVDMsg;
+ class CDVDStreamInfo;
+ class CProcessInfo;
+@@ -135,5 +137,7 @@ public:
+   bool IsStalled() const override = 0;
+   virtual bool IsPassthrough() const = 0;
+   virtual float GetDynamicRangeAmplification() const = 0;
++  //! Hades: the commentary of a disc to add to the sound, until it is over (CDiscPipSound)
++  virtual void SetDiscPip(const std::shared_ptr<CDiscPipSound>& sound) {}
+   virtual bool IsEOS() { return false; }
+ };
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 8fbf4a732b85b3d5f003bc45dcb81f0666476043..dc019b9981a63703c2a80a9d4e124b77fcd07da5 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -33,6 +33,7 @@
+ #include "DVDInputStreams/DVDInputStreamNavigator.h"
+ #include "DVDInputStreams/InputStreamPVRBase.h"
+ #include "DVDMessage.h"
++#include "DiscPip.h"
+ #include "EofPresentation.h"
+ #include "FileItem.h"
+ #include "LangInfo.h"
+@@ -978,6 +979,7 @@ void CVideoPlayer::DestroyPlayers()
+   if (!m_players_created)
+     return;
+ 
++  EndDiscPip(); // (Hades)
+   m_VideoPlayerVideo.reset();
+   m_VideoPlayerAudio.reset();
+   m_VideoPlayerSubtitle.reset();
+@@ -1315,6 +1317,7 @@ bool CVideoPlayer::OpenInputStream()
+   if (m_pInputStream.use_count() > 1)
+     throw std::runtime_error("m_pInputStream reference count is greater than 1");
+   m_pInputStream.reset();
++  EndDiscPip(); // (Hades: that of the disc before, and what it told)
+ 
+   // Flushes keep disc menu overlays, and the closed input stream can no longer remove them
+   m_overlayContainer.Clear();
+@@ -3150,12 +3153,67 @@ void CVideoPlayer::ProcessPacket(CDemuxStream* pStream, DemuxPacket* pPacket)
+     ProcessRadioRDSData(pStream, pPacket);
+   else if (CheckIsCurrent(m_CurrentAudioID3, pStream, pPacket))
+     ProcessAudioID3Data(pStream, pPacket);
+-  else
++  else if (!GiveDiscPip(*pStream, pPacket)) // (Hades)
+   {
+     CDVDDemuxUtils::FreeDemuxPacket(pPacket); // free it since we won't do anything with it
+   }
+ }
+ 
++bool CVideoPlayer::GiveDiscPip(const CDemuxStream& stream, DemuxPacket* packet)
++{
++  UpdateDiscPip();
++  if (!m_discPip || !KODI::BLURAYSTREAMS::IsSecondary(stream.dvdNavId) ||
++      STREAM_SOURCE_MASK(stream.source) != STREAM_SOURCE_DEMUX || m_CurrentVideo.id < 0)
++    return false;
++
++  // (read before the packet of the film that tells of a jump of the clock: it is of neither side)
++  const double dts{packet->dts != DVD_NOPTS_VALUE ? packet->dts : packet->pts};
++  if (dts != DVD_NOPTS_VALUE && m_CurrentVideo.dts != DVD_NOPTS_VALUE &&
++      std::abs(dts - m_CurrentVideo.dts) > 5.0 * DVD_TIME_BASE)
++    return false;
++
++  m_discPip->Add(stream, packet, TitleShiftOf(*packet), m_CurrentVideo.hint.width,
++                 m_CurrentVideo.hint.height);
++  return true;
++}
++
++void CVideoPlayer::UpdateDiscPip()
++{
++  if (m_discPipTold.exchange(false))
++  {
++    KODI::BLURAYPIP::State state;
++    {
++      std::unique_lock lock(m_discPipSection);
++      state = m_discPipState;
++    }
++    // (from the start of a playlist that has one, on or not: it may be turned on at any time)
++    if (!m_discPip && state.playlist && state.playlist->Any())
++    {
++      m_discPip = std::make_unique<CDiscPip>(m_clock, m_overlayContainer, *m_VideoPlayerAudio);
++      m_discPip->SetSpeed(m_playSpeed, m_processInfo->IsTempoAllowed(
++                                           static_cast<float>(m_playSpeed) / DVD_PLAYSPEED_NORMAL));
++    }
++    if (m_discPip)
++      m_discPip->Choose(state);
++
++    auto told{CServiceBroker::GetDataCacheCore().GetDiscCommentary()};
++    told.offered = static_cast<unsigned int>(state.OffersNow().size());
++    told.chosen = state.ChosenNow();
++    CServiceBroker::GetDataCacheCore().SetDiscCommentary(told);
++  }
++  if (m_discPip)
++    m_discPip->Look();
++}
++
++void CVideoPlayer::EndDiscPip()
++{
++  m_discPipTold = false;
++  if (!m_discPip)
++    return;
++  m_discPip.reset();
++  CServiceBroker::GetDataCacheCore().SetDiscCommentary({});
++}
++
+ void CVideoPlayer::CheckStreamChanges(CCurrentStream& current, CDemuxStream* stream)
+ {
+   if (current.stream  != (void*)stream
+@@ -4950,6 +5008,7 @@ void CVideoPlayer::OnExit()
+   // subtitles are added from video player. after video player has finished, overlays have to be cleared.
+   CloseStream(m_CurrentSubtitle, false);
+   m_subtitleSearch->Stop();
++  EndDiscPip(); // (Hades)
+   m_overlayContainer.Clear();
+ 
+   // Hades: at the end of a file, its last pictures are shown before the render loop goes and the
+@@ -5041,6 +5100,7 @@ void CVideoPlayer::HandleMessages()
+ 
+   // Hades: a step left out while the video was not in sync is made once it is (CSeekLeftOut)
+   ApplySeekLeftOut();
++  UpdateDiscPip(); // (Hades)
+ 
+   while (m_messenger.Get(pMsg, 0ms) == MSGQ_OK)
+   {
+@@ -5796,6 +5856,8 @@ void CVideoPlayer::HandleMessages()
+       m_VideoPlayerAudio->SetSpeed(speed);
+       m_VideoPlayerVideo->SetSpeed(speed);
+       m_streamPlayerSpeed = speed;
++      if (m_discPip) // (Hades)
++        m_discPip->SetSpeed(speed, isTempoSpeed);
+     }
+     else if (pMsg->IsType(CDVDMsg::PLAYER_FRAME_ADVANCE))
+     {
+@@ -8053,6 +8115,8 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync)
+   m_VideoPlayerTeletext->Flush();
+   m_VideoPlayerRadioRDS->Flush();
+   m_VideoPlayerAudioID3->Flush();
++  if (m_discPip) // (Hades)
++    m_discPip->Flush();
+ 
+   // drop queued pre-seek frames to avoid starving RenderManager's buffer pool so post-seek overlays/subtitles do not get dropped
+   if (sync)
+@@ -8137,6 +8201,14 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
+       m_overlayContainer.ProcessAndAddOverlayIfValid(
+           *static_cast<std::shared_ptr<CDVDOverlay>*>(pData));
+       break;
++    case BD_EVENT_SECONDARY_VIDEO:
++    {
++      // Hades: the picture-in-picture commentary, on, off or another: taken by UpdateDiscPip()
++      std::unique_lock lock(m_discPipSection);
++      m_discPipState = *static_cast<const KODI::BLURAYPIP::State*>(pData);
++      m_discPipTold = true;
++      break;
++    }
+     case BD_EVENT_MENU:
+       // Interactive menu visible?
+       if (*static_cast<uint32_t*>(pData) == false)
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 33e8426129b680c673627dd8589844698f7e9219..a1492297e1f9609b95cccf8faef47cb918047f89 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -30,6 +30,7 @@
+ #include "cores/IPlayer.h"
+ #include "cores/MenuType.h"
+ #include "cores/VideoPlayer/DVDDemuxers/BlurayOffsetMetadata.h"
++#include "cores/VideoPlayer/DVDInputStreams/BlurayPip.h"
+ #include "cores/VideoPlayer/Interface/TimingConstants.h"
+ #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
+ #include "guilib/DispResource.h"
+@@ -121,6 +122,7 @@ struct SPlayerState
+   double cache_time; // estimated playback time of current cached bytes
+ };
+ 
++class CDiscPip;
+ class CDVDInputStream;
+ 
+ class CDVDDemux;
+@@ -937,6 +939,17 @@ protected:
+   CDVDClock m_clock;
+   CDVDOverlayContainer m_overlayContainer;
+ 
++  // Hades: the picture-in-picture commentary of a Blu-ray (CDiscPip), from the first playlist of it
++  // that has one. The disc tells it from the thread that reads it or from the one of a menu's
++  // button; it is made, fed and ended on the player's.
++  std::unique_ptr<CDiscPip> m_discPip;
++  CCriticalSection m_discPipSection;
++  KODI::BLURAYPIP::State m_discPipState;
++  std::atomic<bool> m_discPipTold{false};
++  void UpdateDiscPip();
++  void EndDiscPip();
++  bool GiveDiscPip(const CDemuxStream& stream, DemuxPacket* packet);
++
+   std::shared_ptr<CDVDInputStream> m_pInputStream;
+   std::unique_ptr<CDVDDemux> m_pDemuxer;
+   std::shared_ptr<CDVDDemux> m_pSubtitleDemuxer;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index cb068d911e3b5627058baf90bd7d53cbae188f64..cb720270c725836f95bb7a25ea2879c433f4e34b 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "DVDCodecs/Audio/DVDAudioCodec.h"
+ #include "DVDCodecs/DVDFactoryCodec.h"
++#include "DiscPipSound.h"
+ #include "LivePassthrough.h"
+ #include "ServiceBroker.h"
+ #include "cores/AudioEngine/Interfaces/AE.h"
+@@ -108,13 +109,15 @@ public:
+                           std::unique_ptr<CDVDAudioCodec> codec,
+                           bool livePassthrough,
+                           const LIVEAUDIO::SETTINGS::SGenerations& settings,
+-                          uint64_t ticket)
++                          uint64_t ticket,
++                          bool decodeForDiscPip)
+     : CDVDMsg(GENERAL_STREAMCHANGE),
+       m_codec(std::move(codec)),
+       m_hints(hints),
+       m_livePassthrough(livePassthrough),
+       m_settings(settings),
+-      m_ticket(ticket)
++      m_ticket(ticket),
++      m_decodeForDiscPip(decodeForDiscPip)
+   {}
+   ~CDVDMsgAudioCodecChange() override = default;
+ 
+@@ -123,6 +126,7 @@ public:
+   bool m_livePassthrough; //!< Hades: see CVideoPlayerAudio::m_livePassthrough
+   LIVEAUDIO::SETTINGS::SGenerations m_settings; //!< Hades: see CVideoPlayerAudio::m_settingsSeen
+   const uint64_t m_ticket;
++  const bool m_decodeForDiscPip; //!< Hades: see CDiscPipFilm
+ };
+ 
+ CVideoPlayerAudio::CVideoPlayerAudio(CDVDClock* pClock,
+@@ -252,6 +256,10 @@ bool CVideoPlayerAudio::OpenStream(CDVDStreamInfo hints)
+       CSettings::SETTING_VIDEOPLAYER_USEDISPLAYASCLOCK);
+   bool allowpassthrough = LIVEAUDIO::MayPassThrough(syncToDisplay, livePassthrough,
+                                                     m_processInfo.IsRealtimeStream(), false);
++  // (Hades: not while the commentary of a disc is to be added to it)
++  const bool decodeForDiscPip = m_discPip.Decodes();
++  if (decodeForDiscPip)
++    allowpassthrough = false;
+ 
+   CAEStreamInfo::DataType streamType =
+       m_audioSink.GetPassthroughStreamType(hints.codec, hints.samplerate, hints.profile);
+@@ -296,13 +304,14 @@ bool CVideoPlayerAudio::OpenStream(CDVDStreamInfo hints)
+       m_streamChange = true;
+     }
+     m_messageQueue.Put(std::make_shared<CDVDMsgAudioCodecChange>(hints, std::move(codec),
+-                                                                 livePassthrough, settings, ticket),
++                                                                 livePassthrough, settings, ticket,
++                                                                 decodeForDiscPip),
+                        0);
+   }
+   else
+   {
+     m_outputTicket = ticket;
+-    OpenStream(hints, std::move(codec), livePassthrough, settings);
++    OpenStream(hints, std::move(codec), livePassthrough, settings, decodeForDiscPip);
+     m_messageQueue.Init();
+     CLog::Log(LOGINFO, "Creating audio thread");
+     Create();
+@@ -313,8 +322,10 @@ bool CVideoPlayerAudio::OpenStream(CDVDStreamInfo hints)
+ void CVideoPlayerAudio::OpenStream(CDVDStreamInfo& hints,
+                                    std::unique_ptr<CDVDAudioCodec> codec,
+                                    bool livePassthrough,
+-                                   const LIVEAUDIO::SETTINGS::SGenerations& settings)
++                                   const LIVEAUDIO::SETTINGS::SGenerations& settings,
++                                   bool decodeForDiscPip)
+ {
++  m_discPip.Begin(decodeForDiscPip);
+   m_pAudioCodec = std::move(codec);
+   m_livePassthrough = livePassthrough;
+   m_settingsSeen = settings;
+@@ -699,7 +710,8 @@ void CVideoPlayerAudio::Process()
+     {
+       auto msg = std::static_pointer_cast<CDVDMsgAudioCodecChange>(pMsg);
+       m_outputTicket = msg->m_ticket;
+-      OpenStream(msg->m_hints, std::move(msg->m_codec), msg->m_livePassthrough, msg->m_settings);
++      OpenStream(msg->m_hints, std::move(msg->m_codec), msg->m_livePassthrough, msg->m_settings,
++                 msg->m_decodeForDiscPip);
+       msg->m_codec = NULL;
+     }
+     else if (pMsg->IsType(CDVDMsg::GENERAL_PAUSE))
+@@ -822,6 +834,13 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
+       m_hasAudioTimestamp = true;
+     }
+ 
++    // Hades: the commentary of a disc is added to the samples of its time (CDiscPipSound)
++    if (m_discPip.Any() && MixDiscPip(audioframe))
++    {
++      audioframe.nb_frames = 0;
++      return false;
++    }
++
+     if (audioframe.format.m_sampleRate && m_streaminfo.samplerate != (int) audioframe.format.m_sampleRate)
+     {
+       // The sample rate has changed or we just got it for the first time
+@@ -1329,6 +1348,24 @@ bool CVideoPlayerAudio::AcceptsData() const
+   return !full;
+ }
+ 
++void CVideoPlayerAudio::SetDiscPip(const std::shared_ptr<CDiscPipSound>& sound)
++{
++  m_discPip.Set(sound);
++}
++
++bool CVideoPlayerAudio::MixDiscPip(DVDAudioFrame& audioframe)
++{
++  // (once when the commentary is turned on, and once when it is over)
++  if (!m_discPip.Mix(audioframe) || !SwitchCodecIfNeeded())
++    return false;
++  m_processInfo.SetAudioDecoderName(m_pAudioCodec->GetName());
++  CLog::Log(LOGINFO, "CVideoPlayerAudio: the film's sound {}: {}",
++            m_discPip.Decoded() ? "is decoded, for the commentary of the disc to be heard with it"
++                                : "is as it was before the commentary of the disc",
++            m_pAudioCodec->GetName());
++  return true;
++}
++
+ bool CVideoPlayerAudio::SwitchCodecIfNeeded(LIVEAUDIO::SETTINGS::CodecCheck check)
+ {
+   if (m_displayReset)
+@@ -1343,7 +1380,8 @@ bool CVideoPlayerAudio::SwitchCodecIfNeeded(LIVEAUDIO::SETTINGS::CodecCheck chec
+       CSettings::SETTING_VIDEOPLAYER_USEDISPLAYASCLOCK);
+   bool allowpassthrough =
+       LIVEAUDIO::MayPassThrough(syncToDisplay, m_livePassthrough, m_processInfo.IsRealtimeStream(),
+-                                m_synctype == SYNC_RESAMPLE);
++                                m_synctype == SYNC_RESAMPLE) &&
++      !m_discPip.Decoded(); // (Hades: MixDiscPip())
+ 
+   CAEStreamInfo::DataType streamType = m_audioSink.GetPassthroughStreamType(
+       m_streaminfo.codec, m_streaminfo.samplerate, m_streaminfo.profile);
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
+index 2d0c0669f5bb929eb791e4ca67ff9123d3e2f875..1c0b9e83d3904fecf3b1ba8d14d470b2473d6bfe 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
+@@ -12,6 +12,7 @@
+ #include "DVDClock.h"
+ #include "DVDMessageQueue.h"
+ #include "DVDStreamInfo.h"
++#include "DiscPipFilm.h"
+ #include "IVideoPlayer.h"
+ #include "LiveBitrateGap.h"
+ #include "cores/AudioEngine/Utils/AudioPresentation.h"
+@@ -66,6 +67,7 @@ public:
+     m_messageQueue.Put(pMsg, priority);
+   }
+   void FlushMessages() override { m_messageQueue.Flush(); }
++  void SetDiscPip(const std::shared_ptr<CDiscPipSound>& sound) override;
+ 
+   void SetDynamicRangeCompression(long drc) override { m_audioSink.SetDynamicRangeCompression(drc); }
+   float GetDynamicRangeAmplification() const override { return 0.0f; }
+@@ -96,7 +98,8 @@ protected:
+   void OpenStream(CDVDStreamInfo& hints,
+                   std::unique_ptr<CDVDAudioCodec> codec,
+                   bool livePassthrough,
+-                  const LIVEAUDIO::SETTINGS::SGenerations& settings);
++                  const LIVEAUDIO::SETTINGS::SGenerations& settings,
++                  bool decodeForDiscPip);
+   //! Switch codec if needed. Called when the sample rate gotten from the
+   //! codec changes, in which case we may want to switch passthrough on/off.
+   //! (Hades: and when a setting changes during playback: AudioSettingsLive.h)
+@@ -220,6 +223,10 @@ protected:
+   //! output from now on is about the stream that it replaces, and is not reported. Set, and
+   //! checked together with the report, under the lock.
+   std::atomic<bool> m_streamChange{false};
++
++  CDiscPipFilm<CDiscPipSound> m_discPip; //!< Hades: SetDiscPip()
++  //! \return true: the decoder of the film's sound is another one now
++  bool MixDiscPip(DVDAudioFrame& audioframe);
+   CCriticalSection m_reportLock;
+   unsigned int m_disconAdjustTimeMs = 50; // maximum sync-off before adjusting
+   int m_disconAdjustCounter = 0;
+diff --git a/xbmc/cores/VideoPlayer/test/TestDiscPip.cpp b/xbmc/cores/VideoPlayer/test/TestDiscPip.cpp
+index f396b04e321f9b91ef31cf19a393efe972e8eceb..ee2691aeef13a26d1568759ec13f550869015d2c 100644
+--- a/xbmc/cores/VideoPlayer/test/TestDiscPip.cpp
++++ b/xbmc/cores/VideoPlayer/test/TestDiscPip.cpp
+@@ -8,11 +8,13 @@
+ 
+ #include "cores/VideoPlayer/DVDInputStreams/BlurayPipTail.h"
+ #include "cores/VideoPlayer/DiscPipCope.h"
++#include "cores/VideoPlayer/DiscPipFilm.h"
+ #include "cores/VideoPlayer/DiscPipLevels.h"
+ 
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdint>
++#include <memory>
+ #include <numbers>
+ #include <span>
+ #include <utility>
+@@ -869,3 +871,131 @@ TEST(TestDiscPipCope, WhatIsNotOfTheWindow)
+   EXPECT_FALSE(fits(23.976 * 1.5, false, 23.976));
+   EXPECT_FALSE(fits(0.0, false, 60.0));
+ }
++
++// ------------------------------------------------------------- the player of the film's sound, and it
++
++namespace
++{
++//! CDiscPipSound, as far as the player of the film's sound sees it
++struct Commentary
++{
++  bool leaving{false};
++  bool decodesFilm{true};
++  int left{2}; //!< the frames that it takes to go away
++  int mixed{0};
++
++  bool Leaving() const { return leaving; }
++  bool DecodesFilm() const { return decodesFilm; }
++  bool Mix(int&)
++  {
++    ++mixed;
++    return !leaving || --left > 0;
++  }
++};
++
++//! The player: whether the film passes through, and how many times its decoder is another one
++struct Player
++{
++  CDiscPipFilm<Commentary> film;
++  bool passes{true};
++  int switches{0};
++
++  void Open(auto&& between)
++  {
++    const bool decoded{film.Decodes()};
++    between();
++    film.Begin(decoded);
++    passes = !decoded;
++  }
++  void Play(int frames = 5)
++  {
++    for (int frame = 0; frame < frames; ++frame)
++    {
++      if (film.Any() && film.Mix(frame) && passes == film.Decoded())
++      {
++        passes = !film.Decoded();
++        ++switches;
++      }
++    }
++  }
++};
++constexpr auto NOTHING{[] {}};
++} // namespace
++
++TEST(TestDiscPipFilm, OnAndOff)
++{
++  Player player;
++  player.Open(NOTHING);
++  player.Play();
++  EXPECT_TRUE(player.passes);
++  const auto sound{std::make_shared<Commentary>()};
++  player.film.Set(sound);
++  player.Play();
++  EXPECT_FALSE(player.passes);
++  EXPECT_EQ(player.switches, 1);
++  sound->leaving = true;
++  player.Play();
++  EXPECT_TRUE(player.passes);
++  EXPECT_EQ(player.switches, 2);
++  EXPECT_FALSE(player.film.Any());
++  EXPECT_EQ(sound->mixed, 5 + 2);
++  EXPECT_EQ(sound.use_count(), 1);
++
++  // the option is off: the film is not touched
++  const auto unheard{std::make_shared<Commentary>()};
++  unheard->decodesFilm = false;
++  player.film.Set(unheard);
++  player.Play();
++  EXPECT_TRUE(player.passes);
++  EXPECT_EQ(player.switches, 2);
++}
++
++TEST(TestDiscPipFilm, TheNextFilm)
++{
++  // the one before ended with the commentary on: the next one passes through at once, and none of
++  // its frames is of the one that goes away
++  Player player;
++  const auto sound{std::make_shared<Commentary>()};
++  player.film.Set(sound);
++  player.Open(NOTHING);
++  EXPECT_FALSE(player.passes);
++  player.Play();
++  EXPECT_EQ(player.switches, 0); // it was opened decoded
++  sound->leaving = true;
++  const int mixed{sound->mixed};
++  player.Open(NOTHING);
++  EXPECT_TRUE(player.passes);
++  player.Play();
++  EXPECT_TRUE(player.passes);
++  EXPECT_EQ(player.switches, 0);
++  EXPECT_EQ(sound->mixed, mixed);
++  EXPECT_FALSE(player.film.Any());
++}
++
++TEST(TestDiscPipFilm, BetweenTheDecoderAndItsFirstPacket)
++{
++  // turned on
++  Player player;
++  const auto sound{std::make_shared<Commentary>()};
++  player.Open([&] { player.film.Set(sound); });
++  EXPECT_TRUE(player.passes);
++  player.Play();
++  EXPECT_FALSE(player.passes);
++  EXPECT_EQ(player.switches, 1);
++  // turned off
++  player.Open([&] { sound->leaving = true; });
++  EXPECT_FALSE(player.passes);
++  player.Play();
++  EXPECT_TRUE(player.passes);
++  EXPECT_EQ(player.switches, 2);
++  EXPECT_FALSE(player.film.Any());
++  // ... in the first film that is played
++  Player first;
++  const auto over{std::make_shared<Commentary>()};
++  first.film.Set(over);
++  first.Open([&] { over->leaving = true; });
++  EXPECT_FALSE(first.passes);
++  first.Play();
++  EXPECT_TRUE(first.passes);
++  EXPECT_EQ(first.switches, 1);
++}
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 17134c87fd5fe021c0b9b91895b067350fbd781a..d99935d8cc68b1e3d9e03f4b224a8fae0796d415 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -336,6 +336,8 @@ constexpr std::string_view HADES_RESET[] = {
+     // Player > Discs
+     "bluray.hadesbdlive",
+     "bluray.hadessimulate3d",
++    "disc.secondaryvideo",
++    "disc.secondaryaudiodecode",
+     // Player > Subtitles
+     "subtitles.hadesbars",
+     "subtitles.hadesbarsmargin",
+diff --git a/xbmc/windowing/GraphicContext.h b/xbmc/windowing/GraphicContext.h
+index 06c466b086663d59d26ecb108fd2d62a5f559376..dfde42d2bbedfb222b8f42ca242624ab6533d748 100644
+--- a/xbmc/windowing/GraphicContext.h
++++ b/xbmc/windowing/GraphicContext.h
+@@ -332,10 +332,10 @@ protected:
+   RenderStereoMode m_stereoMode = RenderStereoMode::OFF;
+   RenderStereoMode m_nextStereoMode = RenderStereoMode::OFF;
+   //! Hades: SetGuiDepthOverVideo(), ApplyGuiDepthOverVideo() and NoteGuiOverVideo(), all on the
+-  //! render thread
++  //! render thread (the last one is read by the player too)
+   float m_guiDepthOverVideo{0.0f};
+   bool m_guiDepthApplied{false};
+-  bool m_guiOverVideo{false};
++  std::atomic<bool> m_guiOverVideo{false};
+   //! Written by the thread that sets resolutions; read by any, m_stereoOutput under its lock
+   std::atomic<bool> m_stereoOutputSet{false};
+   mutable std::mutex m_stereoOutputLock;
