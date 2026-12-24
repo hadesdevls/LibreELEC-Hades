@@ -123,6 +123,11 @@ struct Device
     std::lock_guard<std::mutex> l(lock);
     return pieces;
   }
+  int Opens()
+  {
+    std::lock_guard<std::mutex> l(lock);
+    return opens;
+  }
 };
 
 inline bool Sounds(const Piece& p)

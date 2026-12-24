@@ -494,6 +494,8 @@ struct PausePcm : EngineTest
   void RapidSeeks(const Case& c);
   void Rebuffered(const Case& c, double leftMs);
   void Overtaken(const Case& c, int times, double mostMs);
+  void Reopened(const Case& c, int playedMs, int closedMs, bool inPause = false);
+  void StartsOff(const Case& c, double aheadMs);
   // pauses of these lengths (ms), each after `between` ms of sound; every one checked
   void Pauses(const Case& c, const std::vector<int>& pauses, int between = 1500)
   {
@@ -820,7 +822,7 @@ void PausePcm::RapidPauses(const Case& c)
   Player player(stream, c.rate, clock, 10000);
   ASSERT_GT(player.Start(), 0);
   std::this_thread::sleep_for(1500ms);
-  const int opens = Device::Get().opens;
+  const int opens = Device::Get().Opens();
   const size_t moves = player.Moves().size();
   double tPause = 0, tResume = 0;
   for (const auto& [play, pause] : RAPID_PAUSES)
@@ -854,7 +856,7 @@ void PausePcm::RapidPauses(const Case& c)
          "before the pauses; the sink said it resumed %.1f ms late in all; the player moved its clock %zu times; the "
          "output opened %d times\n",
          c.name, RAPID_PAUSES.size(), s.lostMs, s.twice, s.firstAfterMs, ahead, behind, s.errBefore, late,
-         player.Moves().size() - moves, Device::Get().opens - opens);
+         player.Moves().size() - moves, Device::Get().Opens() - opens);
   if (getenv("PP_TOLD"))
   {
     std::lock_guard<std::mutex> l(TestLogLock());
@@ -874,7 +876,7 @@ void PausePcm::RapidPauses(const Case& c)
   EXPECT_LE(ahead, 1.0) << "of the picture";
   EXPECT_LE(behind, 1.0 + late) << "the picture";
   EXPECT_EQ(player.Moves().size(), moves) << "the clock of the picture moved";
-  EXPECT_EQ(Device::Get().opens, opens);
+  EXPECT_EQ(Device::Get().Opens(), opens);
 }
 TEST_F(PausePcm, RapidPauses)
 {
@@ -1059,6 +1061,127 @@ void PausePcm::Overtaken(const Case& c, int times, double mostMs)
   EXPECT_LE(worst, mostMs);
   EXPECT_EQ(player.Moves().size(), moves) << "the clock of the picture moved";
 }
+
+// The output closed and opened again while the stream plays (engine_sync_raw.cpp)
+void PausePcm::Reopened(const Case& c, int playedMs, int closedMs, bool inPause)
+{
+  m_hdmi = true; // (another output is not closed when the display is lost)
+  Fresh(c);
+  HistClock& clock = NewClock();
+  clock.Set(10000, false);
+  IAEStream* stream = Make(c, clock);
+  ASSERT_TRUE(stream);
+  Player player(stream, c.rate, clock, 10000);
+  ASSERT_GT(player.Start(), 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(playedMs));
+  const size_t moves = player.Moves().size();
+  if (inPause)
+  {
+    player.Pause();
+    std::this_thread::sleep_for(300ms);
+  }
+  m_ae->OnLostDisplay();
+  ASSERT_TRUE(WaitFor([&] { return m_ae->IsSuspended(); }, 2000));
+  Device::Get().Clear();
+  std::this_thread::sleep_for(std::chrono::milliseconds(closedMs));
+  m_ae->OnResetDisplay();
+  if (inPause)
+  {
+    std::this_thread::sleep_for(400ms);
+    player.Resume();
+  }
+  const double tOpen = NowMs();
+  std::this_thread::sleep_for(3500ms);
+  unsigned int outRate = 0;
+  const auto f = Played(Device::Get().Pieces(), outRate);
+  ASSERT_GT(outRate, 0u);
+  double first = -1, firstError = 0, end = 0, worst = 0, cuts = 0, gaps = 0;
+  const Frame* last = nullptr;
+  for (const Frame& x : f)
+  {
+    if (x.at > tOpen + 3200)
+      break;
+    const double error = player.PtsOf(x.n) - clock.At(x.at);
+    if (first < 0)
+      first = x.at, firstError = error;
+    if (last)
+    {
+      cuts += std::max(0.0, player.PtsOf(x.n) - player.PtsOf(last->n) - 1000.0 / outRate);
+      gaps += std::max(0.0, x.at - last->at - 1000.0 / outRate);
+    }
+    last = &x;
+    worst = std::max(worst, std::fabs(error));
+    end = error;
+  }
+  const size_t moved = player.Moves().size() - moves;
+  printf("PCMREOPENED %s, played %d ms, closed %d ms%s: the sound goes on %.1f ms after, %+.1f ms against the picture, "
+         "%.1f ms at most and %+.1f ms at the end; %.1f ms cut and %.1f ms of gaps after its first sound; the player "
+         "moved its clock %zu times\n",
+         c.name, playedMs, closedMs, inPause ? " in a pause" : "", first - tOpen, firstError, worst, end, cuts, gaps,
+         moved);
+  ASSERT_GE(first, 0) << "no sound after the output was opened again";
+  EXPECT_LE(std::fabs(end), 5);
+  EXPECT_LE(cuts, 1);
+  // (a start that was still being measured is measured again, as any start of PCM: heard meanwhile up to what the player
+  // puts up with, and its clock takes one that is late)
+  const bool inSync = playedMs >= 1000;
+  EXPECT_LE(worst, inSync ? 5 : 60);
+  EXPECT_LE(gaps, inSync ? 1 : 60);
+  EXPECT_LE(moved, inSync ? 0u : 1u);
+}
+
+// A start with the sound that far off the picture, as Kodi has it (measured for 100 ms, and then put right with silence,
+// or with frames left out, for longer than an average takes)
+void PausePcm::StartsOff(const Case& c, double aheadMs)
+{
+  Fresh(c);
+  HistClock& clock = NewClock();
+  clock.Set(10000, false);
+  IAEStream* stream = Make(c, clock);
+  ASSERT_TRUE(stream);
+  Player player(stream, c.rate, clock, 10000);
+  ASSERT_GT(player.Start(), 0);
+  clock.Move(-aheadMs);
+  std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(std::fabs(aheadMs) + 3000));
+  unsigned int outRate = 0;
+  const auto f = Played(Device::Get().Pieces(), outRate);
+  ASSERT_GT(outRate, 0u);
+  double cuts = 0, gaps = 0, end = 0;
+  const Frame* last = nullptr;
+  for (const Frame& x : f)
+  {
+    if (last)
+    {
+      cuts += std::max(0.0, player.PtsOf(x.n) - player.PtsOf(last->n) - 1000.0 / outRate);
+      gaps += std::max(0.0, x.at - last->at - 1000.0 / outRate);
+    }
+    last = &x;
+    end = player.PtsOf(x.n) - clock.At(x.at);
+  }
+  printf("PCMOFF %s, %+.0f ms: %.1f ms of silence, %.1f ms cut, %+.1f ms at the end; the player moved its clock %zu "
+         "times\n",
+         c.name, aheadMs, gaps, cuts, end, player.Moves().size());
+  EXPECT_LE(std::fabs(end), 30); // (Kodi's band for PCM)
+  EXPECT_LE(gaps, 1) << "more was left out than the sound was late by";
+}
+TEST_F(PausePcm, StartsOffForLong)
+{
+  for (const double ms : {200, 500, 1500, -300, -1500, -2500})
+    StartsOff({"PCM 48 kHz", 48000, 1}, ms);
+}
+
+TEST_F(PausePcm, ReopenedAsItStarts)
+{
+  for (const int closed : {0, 150, 400})
+    Reopened({"PCM 48 kHz", 48000, 1}, 60, closed);
+}
+TEST_F(PausePcm, Reopened)
+{
+  for (const int closed : {0, 150, 400})
+    Reopened({"PCM 48 kHz", 48000, 1}, 1500, closed);
+}
+TEST_F(PausePcm, ReopenedInAPause) { Reopened({"PCM 48 kHz", 48000, 1}, 1500, 150, true); }
+
 TEST_F(PausePcm, OvertakenResumes)
 {
   Overtaken({"PCM 48 kHz", 48000, 1}, 3, 2.0);
@@ -1077,6 +1200,8 @@ TEST_F(PausePcm, RebufferedWithNoneLeft)
 }
 TEST_F(PausePcm, RebufferedWithALittleLeft)
 {
+  // (twice: what is left at the resume, and with it the place, is a matter of when the output heard of the pause)
+  Rebuffered({"PCM 48 kHz", 48000, 1}, 20);
   Rebuffered({"PCM 48 kHz", 48000, 1}, 20);
 }
 TEST_F(PausePcm, RebufferedOnAnOutputThatCannotGiveBack)
@@ -1112,7 +1237,7 @@ void PausePcm::RapidSeeks(const Case& c)
   Player player(stream, c.rate, clock, 10000);
   ASSERT_GT(player.Start(), 0);
   std::this_thread::sleep_for(1000ms);
-  const int opens = Device::Get().opens;
+  const int opens = Device::Get().Opens();
   double pts = 20000, tStart = 0;
   std::vector<std::pair<double, long>> seeks; // when, and the first frame of the new place
   for (const int ms : RAPID_SEEKS)
@@ -1149,7 +1274,7 @@ void PausePcm::RapidSeeks(const Case& c)
   }
   printf("PCMRAPID %s: %zu seeks, an old place plays for %.1f ms at most after a seek; the last place starts %.2f ms after its "
          "clock, %+.3f ms against the picture, and %.3f ms off at most later on; the output opened %d times\n",
-         c.name, seeks.size(), oldFor, firstAt - tStart, firstErr, worst, Device::Get().opens - opens);
+         c.name, seeks.size(), oldFor, firstAt - tStart, firstErr, worst, Device::Get().Opens() - opens);
   if (getenv("PP_TOLD"))
   {
     std::lock_guard<std::mutex> l(TestLogLock());
@@ -1159,7 +1284,7 @@ void PausePcm::RapidSeeks(const Case& c)
   EXPECT_EQ(oldAfter, 0.0) << "of an old place past the time an order takes";
   ASSERT_GE(firstAt, 0) << "the last place did not play";
   EXPECT_LE(worst, START_MS);
-  EXPECT_EQ(Device::Get().opens, opens);
+  EXPECT_EQ(Device::Get().Opens(), opens);
 }
 TEST_F(PausePcm, RapidSeeks)
 {

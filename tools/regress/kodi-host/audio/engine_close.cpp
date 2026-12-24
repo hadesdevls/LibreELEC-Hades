@@ -92,3 +92,45 @@ TEST_F(Close, FreeingTheStreamThatWaitsForAnother)
   next.reset();
   EXPECT_TRUE(WaitFor([&] { return m_stream->IsDrained(); }, 2000));
 }
+
+// The engine ends while its output still holds sound of a stream that was closed before: the output's pool of buffers
+// gives it back to the pool of that stream, which is there until then. It was the last of the two to go, and wrote to
+// memory that was freed (the sanitizers say so; nothing else in the test can)
+TEST(CloseEngine, EndsWithSoundOfAClosedStreamInTheOutput)
+{
+  struct Engine : ActiveAE::CActiveAE
+  {
+    Engine()
+    {
+      AEAudioFormat f;
+      f.m_dataFormat = AE_FMT_FLOATP;
+      f.m_sampleRate = 48000;
+      f.m_channelLayout = CAEChannelInfo(AE_CH_LAYOUT_2_0);
+      f.m_frames = 4096;
+      f.m_frameSize = sizeof(float);
+      const auto pool = [&f](auto made)
+      {
+        EXPECT_TRUE(made->Create(200));
+        return made;
+      };
+      const auto resampled = [&](auto& to, ActiveAE::CActiveAEBufferPool& from)
+      {
+        to = std::make_unique<ActiveAE::CActiveAEBufferPoolResample>(f, f, AE_QUALITY_MID);
+        EXPECT_TRUE(to->Create(200, false, false));
+        to->m_inputSamples.push_back(from.GetFreeBuffer());
+        to->m_outputSamples.push_back(from.GetFreeBuffer());
+      };
+      // the pool of a closed stream (CActiveAE::DiscardStream()), and an output's that was put aside with its sound
+      // (CActiveAE::Configure())
+      auto input = pool(std::make_unique<ActiveAE::CActiveAEBufferPool>(f));
+      std::unique_ptr<ActiveAE::CActiveAEBufferPoolResample> before;
+      resampled(before, *input);
+      resampled(m_sinkBuffers, *input);
+      m_vizBuffersInput = pool(std::make_unique<ActiveAE::CActiveAEBufferPool>(f));
+      resampled(m_vizBuffers, *m_vizBuffersInput);
+      m_discardBufferPools.push_back(std::move(input));
+      m_discardBufferPools.push_back(std::move(before));
+    }
+  };
+  Engine().Shutdown();
+}
