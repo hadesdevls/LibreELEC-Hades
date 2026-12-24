@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 07:34:33 +0000
+Subject: [PATCH] [AE] Keep unplayed PCM when the lead stream is shorter
+
+A sync adjustment can shorten the output packet while another stream
+still has audio. Mix only the common frames. Keep any suffix at the
+head of its original queue with the correct timestamp. Refill it only
+from contiguous packets, without crossing a format or time change.
+
+Advance the source clock on a partial skip as well so a following
+mix never accounts for those frames twice.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 110 ++++++++++++++----
+ .../Engines/ActiveAE/ActiveAEBuffer.cpp       |   1 +
+ .../Engines/ActiveAE/ActiveAEBuffer.h         |   1 +
+ 3 files changed, 91 insertions(+), 21 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 9763b548e9f37668aa33ad36d85f127c3349dcd2..376a344e21b0e9bee5ded672008ee3dbc869d56c 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -87,6 +87,73 @@ CActiveAESound* SoundFromMessage(const Actor::Message& message)
+   return sound;
+ }
+ 
++// A short lead packet only consumes a prefix of each longer input.
++// Leave its suffix in the same buffer, with its position on the source clock.
++void ConsumeFrames(CSampleBuffer& buffer, int frames)
++{
++  auto& packet = *buffer.pkt;
++  const int stride = packet.bytes_per_sample * packet.config.channels / packet.planes;
++  packet.nb_samples -= frames;
++  if (frames > 0)
++  {
++    for (int p = 0; p < packet.planes; ++p)
++      std::memmove(packet.data[p], packet.data[p] + frames * stride, packet.nb_samples * stride);
++    if (buffer.timestamp && packet.nb_samples > 0)
++      *buffer.timestamp += static_cast<double>(frames - buffer.pkt_start_offset) * 1000.0 /
++                           packet.config.sample_rate;
++    buffer.pkt_start_offset = 0;
++  }
++}
++
++void KeepMixTail(CSampleBuffer& buffer, int frames)
++{
++  ConsumeFrames(buffer, frames);
++  buffer.mixTail = true;
++}
++
++// Refill only tails created by the mixer. Otherwise the unfilled part
++// of the next output period would play without this stream. Do not wait
++// for another packet or join two sides of a timestamp discontinuity.
++void FillMixTail(std::deque<CSampleBuffer*>& queue)
++{
++  auto& head = *queue.front();
++  auto& dst = *head.pkt;
++  while (queue.size() > 1 && dst.nb_samples < dst.max_nb_samples)
++  {
++    auto& next = *queue[1];
++    auto& src = *next.pkt;
++    if (src.nb_samples <= 0 || src.planes != dst.planes ||
++        src.bytes_per_sample != dst.bytes_per_sample || src.config.fmt != dst.config.fmt ||
++        src.config.channels != dst.config.channels ||
++        src.config.channel_layout != dst.config.channel_layout ||
++        src.config.sample_rate != dst.config.sample_rate ||
++        head.timestamp.has_value() != next.timestamp.has_value() ||
++        head.centerMixLevel != next.centerMixLevel || head.surroundMixLevel != next.surroundMixLevel)
++      break;
++    if (head.timestamp)
++    {
++      const double gap = (*next.timestamp - *head.timestamp) * dst.config.sample_rate / 1000.0 -
++                         next.pkt_start_offset + head.pkt_start_offset - dst.nb_samples;
++      if (!std::isfinite(gap) || std::abs(gap) > 0.5)
++        break;
++    }
++
++    const int count = std::min(src.nb_samples, dst.max_nb_samples - dst.nb_samples);
++    const int stride = dst.bytes_per_sample * dst.config.channels / dst.planes;
++    for (int p = 0; p < dst.planes; ++p)
++      std::memcpy(dst.data[p] + dst.nb_samples * stride, src.data[p], count * stride);
++    dst.nb_samples += count;
++    if (count < src.nb_samples)
++    {
++      KeepMixTail(next, count);
++      break;
++    }
++    queue.erase(queue.begin() + 1);
++    next.Return();
++  }
++  head.mixTail = false;
++}
++
+ // Hades: whether the samples of a GUI sound, as it was converted, are those of a packet: the same
+ // sample format, number of channels and of planes (CActiveAE::MixSounds())
+ bool SoundFitsPacket(const CSoundPacket* sound, const CSoundPacket& packet)
+@@ -3787,6 +3854,9 @@ bool CActiveAE::RunStages()
+ 
+         if (!(*it)->m_processingBuffers->m_outputSamples.empty())
+         {
++          auto& queue = (*it)->m_processingBuffers->m_outputSamples;
++          if (m_mode == MODE_PCM && queue.front()->mixTail)
++            FillMixTail(queue);
+           CSampleBuffer *tmp = SyncStream(*it);
+           m_stats.UpdateStream(*it);
+           if (tmp)
+@@ -3887,11 +3957,9 @@ bool CActiveAE::RunStages()
+           }
+           else
+           {
+-            CSampleBuffer *mix = NULL;
+-            mix = (*it)->m_processingBuffers->m_outputSamples.front();
+-            (*it)->m_processingBuffers->m_outputSamples.pop_front();
+-
+-            int nb_floats = mix->pkt->nb_samples * mix->pkt->config.channels / mix->pkt->planes;
++            CSampleBuffer* mix = queue.front();
++            const int frames = std::min(out->pkt->nb_samples, mix->pkt->nb_samples);
++            int nb_floats = frames * mix->pkt->config.channels / mix->pkt->planes;
+             int nb_loops = 1;
+             float fadingStep = 0.0f;
+ 
+@@ -3904,7 +3972,7 @@ bool CActiveAE::RunStages()
+             if ((*it)->m_fadingSamples > 0)
+             {
+               nb_floats = mix->pkt->config.channels / mix->pkt->planes;
+-              nb_loops = mix->pkt->nb_samples;
++              nb_loops = frames;
+               float delta = (*it)->m_fadingTarget - (*it)->m_fadingBase;
+               int samples = m_internalFormat.m_sampleRate * (float)(*it)->m_fadingTime / 1000.0f;
+               fadingStep = delta / samples;
+@@ -3912,7 +3980,9 @@ bool CActiveAE::RunStages()
+ 
+             // for streams amplification of turned off downmix normalization
+             // we need to run on a per sample basis
+-            if ((*it)->m_amplify != 1.0f || !(*it)->m_processingBuffers->DoesNormalize())
++            const bool limit =
++                (*it)->m_amplify != 1.0f || !(*it)->m_processingBuffers->DoesNormalize();
++            if (limit)
+             {
+               nb_floats = out->pkt->config.channels / out->pkt->planes;
+               nb_loops = out->pkt->nb_samples;
+@@ -3920,7 +3990,9 @@ bool CActiveAE::RunStages()
+ 
+             // Sync may have shortened this stream. Keep the limiter for a last
+             // single frame, but never mix or advance the fade past the valid data.
+-            const bool runLimiter = nb_loops > 1;
++            const bool runLimiter = nb_loops > 1 || (m_mode == MODE_PCM && limit);
++            if (out->pkt->nb_samples == 0)
++              nb_loops = 0;
+             nb_loops = std::min(nb_loops, mix->pkt->nb_samples);
+             for (int i = 0; i < nb_loops; ++i)
+             {
+@@ -3969,7 +4041,13 @@ bool CActiveAE::RunStages()
+ #endif
+               }
+             }
+-            mix->Return();
++            if (m_mode == MODE_PCM && frames < mix->pkt->nb_samples)
++              KeepMixTail(*mix, frames);
++            else
++            {
++              queue.pop_front();
++              mix->Return();
++            }
+           }
+           busy = true;
+         }
+@@ -4392,11 +4470,7 @@ CSampleBuffer* CActiveAE::PlacePcmStart(CActiveAEStream* stream)
+   const int frames = static_cast<int>(std::lround(-error / sampleMs));
+   if (frames < buf->pkt->nb_samples)
+   {
+-    const int bytes =
+-        frames * buf->pkt->bytes_per_sample * buf->pkt->config.channels / buf->pkt->planes;
+-    for (int i = 0; i < buf->pkt->planes; i++)
+-      memmove(buf->pkt->data[i], buf->pkt->data[i] + bytes, buf->pkt->linesize - bytes);
+-    buf->pkt->nb_samples -= frames;
++    ConsumeFrames(*buf, frames);
+     stream->m_rawDropped += frames;
+     // (what is left of it goes out now, measured)
+     inPlace(error + frames * sampleMs, false);
+@@ -4807,13 +4881,7 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+       }
+       else
+       {
+-        int bytesToSkip = framesToSkip * buf->pkt->bytes_per_sample *
+-                                  buf->pkt->config.channels / buf->pkt->planes;
+-        for (int i=0; i<buf->pkt->planes; i++)
+-        {
+-          memmove(buf->pkt->data[i], buf->pkt->data[i]+bytesToSkip, buf->pkt->linesize - bytesToSkip);
+-        }
+-        buf->pkt->nb_samples -= framesToSkip;
++        ConsumeFrames(*buf, framesToSkip);
+         stream->m_syncError.Correction((double)framesToSkip * 1000 / buf->pkt->config.sample_rate);
+         error += (double)framesToSkip * 1000 / buf->pkt->config.sample_rate;
+       }
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+index a4935f26504cc470509ad28890812824ca89ea88..b014cbbaa6a10b0f78458b768f565632b426b088 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+@@ -100,6 +100,7 @@ void CActiveAEBufferPool::ReturnBuffer(CSampleBuffer *buffer)
+ {
+   buffer->pkt->nb_samples = 0;
+   buffer->pkt->pause_burst_ms = 0;
++  buffer->mixTail = false;
+   m_freeSamples.push_back(buffer);
+ }
+ 
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+index 23872683473717bee62ad195aaf4a6ff1a6b1161..05dcf9f1def03f94b4f458dd58bbffe456b30c55 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+@@ -60,6 +60,7 @@ public:
+   std::optional<double> timestamp;
+   int pkt_start_offset = 0;
+   int refCount = 0;
++  bool mixTail{false}; //!< Unmixed PCM suffix at the head of a stream queue.
+   double centerMixLevel;
+   double surroundMixLevel; //!< Hades: of the surround channels in a downmix
+ };
