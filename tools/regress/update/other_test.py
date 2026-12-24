@@ -349,11 +349,12 @@ class Switch(unittest.TestCase):
         services.set_net_access.assert_not_called()
         services.choose_net_access.assert_not_called()
 
-    def boot(self, action, *, answer=1, slot='empty', secure='no', missing='', failure=0, running='no'):
+    def boot(self, action, *, answer=1, slot='empty', secure='no', missing='', failure=0, running='no',
+             set=''):
         # Remap every real path in the selected functions. BusyBox has only
         # the applets needed by these functions on PATH. Chroot, console and
         # the boot partition are simulated. No external file is sourced.
-        names = ('hades_other_prepare', 'hades_other_reserve', 'hades_other_finish', 'hades_other_recover',
+        names = ('hades_other_prepare', 'hades_other_unpack', 'hades_other_reserve', 'hades_other_finish', 'hades_other_recover',
                  'hades_other_arch',
                  'check_is_compatible', 'hades_update_gate', 'hades_update_backup')
         functions = []
@@ -408,7 +409,8 @@ hades_in_sysroot() {
     echo "call $5"
     case "$5" in
       recover) return 0;;
-      take) echo "Example.tar (100 bytes) SHA-256 demo" > "$1";;
+      take) [ -z "$REFUSED" ] || return 1; echo "Example.tar (100 bytes) SHA-256 demo" > "$1";;
+      unpack) echo "unpack $6 in $UPDATE_DIR"; return "$FAILURE";;
       backup-other) echo 'hades_update: a copy of the settings is kept in test' > "$1"; return "$FAILURE";;
       *) return 1;;
     esac
@@ -416,7 +418,7 @@ hades_in_sysroot() {
 '''
         env = dict(R=str(self.root), PATH=str(bb), ANSWER=str(answer), SLOT=slot, SECURE=secure,
                    MISSING=missing, FAILURE=str(failure), HADES_DRIVE_SB=running)
-        script = pre + '\n'.join(functions) + '\n' + action + '\necho "rc=$? other=$HADES_OTHER root=$UPDATE_ROOT"\n'
+        script = pre + set + '\n' + '\n'.join(functions) + '\n' + action + '\necho "rc=$? other=$HADES_OTHER root=$UPDATE_ROOT"\n'
         p = subprocess.run([BUSYBOX, 'sh'], input=script, cwd=self.root, env=env,
                            text=True, capture_output=True, timeout=10, check=True)
         self.assertEqual(p.stderr, '')
@@ -438,11 +440,19 @@ hades_in_sysroot() {
         self.assertIn('rc=0 other=yes root=' + str(self.stage), output)
         output = self.boot('hades_other_prepare && hades_update_backup', answer=0, failure=1)
         self.assertIn('rc=1 other=yes', output)
+        for failure in (0, 1):
+            output = self.boot('hades_other_prepare && hades_other_unpack', answer=0, failure=failure)
+            self.assertIn('unpack demo in ' + str(self.stage) + '\n', output)
+            self.assertIn(f'rc={failure} other=yes', output)
 
     def test_secure_unchanged(self):
         self.put()
+        (self.root / 'link').symlink_to('nothing')
         for opts in (dict(slot='key'), dict(slot=''), dict(secure='yes'),
-                     dict(missing='certificate'), dict(running='yes')):
+                     dict(missing='certificate'), dict(running='yes'), dict(set='LIVE=yes'),
+                     dict(set='UPDATE_DISABLED=yes'), dict(set='disk='), dict(set='HADES_UPDATE_UNSURE=1'),
+                     dict(set='REFUSED=yes'), dict(set=': > $R/flash/journal'),
+                     dict(set='rm $R/flash/journal; HADES_UPDATE_TRUST=$R/link')):
             output = self.boot('hades_other_prepare', answer=0, **opts)
             self.assertNotIn('ask other', output)
             self.assertIn('rc=1 other=no', output)
@@ -458,13 +468,18 @@ hades_in_sysroot() {
             out = self.boot('HADES_OTHER=yes\ncheck_is_compatible test')
             self.assertIn('rc=' + str(rc), out)
         self.assertIn('rc=77 other=no', self.boot('check_is_compatible test'))
+        target.write_text(arch + '#' * 16384)
+        self.assertIn('rc=1', self.boot('HADES_OTHER=yes\ncheck_is_compatible test'))
+        target.unlink()
+        target.symlink_to('../../sysroot/etc/os-release')
+        self.assertIn('rc=1', self.boot('HADES_OTHER=yes\ncheck_is_compatible test'))
 
     def test_interrupted_recovery(self):
         self.put()
         (self.stage / '.tmp').mkdir()
         finish = 'HADES_OTHER_RESERVED=yes\nUPDATE_ROOT=$R/storage/.hades-other\nhades_other_finish'
         reserve = 'UPDATE_ROOT=$R/storage/.hades-other\nhades_other_reserve'
-        self.assertIn('rc=0', self.boot(reserve))
+        self.assertIn('rc=0', self.boot(reserve + ' && [ $HADES_OTHER_RESERVED = yes ]'))
         self.assertTrue((self.updates / '.tmp/.selected-build').is_file())
         self.assertIn('rc=1', self.boot(reserve))
         old = self.updates / '.tmp/old'
