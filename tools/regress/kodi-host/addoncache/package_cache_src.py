@@ -111,8 +111,15 @@ check('fetched-again',
 # ---- the package fetched is the add-on and version asked for, before the one installed is touched
 ident = 'if (temp->ID() != m_addon->ID() || temp->Version() != m_addon->Version())'
 check('identity-checked',
+      all(fwork.count(op) == 1 for op in ('.Prepare(', '.UnloadAddon(', '.Replace(')) and
       in_order(fwork, 'LoadAddonDescription(archivedFiles[0]->GetPath(), temp))', ident,
-               'installFrom = package;', 'GetAddonMgr().UnloadAddon(m_addon->ID())') and
+               'installFrom = package;', 'if (!InstallDependencies(m_repo))',
+               'if (!files.Prepare(installFrom, m_addon->ID()))',
+               'auto& manager = CServiceBroker::GetAddonMgr();',
+               'const std::string id = m_addon->ID();', 'ADDON::OnPreInstall(m_addon);',
+               'if (!manager.UnloadAddon(id))', 'if (!files.Replace() ||',
+               '!manager.LoadAddon(id, m_addon->Origin(), m_addon->Version(), &installed))',
+               'files.Commit();') and
       in_order(flat(body(work, '      ' + ident + '\n')), 'db.RemovePackage(package);', 'CFile::Delete(package);',
                'ReportInstallError(m_addon->ID(), URIUtils::GetFileName(package));', 'return false;'),
       'a package of another add-on or version is not refused before the add-on installed is unloaded')
