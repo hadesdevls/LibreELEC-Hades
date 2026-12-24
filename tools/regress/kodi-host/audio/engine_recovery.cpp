@@ -221,13 +221,14 @@ protected:
     pool = std::make_unique<CActiveAEBufferPool>(f);
     ASSERT_TRUE(pool->Create(0));
   }
+  // (in the order that the engine sends them, CActiveAE::ResumeWithOutput())
   void Resume()
   {
-    const bool yes = true;
-    Send(m_controlPort, Control::STREAMING, &yes, sizeof(yes));
     at = SteadyClock::now();
     SinkResumeGap gap{GAP_MS, at};
     Send(m_controlPort, Control::RESUMEGAP, &gap, sizeof(gap));
+    const bool yes = true;
+    Send(m_controlPort, Control::STREAMING, &yes, sizeof(yes));
   }
   CSampleBuffer* Queue(int id, bool pause = false)
   {

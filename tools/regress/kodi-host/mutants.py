@@ -4257,7 +4257,7 @@ MUTANTS = [
       {'audio-sync': '-'}),
     # (H: decoded sound placed at its start too)
     m('audio-pcm-not-placed', AAE,
-      [('  if (m_mode == MODE_PCM)\n    return m_settings.placeStart;\n', '  if (m_mode == MODE_PCM)\n    return false;\n')],
+      [('    return m_settings.placeStart || stream->m_placeResume;\n', '    return stream->m_placeResume;\n')],
       {'audio-sync': '-'}),
     # (K: a placed start reads the delay of the output and the clock of the player at one time; put back,
     # the delay is taken before the clock is read, once: PlaceStart.Pcm48kAhead120WithSlowClockReads)
@@ -4620,8 +4620,11 @@ MUTANTS = [
     # (2.1: orders faster than the output, the quick pauses and seeks of engine_pause_pcm.cpp and engine_sync_raw.cpp: a
     # pause that comes before the gap of the last resume has gone out goes by where that resume put the sound; a pause
     # that keeps its sound is a pause for the sink from its first message; a flush does not wait for room in the
-    # device; the period that starts a stopped output is counted once for every passthrough format; the first packet
-    # after a seek has its time, at another speed than 1 as well)
+    # device; the period that starts a stopped output is counted once for every passthrough format, and PCM always has
+    # it; the first packet after a seek has its time, at another speed than 1 as well)
+    m('audio-stopped-output-without-its-silence', AAS,
+      [('          const bool prime = primePcm || (', '          const bool prime = (')],
+      {'audio-speed': '-'}),
     m('audio-first-packet-not-awaited', AAS,
       [('          const bool firstPacketDue = wasPaused && m_extStreaming;', '          const bool firstPacketDue = false;')],
       {'audio-speed': '-', 'audio-sync_raw': '-'}),
@@ -4640,9 +4643,9 @@ MUTANTS = [
       [('  if (discardOutput && m_mode == MODE_PCM)\n    m_sink.WantHold();\n', '')],
       {'audio-pause_pcm': '-'}),
     m('audio-seek-primes-truehd-alone', AAS,
-      [('                             m_requestedFormat.m_dataFormat == AE_FMT_RAW;\n          const bool wasPaused',
-        '                             m_requestedFormat.m_dataFormat == AE_FMT_RAW &&\n'
-        '                             m_requestedFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD;\n'
+      [('                                          m_requestedFormat.m_dataFormat == AE_FMT_RAW);\n          const bool wasPaused',
+        '                                          m_requestedFormat.m_dataFormat == AE_FMT_RAW &&\n'
+        '                                          m_requestedFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD);\n'
         '          const bool wasPaused')],
       {'audio-sync_raw': '-'}),
     # (2.1: the picture stepped on a frame at a time while paused: the sound that it is past at the resume is left out,
@@ -4656,6 +4659,29 @@ MUTANTS = [
       {'audio-pause_pcm': '-'}),
     m('audio-resume-gap-on-empty-pcm', AAS,
       [('          if (m_resumeGap && samples->pkt->nb_samples == 0 &&\n', '          if (false && samples->pkt->nb_samples == 0 &&\n')],
+      {'audio-pause_pcm': '-'}),
+    # (2.1: a pause that overtakes a resume, and one that comes once the player has run dry: the output's own silence is
+    # not the sound of the stream, it is kept low meanwhile, under the place of the next sound where it has one, and
+    # after a dry pause that sound is placed by its own time, also after what little a pause kept, and without the clock
+    # of the player)
+    m('audio-dry-pause-silence-full', AAS,
+      [('  if (m_lowSilence && m_sink && ', '  if (false && m_sink && ')],
+      {'audio-pause_pcm': '-', 'audio-sync_raw': '-'}),
+    m('audio-overtaken-resume-silence-full', AAS,
+      [('m_lowSilence = held.gapPending || held.ranDry;\n', 'm_lowSilence = held.ranDry;\n', 2)],
+      {'audio-pause_pcm': '-', 'audio-sync_raw': '-'}),
+    m('audio-overtaken-resume-place-not-kept', AAS,
+      [('GetCacheTotal() * 1000, PlaceMs(), pieceMs);\n', 'GetCacheTotal() * 1000, std::nullopt, pieceMs);\n')],
+      {'audio-pause_pcm': '-', 'audio-sync_raw': '-'}),
+    m('audio-dry-pause-as-any-other', AAS,
+      [('  return m_streamWrote && (m_silenceAfter || device.GetDelay() <= 0);\n', '  return false;\n')],
+      {'audio-pause_pcm': '-', 'audio-sync_raw': '-'}),
+    m('audio-thin-resume-not-placed', AAE,
+      [('  if (leftMs >= THIN_RESUME_MS || ', '  if (true || ')],
+      {'audio-pause_pcm': '-'}),
+    m('audio-dry-resume-moves-the-picture', AAE,
+      [('  if (!stream->m_resampleMode && !stream->m_placeResume && -error > playerMoves &&\n',
+        '  if (!stream->m_resampleMode && -error > playerMoves &&\n')],
       {'audio-pause_pcm': '-'}),
     # The audio thread can report a timeout while the player checks for a stall.
     m('vpaudio-stall-before', 'xbmc/cores/VideoPlayer/VideoPlayerAudio.h',

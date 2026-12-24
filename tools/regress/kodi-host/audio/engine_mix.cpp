@@ -944,6 +944,8 @@ TEST(AudioMix, APauseKeepsTheSoundAsItWasMade)
         mixer.Equalizer().Leave();
       else
         ASSERT_TRUE(mixer.Equalize("Preamp: -12 dB", true));
+      // (with more to play than the few frames kept, or the next sound would be placed by its time)
+      ASSERT_TRUE(first.Queue(pool.GetFreeBuffer(), FIRST));
       ASSERT_TRUE(mixer.Resume(first));
       while (auto* buffer = mixer.Copy())
         writer.Play(buffer);
@@ -952,7 +954,7 @@ TEST(AudioMix, APauseKeepsTheSoundAsItWasMade)
       // The pause took nothing from the passage to the new level.
       for (int block = 0; block <= 10; ++block)
       {
-        auto* next = step(FIRST);
+        auto* next = block ? step(FIRST) : mixer.Step();
         ASSERT_TRUE(next);
         const double level = FIRST * (block ? leave ? 1 : std::pow(10.0, -0.6) : std::pow(10.0, -0.3));
         if (block == 0 || block == 10)

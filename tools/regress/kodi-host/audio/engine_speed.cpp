@@ -360,6 +360,13 @@ struct EngineSpeed : EngineTest
     EngineTest::TearDown();
     m_clock.reset();
     KeepAlive(0);
+    // (what the engine said, of a test that failed)
+    if (HasFailure())
+    {
+      std::lock_guard<std::mutex> l(TestLogLock());
+      for (auto& [level, line] : TestLog())
+        printf("  log %s\n", line.c_str());
+    }
   }
   // "Keep audio device alive": 1 minute is Kodi's default, 0 is "Off"
   static void KeepAlive(int minutes)
@@ -381,9 +388,11 @@ struct EngineSpeed : EngineTest
   }
   // as VideoPlayer starts a video once the sound is cached (CVideoPlayer, SYNC_STARTING): its clock at
   // the pts after the last frame given, less the delay that the stream tells
-  void Start()
+  void Start(double sinkBusyMs = 0)
   {
     ASSERT_TRUE(WaitFor([&] { return m_stream->GetCacheTime() >= 0.75 * m_stream->GetCacheTotal(); }, 3000));
+    if (sinkBusyMs > 0)
+      ASSERT_NO_FATAL_FAILURE(KeepSinkBusy(sinkBusyMs));
     std::unique_lock<std::mutex> hold;
     const double next = m_feeder->Next(hold);
     m_clock->Start(next - m_stream->GetDelay() * 1000);
@@ -443,6 +452,24 @@ TEST_P(AtASpeed, SeeksWithTheOutputNotKept)
   m_feeder->Seek(500000);
   Start();
   PlaysInSync(1500);
+}
+// A stopped output has a period of silence to put first, 50 ms, and the player starts its clock by it. The sink is
+// late to hear that the stream goes on, and finds its first packet waiting: the period goes before it all the same.
+TEST_F(EngineSpeed, SeeksWithAStoppedOutputThatIsLate)
+{
+  KeepAlive(0);
+  m_ae->OnSettingsChange();
+  Make(1.0);
+  Start();
+  for (int i = 1; i <= 5; ++i)
+  {
+    SCOPED_TRACE(i);
+    std::this_thread::sleep_for(600ms);
+    m_clock->Run(false);
+    m_feeder->Seek(100000 * i);
+    Start(12);
+    PlaysInSync(400);
+  }
 }
 // a pause and a resume: the clock of the player keeps its speed while it stands still. None of the sound
 // plays meanwhile, none of it is lost, and it goes on with the picture.

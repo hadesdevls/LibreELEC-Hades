@@ -82,6 +82,9 @@ struct Device
   // loaded host
   std::atomic<double> lateAfterFlushMs{0};
   std::atomic<bool> lateNext{false};
+  // how long the next change of its volume keeps the sink (ms), once: what the engine sends it meanwhile waits, as on
+  // a host that is late to run its thread (EngineTest::KeepSinkBusy())
+  std::atomic<double> busyMs{0};
   // the most room that a write found missing in it (ms), and so waited for in it: a sink that waits
   // for room itself (PCM on an output that gives back, CActiveAESink::WaitForRoom()) leaves none
   // missing
@@ -185,6 +188,11 @@ public:
     d.endsAt = 0;
   }
   double GetCacheTotal() override { return Device::Get().bufferMs / 1000; }
+  void SetVolume(float) override
+  {
+    if (const double ms = Device::Get().busyMs.exchange(0); ms > 0)
+      std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(ms));
+  }
   unsigned int AddPackets(uint8_t** data, unsigned int frames, unsigned int offset) override
   {
     Device& d = Device::Get();
@@ -405,6 +413,7 @@ protected:
     d.failWrites = 0;
     d.lateAfterFlushMs = 0;
     d.lateNext = false;
+    d.busyMs = 0;
     d.roomWaitMaxMs = 0;
     d.takeBack = true;
     d.keepMs = 1.0;
@@ -495,6 +504,21 @@ protected:
       if (Sounds(p) && p.playsAt <= now)
         return true;
     return false;
+  }
+  // the sink takes nothing of what it is sent from here on, for ms
+  void KeepSinkBusy(double ms)
+  {
+    struct Engine : ActiveAE::CActiveAE
+    {
+      static ActiveAE::CActiveAESink& Sink(ActiveAE::CActiveAE& ae) { return ae.*(&Engine::m_sink); }
+    };
+    float volume = 1;
+    Device::Get().busyMs = ms;
+    Engine::Sink(*m_ae).m_controlPort.SendOutMessage(ActiveAE::CSinkControlProtocol::VOLUME, &volume, sizeof(volume));
+    const double end = NowMs() + 1000;
+    while (Device::Get().busyMs > 0 && NowMs() < end)
+      std::this_thread::yield();
+    ASSERT_EQ(Device::Get().busyMs, 0);
   }
   static size_t Logged(const std::string& text)
   {
