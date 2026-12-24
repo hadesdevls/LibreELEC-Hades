@@ -48,6 +48,7 @@ struct Driver {
   unsigned m_convertSerial=0, loads=0;
   int m_convertAskedWidth=3840,m_convertAskedHeight=2160,m_convertAsked=1;
   bool m_convertDrawn=true,m_convertDrawnNow=true;
+  int m_convertPath=1,m_convertRequest=1;
   bool SameView(int a,int b) {return a==b;}
   void TakeStaleGLErrors(const char*){}
   void dvbridge_render_set_upscaler(bool,Shader*){}

@@ -78,7 +78,22 @@ need('  m_outLink = {};\n' in reset, 'a change of output forgets the link (then 
 # ---- the renderer
 r = read(R + 'LinuxRendererGLES.cpp')
 up = body(r, 'void CLinuxRendererGLES::RenderUpdate(int index, int index2, bool clear, unsigned int flags,')
-need(re.search(r'  if \(!m_bConfigured\)\n  \{\n    return;\n  \}\n\n#ifdef HAVE_DVBRIDGE\n(  //[^\n]*\n)*'
+# Only an obsolete picture may be refused between the range check and the
+# dither decision. Neither an upload nor another shader is allowed here.
+guard = """  if (m_conversionVideo && m_buffers[index].doviVideo != m_conversionVideo)
+  {
+    const unsigned int video = m_buffers[index].doviVideo ? m_buffers[index].doviVideo
+                                                         : DVBRIDGE::VideoNumber();
+    if (video && video - m_conversionVideo > ~0u / 2)
+      return;
+    if (video)
+      m_conversionVideo = video;
+  }
+#endif
+"""
+need(re.search(r'\n\{\n  if \(!m_bConfigured \|\| index < 0 \|\| index >= NUM_BUFFERS\)\n    return;\n'
+               r'#ifdef HAVE_DVBRIDGE\n(  //[^\n]*\n)*' + re.escape(guard) +
+               r'  m_iYUVRenderBuffer = index;\n\n#ifdef HAVE_DVBRIDGE\n(  //[^\n]*\n)*'
                r'  LinkDitherTake\(\);\n', up) is not None and r.count('  LinkDitherTake();\n') == 1,
      'the renderer takes it before each picture (RenderUpdate()), once')
 t = body(r, 'void CLinuxRendererGLES::LinkDitherTake()')

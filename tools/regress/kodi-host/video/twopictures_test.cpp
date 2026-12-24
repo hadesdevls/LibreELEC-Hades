@@ -473,8 +473,28 @@ void Source()
         "source: the Dolby Vision bridge draws into the framebuffer that goes out, in its three ways");
   const std::string gles = Read("xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp");
   check(!Has(gles, "target != 0)") && !Has(gles, "target == 0)") &&
-            Count(gles, "static_cast<GLint>(KODI::RENDERING::OutputFramebuffer())") == 3,
-        "source: the renderer takes that framebuffer as the window (3D LUT, HDR10+, the dither into an Intel link)");
+            Count(gles, "static_cast<GLint>(KODI::RENDERING::OutputFramebuffer())") == 2 &&
+            Has(Function(gles, "void CLinuxRendererGLES::Lut3dTake("),
+                "if (!window || target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))") &&
+            Has(Function(gles, "void CLinuxRendererGLES::LinkDitherTake("),
+                "if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))"),
+        "source: the renderer uses the output framebuffer for the 3D LUT and Intel link dither");
+
+  // HDR10+ moved from the renderer's fallback to the copy of the rebuilt picture.
+  const std::string conversion = Function(ctx, "int CWinSystemGbmGLESContext::RenderDVConversion(");
+  const auto guard = conversion.find("if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))\n"
+                                     "    return DVBRIDGE::CONVERSION_NOT_ASKED;");
+  const auto copy = conversion.find("!m_dvConvertBridge->CopyConversion(KODI::RENDERING::OutputFramebuffer(),");
+  const auto packet = conversion.find("SetHDR10Plus(m_dvPlusCopied);");
+  check(guard < copy && copy < packet && packet != std::string::npos &&
+            Count(conversion, "SetHDR10Plus(") == 1,
+        "source: only a copy for the output can send the rebuilt picture's packet");
+  const std::string capture = Function(gles, "bool CLinuxRendererGLES::CaptureVideoOwnSize(");
+  check(Has(capture, "RenderSinglePass(index, FIELD_FULL);") && !Has(capture, "DrawFrame(") &&
+            !Has(capture, "SetHDR") && Count(gles, "DrawFrame(") == 3 &&
+            Has(Function(gles, "void CLinuxRendererGLES::RenderUpdate("), "DrawFrame(flags, index, clear);") &&
+            Has(Function(gles, "void CLinuxRendererGLES::RenderUpdateVideo("), "DrawFrame(flags, index, clear);"),
+        "source: only the GUI and video output passes use the packet of a drawn picture");
 }
 } // namespace
 

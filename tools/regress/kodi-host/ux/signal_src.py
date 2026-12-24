@@ -27,6 +27,12 @@ need(at >= 0, 'the player information reads HDR_OUTPUT_METADATA of the connector
 block = src[at:src.find('// Hades: HDR10+ (SetHDR10Plus()).', at)] if at >= 0 else ''
 need(re.search(r'\n      \}\n      else if \(!native\)\n        info\["hades\.out\.signal"\] = "sdr";\n\s*$', block)
      is not None, 'a connector without that property: the display is told SDR, unless it is native Dolby Vision')
+# A failed read of a nonzero blob means the signal is unknown, even for a display also playing SDR.
+prior = block.split('drmModeGetPropertyBlob(', 1)[0]
+need('      {"hades.out.signal", ""},' in src and
+     prior.count('info["hades.out.signal"] = "sdr";') == 1 and
+     re.search(r'if \(!native && \*hdr == 0\)\s+info\["hades\.out\.signal"\] = "sdr";', prior) is not None,
+     'only a zero HDR property implies SDR before the blob is read')
 before = src[max(0, at - 900):at]
 need(re.search(r'if \(native\)\n\s+info\["hades\.out\.signal"\] = "dv";', before) is not None,
      'native Dolby Vision is said first, as before')

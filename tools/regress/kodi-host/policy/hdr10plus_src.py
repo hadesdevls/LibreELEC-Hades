@@ -129,7 +129,7 @@ need('if(labelId==62877)returnCGUIUtils::GetHadesString(62877,54968);' in
 w = read('xbmc/windowing/gbm/WinSystemGbm.cpp')
 plus = body(w, 'void CWinSystemGbm::SetHDR10Plus(')
 send = plus[plus.find('case CHDR10PlusOutput::Step::SEND:'):plus.find('case CHDR10PlusOutput::Step::CLEAR:')]
-failed = flat(body(send, 'if (!blob.IsValid() || !drm->AddProperty(connector, CHDR10PlusOutput::PROPERTY, blob.Get()))'))
+failed = flat(body(send, 'if (!blob.IsValid() || !drm->TryHDR10Plus(blob.Get()))'))
 need('constboolbefore=m_hdr10Plus.Active()||connector->GetPropertyValue(CHDR10PlusOutput::PROPERTY).value_or(0)!=0;'
      in failed, 'a frame not queued: what was queued before, and what the kernel keeps, are looked at')
 need('constboolcleared=before&&drm->AddProperty(connector,CHDR10PlusOutput::PROPERTY,0);if(cleared)'
