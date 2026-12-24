@@ -1,10 +1,12 @@
-// LibreELEC Hades installer for Windows: part of --selftest: what the first start finds answered (Setup.cs, PageSetup.cs), on the
-// made-up storage of SettingsVectors.cs. What it writes is for whoever works on the program: in English.
+// LibreELEC Hades installer for Windows: part of --selftest: what the first start finds answered (Setup.cs, PageSetup.cs), and the copy of the
+// settings (Ext4Tree.cs, SettingsCopy.cs, PageCopy.cs), on the made-up storage of SettingsVectors.cs. What it writes is for whoever works on the
+// program: in English.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026-present Hades
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
@@ -214,7 +216,7 @@ namespace Hades.Installer
             }
         }
 
-        // The page in every language: what is pressed or written in has a name, and nothing said there sends anybody away
+        // The two pages in every language: what is pressed or written in has a name, and nothing said there sends anybody away
         static void SetupPages()
         {
             string before = L.Language;
@@ -238,8 +240,11 @@ namespace Hades.Installer
                     {
                         form.Show();
                         Pump(delegate { return true; }, 1);
+                        for (int turn = 0; turn < 6; ++turn)
                         {
-                            form.Go(Page.Setup);
+                            data.Copy = turn == 1 ? null : MadeCopy(turn);
+                            if (turn > 1) form.Go(Page.Tools);
+                            form.Go(turn == 0 ? Page.Setup : Page.Copy);
                             Control page = form.ToolShown;
                             for (Control c = page.GetNextControl(page, true); c != null; c = page.GetNextControl(c, true))
                             {
@@ -253,10 +258,17 @@ namespace Hades.Installer
                 }
             }
             finally { L.Language = before; MainForm.Test = was; }
-            Check("the page: everything that is pressed or written in has a name for a screen reader (" + named + ")" +
-                  (unnamed.Count > 0 ? "; NOT: " + string.Join("; ", unnamed.ToArray()) : ""), unnamed.Count == 0 && named > 8 * L.Codes.Length);
+            Check("the two pages: everything that is pressed or written in has a name for a screen reader (" + named + ")" +
+                  (unnamed.Count > 0 ? "; NOT: " + string.Join("; ", unnamed.ToArray()) : ""), unnamed.Count == 0 && named > 20 * L.Codes.Length);
             string[] away = said.Where(SendsAway).ToArray();
-            Check("... and no word of it sends anybody away (" + said.Count + " texts)" + (away.Length > 0 ? ": " + string.Join(" / ", away) : ""), away.Length == 0 && said.Count > 12);
+            Check("... and no word of them sends anybody away (" + said.Count + " texts)" + (away.Length > 0 ? ": " + string.Join(" / ", away) : ""), away.Length == 0 && said.Count > 25);
+        }
+
+        // What there is to copy, made up: 2 it is all there; 3 Hades was not turned off; 4 it never started; 5 it was copied
+        static SettingsCopy MadeCopy(int turn)
+        {
+            return new SettingsCopy { Files = turn == 4 ? 0 : 18342, Bytes = turn == 4 ? 0 : 1320L << 20, PutAway = turn != 3, LeftOut = turn == 2,
+                                      Where = turn == 5 ? "C:\\Users\\Hades\\Documents\\" + SettingsCopy.NameOf(new DateTime(2026, 12, 22, 5, 6, 7), true) : null };
         }
 
         static void CaptureSetup(string directory)
@@ -298,6 +310,13 @@ namespace Hades.Installer
                         Save(form, Path.Combine(directory, "55-install-left-ready.png"));
                         form.Go(Page.Tools);
                         Save(form, Path.Combine(directory, "56-tools.png"));
+                        foreach (int turn in new[] { 1, 2, 3, 4, 5 })
+                        {
+                            data.Copy = turn == 1 ? null : MadeCopy(turn);
+                            form.Go(Page.Tools);
+                            form.Go(Page.Copy);
+                            Save(form, Path.Combine(directory, new[] { "57-copy-looking", "58-copy", "59-copy-turn-off-first", "60-copy-start-first", "61-copy-made" }[turn - 1] + ".png"));
+                        }
                     }
                     ImageFile.Release();
                 }
@@ -308,6 +327,124 @@ namespace Hades.Installer
                 ImageFile.Release();
                 foreach (string f in new[] { file, file + ".sha256" }) File.Delete(f);
             }
+        }
+
+        // ---- the copy of the settings
+
+        static byte[] OpenCopy(byte[] file, string password)
+        {
+            string text = Encoding.ASCII.GetString(file, 0, SettingsCopy.Head);
+            Func<string, string> said = delegate(string field)
+            {
+                foreach (string line in text.Split('\n')) if (line.StartsWith(field + ": ", StringComparison.Ordinal)) return line.Substring(field.Length + 2);
+                return "";
+            };
+            Func<string, byte[]> hex = h => Enumerable.Range(0, h.Length / 2).Select(i => Convert.ToByte(h.Substring(2 * i, 2), 16)).ToArray();
+            byte[] macKey, keys;
+            SettingsCopy.Keys(password, hex(said("salt")), Der.Slice(file, SettingsCopy.Head + 8, SettingsCopy.Head + 16), int.Parse(said("iterations")), out macKey, out keys);
+            using (var mac = new HMACSHA256(macKey))
+                if (Words.Hex(mac.ComputeHash(file, SettingsCopy.Head, file.Length - SettingsCopy.Head)).ToLowerInvariant() != said("mac")) return null;
+            using (var aes = Aes.Create())
+            using (ICryptoTransform open = aes.CreateDecryptor(Der.Slice(keys, 0, 32), Der.Slice(keys, 32, 48)))
+                return Unzip(open.TransformFinalBlock(file, SettingsCopy.Head + 16, file.Length - SettingsCopy.Head - 16));
+        }
+
+        static byte[] Unzip(byte[] packed)
+        {
+            using (var gz = new GZipStream(new MemoryStream(packed), CompressionMode.Decompress))
+            using (var to = new MemoryStream())
+            {
+                gz.CopyTo(to);
+                return to.ToArray();
+            }
+        }
+
+        static void Copies(string directory)
+        {
+            string into = Path.Combine(directory, "copies");
+            if (Directory.Exists(into)) Directory.Delete(into, true);
+            Directory.CreateDirectory(into);
+            DateTime now = new DateTime(2026, 12, 22, 5, 6, 7);
+            // (RFC 7914, 11: PBKDF2-HMAC-SHA256 of "passwd" with "salt", one turn; and of "Password" with "NaCl", 80000)
+            byte[] a, b;
+            SettingsCopy.Keys("passwd", Encoding.ASCII.GetBytes("saltsalt"), Encoding.ASCII.GetBytes("saltsalt"), 1000, out a, out b);
+            Check("the two keys of a password, with the same salt, start the same (they are one function)", a.Length == 32 && b.Length == 48 && b.Take(32).SequenceEqual(a));
+            foreach (string made in new[] { SettingsVectors.Storage1k, SettingsVectors.Storage4k })
+            {
+                string size = made == SettingsVectors.Storage1k ? "blocks of 1 KiB" : "blocks of 4 KiB";
+                byte[] storage = Gunzip(made);
+                SettingsCopy c = SettingsCopy.Of(new MemoryStream(storage, false), storage.Length, null);
+                Check(size + ": what there is to copy is counted (" + c.Files + " files, " + c.Bytes + " bytes), and the data of Docker stays",
+                      c.PutAway && c.Files == SettingsVectors.Files && c.Bytes == SettingsVectors.Bytes && c.LeftOut);
+                var steps = new List<int>();
+                c.Write(into, null, now, steps.Add, null);
+                byte[] tar = Unzip(File.ReadAllBytes(c.Where));
+                string sum = Sha(tar, 0, tar.Length);
+                if (sum != SettingsVectors.TarSha256) File.WriteAllBytes(Path.Combine(directory, "wrong.tar"), tar);
+                Check(size + ": the .tar is the one that Python writes of the same folder, byte for byte (" + tar.Length + " bytes)", sum == SettingsVectors.TarSha256);
+                Check(size + ": its name, and the progress goes on to its end", Path.GetFileName(c.Where) == "LibreELEC-Hades-settings-2026-12-22-05.06.07.tar.gz" && steps.Count > 3 && steps.Last() == 1000 &&
+                      steps.SequenceEqual(steps.OrderBy(x => x)));
+                Check(size + ": a file that is there is not written over", Throws(delegate { c.Write(into, null, now, null, null); }) && File.ReadAllBytes(c.Where).Length > 0);
+                File.Delete(c.Where);
+            }
+            byte[] one = Gunzip(SettingsVectors.Storage1k);
+            SettingsCopy copy = SettingsCopy.Of(new MemoryStream(one, false), one.Length, null);
+            const string password = "mañana llueve";
+            copy.Write(into, password, now, null, null);
+            byte[] file = File.ReadAllBytes(copy.Where), opened = OpenCopy(file, password);
+            Check("with a password: it opens, with the same .tar inside", opened != null && Sha(opened, 0, opened.Length) == SettingsVectors.TarSha256 && copy.Where.EndsWith(".hades-copy", StringComparison.Ordinal));
+            Check("... with its letters typed in another way too, and with another password not", OpenCopy(file, password.Normalize(NormalizationForm.FormD)) != null && OpenCopy(file, password + " ") == null);
+            file[file.Length / 2] ^= 1;
+            Check("... and one byte changed is told", OpenCopy(file, password) == null);
+            string text = Encoding.ASCII.GetString(file, 0, 1024);
+            Check("its text says what it is and how it is opened, and not the password", text.StartsWith("LibreELEC Hades settings copy 1\n", StringComparison.Ordinal) && text.Contains("openssl enc -d -aes-256-cbc") &&
+                  text.EndsWith("\n", StringComparison.Ordinal) && !text.Contains("llueve"));
+            byte[] head = SettingsCopy.HeadOf(600000, Enumerable.Range(0, 16).Select(x => (byte)x).ToArray(), Enumerable.Range(0, 32).Select(x => (byte)x).ToArray());
+            Check("... and is the one that the installer for Linux writes", Sha(head, 0, head.Length) == "4ef961ab172c6dc1f3832cd22ab4a25e9e7586bb5d8afbc33c94e44ad95045c9");
+            // (kept for the test of the other side, which opens it with the program of Hades and with openssl)
+            string kept = Path.Combine(directory, "windows.hades-copy");
+            File.Delete(kept);
+            File.Move(copy.Where, kept);
+
+            // nothing is left where it cannot be whole
+            int turns = 0;
+            Check("one that is stopped leaves nothing", Throws(delegate { copy.Write(into, null, now, null, delegate { return ++turns > 40; }); }) && Directory.GetFiles(into).Length == 0);
+            var away = new List<string>();
+            Action<string, Action<byte[]>> spoiled = delegate(string what, Action<byte[]> change)
+            {
+                byte[] bad = (byte[])one.Clone();
+                change(bad);
+                bool told = false, putAway = true;
+                try
+                {
+                    SettingsCopy c = SettingsCopy.Of(new MemoryStream(bad, false), bad.Length, null);
+                    putAway = c.PutAway;
+                    if (putAway) c.Write(into, null, now, null, null);
+                }
+                catch (Exception e) { told = e is InvalidDataException; }
+                if ((!told && putAway) || Directory.GetFiles(into).Length > 0) away.Add(what);
+            };
+            Func<string, long> inode = delegate(string path)
+            {
+                string why;
+                Ext4 fs = Ext4.Open(DiagFolder.Reader(one), one.Length, out why);
+                Ext4Node n = fs.Node(2);
+                foreach (string part in path.Split('/')) n = fs.Node(fs.List(n).Find(e => e.Key == part).Value);
+                return fs.InodeOffset(n.Number);
+            };
+            long settings = inode(".kodi/userdata/guisettings.xml"), kodi = inode(".kodi"), userdata = inode(".kodi/userdata"), pieces = inode(".kodi/pieces");
+            spoiled("a journal that waits", x => x[1024 + 0x60] |= 4);
+            spoiled("files to forget", x => x[1024 + 0x66] |= 1);
+            spoiled("a system that was left with errors", x => x[1024 + 0x3A] = 2);
+            spoiled("a folder inside itself", delegate(byte[] x) { Buffer.BlockCopy(x, (int)kodi + 0x28, x, (int)userdata + 0x28, 60); });
+            spoiled("data in the inode", x => x[settings + 0x23] |= 0x10);
+            spoiled("a list of data that is not one", x => x[settings + 0x28] = 0);
+            spoiled("data past the end of the drive", x => x[settings + 0x28 + 12 + 7] = 0x7F);
+            spoiled("a list of data deeper than it says", x => x[pieces + 0x28 + 6] = 3);
+            spoiled("a file that is encrypted there", x => x[settings + 0x21] |= 8);
+            spoiled("a size that cannot be", x => x[settings + 0x6F] = 0xFF);
+            Check("a storage that was not put away, or that is not sane, gives no copy" + (away.Count > 0 ? ": BUT " + string.Join(", ", away.ToArray()) : ""), away.Count == 0);
+            Directory.Delete(into);
         }
     }
 }

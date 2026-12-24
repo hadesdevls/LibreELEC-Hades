@@ -21,6 +21,7 @@ namespace Hades.Installer
                 case Page.Look: return new LookPage(this);
                 case Page.Check: return new CheckPage(this);
                 case Page.Diag: return new DiagPage(this);
+                case Page.Copy: return new CopyPage(this);
                 case Page.Setup: return new SetupPage(this);
                 default: return new ToolsPage(this);
             }

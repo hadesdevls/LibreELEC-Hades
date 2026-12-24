@@ -114,9 +114,12 @@
 #   firstsetup   (3.0) what was answered in the installer (language, time zone, name, Wi-Fi, file sharing), put in place
 #                before the wizard of the first start, which asks the rest (hades_setup.py of LibreELEC-settings-9945, with
 #                stand-ins for Kodi and ConnMan: first_setup_test.py), without 9945 and with 12 copies that do it wrong
-#   settingscopy (3.0) a copy of the settings with a password, as the installers make it, opened by System > Backup >
-#                Restore (hades_copy.py of LibreELEC-settings-9946: settings_copy_test.py), and the commands of
-#                docs/settings-copy.md, without 9946 and with 7 copies that do it wrong
+#   settingscopy (3.0) a copy of the settings with a password, as the installers make it, opened by System > Restore
+#                Backup (hades_copy.py of LibreELEC-settings-9946: settings_copy_test.py), and the commands of
+#                docs/settings-copy.md, without 9946 and with 7 copies that do it wrong; and what the two installers leave
+#                for Hades: the copy that the one for Linux makes of a made-up storage (installer/settings_tree.py), opened
+#                by Hades and by hand, what is answered for the first start, and the languages and time zones that both
+#                offer (installer/settings_test.py), with 5 copies of the installer that do it wrong
 #   wifips       (2.0) Wi-Fi power saving, off unless the user turns it on (issue 51): wifi-power-save of
 #                packages/network/iwd/scripts with the busybox of the image, what iwd makes of the configuration that it
 #                writes (iwd_quirk_check.c, built with the ell of the iwd of the build folder: as iwd reads its
@@ -1223,6 +1226,39 @@ part-stays~resources/lib/hades_copy.py~                os.remove(part)~         
 what-did-not-open-stays~resources/lib/modules/system.py~                    if copy_success != 1:~                    if False:
 password-in-the-log~resources/lib/modules/system.py~log.log(f'Copy with a password: {came}', log.INFO)~log.log(f'Copy with a password: {password}', log.INFO)
 EOF
+  local S=$RG_W/settingscopy T=$RG_W/settingscopy/le L v n old new
+  local X=tools/hades-installer-linux/LibreELEC-Hades-Installer.py W=tools/hades-installer/Setup.cs I=$REGRESS_LE_BUILD/image/system
+  [ -d $S/src ] || return 1
+  rg_le_tree $T $X $W || { rg_item settingscopy.installers FAILED "no installers at $REGRESS_LE_REF"; return 1; }
+  [ -f "$I/usr/share/zoneinfo/tzdata.zi" ] || I=
+  L=$RG_W/logs/settingscopy.installers.log
+  rg_log "$L" python3 "$HERE/../installer/settings_test.py" $S/src $S/work $T/$X $T/$W ${I:+"$I"}
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item settingscopy.installers "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  # (what is wrong in each one: a file more, a time cut at 2038, a name that is not UTF-8, the mac, a language)
+  while IFS='~' read -r n old new; do
+    $RG_PY - "$T/$X" "$old" "$new" > $T/wrong.py <<'EOF'
+import sys
+p, a, b = sys.argv[1:4]
+s = open(p, encoding='utf-8').read()
+if s.count(a) != 1:
+    sys.exit(1)
+sys.stdout.reconfigure(encoding='utf-8')
+print(s.replace(a, b), end='')
+EOF
+    [ -s $T/wrong.py ] || { rg_item settingscopy.installers.mut.$n FAILED "the mutant does not apply"; continue; }
+    L=$RG_W/logs/settingscopy.installers.mut.$n.log
+    rg_log "$L" python3 "$HERE/../installer/settings_test.py" $S/src $S/work $T/wrong.py $T/$W
+    if [ "$(rg_exit $L)" = 0 ]; then rg_item settingscopy.installers.mut.$n FAILED "nothing fails: $(rg_last $L | cut -c1-120)"
+    else rg_item settingscopy.installers.mut.$n PASSED "it fails as it must: $(grep -a -m1 '^FAIL' "$L" | cut -c1-140; grep -a -q '^FAIL' "$L" || rg_last $L | cut -c1-120)"; fi
+  done <<'EOF'
+thumbnails~ b'.kodi/userdata/Thumbnails',~
+after-2038~            self.time += (_u32(raw, 0x88) & 3) << 32~            pass
+one-size-of-block~self.read(begin * self.block, n * self.block)~self.read(begin * 1024, n * self.block)
+no-mac~            head = copy_head(salt, says.digest())~            head = copy_head(salt, bytes(32))
+a-language~'eu_es', 'Euskara'~'eu_xx', 'Euskara'
+EOF
+  rg_rm $T $S/work
 }
 
 # (2.0) Wi-Fi power saving, off unless the user turns it on: wifi-power-save, its drop-in, the recipe and the lines of

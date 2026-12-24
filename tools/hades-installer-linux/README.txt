@@ -11,8 +11,8 @@ One Python program (Python 3.8 or newer, nothing else to install) that:
   - removes LibreELEC Hades from a drive (remove);
   - leaves it ready, if you like: the language, the time zone, the name, the Wi-Fi and the shared folders are answered
     here, and LibreELEC Hades does not ask for them on the TV (write --leave-ready);
-  - says what you will have on this PC (this-pc), checks a drive (check) and copies the diagnostics that it saved
-    (diagnostics), without writing anything to it;
+  - says what you will have on this PC (this-pc), checks a drive (check), copies its settings into a file with a
+    password (copy-settings) and the diagnostics that it saved (diagnostics), without writing anything to it;
   - downloads a release from GitHub, checked against its signature before it is kept;
   - takes a drive out of the list of drives that this PC starts with Secure Boot without asking (forget);
   - restarts the PC once into LibreELEC Hades (boot-next).
@@ -100,6 +100,21 @@ written, its settings, its speed and its free space. The drive is opened only to
 writes the system partition of the drive again from the image, of the same release or of another one, and leaves the
 storage as it is: your settings, add-ons and library stay, and so do the choices of the boot menu, the diagnostics that
 were saved, and Secure Boot when the drive had it. If it is cut short, run it again.
+
+
+Copy the settings of a drive
+----------------------------
+
+  sudo python3 LibreELEC-Hades-Installer.py copy-settings --to <drive> --folder <folder>
+
+copies your add-ons with their accounts, the settings, the library and the Wi-Fi into one file of that folder, and
+checks it. It asks for a password, because that file has the passwords of your add-ons: nobody opens it without it, not
+even you. --without-password leaves it out. It needs the program openssl, which most systems have. The drive is opened
+only to read: turn LibreELEC Hades off from its menu first. The films and the music are not copied.
+
+To put it back, take the file on a USB drive to LibreELEC Hades, and in the LibreELEC settings choose System, "Restore
+Backup". The file can also be opened with OpenSSL, without any program of LibreELEC Hades: docs/settings-copy.md, in the
+page of the project, says how.
 
 
 Get the diagnostics out of a drive

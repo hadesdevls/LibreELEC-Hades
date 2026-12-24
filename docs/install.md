@@ -31,7 +31,7 @@ It also does, as the installer for Windows does:
 - `update` and an update file (`.tar`): LibreELEC Hades on a drive is updated at its next start, keeping its settings and add-ons;
 - `remove` (since 3.0): takes LibreELEC Hades off a drive. Where the disk has something else, only its two partitions go;
 - `--leave-ready` with `write` (since 3.0): asks you here for what the first start would ask on the TV ([below](#leave-it-ready));
-- `this-pc`, `check` and `diagnostics` (since 3.0): what you will have with the graphics card and the display of this PC; whether a drive with LibreELEC Hades is whole, and its speed; and a copy of the diagnostics that it saved. None of them writes anything to a drive;
+- `this-pc`, `check`, `copy-settings` and `diagnostics` (since 3.0): what you will have with the graphics card and the display of this PC; whether a drive with LibreELEC Hades is whole, and its speed; [a copy of its settings](#copy-the-settings); and a copy of the diagnostics that it saved. None of them writes anything to a drive;
 - `write` to a whole disk inside the PC that your Linux does not use (not the disk it starts from, nor one with anything mounted, a swap, LVM, RAID or an encrypted volume on it): it shows the model, serial number, size and partitions of the disk, and to confirm you type ERASE, a space and the last 4 characters of its serial number;
 - `forget`: this PC forgets a drive that it starts with Secure Boot without asking (the drive keeps everything on it);
 - `boot-next`: the PC restarts once into LibreELEC Hades, through an entry that its boot menu already lists; it makes no entry and changes no boot order;
@@ -148,6 +148,20 @@ Good to know before you choose it:
 - Another Linux on the same PC should be up to date (from February 2025 or later): with Secure Boot on, shim keeps older Linux boot loaders from starting. Windows is not affected.
 - Some PCs, laptops above all, come with *Allow Microsoft 3rd Party UEFI CA* turned off in their firmware settings. Turn it on, or LibreELEC Hades will not start with Secure Boot; Windows starts as before either way.
 - Turning Secure Boot itself on or off in the firmware settings can make Windows ask for its BitLocker recovery key. Enrolling the key of LibreELEC Hades does not.
+
+## Copy the settings
+
+*Since 3.0.* *Tools > Copy the settings* of both installers, or `copy-settings` in a terminal, copies what is yours of a drive with LibreELEC Hades into one file of the computer: the add-ons with their accounts, the settings of LibreELEC Hades and of Kodi, the library and the Wi-Fi. The films and the music are not copied, nor what the system makes again (the thumbnails) nor the data of the Docker add-on.
+
+1. Turn LibreELEC Hades off from its menu, so that everything is saved, and connect the drive.
+2. Write a password twice and choose a folder. The file, `LibreELEC-Hades-settings-<date>.hades-copy`, is read back before the installer says that it is done. The drive is only read.
+3. To put it back, take the file on a USB drive to LibreELEC Hades and choose *Settings > LibreELEC > System > Restore Backup*. It asks for the password, and restores the settings at the next start, with the same checks as any other backup.
+
+- **Why a password:** add-ons keep the passwords of their accounts in their settings. Without it nobody opens the copy, not even you; there is no way around it. In *Advanced* there is a copy without a password, an ordinary `.tar.gz`.
+- **It does not depend on LibreELEC Hades:** OpenSSL opens it on any system ([how, and what is inside](settings-copy.md)).
+- **The installers never write settings into a drive.** Only LibreELEC Hades restores them.
+- **If it is stopped,** or the power goes, nothing changes on the drive. A copy that did not end is deleted; after a power cut its file can stay, and LibreELEC Hades does not take it: the line that vouches for it is written last.
+- **In Linux** the password needs the `openssl` program, which most distributions have. The installer for Windows needs nothing.
 
 ## Updating without the update channel
 

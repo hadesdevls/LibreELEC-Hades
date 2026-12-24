@@ -25,7 +25,8 @@
 #            (the two hashes of the kernel's tests, the list of drives, the map, the ext4 of the storage); what is said
 #            of a file, of an image that cannot start with Secure Boot, of a disk, by forget and boot-next, and of a
 #            drive that cannot be opened to be written or whose writing fails (in use, refused by a protection of the
-#            system, by the seal of LibreELEC Hades), never with a reason in English, in any language
+#            system, by the seal of LibreELEC Hades), never with a reason in English, in any language; what is answered in
+#            Leave it ready, and a copy of the settings of a drive, with a password and without one, from an ext4 made here
 #   image    the same self-test with the Python of the image (the system tree of REGRESS_LE_BUILD), in a namespace of
 #            its own; NOT-RUN without REGRESS_LE_BUILD
 #   outside  installer_test.py: OpenSSL both ways, its keys against those of the tree and of the installer for Windows,
@@ -42,7 +43,9 @@
 #            open-*: why a drive cannot be opened to be written; reason-*: a reason in English put back into what is
 #            said; image-*, update-by-name: the file that was checked; same-disk-*, update-again-*, mount-*,
 #            sb-update-device: the drive that was confirmed; sector-*: a disk of sectors of 4096 bytes; policy-half*:
-#            a policy published in part; chosen-*: what a person chose of the other systems, which a repair keeps)
+#            a policy published in part; chosen-*: what a person chose of the other systems, which a repair keeps;
+#            answers-*: what is answered in Leave it ready, its limits, its place in the image and the log; copy-*: the
+#            copy of the settings, its password, its reading back and what a stop leaves)
 #   raidinfo tools/hades-raid-info/hades-raid-info.py, which reads how the RAID of an AMD motherboard describes itself, on
 #            disks that are files (raid_info_test.py): it opens them to read only and reads the three areas that it says; the
 #            marks and numbers of a description come out, and no name, serial number or text of the disks; and it says which

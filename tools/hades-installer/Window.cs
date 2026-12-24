@@ -27,7 +27,7 @@ namespace Hades.Installer
     }
 
     // What the window shows, one at a time next to the bar at the left; from Tools on, the pages of WindowTools.cs
-    enum Page { Install, Options, Work, Done, Tools, Look, Check, Diag, Setup }
+    enum Page { Install, Options, Work, Done, Tools, Look, Check, Diag, Copy, Setup }
 
     sealed partial class MainForm : Form
     {
@@ -1127,6 +1127,7 @@ namespace Hades.Installer
             public PcReading This = new PcReading();                   // ... of its graphics card and of its displays
             public DriveCheck Check;   // what the check of a drive found
             public DiagCopy Diag;      // what its diagnostics saved
+            public SettingsCopy Copy;  // its settings, to copy
         }
         public static TestData Test;
 #pragma warning restore 649

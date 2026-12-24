@@ -20,7 +20,7 @@ namespace Hades.Installer
         public List<long[]> Runs = new List<long[]>(); // {offset in the partition, length}: in the order of the file, up to its size
     }
 
-    sealed class Ext4
+    sealed partial class Ext4
     {
         readonly Func<long, int, byte[]> read;
         readonly long size;

@@ -113,6 +113,13 @@ The tools
     system with the checksums that Hades keeps on the drive and, when the image of the same version is
     chosen in "Install", with those of the image. To repair is to update it with that image: the same
     questions, and your settings and add-ons stay as they are.
+  - "Copy the settings", for a drive that has Hades: your add-ons with their accounts, the settings, the
+    library and the Wi-Fi, in one file in the folder that you choose. It asks for a password, because that
+    file has the passwords of your add-ons; nobody opens it without it, not even you. ("Advanced" has a
+    copy without one.) The drive is only read: turn Hades off from its menu first. The films and the music
+    are not copied. To put it back, take the file on a USB drive to Hades, and in the LibreELEC settings
+    choose System, "Restore Backup". The file can also be opened with OpenSSL, without any program of
+    LibreELEC Hades: docs/settings-copy.md, in the page of the project, says how.
   - "Save the diagnostics here": see below.
   - "Remove LibreELEC Hades...": see "Removing it".
 

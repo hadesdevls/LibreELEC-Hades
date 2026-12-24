@@ -2,7 +2,8 @@
 
 More detail than the [README](../README.md) gives, for those who want to know what LibreELEC Hades adds, how it works, what each of its settings does, or what to send with a report. In English.
 
-- [Installing](install.md): what to download, the installers for Windows and for Linux, the way from a Mac, the first start and its boot menu, LibreELEC Hades alone on a PC, next to Windows or beside another Linux, Secure Boot, and updating without the update channel.
+- [Installing](install.md): what to download, the installers for Windows and for Linux, the way from a Mac, the first start and its boot menu, LibreELEC Hades alone on a PC, next to Windows or beside another Linux, Secure Boot, a copy of your settings, and updating without the update channel.
+- [A copy of the settings with a password](settings-copy.md): what is inside the file that the installers make, and how to open and check it with OpenSSL alone.
 - [Extras of Hades](features.md): what Hades adds to LibreELEC, one by one (the Hades look and [Hades in your browser](features.md#hades-in-your-browser) among them), in plain words, with when you would want each and where to turn it on or off.
 - [Settings](settings.md): the settings that people do change, what to try when something goes wrong, a guide for projectors, and then every setting with its default and its level.
 - [How it works](how-it-works.md): the path of a video to the TV told plainly, and then the technical record: when native Dolby Vision is used, how the output is given back after it, Dolby Vision shown as HDR10 or sent as Low-Latency, HDR10+, [HDR10 and HLG over the tunnel](how-it-works.md#hdr10-and-hlg-over-the-tunnel), a display without HDR, files and Blu-ray discs, [stereoscopic 3D](how-it-works.md#stereoscopic-3d), the backend of each graphics driver, and where each part is in the source.

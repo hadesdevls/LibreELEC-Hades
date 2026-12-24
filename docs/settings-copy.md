@@ -2,7 +2,7 @@
 
 *Since 3.0.* The installers for Windows and for Linux can copy the settings of a drive with LibreELEC Hades to a folder
 of the computer ([install.md](install.md#copy-the-settings)). With a password, which is the default, the copy is one file
-that ends in `.hades-copy`. LibreELEC Hades opens it in *System > Backup > Restore*. This page says what is inside, so that
+that ends in `.hades-copy`. LibreELEC Hades opens it in *Settings > LibreELEC > System > Restore Backup*. This page says what is inside, so that
 the copy can be opened and checked without any program of ours.
 
 ## Open it by hand
@@ -13,7 +13,7 @@ OpenSSL 1.1.1 or later is enough, on any system. This writes the backup, an ordi
 tail -c +1025 my.hades-copy | openssl enc -d -aes-256-cbc -pbkdf2 -md sha256 -iter 600000 -out settings.tar.gz
 ```
 
-`tar -tzf settings.tar.gz` lists it. *System > Backup > Restore* also takes that file as it is.
+`tar -tzf settings.tar.gz` lists it. *Restore Backup* also takes that file as it is.
 
 ## Check that nobody changed it
 
