@@ -32,6 +32,22 @@ src = open(os.path.join(K, 'xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp')).read(
 SILENT = (r'!m_processInfo\.IsTempoAllowed\(static_cast<float>\(m_speed\)\s*/\s*DVD_PLAYSPEED_NORMAL\)\s*&&\s*'
           r'm_syncState\s*==\s*IDVDStreamPlayer::SYNC_INSYNC')
 
+# The player's stall check runs concurrently with the audio thread's timeout,
+# even with no stream changes. The flag publishes no other player state.
+header = open(os.path.join(K, 'xbmc/cores/VideoPlayer/VideoPlayerAudio.h')).read()
+check('the stall flag is atomic', 'std::atomic_bool m_stalled;' in header,
+      'the player can read a plain flag while the audio thread writes it')
+check('the player reads only the flag', bool(re.search(
+      r'bool IsStalled\(\) const override\s*\{\s*return m_stalled\.load\(std::memory_order_relaxed\);\s*\}',
+      header)), 'IsStalled() does not read the published stall flag')
+stores = re.findall(r'm_stalled\.store\(([^,]+),\s*std::memory_order_relaxed\);', src)
+# Construction, opening, timeout, reset, flush, resume and the first buffered frame.
+check('the audio thread updates the flag without exchanges', stores == [
+      'true', 'm_messageQueue.GetPacketCount(CDVDMsg::DEMUXER_PACKET) == 0', 'true', 'true',
+      'true', 'false', 'false'] and src.count('m_stalled') == len(stores) + 1 and
+      '!m_stalled.load(std::memory_order_relaxed)' in src,
+      'the stall transitions changed or require a stronger store')
+
 # the branch of a timeout: from "ret == MSGQ_TIMEOUT" to its first ProcessDecoderOutput()
 m = re.search(r'else if \(ret == MSGQ_TIMEOUT\)\s*\{(.*?)ProcessDecoderOutput\(audioframe\)', src, re.S)
 check('the timeout branch is there', m is not None, 'no "ret == MSGQ_TIMEOUT" branch that outputs the decoder')

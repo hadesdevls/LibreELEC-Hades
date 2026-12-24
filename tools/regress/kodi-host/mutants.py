@@ -4219,6 +4219,17 @@ MUTANTS = [
       {'audio-pause_pcm': '-'}),
     m('audio-flush-not-told-by-the-sink', AAS, [('            if (m_stats)\n              m_stats->SinkFlushed();\n', '')],
       {'audio-pause_pcm': '-'}),
+    # The audio thread can report a timeout while the player checks for a stall.
+    m('vpaudio-stall-before', 'xbmc/cores/VideoPlayer/VideoPlayerAudio.h',
+      [('std::atomic_bool m_stalled;', 'bool m_stalled;')], {'vpaudio-src': 1}),
+    m('vpaudio-stall-read', 'xbmc/cores/VideoPlayer/VideoPlayerAudio.h',
+      [('return m_stalled.load(std::memory_order_relaxed);', 'return false;')], {'vpaudio-src': 1}),
+    m('vpaudio-stall-exchange', 'xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp',
+      [('m_stalled.store(true, std::memory_order_relaxed);', 'm_stalled = true;', 4)],
+      {'vpaudio-src': 1}),
+    m('vpaudio-missed-timeout', 'xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp',
+      [('stream stalled");\n          m_stalled.store(true,', 'stream stalled");\n          m_stalled.store(false,')],
+      {'vpaudio-src': 1}),
     # Packet skipping must still agree with the timeout path, including the sync state.
     m('vpaudio-play-packets-while-paused', 'xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp',
       [('if (skipAudio)\n        continue;', 'if (false && skipAudio)\n        continue;')],
