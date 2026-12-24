@@ -130,8 +130,11 @@ for top, _, files in os.walk(os.path.join(K, 'xbmc')):
             if taps and not taps <= ALLOWED.get(f, set()):
                 others.append(f + ' (' + ' '.join(sorted(taps)) + ')')
 need(not others, 'no other caller of the measures: ' + ' '.join(others))
-need(SERVICE.count('g_active = true;') == 1 and 'g_active = true;' in body(SERVICE, 'void Open(WaveMode mode)'),
-     'the atomic set only where the dialog opens it')
+OPEN = body(SERVICE, 'static void OpenFor(Holder who, WaveMode mode)')
+need(SERVICE.count('g_active = true;') == 1 and 'g_active = true;' in OPEN and SERVICE.count('OpenFor(') == 3 and
+     'OpenFor(DIALOG, mode);' in body(SERVICE, 'void Open(WaveMode mode)') and
+     'OpenFor(AFAR, WaveMode::LUMA);' in body(SERVICE, 'void OpenAfar()'),
+     'the atomic set only where the dialog opens it, or a phone that looks at it (3.0)')
 tap = body(SERVICE, 'void TapOutput(CBaseRenderer& renderer, uint64_t serial, uint64_t boundary, double seconds)')
 store = 'm_discardedThrough.store(m_addSerial, std::memory_order_relaxed);'
 need(RM.count('m_discardedThrough') == 4 and
@@ -149,8 +152,10 @@ need(re.search(r'  if \(!s\.open\)\n  \{\n(?:    //[^\n]*\n)*    LetGo\(s\);\n  
                r'  s\.contexts\.clear\(\);\n  if \(s\.asideRelease\)\n  \{\n    s\.asideRelease\(\);\n'
                r'    s\.asideRelease = nullptr;\n  \}\n  g_active = false;\n\}', SERVICE) is not None,
      'closed: the next frame lets go of all of it (the pictures drawn aside too), and the atomic goes back to false')
-close = body(SERVICE, 'void Close()')
-need('s.drawer.Stop();' in close and re.search(r'IsProcessThread\(\)\)\n    LetGo\(s\);', close) is not None,
+close = body(SERVICE, 'static void CloseFor(Holder who)')
+need(SERVICE.count('CloseFor(') == 3 and 'CloseFor(DIALOG);' in body(SERVICE, 'void Close()') and
+     'CloseFor(AFAR);' in body(SERVICE, 'void CloseAfar()') and
+     's.drawer.Stop();' in close and re.search(r'IsProcessThread\(\)\)\n    LetGo\(s\);', close) is not None,
      'Close(): its thread stopped, its GL objects let go on the render thread')
 need(SERVICE.count('std::thread(') == 1, 'one thread of its own')
 
@@ -346,10 +351,12 @@ need('CGUIUtils::GetHadesString(63101, 57751)' in ren and 'find_first_of("[]")' 
 dec = body(SERVICE, 'bool Decide(Service& s)')
 need(re.search(r'if \(s\.cadence\.Late\(now\) != s\.saidLate\)\n\s*\{\n\s*s\.saidLate = !s\.saidLate;\n'
                r'\s*s\.drawer\.Late\(s\.saidLate\);\n\s*\}', dec) is not None and
-     's.cadence.Frame(now, PeriodUs()' in dec and 's.saidLate = false;' in body(SERVICE, 'void Open(WaveMode mode)'),
+     's.cadence.Frame(now, PeriodUs()' in dec and 's.saidLate = false;' in OPEN,
      'the service tells the drawer when frames are late for more than a second, and when no longer')
 need('s.late = m_late;\n    s.generation = m_shown.generation + 1;' in SERVICE and
      re.search(r'void Late\(bool late\)\n\s*\{\n\s*std::unique_lock lock\(m_mutex\);\n\s*m_late = late;\n'
+               r'    if \(m_afar\.shown\.late != late\)\n    \{\n      m_afar\.shown\.late = late;\n'
+               r'      m_afar\.generation\+\+;\n    \}\n'
                r'\s*if \(m_shown\.late == late\)\n\s*return;\n\s*m_shown\.late = late;\n\s*m_shown\.generation\+\+;', SERVICE)
      is not None, 'the drawer keeps it in what it shows, also in a pass drawn after it')
 need(re.search(r'if \(shown\.late\)\n\s*status = CGUIUtils::GetHadesString\(63100, 57750\);\n\s*else\n', DLG) is not None,
@@ -411,8 +418,10 @@ need('bool dvbridge_render_aside(struct dvbridge_renderer *aside, const struct d
 need('constexpr unsigned int SETTINGS_SAVED = std::numeric_limits<unsigned int>::max();' in
      read('xbmc/settings/HadesProfilesKodi.h') and
      re.search(r'std::optional<int> Override\(const char\* setting, unsigned int video\)\n\{\n'
-               r'  if \(video == SETTINGS_SAVED\)\n    return std::nullopt;\n', HPK) is not None,
-     'the settings saved asked of the profiles: none of a profile\'s (SETTINGS_SAVED)')
+               r'  std::unique_lock lock\(g_lock\);\n  if \(video == SETTINGS_SAVED\)\n'
+               r'    return g_trial\.Shows\(\) \? ValueFor\(\*g_trial\.Base\(\), setting\) : std::nullopt;\n', HPK) is not None,
+     'the settings saved asked of the profiles: none of a profile\'s (SETTINGS_SAVED), or (3.0) what was there before '
+     'a value that is being tried')
 need('m_dvConvertWithout.mapping = profiled ? make(true, nullptr) : dvbridge_hdr10_mapping{};' in WS and
      'm_dvConvertWithout.mapping = profiled ? m_dvConvertMake(true, nullptr) : dvbridge_hdr10_mapping{};' in WS and
      'm_dvLowLatencyWithout.profiled = profiled && mapping.enabled;' in WS,

@@ -289,6 +289,7 @@ void HistoryTrace()
     if (!idle.try_acquire_for(std::chrono::seconds(10)))
       std::abort();
   };
+  drawer.m_for = DIALOG;
   drawer.Start();
   wait();
   const auto draw=[&](int level, int white, float gamma, bool mixed) {

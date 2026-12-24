@@ -146,6 +146,58 @@ void CheckEdges(CDrawer& drawer, Shown& shown)
   Check(zoom.clipFirst == 0 && zoom.clipEnd == zoom.height && a == 0 && b == height,
         "zoom has already taken both bars out");
 }
+
+// (3.0) Somebody afar looks: numbers for them, and nothing drawn for a dialog that is not there
+void CheckAfar(Service& service, Shown& shown)
+{
+  CDrawer& drawer = service.drawer;
+  Afar afar;
+  AfarPicture picture;
+  const auto told = [&] { return drawer.TakeAfar(afar, afar.generation); };
+  const auto changed = [&] { return drawer.Take(shown, shown.generation); };
+  const auto run = [&](int code, bool small)
+  {
+    auto job = Frame(code);
+    if (small)
+      job->first.small[0] = {2, 1, {0xFF000000, 0xFFFFFFFF}};
+    drawer.Post(std::move(job));
+    Await(idle);
+  };
+  Check(!told(), "nothing made for somebody afar while only the dialog looks");
+  drawer.m_for = AFAR;
+  changed();
+  run(700, false);
+  Check(told() && afar.shown.state == State::MEASURED && afar.shown.outStats.maxCode == 700 &&
+            !afar.numbers.wave.empty() && !afar.numbers.histogram.empty() && !afar.numbers.chart.empty() &&
+            !afar.history.empty(),
+        "somebody afar gets the numbers of the pass");
+  Check(!changed() && afar.shown.histogram.pixels.empty() && afar.shown.waveform.pixels.empty(),
+        "nothing drawn for a dialog that is not there");
+  Check(!drawer.TakePicture(picture, 0), "no picture where the pass brought none");
+  run(700, true);
+  Check(told() && drawer.TakePicture(picture, picture.generation) && picture.now.width == 2 &&
+            !drawer.TakePicture(picture, picture.generation),
+        "the small picture, once");
+  drawer.Late(true);
+  Check(told() && afar.shown.late && afar.shown.state == State::MEASURED, "late frames are said afar too");
+  drawer.Late(false);
+  told();
+  holdDrawing = true;
+  drawer.Post(Frame(720));
+  Await(drawn);
+  service.Unavailable(State::OWN_PLANE, "");
+  Check(told() && afar.shown.state == State::OWN_PLANE && afar.numbers.wave.empty() &&
+            !drawer.TakePicture(picture, 0),
+        "what cannot be measured any more is not shown afar either");
+  resumeDrawing.release();
+  Await(idle);
+  Check(!told() && afar.shown.state == State::OWN_PLANE, "a drawing in progress does not bring it back afar");
+  drawer.m_for = DIALOG | AFAR;
+  run(740, false);
+  Check(told() && changed() && afar.shown.outStats.maxCode == 740 && shown.outStats.maxCode == 740 &&
+            !shown.waveform.pixels.empty(),
+        "both at once: the numbers and the drawings");
+}
 } // namespace
 
 int main()
@@ -171,6 +223,7 @@ int main()
     resumeDrawing.release();
     Await(idle);
   };
+  drawer.m_for = DIALOG;
   drawer.Start();
   Await(idle);
   Check(!changed(), "starts waiting for the first pass");
@@ -236,6 +289,7 @@ int main()
   Check(changed() && shown.generation == 0 && shown.state == State::WAITING, "restart clears state");
   Check(run(640) && shown.history.pixels == first, "restart clears history");
   CheckEdges(drawer, shown);
+  CheckAfar(service, shown);
   drawer.Stop();
   std::printf("SCOPEDRAWER %s (%d failed)\n", failures ? "FAILED" : "PASSED", failures);
   return failures ? 1 : 0;

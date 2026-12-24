@@ -281,6 +281,7 @@ void Timeline()
 
   Service service;
   auto& drawer = service.drawer;
+  drawer.m_for = DIALOG;
   drawer.Start();
   Await(idle);
   Shown shown;

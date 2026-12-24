@@ -7,7 +7,7 @@
 // waveform, colours of BT.709, P3 and BT.2020 where the CIE chart has them, the highlights at the output's limit
 // and the shadows at black (the marks and their parts), the numbers of a pass, Y'CbCr of the input to R'G'B', the
 // grid of samples of a picture, the history, the pictures of the graphs, and the cadence: at most four passes a
-// second, one a second in pause, none for a second after a late frame, lighter and then rarer when late or costly,
+// second, one a second in pause (whatever the GPU), none for a second after a late frame, lighter and then rarer when late or costly,
 // stopped where late frames keep following the lightest passes. Prints a line per failed check, PASSED or
 // FAILED (n) last.
 #include "cores/VideoPlayer/VideoRenderers/HadesScopes.h"
@@ -357,6 +357,18 @@ static void TheCadence()
     }
     expect(stopped && c.Stopped() && c.Density() == 1 && c.Interval() == Cadence::MAX_US,
            "late frames that keep following the lightest, rarest passes stop them");
+    // (3.0) in pause nothing can come late: a pass a second, however far apart the frames are drawn, and none again
+    // once the video goes on
+    int passes = 0;
+    for (int i = 0; i < 40; ++i)
+      passes += c.Frame(t += 100000, period, true, false, true) == Cadence::Skip::NONE;
+    expect(passes >= 3 && passes <= 4, "stopped, in pause: one a second");
+    expect(c.Frame(t += 100000, period, false, false, true) == Cadence::Skip::STOPPED, "stopped again when it goes on");
+    const uint64_t lates = c.Lates();
+    c.Frame(t += static_cast<int64_t>(period), period, false, false, true);
+    expect(c.Lates() == lates, "the first frame after a pause is not a late one");
+    c.Frame(t += 100000, period, true, false, true);
+    expect(c.Lates() == lates, "nor the first one in pause");
   }
   {
     // (2.0) late frames that hold every pass off for more than a second are said (Late()); one late frame, which

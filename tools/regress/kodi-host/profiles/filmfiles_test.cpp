@@ -6,6 +6,7 @@
 // Exercise both per-film stores with Kodi's methods and in-memory profile folders, and (2.1) two profiles compared
 // in the place of the video's own decision.
 #include "settings/HadesProfileCompare.h"
+#include "settings/HadesProfileTrial.h"
 #include "settings/HadesProfiles.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVOutputMemory.h"
 
@@ -171,9 +172,10 @@ struct CSettings
 {
   bool GetSetting(const char*) const { return true; }
   bool GetBool(const char*) const { return enabled; }
+  void SetBool(const char*, bool on) const { enabled = on; }
 };
 std::shared_ptr<CSettings> SettingsNow() { return std::make_shared<CSettings>(); }
-std::vector<Profile> Saved(const CSettings&, std::string*)
+std::vector<Profile> TwoProfiles()
 {
   Profile warm, cool;
   warm.name = "Warm";
@@ -182,6 +184,20 @@ std::vector<Profile> Saved(const CSettings&, std::string*)
   cool.sets.push_back({"videoscreen.hadesdvcm40", 2});
   return {warm, cool};
 }
+std::vector<Profile> saved = TwoProfiles();
+std::vector<Profile> Saved(const CSettings&, std::string*) { return saved; }
+// (what is tried in a film and kept in a profile: ../../hades-web/tests/trial_test.inc)
+bool refuse = false;
+namespace LIST
+{
+std::vector<Profile> All() { return saved; }
+bool Replace(const std::vector<Profile>& profiles)
+{
+  if (!refuse)
+    saved = profiles;
+  return !refuse;
+}
+} // namespace LIST
 bool ValidFor(const CSettings&, const std::string&, int) { return true; }
 std::optional<int> CurrentOf(const CSettings&, const std::string&)
 {
@@ -190,6 +206,7 @@ std::optional<int> CurrentOf(const CSettings&, const std::string&)
   return 0;
 }
 // PICTURE_STORE
+// END_OF_PICTURE_STORE
 } // namespace KODI::SETTINGS::PROFILES
 
 namespace DVBRIDGE

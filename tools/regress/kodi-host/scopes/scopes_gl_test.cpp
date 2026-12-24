@@ -10,16 +10,19 @@
 // a part of it shown) as the input of a frame, and another as its comparison, each into its own counters, timed from
 // before it is drawn; Kodi's own planes of 8 bits, which keep Cr in the alpha of their texture (three planes with V in
 // GL_ALPHA, NV12 with CbCr in GL_LUMINANCE_ALPHA); nothing exists before Init() and after Release(), the picture read
-// is left as it was, the state of GL is put back, and no more than three passes are in flight. Prints a line per
-// failed check and PASSED or FAILED (n) last.
+// is left as it was, the state of GL is put back, and no more than three passes are in flight; (3.0) the picture small
+// and in SDR, and that of the comparison, held to SmallPixel() of HadesScopesNumbers.h, and only where it is asked for.
+// Prints a line per failed check and PASSED or FAILED (n) last.
 #include "cores/VideoPlayer/VideoRenderers/HadesScopesBars.h"
 #include "cores/VideoPlayer/VideoRenderers/HadesScopesGL.h"
+#include "cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl31.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -679,6 +682,99 @@ static void Aside(CEngine& e)
   glDeleteTextures(1, &tex);
 }
 
+// a small picture held to its reference: that of the part (x0, y0)-(x1, y1) of a picture
+static void Held(const SmallPicture& got, const Small& small, int x0, int y0, int x1, int y1, const Picture& picture, const char* what)
+{
+  int checked = 0, wrong = 0, worst = 0;
+  const auto size = static_cast<size_t>(small.width) * static_cast<size_t>(small.height);
+  if (got.width == small.width && got.height == small.height && got.pixels.size() == size)
+    for (int y = 0; y < small.height; ++y)
+      for (int x = 0; x < small.width; ++x)
+      {
+        std::vector<std::array<int, 3>> codes;
+        bool edge = false; // (a sample between two pixels may be of either: such a pixel is not judged)
+        for (int j = 0; j < SMALL_TAPS; ++j)
+          for (int i = 0; i < SMALL_TAPS; ++i)
+          {
+            const double fx = x0 + (x + (i + 0.5) / SMALL_TAPS) * (x1 - x0) / small.width;
+            const double fy = y0 + (y + (j + 0.5) / SMALL_TAPS) * (y1 - y0) / small.height;
+            edge = edge || std::abs(fx - std::round(fx)) < 0.01 || std::abs(fy - std::round(fy)) < 0.01;
+            codes.push_back(picture(static_cast<int>(fx), static_cast<int>(fy)));
+          }
+        if (edge)
+          continue;
+        const auto want = SmallPixel(small, codes);
+        const uint32_t is = got.pixels[static_cast<size_t>(y) * small.width + x];
+        int off = is >> 24 == 255 ? 0 : 255;
+        for (int i = 0; i < 3; ++i)
+          off = std::max(off, std::abs(want[i] - static_cast<int>(is >> 8 * i & 255)));
+        ++checked;
+        wrong += off > 1;
+        worst = std::max(worst, off);
+      }
+  std::printf("%s: %d x %d, %d pixels held to the reference, %d of them more than 1 of 255 from it, %d at most\n", what,
+              got.width, got.height, checked, wrong, worst);
+  expect(checked > small.width * small.height / 4 && wrong == 0, what);
+}
+
+// (3.0) the picture small, for who looks from elsewhere: only where it is asked for, and as many times as it is
+static void Preview(CEngine& e)
+{
+  const int w = 2048, h = 1152;
+  const Picture picture = [&](int x, int y) { return Synthetic(x, y, w, h); };
+  GLuint tex = 0;
+  const GLuint fbo = Framebuffer(tex, GL_RGB10_A2, w, h, false, picture);
+  OutputSource out;
+  out.framebuffer = fbo;
+  out.x1 = w;
+  out.y1 = h;
+  const Params p = ParamsOf(Pq(), 8, h, 1000.0);
+  Pass pass;
+  const int objects = CEngine::LiveObjects();
+  expect(MeasureOut(e, out, p, pass) && pass.small[0].pixels.empty() && pass.small[1].pixels.empty() && CEngine::LiveObjects() == objects,
+         "small: nothing of it is made where nobody asks");
+  const Small small = SmallOf(Pq(), w, h, 1000.0);
+  for (int i = 0; i < 2000 && pass.small[0].pixels.empty(); ++i)
+  {
+    e.AskSmall(small, false);
+    if (!MeasureOut(e, out, p, pass))
+      break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  Held(pass.small[0], small, 0, 0, w, h, picture, "small: HDR, the window's picture");
+  expect(MeasureOut(e, out, p, pass) && pass.small[0].pixels.empty(), "small: asked for once, it is made once");
+
+  // the comparison's: a part of a picture that was drawn aside, in SDR
+  const int wc = 1280, hc = 720;
+  const Picture aside = [&](int x, int y) { return Synthetic(x, y, wc, hc); };
+  GLuint tc = 0;
+  const GLuint fc = Framebuffer(tc, GL_RGB10_A2, wc, hc, true, aside);
+  InputSource in;
+  in.rgb = true;
+  in.textures = {tc, 0, 0};
+  in.width = wc;
+  in.height = hc;
+  in.x0 = 64;
+  in.y0 = 36;
+  in.x1 = wc - 64;
+  in.y1 = hc - 36;
+  Signal sdr;
+  sdr.transfer = Transfer::SDR;
+  sdr.primaries = Primaries::BT2020;
+  const int d = MaxDensityFor(in.x1 - in.x0);
+  const Params pc = ParamsOf(sdr, d, RowsFor(d, in.x1 - in.x0, in.y1 - in.y0), 0.0);
+  const Small part = SmallOf(sdr, in.x1 - in.x0, in.y1 - in.y0, 0.0);
+  e.AskSmall(part, true);
+  expect(e.MeasureInput(in, pc, true) && e.MeasureOutput(out, p), "small: the comparison measured");
+  e.Submit(0.0);
+  expect(Wait(e, pass) && pass.small[0].pixels.empty(), "small: only that of the comparison was asked for");
+  Held(pass.small[1], part, in.x0, in.y0, in.x1, in.y1, aside, "small: SDR, a part of the comparison");
+  glDeleteFramebuffers(1, &fc);
+  glDeleteTextures(1, &tc);
+  glDeleteFramebuffers(1, &fbo);
+  glDeleteTextures(1, &tex);
+}
+
 static void InFlight(CEngine& e)
 {
   const Picture grey = [](int, int) { return std::array<int, 3>{300, 300, 300}; };
@@ -825,6 +921,7 @@ int main()
     Output(e);
     Input(e);
     Aside(e);
+    Preview(e);
     InFlight(e);
     StateKept(e);
   }

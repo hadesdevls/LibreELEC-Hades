@@ -30,8 +30,10 @@ def between(src, a, b):
     return src[start:src.index(b, start)]
 
 
-code = ['namespace HADES_SCOPES {']
-for signature in ('void Open(WaveMode mode)', 'void Close()', 'void SetMode(WaveMode mode)', 'WaveMode Mode()'):
+code = ['namespace HADES_SCOPES {', between(service, 'enum Holder', 'constexpr int64_t AFAR_EVERY_US')]
+for signature in ('static void OpenFor(Holder who, WaveMode mode)', 'static void CloseFor(Holder who)', 'void OpenAfar()',
+                  'void CloseAfar()', 'bool IsOpenAfar()',
+                  'void Open(WaveMode mode)', 'void Close()', 'void SetMode(WaveMode mode)', 'WaveMode Mode()'):
     code.append(method(service, signature))
 code.append('}')
 code.append(between(dialog, 'bool CGUIDialogHadesScopes::Allowed()', 'bool CGUIDialogHadesScopes::LoadXML'))

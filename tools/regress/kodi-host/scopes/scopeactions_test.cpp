@@ -84,6 +84,7 @@ struct Shown
 struct Drawer
 {
   std::atomic<WaveMode> m_mode{WaveMode::LUMA};
+  std::atomic<unsigned> m_for{0};
   void Redraw() { ++env.redraws; }
   void Start() { ++env.starts; }
   void Stop() { ++env.stops; }
@@ -104,7 +105,7 @@ void Log(Service&, const char*) {}
 void EndFrame(Service&) {}
 bool Take(Shown&, int) { return false; }
 const int LOGINFO = 0;
-struct CLog { static void Log(int, const char*) {} };
+struct CLog { template <typename... Args> static void Log(int, const char*, Args...) {} };
 namespace DRAW { enum { GAMUT_709, GAMUT_P3, GAMUT_2020, INPUT, LUMA, AVERAGE, IN_PEAK }; }
 } // namespace HADES_SCOPES
 using namespace HADES_SCOPES;
@@ -382,6 +383,26 @@ int main()
   env.enabled = false;
   d.Open();
   Check(off() && !env.starts, "direct window open rechecks the setting");
+  reset();
+  // (3.0) A phone can look at it too, with the dialog or without it: one engine, let go with the last of them.
+  reset();
+  OpenAfar();
+  OpenAfar();
+  Check(Get().open && g_active && IsOpenAfar() && env.starts == 1 && !d.m_active, "a phone opens it without the dialog");
+  command("rgb");
+  Check(running() && env.starts == 1 && env.redraws >= 1 && Mode() == WaveMode::RGB,
+        "the dialog joins what a phone has open, in its own view");
+  d.Close(true);
+  Check(Get().open && g_active && !env.stops, "the dialog closed, a phone still looks");
+  CloseAfar();
+  CloseAfar();
+  Check(off() && !IsOpenAfar() && env.stops == 1, "the last one lets go of it, once");
+  reset();
+  command("parade");
+  OpenAfar();
+  Check(running() && Mode() == WaveMode::PARADE && env.starts == 1, "a phone does not change the view of the dialog");
+  CloseAfar();
+  Check(running() && !env.stops, "a phone that leaves does not close the dialog");
   reset();
   std::printf("SCOPEACTIONS %s (%d failed)\n", failures ? "FAILED" : "PASSED", failures);
   return failures ? 1 : 0;
