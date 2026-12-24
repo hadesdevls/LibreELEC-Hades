@@ -942,7 +942,7 @@ struct Messenger
   int SendMsg(int type, int, int, void* payload)
   {
     const auto& options = *static_cast<KODI::MESSAGING::HELPERS::DialogYesNoMessage*>(payload);
-    if (type != TMSG_GUI_DIALOG_YESNO || options.autoclose != 10000)
+    if (type != TMSG_GUI_DIALOG_YESNO || options.autoclose != 30000)
       throw logic_error("confirmation timeout");
     ++prompts;
     if (auto callback = exchange(duringDialog, {}))
