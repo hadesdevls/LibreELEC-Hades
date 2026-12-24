@@ -1,0 +1,423 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:39:50 +0000
+Subject: [PATCH] [Hades][DVBridge] Add the colour that the user gives a film
+
+Its saturation and its hue, for all of it and for red, yellow, green,
+cyan, blue and magenta. It is worked out in ICtCp, where a change of the
+colour leaves the light as it is, and the greys are not touched. More
+saturation never takes a colour past the edge of the container: what is
+near it moves less.
+---
+ tools/dvbridge/CMakeLists.txt    |   2 +-
+ tools/dvbridge/dvbridge_colour.c | 323 +++++++++++++++++++++++++++++++
+ tools/dvbridge/dvbridge_colour.h |  57 ++++++
+ 3 files changed, 381 insertions(+), 1 deletion(-)
+ create mode 100644 tools/dvbridge/dvbridge_colour.c
+ create mode 100644 tools/dvbridge/dvbridge_colour.h
+
+diff --git a/tools/dvbridge/CMakeLists.txt b/tools/dvbridge/CMakeLists.txt
+index f6255ad38db8cd3c6a9fcbcad5c0057f18d89ee1..1229fda180a5e7a9dbe56efde8daa327efc7c84c 100644
+--- a/tools/dvbridge/CMakeLists.txt
++++ b/tools/dvbridge/CMakeLists.txt
+@@ -22,7 +22,7 @@ add_library(dvbridge_core STATIC dvbridge_core.c dvbridge_placebo.c dvbridge_ren
+                                 dvbridge_upscale.c dvbridge_scene_map.c dvbridge_l5area.c
+                                 dvbridge_lut.c dvbridge_lut_atlas.c dvbridge_gl_part.c
+                                 dvbridge_gl_widen.c dvbridge_gl_deband.c
+-                                dvbridge_fine.c
++                                dvbridge_fine.c dvbridge_colour.c
+                                 dvbridge_lut_glsl.c)
+ set_target_properties(dvbridge_core PROPERTIES POSITION_INDEPENDENT_CODE ON C_STANDARD 11)
+ target_include_directories(dvbridge_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+diff --git a/tools/dvbridge/dvbridge_colour.c b/tools/dvbridge/dvbridge_colour.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed6e15433b37ce7f7903375b8f8fdd82fadde490
+--- /dev/null
++++ b/tools/dvbridge/dvbridge_colour.c
+@@ -0,0 +1,323 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++#include "dvbridge_colour.h"
++
++#include "dvbridge_colorimetry.h"
++
++#include <math.h>
++#include <string.h>
++
++/* The values of the step ("$" in its GLSL), rows of vec4:
++ *   0-2: the light of the signal to the LMS of BT.2100;  3-5: LMS to the RGB of the display;  6-8: that to the signal;
++ *   9: the luminance of the RGB of the display, and its peak;  10: the gamma (0: PQ), its white, 1 / white, 1 / gamma;
++ *   11-16: from each of the six colours to the next: its hue, 1 / the turns to the next, the saturation of both;
++ *   17-22: how far the hue moves in between: a cubic.
++ * Light is in units of 10000 cd/m2. */
++enum { VALUES = 23 };
++
++static const char COLOUR_GLSL[] =
++    "highp vec3 was = c;\n"
++    "highp vec3 light = $[10].x > 0.0 ? pow(max(c, 0.0), vec3($[10].x)) * $[10].y : vec3(0.0);\n"
++    "if ($[10].x <= 0.0) {\n"
++    "    highp vec3 e = pow(max(c, 0.0), vec3(0.012683313515655966));\n"
++    "    light = pow(max(e - 0.8359375, 0.0) / (18.8515625 - 18.6875 * e), vec3(6.277394636015326));\n"
++    "}\n"
++    "highp vec3 lms = vec3(dot($[0].xyz, light), dot($[1].xyz, light), dot($[2].xyz, light));\n"
++    "highp vec3 before = vec3(dot($[3].xyz, lms), dot($[4].xyz, lms), dot($[5].xyz, lms));\n"
++    "highp vec3 y = pow(max(lms, 0.0), vec3(0.1593017578125));\n"
++    "lms = pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), vec3(78.84375));\n"
++    "highp float i = 0.5 * lms.x + 0.5 * lms.y;\n"
++    "highp float t = 0.5 * (1.613769531250 * lms.x - 3.323486328125 * lms.y + 1.709716796875 * lms.z);\n"
++    "highp float p = 4.378173828125 * lms.x - 4.245605468750 * lms.y - 0.132568359375 * lms.z;\n"
++    "highp float hue = atan(p, t);\n"
++    "highp float moved = 0.0;\n"
++    "highp float more = 1.0;\n"
++    "for (int k = 0; k < 6; ++k) {\n"
++    "    highp float at = fract((hue - $[11 + k].x) * 0.15915494309189535) * $[11 + k].y;\n"
++    "    if (at < 1.00001) {\n"
++    "        at = min(at, 1.0);\n"
++    "        more = mix($[11 + k].z, $[11 + k].w, at * at * (3.0 - 2.0 * at));\n"
++    "        moved = (($[17 + k].w * at + $[17 + k].z) * at + $[17 + k].y) * at + $[17 + k].x;\n"
++    "    }\n"
++    "}\n"
++    "highp float co = cos(moved);\n"
++    "highp float si = sin(moved);\n"
++    "highp float t2 = 2.0 * (t * co - p * si);\n"
++    "highp float p2 = t * si + p * co;\n"
++    "highp vec3 of_t = vec3(0.008609037037933, -0.008609037037933, 0.560031335710679);\n"
++    "highp vec3 of_p = vec3(0.111029625003026, -0.111029625003026, -0.320627174987319);\n"
++    "highp float top = $[9].w;\n"
++    "highp float grey = clamp(dot($[9].xyz, before), 0.0, top);\n"
++    "light = before;\n"
++    "highp vec3 e2;\n"
++    "if (moved != 0.0 || more < 1.0) {\n"
++    "    lms = clamp(vec3(i) + (of_t * t2 + of_p * p2) * min(more, 1.0), 0.0, 1.0);\n"
++    "    e2 = pow(lms, vec3(0.012683313515655966));\n"
++    "    lms = pow(max(e2 - 0.8359375, 0.0) / (18.8515625 - 18.6875 * e2), vec3(6.277394636015326));\n"
++    "    light = vec3(dot($[3].xyz, lms), dot($[4].xyz, lms), dot($[5].xyz, lms));\n"
++    "}\n"
++    "highp vec3 turned = light;\n"
++    "highp vec3 out_of = (vec3(grey) - light) / max(grey, 1e-9);\n"
++    "highp vec3 was_out = (vec3(grey) - before) / max(grey, 1e-9);\n"
++    "highp float reach = max(max(max(out_of.x, out_of.y), out_of.z), 0.0);\n"
++    "highp float over = max(reach - 0.8, 0.0) * 5.0;\n"
++    "highp float most = max(max(max(was_out.x, was_out.y), was_out.z), reach > 0.8 ? 0.8 + 0.2 * over / (1.0 + over) : reach);\n"
++    "if (reach > most)\n"
++    "    light = vec3(grey) + (light - vec3(grey)) * (most / reach);\n"
++    "light = max(light, 0.0);\n"
++    "if (more > 1.0) {\n"
++    "    lms = clamp(vec3(i) + (of_t * t2 + of_p * p2) * more, 0.0, 1.0);\n"
++    "    e2 = pow(lms, vec3(0.012683313515655966));\n"
++    "    lms = pow(max(e2 - 0.8359375, 0.0) / (18.8515625 - 18.6875 * e2), vec3(6.277394636015326));\n"
++    "    highp vec3 way = vec3(dot($[3].xyz, lms), dot($[4].xyz, lms), dot($[5].xyz, lms)) - turned;\n"
++    "    highp vec3 left = light + 0.02 * max(max(light.x, light.y), light.z);\n"
++    "    highp vec3 rooms = mix(vec3(100.0), left / max(-way, 1e-12), vec3(lessThan(way, vec3(0.0))));\n"
++    "    highp float room = min(min(min(rooms.x, rooms.y), rooms.z), 100.0);\n"
++    "    light = max(light + way * (room / sqrt(sqrt(1.0 + room * room * room * room))), 0.0);\n"
++    "}\n"
++    "light *= min(1.0, top / max(max(max(light.x, light.y), light.z), 1e-12));\n"
++    "light = vec3(dot($[6].xyz, light), dot($[7].xyz, light), dot($[8].xyz, light));\n"
++    "if ($[10].x > 0.0) {\n"
++    "    c = pow(max(light, 0.0) * $[10].z, vec3($[10].w));\n"
++    "} else {\n"
++    "    y = pow(max(light, 0.0), vec3(0.1593017578125));\n"
++    "    c = pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), vec3(78.84375));\n"
++    "}\n"
++    "c = mix(was, c, smoothstep(0.0, 0.004, max(max(was.x, was.y), was.z) - min(min(was.x, was.y), was.z)));\n";
++
++/* The hues of the six colours in the plane of (Ct / 2, Cp): red, yellow, green, cyan, blue and magenta of BT.709 and of
++ * DCI-P3 at 100 and 1000 cd/m2 are within 6 degrees of these. They go round from the largest to the smallest. */
++static const double HUES[DVBRIDGE_COLOURS] = {102.0, 164.0, 200.0, 267.0, 310.0, 47.0};
++/* ... the same in the order of their angle */
++static const int ROUND[DVBRIDGE_COLOURS] = {DVBRIDGE_COLOUR_MAGENTA, DVBRIDGE_COLOUR_RED, DVBRIDGE_COLOUR_YELLOW,
++                                            DVBRIDGE_COLOUR_GREEN, DVBRIDGE_COLOUR_CYAN, DVBRIDGE_COLOUR_BLUE};
++
++/* The same arithmetic in double precision */
++static double pq_eotf(double e)
++{
++    e = pow(fmax(e, 0.0), 32.0 / 2523.0);
++    return pow(fmax(e - 0.8359375, 0.0) / (18.8515625 - 18.6875 * e), 16384.0 / 2610.0);
++}
++
++static double pq_oetf(double y)
++{
++    y = pow(fmax(y, 0.0), 0.1593017578125);
++    return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
++}
++
++static void rows(const float (*v)[4], const double in[3], double out[3])
++{
++    double r[3];
++    for (int i = 0; i < 3; ++i)
++        r[i] = (double)v[i][0] * in[0] + (double)v[i][1] * in[1] + (double)v[i][2] * in[2];
++    memcpy(out, r, sizeof(r));
++}
++
++/* the light in the RGB of the display of a colour in ICtCp */
++static void light_of(const float (*v)[4], double i, double ct, double cp, double light[3])
++{
++    static const double from_ictcp[9] = {1.0, 0.008609037037933, 0.111029625003026,
++                                         1.0, -0.008609037037933, -0.111029625003026,
++                                         1.0, 0.560031335710679, -0.320627174987319};
++    const double ictcp[3] = {i, ct, cp};
++    double lms[3];
++    dvbridge_mat_apply(from_ictcp, ictcp, lms);
++    for (int c = 0; c < 3; ++c)
++        lms[c] = pq_eotf(fmin(lms[c], 1.0));
++    rows(v + 3, lms, light);
++}
++
++static void colour_at(const float (*v)[4], double c[3])
++{
++    const double was[3] = {c[0], c[1], c[2]};
++    const double gamma = (double)v[10][0], top = (double)v[9][3];
++    double light[3], before[3], lms[3];
++    for (int i = 0; i < 3; ++i)
++        light[i] = gamma > 0.0 ? pow(fmax(c[i], 0.0), gamma) * (double)v[10][1] : pq_eotf(c[i]);
++    rows(v, light, lms);
++    rows(v + 3, lms, before);
++    for (int i = 0; i < 3; ++i)
++        lms[i] = pq_oetf(lms[i]);
++    const double ii = 0.5 * lms[0] + 0.5 * lms[1];
++    const double t = 0.5 * (6610.0 * lms[0] - 13613.0 * lms[1] + 7003.0 * lms[2]) / 4096.0;
++    const double p = (17933.0 * lms[0] - 17390.0 * lms[1] - 543.0 * lms[2]) / 4096.0;
++    const double hue = atan2(p, t);
++    double moved = 0.0, more = 1.0;
++    for (int k = 0; k < DVBRIDGE_COLOURS; ++k) {
++        double at = (hue - (double)v[11 + k][0]) / (2.0 * M_PI);
++        at = (at - floor(at)) * (double)v[11 + k][1];
++        /* (a hue on one of the six may be rounded out of both of its sides) */
++        if (at >= 1.00001)
++            continue;
++        at = fmin(at, 1.0);
++        more = (double)v[11 + k][2] + ((double)v[11 + k][3] - (double)v[11 + k][2]) * at * at * (3.0 - 2.0 * at);
++        moved = (((double)v[17 + k][3] * at + (double)v[17 + k][2]) * at + (double)v[17 + k][1]) * at +
++                (double)v[17 + k][0];
++    }
++    const double t2 = 2.0 * (t * cos(moved) - p * sin(moved));
++    const double p2 = t * sin(moved) + p * cos(moved);
++    const double grey = fmin(fmax((double)v[9][0] * before[0] + (double)v[9][1] * before[1] + (double)v[9][2] * before[2],
++                                  0.0), top);
++    /* the hue, and less saturation: what would have less than nothing of one of the three goes back towards the grey of the luminance that
++     * it had, from four fifths of the way on, but for one that was out there already */
++    double reach = 0.0, was_reach = 0.0, turned[3];
++    memcpy(light, before, sizeof(light));
++    if (moved != 0.0 || more < 1.0)
++        light_of(v, ii, fmin(more, 1.0) * t2, fmin(more, 1.0) * p2, light);
++    memcpy(turned, light, sizeof(turned));
++    for (int i = 0; i < 3; ++i) {
++        reach = fmax(reach, (grey - light[i]) / fmax(grey, 1e-9));
++        was_reach = fmax(was_reach, (grey - before[i]) / fmax(grey, 1e-9));
++    }
++    const double over = fmax(reach - 0.8, 0.0) * 5.0;
++    const double most = fmax(was_reach, reach > 0.8 ? 0.8 + 0.2 * over / (1.0 + over) : reach);
++    for (int i = 0; i < 3; ++i)
++        light[i] = fmax(reach > most ? grey + (light[i] - grey) * most / reach : light[i], 0.0);
++    /* more saturation: as far as there is room before one of the three has nothing left (a fiftieth of the light more,
++     * so that a hue that can go on and the one beside it that cannot do not part at once: it is cut off below) */
++    if (more > 1.0) {
++        double way[3], room = 100.0;
++        const double left = 0.02 * fmax(fmax(light[0], light[1]), light[2]);
++        light_of(v, ii, more * t2, more * p2, way);
++        for (int i = 0; i < 3; ++i) {
++            way[i] -= turned[i];
++            if (way[i] < 0.0)
++                room = fmin(room, (light[i] + left) / fmax(-way[i], 1e-12));
++        }
++        for (int i = 0; i < 3; ++i)
++            light[i] = fmax(light[i] + way[i] * room / pow(1.0 + room * room * room * room, 0.25), 0.0);
++    }
++    /* past the peak: the light of the three taken down, so that a pastel keeps its colour */
++    const double down = fmin(1.0, top / fmax(fmax(fmax(light[0], light[1]), light[2]), 1e-12));
++    for (int i = 0; i < 3; ++i)
++        light[i] *= down;
++    rows(v + 6, light, light);
++    double k = (fmax(fmax(was[0], was[1]), was[2]) - fmin(fmin(was[0], was[1]), was[2])) / 0.004;
++    k = fmin(fmax(k, 0.0), 1.0);
++    k = k * k * (3.0 - 2.0 * k);
++    for (int i = 0; i < 3; ++i) {
++        const double to = gamma > 0.0 ? pow(fmax(light[i], 0.0) * (double)v[10][2], (double)v[10][3]) : pq_oetf(light[i]);
++        c[i] = was[i] + (to - was[i]) * k;
++    }
++}
++
++bool dvbridge_colour_neutral(const struct dvbridge_colour *colour)
++{
++    if (!colour || colour->saturation != 0.0f || colour->hue != 0.0f)
++        return !colour;
++    for (int i = 0; i < DVBRIDGE_COLOURS; ++i)
++        if (colour->saturation_of[i] != 0.0f || colour->hue_of[i] != 0.0f)
++            return false;
++    return true;
++}
++
++static float within(float v, float most)
++{
++    return !isfinite(v) ? 0.0f : v < -most ? -most : v > most ? most : v;
++}
++
++void dvbridge_colour_hold(struct dvbridge_colour *colour)
++{
++    colour->saturation = within(colour->saturation, 100.0f);
++    colour->hue = within(colour->hue, 30.0f);
++    for (int i = 0; i < DVBRIDGE_COLOURS; ++i) {
++        colour->saturation_of[i] = within(colour->saturation_of[i], 100.0f);
++        colour->hue_of[i] = within(colour->hue_of[i], 30.0f);
++    }
++}
++
++static void put_rows(float (*v)[4], const double m[9])
++{
++    for (int r = 0; r < 3; ++r)
++        for (int c = 0; c < 3; ++c)
++            v[r][c] = (float)m[3 * r + c];
++}
++
++/* the six colours: how far each moves, never past its neighbours, and a cubic without overshoot in between */
++static void put_hues(float (*v)[4], const struct dvbridge_colour *colour)
++{
++    double from[DVBRIDGE_COLOURS], to[DVBRIDGE_COLOURS], wide[DVBRIDGE_COLOURS], rise[DVBRIDGE_COLOURS];
++    enum { N = DVBRIDGE_COLOURS };
++    for (int i = 0; i < N; ++i) {
++        from[i] = HUES[ROUND[i]];
++        to[i] = from[i] + (double)colour->hue + (double)colour->hue_of[ROUND[i]];
++    }
++    for (int i = 0; i < N; ++i)
++        wide[i] = from[(i + 1) % N] - from[i] + (i == N - 1 ? 360.0 : 0.0);
++    /* two neighbours that would cross, or come closer than a quarter of what they were, are pushed apart */
++    for (int pass = 0; pass < 200; ++pass)
++        for (int i = 0; i < N; ++i) {
++            const int j = (i + 1) % N;
++            const double turn = i == N - 1 ? 360.0 : 0.0;
++            const double less = 0.25 * wide[i] - (to[j] + turn - to[i]);
++            if (less > 0.0) {
++                to[i] -= 0.5 * less;
++                to[j] += 0.5 * less;
++            }
++        }
++    for (int i = 0; i < N; ++i)
++        rise[i] = fmax((to[(i + 1) % N] + (i == N - 1 ? 360.0 : 0.0) - to[i]) / wide[i], 0.0);
++    double slope[N];
++    for (int i = 0; i < N; ++i) {
++        const int b = (i + N - 1) % N;
++        const double w1 = 2.0 * wide[i] + wide[b], w2 = wide[i] + 2.0 * wide[b];
++        slope[i] = rise[b] > 0.0 && rise[i] > 0.0 ? (w1 + w2) / (w1 / rise[b] + w2 / rise[i]) : 0.0;
++    }
++    for (int i = 0; i < N; ++i) {
++        const int j = (i + 1) % N;
++        const double d0 = to[i] - from[i], d1 = to[j] - from[j];
++        const double s0 = (slope[i] - 1.0) * wide[i], s1 = (slope[j] - 1.0) * wide[i];
++        const double cubic[4] = {d0, s0, 3.0 * (d1 - d0) - 2.0 * s0 - s1, 2.0 * (d0 - d1) + s0 + s1};
++        const double all = 1.0 + (double)colour->saturation / 100.0;
++        v[11 + i][0] = (float)(from[i] * M_PI / 180.0);
++        v[11 + i][1] = (float)(360.0 / wide[i]);
++        v[11 + i][2] = (float)(all * (1.0 + (double)colour->saturation_of[ROUND[i]] / 100.0));
++        v[11 + i][3] = (float)(all * (1.0 + (double)colour->saturation_of[ROUND[j]] / 100.0));
++        for (int k = 0; k < 4; ++k)
++            v[17 + i][k] = (float)(cubic[k] * M_PI / 180.0);
++    }
++}
++
++struct dvbridge_lut *dvbridge_colour_lut(const struct dvbridge_colour *colour,
++                                         const struct dvbridge_colour_signal *signal)
++{
++    static const double lms_of_bt2020[9] = {1688.0 / 4096.0, 2146.0 / 4096.0, 262.0 / 4096.0,
++                                            683.0 / 4096.0, 2951.0 / 4096.0, 462.0 / 4096.0,
++                                            99.0 / 4096.0, 309.0 / 4096.0, 3688.0 / 4096.0};
++    if (dvbridge_colour_neutral(colour))
++        return NULL;
++    double container[9], gamut[9], bt2020[9], of_bt2020[9], to_lms[9], from_lms[9], out[9], of_gamut[9], of_container[9];
++    if (!dvbridge_rgb_to_xyz(signal->container, container) || !dvbridge_rgb_to_xyz(signal->gamut, gamut) ||
++        !dvbridge_rgb_to_xyz(dvbridge_xy_bt2020, bt2020) || !dvbridge_mat_invert(bt2020, of_bt2020) ||
++        !dvbridge_mat_invert(gamut, of_gamut) || !dvbridge_mat_invert(container, of_container))
++        return NULL;
++    struct dvbridge_lut *lut = dvbridge_lut_step_math(COLOUR_GLSL, colour_at, VALUES);
++    if (!lut)
++        return NULL;
++    dvbridge_mat_mul(of_bt2020, container, out);
++    dvbridge_mat_mul(lms_of_bt2020, out, to_lms);
++    put_rows(lut->values, to_lms);
++    dvbridge_mat_mul(of_bt2020, gamut, out);
++    dvbridge_mat_mul(lms_of_bt2020, out, from_lms);
++    if (!dvbridge_mat_invert(from_lms, out)) {
++        dvbridge_lut_free(&lut);
++        return NULL;
++    }
++    put_rows(lut->values + 3, out);
++    dvbridge_mat_mul(of_container, gamut, out);
++    put_rows(lut->values + 6, out);
++    for (int c = 0; c < 3; ++c)
++        lut->values[9][c] = (float)gamut[3 + c];
++    lut->values[9][3] = (float)(signal->white / 10000.0);
++    lut->values[10][0] = signal->pq ? 0.0f : (float)signal->gamma;
++    lut->values[10][1] = (float)(signal->white / 10000.0);
++    lut->values[10][2] = (float)(10000.0 / signal->white);
++    lut->values[10][3] = signal->pq ? 1.0f : (float)(1.0 / signal->gamma);
++    put_hues(lut->values, colour);
++    return lut;
++}
+diff --git a/tools/dvbridge/dvbridge_colour.h b/tools/dvbridge/dvbridge_colour.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b6be7942c3bf1996ddec7b8f2f3e00e2f172c93e
+--- /dev/null
++++ b/tools/dvbridge/dvbridge_colour.h
+@@ -0,0 +1,57 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++#ifndef DVBRIDGE_COLOUR_H
++#define DVBRIDGE_COLOUR_H
++
++/*
++ * Hades: the colour that the user gives a film: its saturation and its hue, of all of it and of each of six colours
++ * (red, yellow, green, cyan, blue and magenta), as a step of the chain at the end of the picture's colour
++ * (dvbridge_lut_chain), before anything that corrects the display.
++ *
++ * It works in the ICtCp of BT.2100 (PQ), with I left as it is: saturation is the length of (Ct, Cp) and hue its angle,
++ * with Ct at half its scale, as Delta E ITP measures them (BT.2124). A colour between two of the six takes from both,
++ * smoothly; the hues never cross each other, whatever is asked of two neighbours. A grey stays the grey that it is.
++ *
++ * Nothing leaves what the display shows, nor turns dark for it: more saturation goes as far as there is room for it,
++ * softly, so that what is told apart inside is not lost at the edge, and a colour that is on the edge already stays as
++ * it is; a hue that would be outside comes back towards the grey of its luminance in the same soft way; and what would
++ * pass the peak has the light of the three taken down. With every value in its centre there is nothing to apply.
++ */
++
++#include "dvbridge_lut.h"
++
++#include <stdbool.h>
++
++enum { DVBRIDGE_COLOUR_RED, DVBRIDGE_COLOUR_YELLOW, DVBRIDGE_COLOUR_GREEN, DVBRIDGE_COLOUR_CYAN,
++       DVBRIDGE_COLOUR_BLUE, DVBRIDGE_COLOUR_MAGENTA, DVBRIDGE_COLOURS };
++
++struct dvbridge_colour {
++    float saturation;                       /* %: -100 (none) to 100 (twice) */
++    float hue;                              /* degrees, -30 to 30 */
++    float saturation_of[DVBRIDGE_COLOURS];  /* ... of each colour, on top of the general one */
++    float hue_of[DVBRIDGE_COLOURS];
++};
++
++/* the signal that it works on: PQ, or a gamma whose white is white cd/m2; its primaries (the container: the x and y of
++ * red, green, blue and white), those of what the display shows, and the most that it gives (cd/m2; the white of an SDR
++ * signal) */
++struct dvbridge_colour_signal {
++    bool pq;
++    double gamma, white;
++    double container[8], gamut[8];
++};
++
++bool dvbridge_colour_neutral(const struct dvbridge_colour *colour);
++void dvbridge_colour_hold(struct dvbridge_colour *colour);
++
++/* The step of a chain that applies it. NULL: every value in its centre, primaries that are none, or no memory. Another
++ * colour of the same signal is the same shader with other values. */
++struct dvbridge_lut *dvbridge_colour_lut(const struct dvbridge_colour *colour,
++                                         const struct dvbridge_colour_signal *signal);
++
++#endif
