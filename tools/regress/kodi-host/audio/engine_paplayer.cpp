@@ -34,6 +34,15 @@ constexpr double FADE_MS = 80; // PAPlayer's FAST_XFADE_TIME
 constexpr char FIRST_DISC[] = "smb://one.invalid/music/album.flac";
 constexpr char SECOND_DISC[] = "smb://two.invalid/music/album.flac";
 std::atomic<unsigned int> g_discOpens{0};
+std::atomic<unsigned int> g_switches{0};
+
+enum class Switch
+{
+  Normal,
+  Lost,
+  Restored,
+  Selected
+};
 
 // where the decoder is
 class TestCodec : public ICodec
@@ -56,6 +65,7 @@ public:
   int polarity = 1;
   bool alternate{false};
   int stream{0};
+  Switch change{Switch::Normal};
 };
 
 // The player's thread held at the end of a turn of its loop (GetTimeInternal(): the data cache's play times), from
@@ -199,14 +209,16 @@ CAudioDecoder::~CAudioDecoder()
 }
 bool CAudioDecoder::Create(const CFileItem& item, int64_t seekOffset, int, const std::atomic<bool>*)
 {
+  if (item.GetDynPath() == FIRST_DISC || item.GetDynPath() == SECOND_DISC)
+    ++g_discOpens;
+  if (item.HasProperty("test_fail_open"))
+    return false;
   auto* codec = new TestCodec;
   codec->alternate = item.GetPath() == "alternate.test";
-  if (item.GetDynPath() == FIRST_DISC || item.GetDynPath() == SECOND_DISC)
-  {
-    ++g_discOpens;
-    if (item.GetDynPath() == SECOND_DISC)
-      codec->polarity = -1;
-  }
+  if (item.HasProperty("test_switch"))
+    codec->change = static_cast<Switch>(item.GetProperty("test_switch").asInteger());
+  if (item.GetDynPath() == SECOND_DISC)
+    codec->polarity = -1;
   codec->m_format.m_dataFormat = AE_FMT_FLOAT;
   codec->m_format.m_sampleRate = RATE;
   if (item.HasProperty("test_rate"))
@@ -300,7 +312,9 @@ float CAudioDecoder::GetReplayGain(float& peakVal)
 }
 int CAudioDecoder::GetStreamCount() const
 {
-  return m_codec && static_cast<TestCodec*>(m_codec)->alternate ? 2 : 1;
+  if (!m_codec)
+    return 0;
+  return static_cast<TestCodec*>(m_codec)->alternate ? 2 : 1;
 }
 int CAudioDecoder::GetStreamIndex() const
 {
@@ -314,7 +328,21 @@ bool CAudioDecoder::SetStream(int stream)
 {
   if (!m_codec || stream < 0 || stream >= GetStreamCount() || GetStreamCount() < 2)
     return false;
-  static_cast<TestCodec*>(m_codec)->stream = stream;
+  auto* codec = static_cast<TestCodec*>(m_codec);
+  ++g_switches;
+  if (codec->change == Switch::Lost)
+  {
+    Destroy();
+    return false;
+  }
+  if (codec->change == Switch::Restored)
+  {
+    codec->next = 0; // The probe moved the decoder.
+    return false;
+  }
+  if (codec->change == Switch::Selected)
+    codec->polarity = -1;
+  codec->stream = stream;
   return true;
 }
 void CAudioDecoder::GetStreamInfo(int, AudioStreamInfo& info) const
@@ -491,6 +519,13 @@ class CuePlayback : public MusicPlayerTest
 {
 protected:
   void ReusePausedPlayer(bool closeFirst);
+  enum class NextCut
+  {
+    Ready,
+    Missing,
+    Delayed
+  };
+  void SwitchWithNextCut(Switch result, NextCut nextCut = NextCut::Ready);
   void OverlappingSeeks(bool paused, bool changeStream = false);
 
   static CFileItem Track(int start, int end, unsigned int rate = RATE,
@@ -630,6 +665,156 @@ protected:
     EXPECT_LE(error, 0.125);
   }
 };
+
+// The playlist can supply the next cut before or after a stream switch.
+// Only a decoder that survived the switch can play both cuts.
+void CuePlayback::SwitchWithNextCut(Switch result, NextCut nextCut)
+{
+  struct Listener : Playlist
+  {
+    void OnQueueNextItem() override
+    {
+      Playlist::OnQueueNextItem();
+      if (requests == 1)
+        player->SetAudioStream(1);
+    }
+    void OnPlayBackStarted(const CFileItem& item) override
+    {
+      if (item.GetStartOffset() == 2200)
+        ++secondStarts;
+    }
+    void OnAVStarted(const CFileItem& item) override
+    {
+      Playlist::OnAVStarted(item);
+      if (item.GetStartOffset() == 2200)
+      {
+        opensAtStart = g_discOpens.load();
+        streams = player->GetAudioStreamCount();
+        selected = player->GetAudioStream();
+      }
+    }
+    void OnPlayBackStopped() override { stopped = true; }
+    void OnPlayBackError() override { error = true; }
+
+    std::atomic<bool> stopped{false};
+    std::atomic<bool> error{false};
+    unsigned int secondStarts{0};
+    unsigned int opensAtStart{0};
+    int streams{-1};
+    int selected{-1};
+  } queue;
+
+  // With a delayed playlist, the cut arrives after the failed switch.
+  queue.deferred = nextCut == NextCut::Delayed;
+  const bool failOpen = nextCut == NextCut::Missing;
+  auto first = Track(1000, 2200, RATE, "alternate.test");
+  auto second = Track(2200, 2600, RATE, "alternate.test");
+  first.SetDynPath(FIRST_DISC);
+  second.SetDynPath(FIRST_DISC);
+  first.SetProperty("test_switch", static_cast<int>(result));
+  if (failOpen)
+    second.SetProperty("test_fail_open", 1);
+  queue.next.push_back(second);
+
+  const auto opens = g_discOpens.load();
+  const auto switches = g_switches.load();
+  {
+    PAPlayer player(queue);
+    queue.player = &player;
+    ASSERT_TRUE(player.OpenFile(first, CPlayerOptions{}));
+    if (nextCut == NextCut::Delayed)
+    {
+      ASSERT_TRUE(WaitFor([&] { return queue.pending.load() == 1 && Heard(); }, 2500));
+      player.Pause();
+      ASSERT_EQ(player.GetAudioStreamCount(), 2);
+      player.SetAudioStream(1);
+      ASSERT_TRUE(WaitFor([&] { return player.GetAudioStreamCount() == 0; }, 1500));
+      --queue.pending;
+      queue.deferred = false;
+      queue.Reply();
+      player.Pause();
+    }
+    EXPECT_TRUE(WaitFor([&] { return queue.ended || queue.stopped || queue.error; }, 4000));
+    if (!failOpen)
+    {
+      EXPECT_TRUE(WaitFor([] {
+        Device& device = Device::Get();
+        std::lock_guard lock(device.lock);
+        const auto& pieces = device.pieces;
+        const auto last = std::find_if(pieces.rbegin(), pieces.rend(), Sounds);
+        return last != pieces.rend() && last - pieces.rbegin() >= 3;
+      }, 2000));
+    }
+    player.CloseFile();
+  }
+
+  const unsigned int attempts = result == Switch::Lost ? 2 : 1;
+  EXPECT_EQ(g_switches.load() - switches, 1u);
+  EXPECT_EQ(g_discOpens.load() - opens, attempts);
+  EXPECT_EQ(queue.requests, failOpen ? 1u : 2u);
+  EXPECT_EQ(queue.secondStarts, failOpen ? 0u : 1u);
+  EXPECT_EQ(queue.ended.load(), !failOpen);
+  EXPECT_EQ(queue.stopped || queue.error, failOpen);
+  if (failOpen)
+    EXPECT_EQ(queue.started, (std::vector<int64_t>{1000}));
+  else
+  {
+    EXPECT_EQ(queue.started, (std::vector<int64_t>{1000, 2200}));
+    EXPECT_EQ(queue.opensAtStart - opens, attempts);
+    EXPECT_EQ(queue.streams, 2);
+    EXPECT_EQ(queue.selected, result == Switch::Selected ? 1 : 0);
+  }
+
+  // The new stream reverses polarity. Every frame of the second cut
+  // must be heard once from the selected stream, including its first.
+  unsigned int rate = 0;
+  long count = 0;
+  double error = 0;
+  constexpr long boundary = 2200 * RATE / 1000;
+  for (const auto& f : MusicPlayed(Device::Get().Pieces(), rate))
+  {
+    ASSERT_TRUE(std::isfinite(f.n));
+    const double n = std::abs(f.n + 1) - 1;
+    if (n < boundary - 0.5)
+      continue;
+    const double fromSelected = result == Switch::Selected ? -f.n - 2 : f.n;
+    error = std::max(error, std::abs(fromSelected - (boundary + count)));
+    ++count;
+  }
+  printf("CUE switch %d, reopen failure %d: opens %u, next starts %u, streams %d, "
+         "selected %d, next frames %ld, max error %.4f\n",
+         static_cast<int>(result), failOpen, g_discOpens.load() - opens, queue.secondStarts,
+         queue.streams, queue.selected, count, error);
+  EXPECT_EQ(count, failOpen ? 0 : 400 * RATE / 1000);
+  EXPECT_LE(error, 0.125);
+  if (!failOpen)
+    EXPECT_EQ(rate, RATE);
+}
+
+TEST_F(CuePlayback, LostDecoderReopensNextCut)
+{
+  SwitchWithNextCut(Switch::Lost);
+}
+
+TEST_F(CuePlayback, FailedReopenStopsWithoutStartingNextCut)
+{
+  SwitchWithNextCut(Switch::Lost, NextCut::Missing);
+}
+
+TEST_F(CuePlayback, LostDecoderBeforePlaylistSuppliesNextCut)
+{
+  SwitchWithNextCut(Switch::Lost, NextCut::Delayed);
+}
+
+TEST_F(CuePlayback, RestoredDecoderKeepsNextCut)
+{
+  SwitchWithNextCut(Switch::Restored);
+}
+
+TEST_F(CuePlayback, SelectedStreamKeepsNextCut)
+{
+  SwitchWithNextCut(Switch::Selected);
+}
 
 TEST_F(CuePlayback, ShorterThanTheInitialBuffer)
 {
