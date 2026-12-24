@@ -84,6 +84,7 @@ MUTANTS = {
     'keeps-the-last': ('link', M + 'MeterLink.cpp', '  m_chosen.clear();\n  m_file.clear();\n  return Connect();', '  return Connect();', '^FAIL: opened anew'),
 
     'cold': ('calibration', M + 'Calibration.cpp', 'facts.fade = std::max(Settle(Grey(1.0), {}), facts.rise);', 'facts.fade = 0.2;', '^FAIL: '),
+    'backwards': ('calibration', M + 'Calibration.cpp', 'std::log(light) / std::log(signal)', 'std::log(signal) / std::log(light)', '^FAIL: [.]{3} it says what it has'),
     'same-light': ('calibration', M + 'Calibration.cpp', 'm_references.back().light[c] - 1.0) < 0.12', 'm_references.back().light[c] - 1.0) < 12.0',
                    '^FAIL: the (meter falls|brightness is changed)'),
     'always-better': ('calibration', M + 'Calibration.cpp', '  return after.mean < before.mean - ', '  return true || after.mean < before.mean - ',

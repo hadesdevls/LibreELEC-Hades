@@ -211,6 +211,26 @@ void Faults()
           "... and says what the display has (white %.0f, red %.3f %.3f, green %.3f %.3f, blue %.3f %.3f)", f.white, f.red.x, f.red.y, f.green.x, f.green.y, f.blue.x, f.blue.y);
   }
 
+  for (const bool hdr : {false, true})
+  {
+    Display d = Some(hdr);
+    d.gamma = {2.3, 2.3, 2.3};
+    Bench bench(d, {}, 5);
+    CCalibration calibration(bench);
+    const Result look = calibration.Look({hdr ? Transfer::PQ : Transfer::BT1886, d.signal});
+    const Facts& f = look.facts;
+    const double white = bench.Truth({1.0, 1.0, 1.0})[1];
+    const Judged is = Judge(bench, {hdr ? Transfer::PQ : Transfer::BT1886, d.signal}, white, FromXy(D65, d.black), {}, 9, 600, false);
+    Check(look.why == Why::DONE && bench.takes == 0 && !look.Better() && look.correction.greys.at.empty() && !look.correction.cube.side && bench.Last().signal == Vec{} && bench.reads < 80,
+          "%s: measured alone, nothing is made nor tried, in %d readings and %.0f s", hdr ? "HDR" : "SDR", bench.reads, look.seconds);
+    Check(Near(f.white, white, 0.02 * white) && Near(f.black[1], d.black, 0.003) && Near(f.red.x, d.own.red.x, 0.012) && Near(f.green.y, d.own.green.y, 0.012) && Near(f.blue.x, d.own.blue.x, 0.006) &&
+              (hdr ? !(f.gamma > 0.0) : Near(f.gamma, 2.3, 0.06)),
+          "... it says what it has: white %.0f of %.0f, black %.4f, gamma %.2f", f.white, white, f.black[1], f.gamma);
+    Check(look.before.mean > 0.6 * is.all.mean && look.before.mean < 1.7 * is.all.mean && Near(look.after.mean, 0.0, 1e-12), "... and how far it is: %.2f, and over all of its colours %.2f", look.before.mean, is.all.mean);
+    const std::string report = CCalibration::Report(look, {hdr ? Transfer::PQ : Transfer::BT1886, d.signal}, "a meter", "a display");
+    Check(report.find("Measured alone") != std::string::npos && report.find("with the") == std::string::npos && report.find("nan") == std::string::npos, "... which is what its report has");
+  }
+
   const auto ends = [](const char* what, Why why, const Run& run, const char* error = "")
   { Check(run.result.why == why && run.result.error == error && run.Clean(), "%s: \"%s\" %s, nothing is kept, and the screen is black", what, WhyId(run.result.why), run.result.error.c_str()); };
   for (const int at : {4, reads / 8, reads / 3, reads * 2 / 3, reads - 3})
