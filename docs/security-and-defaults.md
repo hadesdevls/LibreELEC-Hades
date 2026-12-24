@@ -29,7 +29,7 @@ Since 3.0, *Settings > LibreELEC > System > Seal > Protection* is one choice for
 
 - **An update changes nothing of yours.** Your add-ons, your `autostart.sh`, Docker, SSH and Samba run as before, and nothing of what you had on the day of the update is asked about or told.
 - **To lower the protection** the next start asks at the computer once, for all that you chose: its power button, or the code on the screen. Raising it asks nothing.
-- **Off means off.** With *Everything off*, no check of LibreELEC Hades acts: a changed system file, the scripts of the boot partition, an update placed by hand, and whatever is new in the storage start without a question and without a notice, as in LibreELEC. Secure Boot itself belongs to the firmware of your computer, which goes on asking for a signed kernel until you turn it off there.
+- **Off means off.** With *Everything off, as in LibreELEC*, no check of LibreELEC Hades acts: a changed system file, the scripts of the boot partition, an update placed by hand, and whatever is new in the storage start without a question and without a notice, as in LibreELEC. Secure Boot itself belongs to the firmware of your computer, which goes on asking for a signed kernel until you turn it off there.
 - The internal disks, Samba, SSH and the firewall keep their own settings with any of the three.
 
 ## What starts by itself
@@ -88,7 +88,11 @@ It is off as it comes because it gives something only where another system on th
 
 ## What LibreELEC Hades keeps outside its drive
 
-Three things, in the memory of the firmware of the computer. It does not change the boot order, the entries of other systems, the keys that came with the computer, other partitions or anything of Windows, and it sends nothing to anyone.
+The computer is yours, and the other systems on it start the same with LibreELEC Hades and without it. Take the drive out, and the computer is as it was.
+
+**What it never touches:** the entries of other systems and the order in which they start, the keys that came with the computer, the partitions of others, the clock, and anything of Windows. It sends nothing to anyone.
+
+**What it does write outside its drive** is in the memory of the firmware of the computer, and there are three things:
 
 | What | When it is written | How to take it away |
 | --- | --- | --- |
@@ -96,7 +100,15 @@ Three things, in the memory of the firmware of the computer. It does not change 
 | The Secure Boot key of your drive | When you accept it on the blue screen of the first start with Secure Boot (*Enroll MOK*) | *Settings > LibreELEC > System > Seal > Remove a Secure Boot key* (since 3.0), and then the blue screen of the firmware |
 | The list of the drives of LibreELEC Hades that this computer knows (`HadesDrives`): a number for each, which says nothing of you or of the drive | When an installer writes a drive on it, or a drive starts on it | The installers take a drive off it when they remove LibreELEC Hades |
 
-*Protection of this computer* shows what there is of the three on your computer. It lists every Secure Boot key of LibreELEC Hades that the computer has, also one left by a drive that you no longer use, and any of them can be removed there. A drive that was written without *Start with Secure Boot* cannot see those keys, and does not list them. While a key is being added or removed, that request is in the firmware too, until the next start. Nothing is kept in the TPM, also with [the key in the TPM](#the-secure-boot-key-in-the-tpm) turned on.
+*Protection of this computer* shows what there is of the three on your computer. It lists every Secure Boot key of LibreELEC Hades that the computer has, also one left by a drive that you no longer use, and any of them can be removed there. A drive that was written without *Start with Secure Boot* cannot see those keys, and does not list them. While a key is being added or removed, that request is in the firmware too, until the next start.
+
+**Only if you ask for it,** and told before you say yes:
+
+- **On a disk that has another Linux.** *Install beside another system* adds two partitions in space that belongs to none, and one entry at the end of the boot menu of the computer, so that the other system goes on starting first. *Remove LibreELEC Hades from a disk* takes away the partitions and the entry ([how](install.md#beside-another-linux-on-one-disk)).
+- **On a partition of an internal disk** that you gave [write access](#your-pcs-disks) to: what you, Kodi or your add-ons save there.
+- **On a drive that you chose in an installer:** it is erased, after you type a word.
+
+Nothing is kept in the TPM, also with [the key in the TPM](#the-secure-boot-key-in-the-tpm) turned on.
 
 ## Your PC's disks
 
@@ -116,6 +128,8 @@ Three things, in the memory of the firmware of the computer. It does not change 
 - **Samba (file sharing) is off.** When you turn Samba on, in the first-run wizard or in *Settings > LibreELEC > Services*, a window shows the address, the user (`libreelec`) and a password that LibreELEC Hades generates; *How to connect* shows them again at any time, with what Windows and macOS ask for. Sharing without a password can still be chosen, after a question that says what it opens; a guest then reaches the media shares only (videos, music, pictures and the other media folders, and the drives you plug in), and the shares that can change the system (the settings of Kodi and of its add-ons, the backups, the update folder and the start-up scripts) still ask for the user and the password. On a standard setup, guests can read `Update - Help` for sign-in instructions. *Settings > LibreELEC > Services > Samba > Every share without a password* is off by default. Turning it on opens the system shares too. Files cross the network unencrypted, as in LibreELEC; *Encryption* in the same place encrypts them for the devices that support it, or refuses the others.
 - **SSH is off,** as in LibreELEC, and while the root password is the default one it accepts only keys, and says so before the login. Set a password first if you want to log in with one.
 - **The firewall** starts in "home" mode on a new installation, and **AirPlay** is off. Since 2.0 its rules are loaded before the network starts, and a family (IPv4 or IPv6) whose rules cannot be loaded gets the rules of a home network: custom rules for IPv4 alone leave IPv6 with those rules, not without a filter, and a file of custom rules that is refused makes the service fail, so that `systemctl` shows it and *Settings > LibreELEC > Network* names the setting *Firewall (some rules not loaded)*.
+- **Phone apps such as Kore and Yatse** need Kodi's own remote control, which is off. *Set up a phone app (Kore, Yatse)* turns it on with a password and says what it opens: whoever gets in with it can do everything on the TV, and port 9090 asks programs for no password.
+- **Keys for home automation** (*Hades in your browser*, since 3.0) do only what was ticked when they were made. The line of a key is shown once, for ten minutes, on the phone that made it, and nobody can see it again: not another phone, nor one that may administer. The TV asks before a key is made, and when you take a phone off the TV, the page names the keys that still work.
 - **Hades in your browser is off,** and with it its port. The one other way to open a port of it is a [key for one phone](diagnostics.md#a-key-for-a-phone-that-was-never-let-in) that somebody with the drive in their hands leaves on it: it lets one phone see why the TV shows nothing, for a day, and the TV says so.
 - **Bluetooth** uses stricter pairing rules, with an option for older input devices.
 - **Blu-ray Java (BD-J) menus** run in a service of their own, apart from Kodi, with no network. *Player > Discs > BD-Live: Internet for disc menus* gives them the Internet, and only the Internet ([how](how-it-works.md#bd-live)).
