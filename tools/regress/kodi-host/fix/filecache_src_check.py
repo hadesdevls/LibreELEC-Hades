@@ -100,6 +100,25 @@ need('m_buffering.startSeeks = status.sourceSeeks;' in watch and
      re.search(r'for the reader, \{\} to refill cache zones",\s*seeks - fills, fills\)', watch),
      'log does not distinguish reader and refill seeks during the buffering interval')
 
+# (3.0) a file of SMB: its moves are free, its reads grow while they go on and begin again at a seek of the reader
+# (ReadSize.h, tested by cacheturns), unless the user chose their size
+need(re.search(r'm_zones->AllowTurns\(\);\s*(//[^\n]*\n\s*)*'
+               r'm_zones->FreeMoves\(url\.IsProtocol\("smb"\) \|\| url\.IsProtocol\("nfs"\)\);', open_),
+     'the cache is not told that a move of SMB or NFS is free')
+need('std::max(m_source->GetLongChunkSize(), 0)' in open_ and
+     re.search(r'std::min<int64_t>\(m_longChunkSize, m_forwardCacheSize / 16\)', open_),
+     'the reads of the source do not grow to what it says, up to a part of the room ahead')
+need(re.search(r'std::unique_ptr<char\[\]> buffer\(new char\[m_longChunkSize\]\);', process),
+     'the buffer of the reads is not as long as the longest of them')
+need(process.count('readSize.Sought();') == 1 and 'readSize.Moved();' in move and
+     process.index('m_source->Seek(cacheMaxPos, SEEK_SET);') < process.index('readSize.Sought();') and
+     process.index('readSize.Sought();') < process.index('readSize.Took(iRead, '),
+     'the reads do not begin again at a seek of the reader, or at a move of the cache')
+smb = body(read('xbmc/platform/posix/filesystem/SMBFile.cpp'), 'int CSMBFile::GetLongChunkSize()')
+need('SETTING_SMB_MINPROTOCOL) <= 2)\n    return 0;' in smb and
+     'return chunk && chunk->IsDefault() ? LONG_READ : 0;' in smb,
+     'the reads of SMB grow with SMB 2.0, or over the size that the user chose')
+
 if fails:
     print(f'FILECACHE-SRC FAILED ({len(fails)})')
     sys.exit(1)

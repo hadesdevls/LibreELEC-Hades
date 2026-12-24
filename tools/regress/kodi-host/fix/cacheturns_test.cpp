@@ -4,6 +4,8 @@
  * cacheturns_test.cpp: the turns of the cache that Kodi keeps of a video read over the network (CDoubleCache of the
  * tree, over CCircularCache; issue #51). A file read in several places by turns has a zone for each place; by turns
  * the reader goes from zone to zone by itself and the cache thread fills one zone at a time, in long runs.
+ * - A jump of the user, where a move of the source is a request (HTTP) and where it is free (SMB, NFS), and how much
+ *   each read of the source asks for (ReadSize.h).
  * - PlanTurns(), the choice of the zone to fill: the zone filled keeps the source until it holds its time, unless
  *   another runs short once it is safe; then the shortest of those under half of their time; none while all hold
  *   enough; never a full zone, nor one that holds the file to its end; the reader's zone on a tie, and where it
@@ -36,6 +38,7 @@
  * Every byte read is checked against the file. Prints FAIL lines and "ALL PASSED: n of n" last.
  */
 #include "filesystem/CacheStrategy.h"
+#include "filesystem/ReadSize.h"
 #include "filesystem/CircularCache.h"
 #include "filesystem/SpecialProtocol.h"
 #include "utils/log.h"
@@ -165,6 +168,14 @@ void Plans()
     back.back = false;
     const auto q = CDoubleCache::PlanTurns({Z(2 * MIB, CAP, R, true), back}, CHUNK);
     Need(q.fill == 0, "plan: the reader waits in another zone: the zone filled keeps the source until it is safe");
+    // where a move of the source is free, it goes there once the zone filled got enough to be worth it
+    Zone filled = Z(2 * MIB, CAP, R, true);
+    filled.worth = true;
+    const auto f = CDoubleCache::PlanTurns({filled, back}, CHUNK);
+    Need(f.fill == 1, "plan: a free move: the source goes to the zone the reader waits in once the one filled got enough");
+    back.waiting = false;
+    const auto g = CDoubleCache::PlanTurns({filled, back}, CHUNK);
+    Need(g.fill == 0, "plan: a free move: only for a reader that waits");
   }
   // what the zones hold: the shortest one, once full, and the rate they need together
   {
@@ -997,9 +1008,92 @@ void Takes()
 }
 } // namespace
 
+// a jump of the user in a video read in three places by turns: how much the source sends before its reader got 2 MiB
+// in each, in pieces of 64 KiB. free: a move of the source costs no request (SMB, NFS)
+int64_t Jump(bool free, int& moves)
+{
+  Driver d(true, 256 * MIB);
+  d.cache().FreeMoves(free);
+  d.cache().SetStreamRate(6 * MIB);
+  std::vector<int64_t> at(3, -1);
+  Rounds(d, 6, 256 << 10, 2 * MIB, at, {A, B, C});
+  Need(d.cache().InTurns(), "jump: by turns before it");
+  const int64_t before = d.written;
+  at = {A + 24 * MIB, B + 24 * MIB, C + 24 * MIB};
+  int64_t from = d.WritePos();
+  moves = 0;
+  for (int64_t got = 0; got < 2 * MIB; got += 64 << 10)
+  {
+    for (int64_t& p : at)
+    {
+      p += std::max<int64_t>(d.ReadOn(p, 64 << 10), 0);
+      moves += std::abs(d.WritePos() - from) > 16 * MIB;
+      from = d.WritePos();
+    }
+  }
+  Need(d.dataOk && at[0] == A + 26 * MIB && at[1] == B + 26 * MIB && at[2] == C + 26 * MIB,
+       "jump: the reader got what it asked for in each place");
+  return d.written - before;
+}
+
+void Jumps()
+{
+  int movesFree = 0, movesAsked = 0;
+  const int64_t sentFree = Jump(true, movesFree), sentAsked = Jump(false, movesAsked);
+  const std::string what = std::to_string(sentFree / MIB) + " MiB and " + std::to_string(movesFree) +
+                           " moves where they are free, " + std::to_string(sentAsked / MIB) + " and " +
+                           std::to_string(movesAsked) + " where each is a request";
+  Need(sentFree * 2 <= sentAsked, "jump: with free moves the reader waits for less than half as much (" + what + ")");
+  Need(movesFree <= 24, "jump: and each move is worth it (" + what + ")");
+  std::printf("a jump: %s\n", what.c_str());
+}
+
+// how much each read of the source asks for (ReadSize.h)
+void ReadSizes()
+{
+  using namespace std::chrono_literals;
+  constexpr int64_t ROOM = 64 * MIB;
+  XFILE::CReadSize r;
+  const auto sizes = [&r](int n, std::chrono::milliseconds took)
+  {
+    std::string s;
+    for (int i = 0; i < n; ++i)
+    {
+      const int64_t size = r.Next(ROOM);
+      s += (i ? " " : "") + std::to_string(size >> 10);
+      r.Took(size, took);
+    }
+    return s;
+  };
+  r.Set(CHUNK, CHUNK);
+  Need(sizes(8, 3ms) == "128 128 128 128 128 128 128 128", "reads: a source that does not say so keeps the chunk size");
+  r.Set(CHUNK, MIB);
+  Need(sizes(10, 3ms) == "128 128 128 128 256 256 512 512 1024 1024", "reads: they grow while they go on in one place");
+  r.Moved();
+  Need(r.Next(ROOM) == 512 << 10, "reads: after a move of the cache's own, from four chunks");
+  r.Sought();
+  Need(sizes(5, 3ms) == "128 128 128 128 256", "reads: after a seek of the reader, from the chunk size");
+  r.Moved();
+  Need(r.Next(ROOM) == 256 << 10, "reads: a move does not make them longer");
+  r.Set(CHUNK, MIB);
+  Need(sizes(6, 50ms) == "128 128 128 128 128 128", "reads: not where each takes 50 ms");
+  r.Set(CHUNK, MIB);
+  sizes(8, 3ms);
+  Need(sizes(4, 150ms) == "1024 512 256 128", "reads: back to half at each slow one, down to the chunk size");
+  r.Set(CHUNK, MIB);
+  sizes(8, 3ms);
+  Need(r.Next(MIB - 1) == CHUNK && r.Next(ROOM) == CHUNK, "reads: the chunk size where a long one has no room");
+  r.Set(CHUNK, MIB);
+  for (int i = 0; i < 8; ++i)
+    r.Took(r.Next(ROOM) - 1, 1ms);
+  Need(r.Next(ROOM) == CHUNK, "reads: a read cut short (the end of the file) does not make them longer");
+}
+
 int main()
 {
   Plans();
+  Jumps();
+  ReadSizes();
   Holds();
   Turns();
   Runs();

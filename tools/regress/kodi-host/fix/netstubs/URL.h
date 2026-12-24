@@ -14,5 +14,6 @@ public:
   explicit CURL(const std::string& url) : m_url(url) {}
   const std::string& Get() const { return m_url; }
   std::string GetRedacted() const { return m_url; }
+  bool IsProtocol(const std::string& type) const { return m_url.starts_with(type + "://"); }
   std::string m_url;
 };

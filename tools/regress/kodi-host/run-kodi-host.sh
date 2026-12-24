@@ -389,7 +389,9 @@
 #             measured); and the whole of it in real time (netcache_test.cpp: FileCache.cpp, CacheStrategy.cpp and
 #             CircularCache.cpp with their threads, a source with the latency of HTTP or SMB, a player that reads as
 #             FFmpeg's MP4 demuxer does; one reader reads and seeks the source as Kodi's double cache did, several
-#             places read by turns play in time; netcache_check.py runs and judges the scenarios, alone: it is timed);
+#             places read by turns play in time, and a user who jumps about in a film over SMB waits little, with the
+#             rule by which VideoPlayer goes on (SourceRate.h) and the reads that grow (ReadSize.h); netcache_check.py
+#             runs and judges the scenarios, alone: it is timed);
 #             and a file whose opening failed opened again (fileopen_test.cpp: File.cpp with FileCache.cpp and
 #             UDFBlockInput.cpp: the implementation of an Open() that failed released, the same CFile opened again
 #             after a failure of each kind, and a disc image read again after its server failed once); and the

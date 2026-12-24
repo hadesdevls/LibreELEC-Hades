@@ -123,7 +123,18 @@ def same_reads(name, got, want):
 # ring of its zone at 128 MiB just as the reader seeks: CFileCache::Process() writes the part before the wrap, takes
 # the seek and drops the rest, and the source goes back for it later (Kodi's own write loop, the same before and now).
 MB = 1e6
+# jumps-*: the four jumps together (seekwait), with the player's own rule and its queues of 4 s. Kodi before (the
+# cache and the rule of 2.0) gave start 2.0, 14.4 s and 8772 reads of SMB (four); 2.3, 22.1, 9416 (four-ff); 0.9, 6.4,
+# 6261 and two stops (blocks); 0.8, 2.5, 5318 (usual); 3.4, 16.7 (slow); 3.4, 16.3 (edge). Now 1.5, 9.2, 1964; 1.7,
+# 9.4, 2123; 0.5, 1.2, 1015; 0.3, 0.25, 912; 3.1, 16.2; 3.2, 14.2. A source that is not three times as fast as the
+# film (slow, edge) has a full queue waited for each time (early).
 LIMITS = {
+    'jumps-smb-four': {'start': 2.9, 'seekwait': 12.5, 'stalls': 0, 'requests': 5000},
+    'jumps-smb-four-ff': {'start': 2.9, 'seekwait': 14, 'stalls': 0, 'requests': 5000},
+    'jumps-smb-blocks': {'start': 0.84, 'seekwait': 3, 'stalls': 0, 'requests': 3000},
+    'jumps-smb-usual': {'start': 0.5, 'seekwait': 1.6, 'stalls': 0, 'requests': 2000},
+    'jumps-smb-slow': {'start': 3.9, 'seekwait': 18.5, 'stalls': 0, 'requests': 1200},
+    'jumps-smb-edge': {'start': 3.9, 'seekwait': 17.5, 'requests': 1400},
     # 8 s of playback, a seek and another 25 s. Four positions have to stay supplied.
     'many-smb-4reg-1024': {'wall': 40, 'start': 3, 'stalls': 0, 'seekwait': 3.5,
                            'requests': 5100, 'link': 670 * MB},
@@ -264,6 +275,13 @@ def main():
         if name in GOLDEN:
             need(r.get('fillseeks') == 0 and r.get('sourceseeks') == r.get('seeks'),
                  '%s: all seeks after settling came from the reader' % name)
+        if name.startswith('jumps-'):
+            need(r.get('seekwaits') == 4, '%s: the video went on after each of the four jumps' % name)
+            early = r.get('early', -1)
+            if name in ('jumps-smb-slow', 'jumps-smb-edge'):
+                need(early == 0, '%s: a full queue was waited for each time (%d times not)' % (name, early))
+            elif name in ('jumps-smb-blocks', 'jumps-smb-usual'):
+                need(early > 0, '%s: the video went on before its queue was full' % name)
         if name == 'many-smb-4reg-1024':
             need(r.get('seekwaits') == 1 and any('to 4 places of the file' in l for l in turns),
                  '%s: one playback seek and all four places active' % name)

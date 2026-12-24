@@ -25,12 +25,18 @@
  *   to that. It reads up to 8 s ahead of the clock of playback, starts and
  *   goes on after a stall once every track is 3 s ahead, and gives the cache the rate of the file plus 10 %
  *   (CACHE_SETRATE), its abort flag (READ_ABORT) and its wait (READ_WAIT), and asks it for its status every 100 ms.
+ * - Those that jump (jumps-*, the file of the report of #51 and others at its network's speed): the player goes on
+ *   after a jump as CVideoPlayer does (GoesOn(): GetCachingTimes(), HandlePlaySpeed() and FilledToPlay(), with
+ *   SourceRate.h) with the queues of 4 s that Kodi has by default (NETCACHE_QUEUE: of so many seconds), and the source is a file of SMB as Kodi opens it now: smb://, whose moves are free, with reads of
+ *   up to 1 MiB (CSMBFile::GetLongChunkSize()). The others keep the reads of 128 KB and the 3 s, so that their numbers
+ *   go on being compared with the cache as it was.
  * - The scenarios of one reader (one place, the user's seeks, the probes of a demuxer), and many-http-inter-256, end
  *   with the cache settled (the player paused and the source silent for 300 ms) before each seek of the user and at
  *   the end: their reads and seeks of the source are then the same from run to run.
  * Prints the scenario's numbers, the seeks of the source with the reads after each and when (SEGMENT), the lines of the log of
  * LOGINFO and above, and DATA ok or bad. netcache_check.py runs them and judges them.
  */
+#include "cores/VideoPlayer/SourceRate.h"
 #include "filesystem/File.h"
 #include "filesystem/FileCache.h"
 #include "filesystem/SpecialProtocol.h"
@@ -166,6 +172,8 @@ constexpr int64_t HTTP_SKIP = 32 * KIB; // CCurlFile's buffer: a skip forward wi
 
 // the player
 constexpr double QUEUE_AHEAD = 8.0; // seconds demuxed ahead of the clock at most
+constexpr double FIRST_FRAMES = 0.1; // ... demuxed of each track before its players start
+constexpr double KODI_QUEUE = 4.0; // ... those that jump: videoplayer.queuetimesize
 constexpr double START_AHEAD = 3.0; // seconds ahead of every track to start, and to go on after a stall
 constexpr int64_t AVIO_BUFFER = 64 * KIB;
 constexpr int64_t AVIO_SHORT_SEEK = 32 * KIB;
@@ -189,11 +197,16 @@ struct Op
 class NetSource : public IFileCacheSource
 {
 public:
-  NetSource(bool http, int64_t size, double roundTrip, double bytesPerSecond)
+  // longChunk: what its reads may grow to (0: they do not); cutEvery, cutFor: the network stops (seconds)
+  NetSource(bool http, int64_t size, double roundTrip, double bytesPerSecond, int longChunk = 0,
+            double cutEvery = 0, double cutFor = 0)
     : m_http(http),
       m_size(size),
       m_roundTrip(roundTrip),
-      m_bytesPerSecond(bytesPerSecond)
+      m_bytesPerSecond(bytesPerSecond),
+      m_longChunk(longChunk),
+      m_cutEvery(cutEvery),
+      m_cutFor(cutFor)
   {
   }
 
@@ -246,7 +259,7 @@ public:
     {
       pos = m_pos;
       n = std::max<int64_t>(0, std::min<int64_t>(static_cast<int64_t>(size), m_size - pos));
-      until = now + m_roundTrip + static_cast<double>(n) / m_bytesPerSecond;
+      until = Cut(now + m_roundTrip + static_cast<double>(n) / m_bytesPerSecond);
       m_requests++;
       m_link += n;
       m_pos = pos + n;
@@ -313,6 +326,7 @@ public:
   }
   int64_t GetLength() override { return m_size; }
   int GetChunkSize() override { return 0; }
+  int GetLongChunkSize() { return m_longChunk; } // (no override: the code before the long reads has none)
   int IoControl(IOControl request, void* param) override
   {
     if (request == IOControl::SEEK_POSSIBLE)
@@ -356,6 +370,12 @@ public:
   }
 
 private:
+  // when what would arrive at t does, on a network that stops every now and then
+  double Cut(double t) const
+  {
+    const double in = m_cutEvery > 0 && t - m_begin > m_cutEvery ? std::fmod(t - m_begin, m_cutEvery) : m_cutFor;
+    return in < m_cutFor ? t + m_cutFor - in : t;
+  }
   struct Conn
   {
     bool open = false;
@@ -436,6 +456,9 @@ private:
   const int64_t m_size;
   const double m_roundTrip;
   const double m_bytesPerSecond;
+  const int m_longChunk;
+  const double m_cutEvery, m_cutFor;
+  const double m_begin = Now();
   std::mutex m_lock;
   Conn m_conn[2];
   int m_active = 0;
@@ -471,6 +494,7 @@ struct TrackSpec
   double frame; // seconds a sample
   double lag; // seconds: where its samples lie in the file, against their time
   bool video; // a key frame of four times the others every 24 samples; audio is steady
+  double block = 0; // seconds: its samples of each such stretch lie together, after those of the track before it
 };
 struct Layout
 {
@@ -507,7 +531,7 @@ Layout MakeLayout(const std::vector<TrackSpec>& specs, double duration, bool moo
       const int64_t size = std::max<int64_t>(64, static_cast<int64_t>(unit * scale) + static_cast<int64_t>(i % 7) * 97);
       const double dts = static_cast<double>(i) * s.frame;
       l.tracks[k].push_back({0, size, dts, s.frame});
-      placed.push_back({dts + s.lag, k, i});
+      placed.push_back({s.block > 0 ? std::floor(dts / s.block) * s.block : dts + s.lag, k, i});
     }
   }
   std::stable_sort(placed.begin(), placed.end(), [](const Placed& a, const Placed& b)
@@ -538,6 +562,7 @@ struct Step
     PLAY, // the clock goes on for `value` seconds
     SETTLE, // the player pauses; the cache settles (the source silent for 300 ms)
     SEEK, // a seek of the user to `value` seconds
+    SEEK_EDGE, // a seek of the user to where the cache holds the last `value` seconds
     PROBE, // the demuxer reads `size` bytes at `pos` (bytes; negative: from the end)
     MARK, // where the player read up to is marked
     PROBE_MARK, // ... at `pos` bytes from the mark
@@ -554,9 +579,13 @@ class Player
 {
 public:
   // ffBuffer: FFmpeg's buffer for an MP4 read over the network (0: Kodi's of 64 KiB, as for any other demuxer)
-  Player(CFileCache& file, NetSource& source, const Layout& layout, double deadline, int64_t ffBuffer = 0)
-    : m_file(file), m_source(source), m_l(layout), m_deadline(deadline)
+  // jumps: it goes on as CVideoPlayer does
+  Player(CFileCache& file, NetSource& source, const Layout& layout, double deadline, int64_t ffBuffer = 0,
+         bool jumps = false)
+    : m_file(file), m_source(source), m_l(layout), m_deadline(deadline), m_jumps(jumps)
   {
+    if (const char* queue = std::getenv("NETCACHE_QUEUE"); jumps && queue)
+      m_queue = std::atof(queue);
     m_next.assign(m_l.tracks.size(), 0);
     m_demuxed.assign(m_l.tracks.size(), 0.0);
     if (ffBuffer > AVIO_BUFFER)
@@ -579,6 +608,7 @@ public:
   std::string error;
   double opened = 0, startWait = -1, playedAt = -1;
   int stalls = 0;
+  int early = 0; // the times that it went on before a queue was full (SOURCE_RATE::CRefill)
   double stalled = 0;
   std::vector<double> seekWaits;
   int64_t cacheSeeks = 0, cacheReads = 0;
@@ -616,6 +646,15 @@ public:
       case Step::SEEK:
         SeekTo(s.value);
         break;
+      case Step::SEEK_EDGE:
+      {
+        SCacheStatus status;
+        m_file.IoControl(IOControl::CACHE_STATUS, &status);
+        const double held = static_cast<double>(status.forward) / m_l.rate;
+        std::printf("EDGE the cache holds %.1f s after the queues, at %.1f s\n", held, MinDemuxed());
+        SeekTo(MinDemuxed() + std::max(0.0, held - s.value));
+        break;
+      }
       case Step::PROBE:
         ReadAt(s.pos >= 0 ? s.pos : m_l.size + s.pos, s.size);
         break;
@@ -648,6 +687,39 @@ private:
     return low;
   }
   // the clock against what is demuxed: a stall where it caught up, playback again 3 s ahead
+  // as CVideoPlayer: GetCachingTimes() and HandlePlaySpeed() (what the cache holds at the rate that the source
+  // sends, and the queue that holds the most, are the queue time), and FilledToPlay() (both queues got what
+  // SourceRate.h says)
+  bool GoesOn(double now)
+  {
+    SCacheStatus status;
+    m_file.IoControl(IOControl::CACHE_STATUS, &status);
+    double queue[2] = {m_queue, m_queue}; // the video, the audio
+    for (size_t k = 0; k < m_l.tracks.size(); ++k)
+    {
+      double& q = queue[m_l.tracks[k].front().dur > 0.035 ? 0 : 1];
+      q = std::min(q, m_demuxed[k] - m_clockAt);
+    }
+    // (its first pass after a jump comes before the first read there: what the cache held ahead of the place that was
+    // left counts then, as in Kodi)
+    if (status.currate > 0 && static_cast<double>(status.forward) / status.currate +
+                                      std::max(queue[0], queue[1]) > m_queue)
+      return true;
+#ifndef NETCACHE_PLAYER_BEFORE // (to compare with the player as it was)
+    if (m_refillFrom != m_waitFrom)
+    {
+      m_refillFrom = m_waitFrom;
+      m_refill.Begin(m_queue, static_cast<int64_t>(status.sourceBytes));
+    }
+    const bool enough = m_refill.Pass(std::min(queue[0], queue[1]), std::max(queue[0], queue[1]),
+                                      static_cast<int64_t>(status.sourceBytes), status.maxrate,
+                                      static_cast<int64_t>((now - m_waitFrom) * 1000));
+    early += enough;
+    return enough;
+#else
+    return false;
+#endif
+  }
   void Update(double now)
   {
     const double low = std::min(MinDemuxed(), m_l.duration);
@@ -659,10 +731,15 @@ private:
       m_waitFrom = at;
       ++stalls;
       m_inStall = true;
+#ifndef NETCACHE_PLAYER_BEFORE
+      m_refill.RanDry();
+#endif
     }
-    if (!m_playing && !m_paused && low - m_clockAt >= std::min(START_AHEAD, m_l.duration - m_clockAt))
+    if (!m_playing && !m_paused &&
+        (m_jumps ? (m_goesOn = m_goesOn || GoesOn(now)) && low - m_clockAt >= FIRST_FRAMES : low - m_clockAt >= std::min(START_AHEAD, m_l.duration - m_clockAt)))
     {
       m_playing = true;
+      m_goesOn = false;
       m_playSince = now;
       if (startWait < 0)
       {
@@ -738,7 +815,7 @@ private:
       }
       if (now > m_deadline || !ok)
         break;
-      if (MinDemuxed() - Clock(now) < QUEUE_AHEAD && Pick() >= 0)
+      if (MinDemuxed() - Clock(now) < m_queue && Pick() >= 0)
       {
         if (!DemuxOne())
           break;
@@ -809,6 +886,7 @@ private:
     m_paused = false;
     m_inStall = false;
     m_afterSeek = true;
+    m_goesOn = false;
     m_waitFrom = Now();
   }
 
@@ -938,6 +1016,12 @@ private:
   NetSource& m_source;
   const Layout& m_l;
   const double m_deadline;
+  const bool m_jumps;
+  double m_queue = m_jumps ? KODI_QUEUE : QUEUE_AHEAD;
+#ifndef NETCACHE_PLAYER_BEFORE
+  SOURCE_RATE::CRefill m_refill;
+  double m_refillFrom = -1;
+#endif
   std::vector<size_t> m_next;
   std::vector<double> m_demuxed;
   std::atomic<bool> m_aborted{false};
@@ -946,6 +1030,7 @@ private:
   double m_clockAt = 0, m_playSince = 0, m_waitFrom = 0, m_lastStatus = 0;
   int64_t m_bufStart = 0, m_bufEnd = 0, m_filePos = 0, m_mark = 0;
   bool m_afterSeek = false;
+  bool m_goesOn = false; // (jumps) the player goes on, and waits for the first frames (CACHESTATE_INIT)
   char m_buffer[AVIO_BUFFER];
   int64_t m_bufSize = AVIO_BUFFER, m_shortSeek = AVIO_SHORT_SEEK;
   std::vector<char> m_big; // FFmpeg's buffer for an MP4 read over the network (empty: Kodi's)
@@ -966,6 +1051,8 @@ struct Scenario
   int64_t ffBuffer = 0; // FFmpeg's buffer for an MP4 read over the network (0: Kodi's of 64 KiB)
   double smbRoundTrip = DELAY;
   double smbBytesPerSecond = LINK_RATE;
+  bool jumps = false; // the player goes on as CVideoPlayer does, and the source is a file of SMB as Kodi opens it
+  double cutEvery = 0, cutFor = 0; // seconds: each so many of the run, so many in which nothing arrives
 };
 
 // the tracks of play's MP4 (mp4re.py): video, and audio; m-3reg has the video twice (half the rate each)
@@ -1063,6 +1150,27 @@ std::vector<Scenario> Scenarios()
                                         {48000, 0.032, 18, false}};
   s.push_back({"many-smb-4reg-1024", false, 1024, true, four, 7200, false,
                {play(8), seek(1200), play(25)}, 95, 0, 0.0008, 46e6});
+  // The user of that report jumps about, on his network: a jump took 1.3 to 5.1 s, and up to 187 MB were read for it.
+  // Each jump is where nothing of it is held. The same with FFmpeg's buffer; a file whose tracks lie in blocks of
+  // 10 s one after the other; one interleaved as usual; and this one where the network sends just what a film of
+  // 5 MB/s needs and stops 1.5 s each 7
+  const std::vector<Step> jumps = {play(8), seek(1204), play(6), seek(2407), play(6), seek(902), play(6),
+                                   seek(3005), play(25)};
+  const std::vector<TrackSpec> blocks = {{4.32e6, 1.0 / 24, 0, true, 10},
+                                         {352000, 0.032, 0, false, 10},
+                                         {80000, 0.032, 0, false, 10}};
+  const std::vector<TrackSpec> usual = {{4.32e6, 1.0 / 24, 0, true}, {352000, 0.032, 0, false}};
+  constexpr int64_t FF_LARGEST = 16700000;
+  s.push_back({"jumps-smb-four", false, 1024, true, four, 7200, false, jumps, 150, 0, 0.0008, 46e6, true});
+  s.push_back({"jumps-smb-four-ff", false, 1024, true, four, 7200, false, jumps, 150, FF_LARGEST, 0.0008, 46e6, true});
+  s.push_back({"jumps-smb-blocks", false, 1024, true, blocks, 7200, false, jumps, 150, 0, 0.0008, 46e6, true});
+  s.push_back({"jumps-smb-usual", false, 1024, true, usual, 7200, false, jumps, 150, 0, 0.0008, 46e6, true});
+  // ... and jumps to where the cache holds the last second only, of a source a third faster than the film that stops
+  // 1.5 s each 7: what comes from memory at once does not make it a fast one (early=0)
+  const auto edge = Step{K::SEEK_EDGE, 1};
+  s.push_back({"jumps-smb-edge", false, 1024, true, usual, 7200, false,
+               {play(20), edge, play(12), edge, play(12), edge, play(12), edge, play(25)}, 200, 0, 0.0008, 6.2e6, true, 7, 1.5});
+  s.push_back({"jumps-smb-slow", false, 1024, true, usual, 7200, false, jumps, 200, 0, 0.0008, 6.5e6, true, 7, 1.5});
   // one reader
   s.push_back({"one-http-linear", true, 64, true, Tracks(inter, false), 30, false, {play(30), settle}, 120});
   s.push_back({"one-smb-linear", false, 64, true, Tracks(inter, false), 30, false, {play(30), settle}, 120});
@@ -1126,7 +1234,8 @@ int RunScenario(const Scenario& sc)
   CSettings::ReadFactor() = 0;
   CSettings::ChunkSize() = 128 * 1024;
   auto owned = std::make_unique<NetSource>(sc.http, layout.size, sc.smbRoundTrip,
-                                           sc.smbBytesPerSecond);
+                                           sc.smbBytesPerSecond, sc.jumps ? 1 << 20 : 0, sc.cutEvery,
+                                           sc.cutFor);
   NetSource& source = *owned;
   const unsigned int flags = READ_TRUNCATED | READ_CACHED | (sc.multiStream ? READ_AUDIO_VIDEO | READ_MULTI_STREAM : 0);
   auto cache = std::make_unique<TestCache>(flags, std::move(owned));
@@ -1134,12 +1243,12 @@ int RunScenario(const Scenario& sc)
   std::printf("FILE size=%lld rate=%.0f tracks=%zu\n", static_cast<long long>(layout.size), layout.rate,
               layout.tracks.size());
   const double begin = Now();
-  if (!cache->Open(CURL("http://host/" + sc.name + ".mp4")))
+  if (!cache->Open(CURL((sc.jumps ? "smb://host/" : "http://host/") + sc.name + ".mp4")))
   {
     std::printf("DATA bad\nERROR the cache did not open\n");
     return 1;
   }
-  Player player(*cache, source, layout, begin + sc.limit, sc.ffBuffer);
+  Player player(*cache, source, layout, begin + sc.limit, sc.ffBuffer, sc.jumps);
   player.Open();
   for (const Step& step : sc.steps)
   {
@@ -1154,7 +1263,7 @@ int RunScenario(const Scenario& sc)
   const NetSource::Numbers n = source.Count();
   std::printf("RESULT wall=%.3f start=%.3f played=%.3f stalls=%d stalled=%.3f seekwaits=%zu seekwait=%.3f "
               "requests=%lld link=%lld thrown=%lld bytes=%lld seeks=%lld cachereads=%lld cacheseeks=%lld "
-              "settled=%d sourceseeks=%u fillseeks=%u timeout=%d\n",
+              "settled=%d sourceseeks=%u fillseeks=%u early=%d timeout=%d\n",
               end - begin, player.startWait, player.playedAt > 0 ? player.playedAt - begin : -1.0, player.stalls,
               player.stalled, player.seekWaits.size(),
               [&player]
@@ -1167,7 +1276,7 @@ int RunScenario(const Scenario& sc)
               static_cast<long long>(n.requests), static_cast<long long>(n.link), static_cast<long long>(n.thrown),
               static_cast<long long>(n.bytes), static_cast<long long>(n.seeks),
               static_cast<long long>(player.cacheReads), static_cast<long long>(player.cacheSeeks),
-              player.settledAll ? 1 : 0, status.sourceSeeks, FillSeeks(status),
+              player.settledAll ? 1 : 0, status.sourceSeeks, FillSeeks(status), player.early,
               end > begin + sc.limit ? 1 : 0);
   // the seeks of the source, each with the reads after it, joined where they follow one another
   const std::vector<Op> ops = source.Ops();

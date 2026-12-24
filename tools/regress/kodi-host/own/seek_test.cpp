@@ -377,6 +377,106 @@ static void TestAudioResync()
   CHECK(t.Shown(24, 2000000000) == ordinary);
 }
 
+// The video after a jump, in seconds of it, with the rule of the tree (CRefill) or the whole queue as Kodi: a source of
+// `rate` times the video that stops for `cut` seconds each `every` from `from` on, and what the cache holds already
+// where the jump goes. How often the video stops in 30 s of it, and how long the jump took.
+struct Source
+{
+  double rate, cut, every, from, held;
+};
+struct Played
+{
+  int stops = 0;
+  double wait = -1;
+};
+static Played PlayOn(const Source& s, double queueSize, bool whole)
+{
+  constexpr double STEP = 0.02, CACHE = 38, DEMUX = 40, ANSWER = 0.05, READ = 0.1;
+  constexpr uint32_t TAKES = 5000000;
+  Played p;
+  SOURCE_RATE::CRefill refill;
+  double queue = 0, cache = s.held, sent = 0, coming = 0, played = 0, since = 0;
+  bool playing = false;
+  refill.Begin(queueSize, 0);
+  for (double t = 0; played < 30 && t < 400; t += STEP)
+  {
+    const bool cut = s.cut > 0 && t >= s.from && std::fmod(t - s.from, s.every) < s.cut;
+    if (t >= ANSWER && !cut && cache < CACHE)
+    {
+      for (coming += s.rate * STEP; coming >= READ; coming -= READ)
+      {
+        cache += READ;
+        sent += READ;
+      }
+    }
+    const double demuxed = std::min({cache, queueSize - queue, DEMUX * STEP});
+    cache -= demuxed;
+    queue += demuxed;
+    const auto bytes = static_cast<int64_t>(std::llround(sent * TAKES));
+    if (playing)
+    {
+      queue -= STEP;
+      played += STEP;
+      if (queue <= 0)
+      {
+        queue = 0;
+        playing = false;
+        ++p.stops;
+        since = t;
+        refill.RanDry();
+        refill.Begin(queueSize, bytes);
+      }
+      continue;
+    }
+    // (GetCachingTimes() and HandlePlaySpeed(): what the cache holds at the rate of the source, and the queue)
+    const bool enough = refill.Pass(queue, queue, bytes, TAKES, std::llround((t - since) * 1000));
+    if ((sent > 0 && cache / (sent / t) + queue > queueSize) || (enough && !whole))
+    {
+      playing = true;
+      if (p.wait < 0)
+        p.wait = t;
+    }
+  }
+  return p;
+}
+static void TestStops()
+{
+  for (const double queue : {4.0, 8.0, 16.0})
+  {
+    int runs = 0, more = 0, longRuns = 0, longMore = 0;
+    double before = 0, now = 0;
+    for (const double rate : {0.8, 1.05, 1.3, 1.6, 2.0, 2.5, 3.0, 5.0, 12.0})
+      for (int eighths = 0; eighths <= 10; eighths += eighths < 4 ? 2 : 1)
+        for (const double every : {7.0, 12.0, 25.0, 60.0})
+        {
+          const double cut = queue * eighths / 8;
+          if ((cut == 0 && every != 7) || cut >= every * 0.8)
+            continue;
+          for (const double held : {0.0, 1.0, 2.0, 5.0})
+            for (int phase = 0; phase < (cut == 0 ? 1 : 7); ++phase)
+            {
+              const Source source{rate, cut, every, every * phase / 7, held};
+              const Played whole = PlayOn(source, queue, true);
+              const Played tree = PlayOn(source, queue, false);
+              (eighths <= 4 ? runs : longRuns)++;
+              (eighths <= 4 ? more : longMore) += tree.stops > whole.stops;
+              if (cut == 0 && held == 0 && rate >= 3)
+              {
+                before += whole.wait;
+                now += tree.wait;
+              }
+            }
+        }
+    std::printf("queue of %.0f s: the video stops more often than with all of it waited for in %d of %d sources that "
+                "stop for up to half of it, and in %d of %d that stop for longer; a jump over a source of 3 times "
+                "the video or more: %.2f s, and %.2f\n",
+                queue, more, runs, longMore, longRuns, before / 3, now / 3);
+    CHECK(runs > 1500 && more == 0);
+    CHECK(longRuns > 2500 && longMore * 80 < longRuns);
+    CHECK(now < before * 0.7);
+  }
+}
+
 static void TestSourceRate()
 {
   namespace R = SOURCE_RATE;
@@ -399,29 +499,91 @@ static void TestSourceRate()
   CHECK(R::Slower(3000, 17999999, film));
   CHECK(!R::Slower(3000, 18000000, film));
 
-  // the level shown while buffering: how far the player got to playing on (4 s of queue)
-  CHECK(R::Progress(0.0, 2.0, 4.0) == 0.5);
-  CHECK(R::Progress(0.0, 5.0, 4.0) == 1.0);
-  CHECK(R::Progress(0.3, 0.4, 4.0) == 0.3);
-  CHECK(R::Progress(-1.0, 1.0, 4.0) == 0.25);
-  CHECK(R::Progress(-1.0, 0.0, 4.0) == 0.0);
-  CHECK(R::Progress(0.0, 2.0, 0.0) == 0.0);
+  // the level shown while buffering: how far the queues got to playing on (2 s of 4)
+  CHECK(R::Progress(1.0, 1.0, 2.0, 4.0) == 0.5);
+  CHECK(R::Progress(3.0, 3.0, 2.0, 4.0) == 1.0);
+  CHECK(R::Progress(0.0, 1.0, 2.0, 4.0) == 0.25); // a stream sends nothing: a full queue of the other
+  CHECK(R::Progress(1.0, 3.6, 2.0, 4.0) == 3.6 / 4.0);
+  CHECK(R::Progress(0.0, 0.0, 2.0, 4.0) == 0.0);
+  CHECK(R::Progress(2.0, 2.0, 0.0, 0.0) == 0.0);
+
+  // what the queues have to get to go on (#51): half of what the user chose where they fill three times as fast as
+  // they are played or more; half as much to spare: half of the rest; twice as fast, or less: all of it
+  for (const double queue : {4.0, 8.0, 16.0})
+  {
+    CHECK(R::SecondsToPlay(queue, 3.0) == queue / 2 && R::SecondsToPlay(queue, 50.0) == queue / 2);
+    CHECK(std::fabs(R::SecondsToPlay(queue, 2.5) - queue * 0.75) < 1e-9);
+    CHECK(R::SecondsToPlay(queue, 2.0) == queue && R::SecondsToPlay(queue, 0.5) == queue);
+    CHECK(R::SecondsToPlay(queue, 0.0) == queue);
+  }
+  // a queue that the user made that short
+  CHECK(R::SecondsToPlay(2.0, 50.0) == 2.0 && R::SecondsToPlay(0.5, 50.0) == 0.5);
+
+  // a jump where nothing is held, 0.2 s after it, with 2 s of the video in the queues and 12 MB from the source
+  constexpr uint32_t takes = 5000000;
+  const auto jump = [&](double gained, int64_t sent, uint32_t needed, int64_t ms, bool dry, double held = 0.0)
+  {
+    R::CRefill refill;
+    if (dry)
+      refill.RanDry();
+    refill.Begin(4.0, 700000000);
+    const bool before = refill.Pass(held, held, 700000000, needed, 0);
+    refill.Pass(held, held, 700000000 + 1000000, needed, 40); // what was on its way
+    return !before && refill.Pass(held + gained, held + gained, 700000000 + 1000000 + sent, needed, ms);
+  };
+  CHECK(jump(2.0, 12000000, takes, 200, false));
+  CHECK(!jump(1.9, 12000000, takes, 200, false)); // not enough yet
+  CHECK(!jump(2.0, 12000000, takes, 1100, false)); // too slow
+  CHECK(!jump(2.0, 0, takes, 200, false)); // the cache held them; the source sent what was on its way
+  CHECK(!jump(2.0, 2500000, takes, 200, false)); // ... and little more
+  CHECK(!jump(2.0, 12000000, takes, 200, true)); // the video stopped once in this file
+  CHECK(!jump(2.0, 12000000, 0, 200, false)); // what the video takes is not known
+  CHECK(!jump(4.0, 1000000, takes, 200, false)); // the whole queue: Kodi's rule
+  CHECK(jump(2.0, 12000000, takes, 200, false, 1.5)); // from what the queues held
+  CHECK(!jump(0.5, 12000000, takes, 200, false, 1.5));
+  {
+    R::CRefill refill;
+    refill.Begin(4.0, -1);
+    refill.Pass(0.0, 0.0, -1, takes, 0);
+    CHECK(!refill.Pass(2.0, 2.0, -1, takes, 200)); // the cache does not count what the source sends
+    CHECK(refill.Level() == 0.5);
+    refill.Pass(1.0, 1.0, -1, takes, 300);
+    CHECK(refill.Level() == 0.5); // it does not go back
+    refill.Begin(4.0, 0);
+    CHECK(refill.Level() == 0.0);
+  }
+
+  TestStops();
 
   const std::string player = ReadTree("xbmc/cores/VideoPlayer/VideoPlayer.cpp");
-  CHECK(Has(player, "    state.cache_level = state.caching\n"
-                    "                            ? SOURCE_RATE::Progress(cache.level, cache.time, "
-                    "m_messageQueueTimeSize)\n"));
+  CHECK(Has(player, "    state.cache_level =\n"
+                    "        state.caching ? m_buffering.refill.Level() : std::max(0.0, std::min(1.0, cache.level));\n"));
+  const std::string filled = BodyOf(player, "bool CVideoPlayer::FilledToPlay()");
+  CHECK(Has(filled, "  const double low = audio < 0 || video < 0 ? high : std::min(audio, video) * level;\n"));
+  CHECK(Has(filled, "  return m_buffering.refill.Pass(\n      low, high, m_buffering.sourceBytes, DemuxStreamLength() > 0 ? "
+                    "m_buffering.needed : 0,\n"));
+  // a video that stopped by itself waits for all of it from then on, in this file
+  CHECK(Has(BodyOf(player, "void CVideoPlayer::OnInputWait(std::chrono::milliseconds waited)"),
+            "    m_buffering.refill.RanDry(); // (Hades)\n"));
   const std::string caching = BodyOf(player, "void CVideoPlayer::SetCaching(ECacheState state)");
   CHECK(Has(caching, "  if (state == CACHESTATE_FLUSH || (m_caching == CACHESTATE_FULL && state != "
                      "CACHESTATE_FULL))\n    WatchBuffering(true);"));
   const std::string speed = BodyOf(player, "void CVideoPlayer::HandlePlaySpeed()");
   CHECK(Has(speed, "  if (m_caching == CACHESTATE_FULL)\n  {\n    // Hades: what the source sends while "
-                   "the player buffers (SourceRate.h)\n    WatchBuffering(false);"));
+                   "the player buffers (SourceRate.h)\n    WatchBuffering(false);"
+                   "\n    const bool filled = FilledToPlay();\n"));
+  CHECK(Has(speed, "            m_sourceRead.outOfData++; // (Hades)\n            m_buffering.refill.RanDry(); // (Hades)\n"));
+  // Kodi's own rule stays, for a source that fills them slower; a live one waits as before
+  CHECK(Has(speed, "      if (cache.time > m_messageQueueTimeSize)\n        SetCaching(CACHESTATE_INIT);\n"));
+  CHECK(Has(speed, "      else if (filled && !m_pInputStream->IsRealtime())\n        SetCaching(CACHESTATE_INIT);\n"));
   const std::string watch = BodyOf(player, "void CVideoPlayer::WatchBuffering(bool ends)");
   // (1.2.3: told only where the source is what the player waited for; what the cache took from it, SourceRate.h)
   CHECK(Has(watch, "  if (m_buffering.told || !limited || !SOURCE_RATE::Slower(ms, sent, status.maxrate))\n"
                    "    return;\n  m_buffering.told = true;"));
   CHECK(Has(watch, "status.sourceCounted"));
+  CHECK(Has(watch, "  m_buffering.sourceBytes = counted ? bytes : -1;\n  m_buffering.needed = status.maxrate;\n"));
+  CHECK(Has(watch, "      m_buffering.refill.Begin(m_messageQueueTimeSize, m_buffering.sourceBytes);\n"
+                   "      m_buffering.since = now;\n"));
   CHECK(Has(watch, "position + static_cast<int64_t>(status.forward)"));
   const std::string open = BodyOf(player, "bool CVideoPlayer::OpenInputStream()");
   CHECK(Has(open, "  m_buffering = BufferingState{};"));
