@@ -48,6 +48,7 @@ tar -xf /storage/payload.tar -C /storage/pay 2>/dev/null
 d=/storage/.kodi/userdata/addon_data/service.libreelec.settings; mkdir -p $d
 [ -s $d/oe_settings.xml ] || echo '<?xml version="1.0" ?><libreelec><addon_config/><settings><libreelec><wizard_completed>True</wizard_completed></libreelec></settings></libreelec>' > $d/oe_settings.xml
 [ -f /storage/pay/sources.xml ] && cp /storage/pay/sources.xml /storage/.kodi/userdata/sources.xml
+[ -f /storage/pay/early.sh ] && . /storage/pay/early.sh
 ( stty -F /dev/ttyS1 raw -echo; while true; do /bin/sh < /dev/ttyS1 > /dev/ttyS1 2>&1; done ) &
 AS
   debugfs -w -R "mkdir /.config" p2.img > /dev/null 2>&1 || true
