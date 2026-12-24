@@ -347,6 +347,34 @@ static void TestAudioResync()
   const auto skip = handler.find("const auto leftOut");
   CHECK(handler.find("CDVDMsgPlayerSeek& msg(") < use && use < skip && skip != std::string::npos);
   CHECK(Has(handler, "CSeekTrace::Request(trace), why"));
+
+  CHECK(Has(message, "int8_t resyncVideoLevel = -1;"));
+  CHECK(Has(message, "GetResyncVideoLevel() const { return m_mode.resyncVideoLevel; }"));
+  const auto sample = speed.find("audioLevel <= 50 ? m_processInfo->GetLevelVQ() : -1;");
+  const auto decision = speed.find("if (audioLevel <= 50 && videoLevel <= 50)");
+  const auto record = speed.find("mode.resyncVideoLevel = static_cast<int8_t>(videoLevel);");
+  const auto flush = speed.find("FlushBuffers(DVD_NOPTS_VALUE, true, true);", decision);
+  CHECK(sample < decision && decision < record && record < flush && flush < mark);
+  CHECK(Has(speed, "m_CurrentVideo.id >= 0 && videoLevel >= 0 && videoLevel <= 100"));
+  CHECK(handler.find("trace.resyncVideoLevel = msg.GetResyncVideoLevel();") < skip);
+
+  auto measured = manual;
+  measured.resyncVideoLevel = 99;
+  CHECK(CSeekTrace::Request(measured) == target);
+  measured.audioResync = true;
+  const auto full = target + reason + " (video queue 99% before flush)";
+  CHECK(CSeekTrace::Request(measured) == full);
+  CHECK(t.Handled(measured, 20).empty());
+  measured.resyncVideoLevel = 51;
+  CHECK(t.Handled(measured, 21).starts_with(full + ": "));
+  CHECK(t.Shown(22, 2000000000).starts_with(target + reason + " (video queue 51% before flush): "));
+  measured.resyncVideoLevel = 100;
+  CHECK(t.Handled(measured, 22).empty());
+  CHECK(t.Ended().starts_with(target + reason + " (video queue 100% before flush): "));
+  measured.resyncVideoLevel = 101;
+  CHECK(CSeekTrace::Request(measured) == target + reason);
+  CHECK(t.Handled(manual, 23).empty());
+  CHECK(t.Shown(24, 2000000000) == ordinary);
 }
 
 static void TestSourceRate()
