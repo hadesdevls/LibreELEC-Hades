@@ -381,7 +381,7 @@ notes.append('Unrecognized Dolby Vision interface: reason, version and output bu
 def check_layers(where, defs, page):
     if '$VAR[HadesDVLayersShortVar]' not in alltext(page):
         fail(where + ' does not show the layer status')
-    for layers, expected in (('BL', 'BL'), ('MEL', 'BL + EL (MEL)'), ('FEL', 'BL + EL (FEL)'),
+    for layers, expected in (('BL', 'BL'), ('MEL', 'BL (MEL, EL not needed)'), ('FEL', 'BL + EL (FEL)'),
                              ('MELSKIP', 'BL (MEL, EL not needed)'),
                              ('FELGAP', 'BL (FEL, EL omitted)'), ('', ''), ('unknown', '')):
         state = {'Window(Home).Property(hades.dv.layers)': layers}

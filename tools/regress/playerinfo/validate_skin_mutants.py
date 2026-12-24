@@ -43,6 +43,9 @@ rc, out = run()
 print('unbroken copy: rc=%d %s' % (rc, out.strip().splitlines()[-1] if out.strip() else ''))
 bad = 0 if rc == 0 else 1
 mutants = [
+    ('a decoded MEL with no residual counted as reconstructed',
+     lambda: edit(V, 'MEL)">BL (MEL, $ADDON[skin.estuary 51962])', 'MEL)">BL + EL (MEL)'),
+     "Estuary HadesDVLayersVar for 'MEL'"),
     ('MEL with a skipped layer counted as reconstructed',
      lambda: edit(V, 'MELSKIP)">BL (MEL, $ADDON[skin.estuary 51962])', 'MELSKIP)">BL + EL (FEL)'),
      "Estuary HadesDVLayersVar for 'MELSKIP'"),
