@@ -3132,6 +3132,22 @@ MUT
     fi
   else rg_item check-verdict.without-9943 FAILED "9943 does not reverse"; fi
   rg_rm $S/without-9943
+  # (3.0) ... and with 9972 reversed, which must fail: the reasons of Dolby Vision that are Kodi's own strings
+  rg_fresh $S/without-9972 && cp -a $S/src/. $S/without-9972/
+  L=$RG_W/logs/check-verdict.without-9972.log
+  for later in $(settings_after 9972); do
+    patch -R -p1 -F0 -s --no-backup-if-mismatch -d $S/without-9972 < "$later" || rg_item check-verdict.without-9972 FAILED "$(basename $later) does not reverse"
+  done
+  if patch -R -p1 -F0 -s --no-backup-if-mismatch -d $S/without-9972 < "$(ls $S/le/$P/patches/LibreELEC-settings-9972-*.patch)"; then
+    rg_log "$L" $RG_PY $H/ux/check_verdict_test.py $S/without-9972/resources/lib "$K"
+    if verdict_failed_for "$L" 'Dolby Vision reason differences: ' "dv_not_native/'profile20': " \
+        "dv_not_native/'rpu': " "hdr10plus_not_dv/'rpu': "; then
+      rg_item check-verdict.without-9972 PASSED "confirmed the expected failures without 9972"
+    else
+      rg_item check-verdict.without-9972 FAILED "expected failures missing or test incomplete without 9972"
+    fi
+  else rg_item check-verdict.without-9972 FAILED "9972 does not reverse"; fi
+  rg_rm $S/without-9972
   # (2.0, issue #14) "Drivers that do not start" (system.py of LibreELEC-settings-9251, with stand-ins for Kodi and a
   # made-up computer: what is offered, what is written, every answer), and the same with 9251 reversed, which must fail
   L=$RG_W/logs/drivers-settings.log

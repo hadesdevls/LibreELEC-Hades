@@ -150,11 +150,11 @@ def dv_reasons(xml):
     for value in entries[:-1]:
         match = re.fullmatch(r'String\.IsEqual\(Window\(Home\)\.Property\(hades\.dv\.reason\),(\w+)\)',
                              value.get('condition', ''))
-        label = re.fullmatch(r'\$ADDON\[skin\.estuary (\d+)\]', value.text or '')
+        label = re.fullmatch(r'\$(ADDON\[skin\.estuary |LOCALIZE\[)(\d+)\]', value.text or '')
         if not match or not label or match[1] in reasons:
             raise ValueError(f'{xml}: unexpected or repeated reason {value.attrib}')
-        reasons[match[1]] = int(label[1])
-    check(len(reasons) >= 40 and reasons.get('unread') == 61922, f'{xml}: {len(reasons)} Dolby Vision reasons')
+        reasons[match[1]] = ('e' if label[1].startswith('ADDON') else 'k', int(label[2]))
+    check(len(reasons) >= 40 and reasons.get('unread') == ('e', 61922), f'{xml}: {len(reasons)} Dolby Vision reasons')
     check(entries[-1].get('condition') is None and entries[-1].text == '$ADDON[skin.estuary 51659]',
           f'{xml}: default reason for an unknown code')
     return reasons
@@ -162,13 +162,16 @@ def dv_reasons(xml):
 
 reasons = dv_reasons('addons/skin.estuary/xml/Variables.xml')
 check(reasons == dv_reasons('system/hades/HadesIncludes.xml'), 'Dolby Vision reasons match in other skins')
-check(hc.DV_REASON == reasons, f'Dolby Vision reason differences: {sorted(reasons.items() ^ hc.DV_REASON.items())}')
+# (3.0: some of them are Kodi's own strings)
+told = {**{r: ('e', i) for r, i in hc.DV_REASON.items()},
+        **{r: ('k', i) for r, i in getattr(hc, 'DV_REASON_KODI', {}).items()}}
+check(told == reasons, f'Dolby Vision reason differences: {sorted(reasons.items() ^ told.items())}')
 for code, fmt in (('dv_not_native', 'dv81'), ('hdr10plus_not_dv', 'hdr10')):
-    for reason, sid in [*reasons.items(), ('', 51659), ('future_reason', 51659)]:
+    for reason, said_as in [*reasons.items(), ('', ('e', 51659)), ('future_reason', ('e', 51659))]:
         arg = 'nodv' if code == 'hdr10plus_not_dv' else ('edid' if reason else '')
         info = {'hades.sum.head': 'hdr10', 'hades.sum.code': code, 'hades.sum.arg': arg, 'hades.dv.reason': reason}
         lines = hc.picture_lines(fmt, info, None)
-        check([('e', 52711), ('e', sid), ('t', '.')] in lines, f'{code}/{reason!r}: reason {sid} ({lines})')
+        check([('e', 52711), said_as, ('t', '.')] in lines, f'{code}/{reason!r}: reason {said_as[1]} ({lines})')
         if reason and fmt == 'dv81':
             check('dv.reason=' + reason in hc.picture_facts(fmt, info, None).split(),
                   f'{reason}: original code in the diagnostic report')
