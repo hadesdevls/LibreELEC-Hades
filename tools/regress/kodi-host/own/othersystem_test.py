@@ -5,7 +5,9 @@ The file of the tree under test is built as it is, but for the four paths of the
 the real hades-bootnext with the shell and the applets of the busybox of the image, on a firmware made in a folder (the
 one of boot/bootnext_test.py). Checked: the systems that it offers and which of them must be allowed at the PC first,
 the request or the BootNext that it leaves, that the restart which follows does not take the choice back, and each way
-in which it must say no. Then the tests of HadesBootState.cpp of the tree, and that they notice each of 14 changes of it.
+in which it must say no. (3.0) Also when Kodi asks which system to use at its start ("Ask which system when Hades
+starts"): once in each start of the PC, not after a restart asked from this system, and what the notes that this takes
+leave behind. Then the tests of HadesBootState.cpp of the tree, and that they notice each of 18 changes of it.
 
 usage: othersystem_test.py <Kodi tree> <hades-bootnext> <boot/bootnext_test.py> <busybox> <googletest, built> <work>
 """
@@ -39,6 +41,7 @@ struct CLog
 MAIN = """#include "platform/linux/HadesFirmwareBoot.h"
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 using namespace KODI::PLATFORM::LINUX::HADESBOOT;
 int main(int argc, char** argv)
 {
@@ -46,10 +49,15 @@ int main(int argc, char** argv)
   const auto& systems = OtherSystems();
   for (const auto& s : systems)
     std::printf("system %s %d %s\\n", s.number.c_str(), s.allowed, s.name.c_str());
-  if (argc > 1)
+  const std::string word = argc > 1 ? argv[1] : "";
+  if (word == "ask" || word == "quiet")
+    std::printf("asks %d\\n", AskAtThisStart(word == "ask"));
+  else if (word == "windows")
+    std::printf("prepared %d\\n", SetWindowsForNextStart());
+  else if (!word.empty() && word != "none")
     std::printf("prepared %d\\n", PrepareOtherSystem(systems.at(std::atoi(argv[1]))));
   if (argc > 2)
-    KeepThisStartForReboot();
+    KeepThisStartForReboot(std::string(argv[2]) == "noted");
 }
 """
 
@@ -69,6 +77,11 @@ MUTATIONS = [
     ("K12", "(c >= 'a' && c <= 'f')", "(c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')"),
     ("K13", 'state == "yes", Value(value)', 'state != "no", Value(value)'),
     ("K14", '(other.allowed ? "" : " (allowed at the PC first)")', '""'),
+    ("K15", "  if (!on)\n    return StartQuestion::OFF;\n", ""),
+    ("K16", "  if (!first)\n    return StartQuestion::NOT_FIRST;\n", ""),
+    ("K17", "  if (restarted)\n    return StartQuestion::RESTARTED;\n", ""),
+    ("K18", "return OffersWindows(state) || OffersOthers(state) ? StartQuestion::ASK : StartQuestion::NO_OTHER;",
+     "return OffersOthers(state) ? StartQuestion::ASK : StartQuestion::NO_OTHER;"),
 ]
 ENV = {"PATH": str(WORK / "bin"), "LC_ALL": "C", "TMPDIR": str(WORK / "tmp"), "HADES_EFIVARS": str(WORK / "vars"),
        "HADES_BOOTNEXT_STATE": str(WORK / "state"), "HADES_SEAL": str(WORK / "seal"),
@@ -97,6 +110,8 @@ def build():
                      ('HELPER = "/usr/lib/libreelec/hades-bootnext"', 'HELPER = "%s/script"' % WORK),
                      ('"/bin/sh /usr/lib/libreelec/hades-bootnext windows 2>&1"', '"%s/bin/sh %s/script windows 2>&1"' % (WORK, WORK)),
                      ("/usr/lib/libreelec/hades-bootnext again", "%s/script again" % WORK),
+                     ('"/run/hades-kodi-started"', '"%s/run.d/started"' % WORK),
+                     ('"/storage/.cache/hades-restarted"', '"%s/cache/restarted"' % WORK),
                      ('("/bin/sh " + ', '("%s/bin/sh " + ' % WORK)):
         if text.count(old) != 1:
             sys.exit("FAIL: HadesFirmwareBoot.cpp holds %s %d times" % (old, text.count(old)))
@@ -128,7 +143,9 @@ def start(seal, entries=None):
     (WORK / "mounts").write_text("root / squashfs ro 0 0\n/dev/sdx1 /flash vfat ro 0 0\n/dev/sdx2 /storage ext4 rw 0 0\n"
                                  "efivarfs %s/vars efivarfs rw 0 0\n" % WORK)
     (WORK / "seal").write_text(seal)
-    subprocess.run([BUSYBOX, "sh", WORK / "script", "status", "--save"], env=ENV, stdout=subprocess.DEVNULL, check=True)
+    r = subprocess.run([BUSYBOX, "sh", WORK / "script", "status", "--save"], env=ENV, stdout=subprocess.DEVNULL)
+    if r.returncode != (0 not in entries):  # (it ends with 1 where there is no entry of Windows, here Boot0000)
+        sys.exit("FAIL: hades-bootnext status ended with %d" % r.returncode)
 
 
 def kodi(*words):
@@ -182,6 +199,67 @@ def contract():
     check(out == ["windows 1"] and "'Restart into another system' is not shown" in log, "no other system: not offered", out, log)
 
 
+def question():
+    """when Kodi asks which system to use: a start of the PC is run.d/ empty, and cache/ is what it keeps"""
+    def power_on():
+        shutil.rmtree(WORK / "run.d", ignore_errors=True)
+        (WORK / "run.d").mkdir()
+    (WORK / "cache").mkdir()
+    note = WORK / "cache/restarted"
+    start(F["SEALED"])
+    power_on()
+    out, log = kodi("ask")
+    check(out[-1] == "asks 1" and "is asked at this start" in log, "on: the first start of Kodi asks", out, log)
+    out, log = kodi("ask", "noted")
+    check(out[-1] == "asks 0" and "only Kodi was restarted" in log, "Kodi restarted: not asked again", out, log)
+    check(note.is_file() and next_start() == 3, "Reboot: it comes back to this system, and leaves its note", log)
+    power_on()
+    out, log = kodi("ask")
+    check(out[-1] == "asks 0" and "asked from this system" in log and not note.exists(),
+          "the start after Reboot does not ask, and uses the note up", out, log)
+    power_on()
+    out, log = kodi("ask")
+    check(out[-1] == "asks 1", "and the one after that asks", out, log)
+
+    start(F["SEALED_STEAM"])
+    out, log = kodi("0", "noted")
+    check(out[-1] == "prepared 1" and not note.exists(), "on the way to another system: no note", out, log)
+    start(F["SEALED"])
+    out, log = kodi("0", "noted")
+    check(out[-1] == "prepared 1" and request() and not note.exists(), "nor to one that is asked for at the PC first", out, log)
+    start(F["SEALED"])
+    out, log = kodi("windows", "noted")
+    check(out[-1] == "prepared 1" and next_start() == 0 and not note.exists(), "nor to Windows", out, log)
+
+    power_on()
+    start(F["SEALED"])
+    out, log = kodi("quiet", "plain")
+    check(out[-1] == "asks 0" and "asked" not in log and not note.exists(), "off: not asked, and nothing kept or said", out, log)
+    out, log = kodi("ask")
+    check(out[-1] == "asks 0", "turned on while Hades runs: a restart of Kodi does not ask", out, log)
+    note.touch()
+    power_on()
+    out, log = kodi("quiet")
+    check(out[-1] == "asks 0" and not note.exists(), "off: a note of before is used up too", out, log)
+
+    power_on()
+    (WORK / "run.d").rmdir()
+    out, log = kodi("ask")
+    check(out[-1] == "asks 0", "where it cannot be known whether Kodi started already, it does not ask", out, log)
+    shutil.rmtree(WORK / "cache")
+    out, log = kodi("none", "noted")
+    check(next_start() == 3 and "no note of this restart" in log and out == ["windows 1", *out[1:]],
+          "a note that cannot be left: the restart goes on", out, log)
+    (WORK / "cache").mkdir()
+    power_on()
+    start(F["SEALED"], {0: F["WINDOWS"], 3: F["HADES"]})
+    check(kodi("ask")[0][-1] == "asks 1", "Windows alone is asked for too")
+    power_on()
+    start(F["SEALED"], {3: F["HADES"]})
+    out, log = kodi("ask")
+    check(out[-1] == "asks 0" and "no other" in log, "no other system: not asked", out, log)
+
+
 def units(name, text):
     """the tests of the tree with this HadesBootState.cpp: the names of those that fail, and whether the run is sound"""
     source, program = WORK / "ut" / (name + ".cpp"), WORK / "ut" / name
@@ -204,6 +282,7 @@ def main():
     WORK.mkdir(parents=True)
     build()
     contract()
+    question()
     text = (LINUX / "HadesBootState.cpp").read_text(encoding="utf-8")
     wrong, sound = units("tree", text)
     check(sound and not wrong, "the tests of HadesBootState.cpp", wrong)
