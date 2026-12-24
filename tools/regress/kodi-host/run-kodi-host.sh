@@ -4418,19 +4418,21 @@ mode48_objects() (
   export CCACHE_NODIRECT=1 CCACHE_COMPILERCHECK=content
   printf '%s\n' "$2" "$PWD" > inputs || exit 1
   for src in "${sources[@]}"; do
-    "$cc" $CXX $SAN $def -DHAVE_DVBRIDGE -DFMT_HEADER_ONLY -isystem "$FMT" -I inc -I . -I "$H/mode48" \
+    "$cc" $CXX $san $def -DHAVE_DVBRIDGE -DFMT_HEADER_ONLY -isystem "$FMT" -I inc -I . -I "$H/mode48" \
       -I "$RG_W/mode48-k" -I xbmc "-fdebug-prefix-map=$PWD=." -c "$src" -o "${src##*/}.o" || exit 1
     objects+=("${src##*/}.o")
   done
-  $CXX $SAN "${objects[@]}" -o t
+  $CXX $san "${objects[@]}" -o t
 )
 mode48_build() { # <before|now> <tree> <dir>: Kodi's choice, of the code before the setting or of the tree
-  local def="" extra=""
+  local def="" extra="" san=$SAN
   [ "$1" = now ] && { def=-DMODE48_NOW; extra=$3/now/Mode48Trial.cpp; }
+  # (3.0: a broken copy only has to fail, which it does twelve times sooner without the sanitizers)
+  [ "$2" = "$KT" ] || san=-O2
   # (the code of the tree is built as Kodi's is, without -Werror; the test's own files have no warning)
   $RG_PY "$H/mode48/prep.py" "$2" "$3/$1" "$1" || return 1
   if [ -n "$mode48_cache" ]; then mode48_objects "$@"; return; fi
-  $CXX $SAN $def -DHAVE_DVBRIDGE -DFMT_HEADER_ONLY -isystem "$FMT" -I "$3/$1/inc" -I "$3/$1" -I $H/mode48 \
+  $CXX $san $def -DHAVE_DVBRIDGE -DFMT_HEADER_ONLY -isystem "$FMT" -I "$3/$1/inc" -I "$3/$1" -I $H/mode48 \
       -I "$RG_W/mode48-k" -I "$2/xbmc" $H/mode48/mode48_choice.cpp "$3/$1/Resolution.cpp" "$3/$1/extracted.cpp" \
       $extra -o "$3/$1/t"
 }
