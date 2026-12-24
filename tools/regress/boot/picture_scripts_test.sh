@@ -136,11 +136,11 @@ check "notice: held on the displays: nothing to clear from the frame buffer, and
 system 2; language es_mx; ARG= run dn
 check "notice: a language was chosen: in that one" "$(scene)" "$(echo "$rule" | sed 's/lang en_gb/lang es_mx/')"
 system 2; language es_es; printf 'card0-HDMI-A-2\tLG TV SSCR2\n' > "$T/answer-which"; ARG= run dn
-check "notice: the display that Kodi takes is known: that one says so, and the others name it" "$(calls)/$(scene)" "show scene kodi|/layout plain|lang es_es|title 34753|line 34754 LG TV SSCR2|on card0-HDMI-A-2|layout card|splash /usr/share/splash/splash fit|card tv on|cardtitle 34752|"
+check "notice: the display that Kodi takes is known: that one says so, and the others name it" "$(calls)/$(scene)" "show scene kodi|/layout card|lang es_es|splash /usr/share/splash/splash fit|card tv plain|cardtitle 34753|cardline 34754 LG TV SSCR2|on card0-HDMI-A-2|layout card|splash /usr/share/splash/splash fit|card tv on|cardtitle 34752|"
 system 2; language es_es; printf 'card0-HDMI-A-2\t\n' > "$T/answer-which"; ARG= run dn
-check "notice: it has no name: the others say that LibreELEC Hades shows on one" "$(scene | cut -d'|' -f3,4)" "title 34753|line 34755"
+check "notice: it has no name: the others say that LibreELEC Hades shows on one" "$(scene | cut -d'|' -f3-6)" "splash /usr/share/splash/splash fit|card tv plain|cardtitle 34753|cardline 34755"
 system 2; printf 'card0-HDMI-A-2\tLG TV SSCR2\n' > "$T/answer-which"; ARG= run dn
-check "notice: the same in English, and in nothing else, where none was chosen" "$(scene)" "layout plain|lang en_gb|title 34753|line 34754 LG TV SSCR2|on card0-HDMI-A-2|layout card|splash /usr/share/splash/splash fit|card tv on|cardtitle 34752|"
+check "notice: the same in English, and in nothing else, where none was chosen" "$(scene)" "layout card|lang en_gb|splash /usr/share/splash/splash fit|card tv plain|cardtitle 34753|cardline 34754 LG TV SSCR2|on card0-HDMI-A-2|layout card|splash /usr/share/splash/splash fit|card tv on|cardtitle 34752|"
 system 2; printf 'card0-HDMI-A-2\tLG TV SSCR2\n' > "$T/answer-which"; echo "no a driver refused" > "$T/answer-show"; ARG= run dn
 check "notice: one picture for all of them: the card that names none, also where the display is known" "$(calls)/$(scene)" "show scene kodi|fb scene|/$rule"
 system 2; echo "ok fb 2 display(s) of 1920x1080" > "$T/answer-show"; ARG= run dn

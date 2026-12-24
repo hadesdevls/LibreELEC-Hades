@@ -229,8 +229,8 @@ SCREENS = {
                      'line\t34794\t/storage/backup/20261222180313-LibreELEC-backup.tar.not-restored.txt', 'count\t30'],
     'half-restored': ['layout\tring', 'title\t34792', 'line\t34795', 'count\t30'],
     'here': ['layout\tcard', 'card\ttv\ton', 'cardtitle\t34752'],
-    'there': ['layout\tplain', 'title\t34753', 'line\t34754\tLG TV SSCR2'],
-    'there-no-name': ['layout\tplain', 'title\t34753', 'line\t34755'],
+    'there': ['layout\tcard', 'card\ttv\tplain', 'cardtitle\t34753', 'cardline\t34754\tLG TV SSCR2'],
+    'there-no-name': ['layout\tcard', 'card\ttv\tplain', 'cardtitle\t34753', 'cardline\t34755'],
     'one': ['layout\tcard', 'card\ttv\tplain', 'cardtitle\t34755', 'cardline\t34756'],
     'failed': ['layout\tside', 'title\t34757', 'line\t34758', 'card\tagain\tplain', 'cardtitle\t34759', 'cardline\t34760',
                'card\treport\tplain', 'cardtitle\t34761', 'cardline\t34762'] + HELP +
