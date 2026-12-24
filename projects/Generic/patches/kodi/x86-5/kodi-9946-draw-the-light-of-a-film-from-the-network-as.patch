@@ -1,0 +1,527 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:20:25 +0000
+Subject: [PATCH] [Hades][DV] Draw the light of a film from the network as it
+ plays
+
+The graph of the light of a film was only for a file on a disk of the
+device, which is read ahead in the background. A film from a network
+share or from the internet had none, and those are most of them: a
+second reading would take from the player's own.
+
+The metadata of each picture shown are at hand. DoviL1Seen.h keeps
+their brightest point and their average light by the second of the
+film, with a comparison and an addition per picture, and the graph is
+drawn from that every five seconds while the player information is
+open, on a thread of its own. What has not played stays empty.
+
+A picture converted to HDR10 or SDR gives its light too, so the page
+says the light of the scene also on a display without Dolby Vision.
+The colours of the graph are now those of the analyser.
+---
+ .../resources/strings.po                      |   4 +
+ .../resource.language.es_ar/strings.po        |   4 +
+ .../resource.language.es_es/strings.po        |   4 +
+ .../resource.language.es_mx/strings.po        |   4 +
+ system/settings/settings.xml                  |   2 +-
+ .../VideoPlayer/DVDDemuxers/CMakeLists.txt    |   1 +
+ .../VideoPlayer/DVDDemuxers/DoviL1Graph.cpp   |  68 ++++++++++-
+ .../VideoPlayer/DVDDemuxers/DoviL1Graph.h     |  12 +-
+ .../DVDDemuxers/DoviL1GraphDraw.cpp           |   9 +-
+ .../VideoPlayer/DVDDemuxers/DoviL1Seen.h      | 106 ++++++++++++++++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  43 +++++++
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   7 ++
+ 12 files changed, 254 insertions(+), 10 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Seen.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 785b5cef3ce9a7a9d240b4d25b669fa38870a167..c64d604cdbd97bb26afc81dbaedc834d17891884 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -36000,3 +36000,7 @@ msgstr ""
+ msgctxt "#67422"
+ msgid "sound {0:s} s earlier"
+ msgstr ""
++
++msgctxt "#67423"
++msgid "Draws the light of a Dolby Vision film on the Dolby Vision page of the player information (key O): the brightest frame and the average light of each moment, from the metadata of every frame. A film on a disk of this device is drawn whole: it is read once in the background, at the lowest priority and at a bounded rate, and the result is kept for the next time. One from your network or from the internet is drawn as it plays, and nothing more is read for it."
++msgstr ""
+diff --git a/system/language-overlay/resource.language.es_ar/strings.po b/system/language-overlay/resource.language.es_ar/strings.po
+index 7e3b282050033e6c2d1342021ee719ba847f2e4a..a6c31765f0fed6814d3d4e4368de0342448744c7 100644
+--- a/system/language-overlay/resource.language.es_ar/strings.po
++++ b/system/language-overlay/resource.language.es_ar/strings.po
+@@ -9083,3 +9083,7 @@ msgstr "sonido {0:s} s después"
+ msgctxt "#67422"
+ msgid "sound {0:s} s earlier"
+ msgstr "sonido {0:s} s antes"
++
++msgctxt "#67423"
++msgid "Draws the light of a Dolby Vision film on the Dolby Vision page of the player information (key O): the brightest frame and the average light of each moment, from the metadata of every frame. A film on a disk of this device is drawn whole: it is read once in the background, at the lowest priority and at a bounded rate, and the result is kept for the next time. One from your network or from the internet is drawn as it plays, and nothing more is read for it."
++msgstr "Dibuja la luz de una película Dolby Vision en la página Dolby Vision de la información de reproducción (tecla O): el fotograma más brillante y la luz media de cada momento, sacados de los metadatos de cada fotograma. Si la película está en un disco de este equipo, se dibuja entera: se lee una vez en segundo plano, con la prioridad más baja y a una velocidad limitada, y el resultado se guarda para la próxima vez. Si viene de tu red o de internet, se dibuja a medida que la ves, sin leer nada más."
+diff --git a/system/language-overlay/resource.language.es_es/strings.po b/system/language-overlay/resource.language.es_es/strings.po
+index 1213af9f41c2b1490d04130ef4a2dfc79012434a..c7fe07fdd05c151b9da109b80d0c608c70ef5c08 100644
+--- a/system/language-overlay/resource.language.es_es/strings.po
++++ b/system/language-overlay/resource.language.es_es/strings.po
+@@ -3855,3 +3855,7 @@ msgstr "sonido {0:s} s después"
+ msgctxt "#67422"
+ msgid "sound {0:s} s earlier"
+ msgstr "sonido {0:s} s antes"
++
++msgctxt "#67423"
++msgid "Draws the light of a Dolby Vision film on the Dolby Vision page of the player information (key O): the brightest frame and the average light of each moment, from the metadata of every frame. A film on a disk of this device is drawn whole: it is read once in the background, at the lowest priority and at a bounded rate, and the result is kept for the next time. One from your network or from the internet is drawn as it plays, and nothing more is read for it."
++msgstr "Dibuja la luz de una película Dolby Vision en la página Dolby Vision de la información de reproducción (tecla O): el fotograma más brillante y la luz media de cada momento, sacados de los metadatos de cada fotograma. Si la película está en un disco de este equipo, se dibuja entera: se lee una vez en segundo plano, con la prioridad más baja y a una velocidad limitada, y el resultado se guarda para la próxima vez. Si viene de tu red o de internet, se dibuja a medida que la ves, sin leer nada más."
+diff --git a/system/language-overlay/resource.language.es_mx/strings.po b/system/language-overlay/resource.language.es_mx/strings.po
+index fe95c03cfc15697ab55ecac15273a5595198464c..de6e0efaac628d825e703ded11df7ea35a3ab5eb 100644
+--- a/system/language-overlay/resource.language.es_mx/strings.po
++++ b/system/language-overlay/resource.language.es_mx/strings.po
+@@ -4699,3 +4699,7 @@ msgstr "sonido {0:s} s después"
+ msgctxt "#67422"
+ msgid "sound {0:s} s earlier"
+ msgstr "sonido {0:s} s antes"
++
++msgctxt "#67423"
++msgid "Draws the light of a Dolby Vision film on the Dolby Vision page of the player information (key O): the brightest frame and the average light of each moment, from the metadata of every frame. A film on a disk of this device is drawn whole: it is read once in the background, at the lowest priority and at a bounded rate, and the result is kept for the next time. One from your network or from the internet is drawn as it plays, and nothing more is read for it."
++msgstr "Dibuja la luz de una película Dolby Vision en la página Dolby Vision de la información de reproducción (tecla O): el fotograma más brillante y la luz media de cada momento, tomados de los metadatos de cada fotograma. Si la película está en un disco de este equipo, se dibuja entera: se lee una vez en segundo plano, con la prioridad más baja y a una velocidad limitada, y el resultado se guarda para la próxima vez. Si viene de tu red o de internet, se dibuja a medida que la ves, sin leer nada más."
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 8a0693024350d6f236134d18aef629954bf9bb86..84e87ed432fb3c81ee69d24e72173378bf145c2f 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -4383,7 +4383,7 @@
+       <!-- Hades: the brightness of a whole Dolby Vision film on a disk of this device, measured in the
+            background from the level 1 metadata of its frames and drawn on the Dolby Vision page of the
+            player information (xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.h) -->
+-      <setting id="videoplayer.hadesbrightnessgraph" type="boolean" label="63720" help="63721">
++      <setting id="videoplayer.hadesbrightnessgraph" type="boolean" label="63720" help="67423">
+         <requirement>
+           <and>
+             <condition>HAVE_GBM</condition>
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt
+index 3767b5feb5730d2fb2120e2ddb54691200dc7e40..5d72837656d02c384e06f2b2b45a4fa25b5d706c 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt
+@@ -62,6 +62,7 @@ if(ENABLE_DVBRIDGE)
+   list(APPEND HEADERS DVLayerMerge.h
+                       DVHdr10Plus.h
+                       DoviL1Graph.h
++                      DoviL1Seen.h
+                       DoviRpuL1.h
+                       StreamGroupStreams.h)
+ endif()
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp
+index 0d960f864544393efc90aabf13efcab3b3fb1879..1581d4228ff6c64a67d3b63b7e4764072b15aa4e 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp
+@@ -15,6 +15,7 @@
+ #include "Util.h"
+ #include "filesystem/File.h"
+ #include "filesystem/SpecialProtocol.h"
++#include "jobs/JobManager.h"
+ #include "messaging/ApplicationMessenger.h"
+ #include "pictures/Picture.h"
+ #include "settings/Settings.h"
+@@ -30,6 +31,7 @@
+ #include <cmath>
+ #include <mutex>
+ #include <thread>
++#include <utility>
+ 
+ #include <fcntl.h>
+ #include <sys/resource.h>
+@@ -61,6 +63,12 @@ std::thread g_reader;
+ std::atomic<bool> g_abort{false};
+ std::atomic<unsigned int> g_generation{
+     0}; // each file started: what a reader still publishing is checked against
++// Hades: the film is measured whole, or was; else it is drawn as it has played
++std::atomic<bool> g_whole{false};
++std::atomic<bool> g_drawing{false}; // an image of it is being made
++std::mutex g_seenLock; // the name of the last one, which goes when the film stops
++std::string g_seenImage;
++int g_seenVersion{0};
+ 
+ std::string CacheFolder()
+ {
+@@ -82,6 +90,15 @@ void ClearProperties()
+                                                std::string("ClearProperty(") + key + ",home)");
+ }
+ 
++//! The figures of a series, for its rows
++void SetFigures(const L1Series& s, double duration)
++{
++  SetHomeProperty("hades.l1graph.peak", std::to_string(std::lround(PqToNits(s.peakPq))));
++  SetHomeProperty("hades.l1graph.mean",
++                  std::to_string(std::lround(PqToNits(static_cast<unsigned int>(s.meanAvgPq)))));
++  SetHomeProperty("hades.l1graph.duration", std::to_string(std::lround(duration)));
++}
++
+ //! The image of the series written (a new name each time, so that the interface does not keep an older one
+ //! from its texture cache) and the properties set; false if another file started meanwhile
+ bool Publish(const std::string& key,
+@@ -110,10 +127,7 @@ bool Publish(const std::string& key,
+   if (g_generation != generation)
+     return false;
+   SetHomeProperty("hades.l1graph.progress", std::to_string(progress));
+-  SetHomeProperty("hades.l1graph.peak", std::to_string(std::lround(PqToNits(s.peakPq))));
+-  SetHomeProperty("hades.l1graph.mean",
+-                  std::to_string(std::lround(PqToNits(static_cast<unsigned int>(s.meanAvgPq)))));
+-  SetHomeProperty("hades.l1graph.duration", std::to_string(std::lround(duration)));
++  SetFigures(s, duration);
+   SetHomeProperty("hades.l1graph", image);
+   return true;
+ }
+@@ -204,7 +218,10 @@ void Read(std::string path, std::string key, std::string cacheFile, unsigned int
+   Source src;
+   src.fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+   if (src.fd < 0)
++  {
++    g_whole = false;
+     return;
++  }
+   struct stat st;
+   if (fstat(src.fd, &st) != 0)
+   {
+@@ -319,6 +336,8 @@ void Read(std::string path, std::string key, std::string cacheFile, unsigned int
+ 
+   if (notDolbyVision)
+   {
++    // (one whose Dolby Vision is made here, from HDR10+ or measured, has light to draw all the same)
++    g_whole = false;
+     CLog::Log(LOGDEBUG, "Brightness graph: {} has no Dolby Vision RPU in its first {} packets",
+               CURL::GetRedacted(path), PACKETS_WITHOUT_RPU);
+     return;
+@@ -383,12 +402,14 @@ void CL1Graph::Started(const CFileItem& item)
+     if (XFILE::CFile().LoadFile(cacheFile, data) > 0 &&
+         Deserialize(std::string(data.begin(), data.end()), series))
+     {
++      g_whole = true;
+       Publish(key, generation, FINAL, -1, series, static_cast<double>(series.buckets.size()), 100);
+       return;
+     }
+   }
+   std::unique_lock lock(g_lock);
+   g_abort = false;
++  g_whole = true;
+   g_reader = std::thread(Read, local, key, cacheFile, generation);
+ }
+ 
+@@ -400,7 +421,46 @@ void CL1Graph::Stopped()
+   if (g_reader.joinable())
+     g_reader.join();
+   g_abort = false;
++  g_whole = false;
++  {
++    std::unique_lock seen(g_seenLock);
++    if (!g_seenImage.empty())
++      XFILE::CFile::Delete(std::exchange(g_seenImage, {}));
++  }
+   ClearProperties();
+ }
+ 
++void CL1Graph::ShowSeen(const L1Series& seen, double duration)
++{
++  if (g_whole || g_drawing.exchange(true))
++    return;
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  if (!settings || !settings->GetBool(SETTING))
++  {
++    g_drawing = false;
++    return;
++  }
++  CServiceBroker::GetJobManager()->Submit(
++      [series = seen, duration, generation = g_generation.load()]() mutable
++      {
++        Finish(series);
++        const std::vector<uint8_t> px = Draw(series, duration, WIDTH, HEIGHT);
++        std::unique_lock lock(g_seenLock);
++        const std::string image =
++            StringUtils::Format("special://temp/hades-brightness-seen-{}.png", ++g_seenVersion);
++        // (the film may have stopped, or another begun, since this was asked)
++        if (g_generation == generation &&
++            CPicture::CreateThumbnailFromSurface(px.data(), WIDTH, HEIGHT, WIDTH * 4, image))
++        {
++          if (!g_seenImage.empty())
++            XFILE::CFile::Delete(g_seenImage);
++          g_seenImage = image;
++          SetFigures(series, duration);
++          SetHomeProperty("hades.l1graph", image);
++        }
++        lock.unlock();
++        g_drawing = false;
++      });
++}
++
+ } // namespace KODI::DOVI
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.h
+index 95ad1f3697262800ec455cc0cddb58e8f63f9ceb..c45e6316d6aed2d62ffcae758d4ef64436aef8d6 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.h
+@@ -45,8 +45,11 @@ struct L1Series
+  * the background, at the lowest CPU and disk priority and at a bounded rate, that measures it and shows the
+  * part measured as it goes. It stops when the file stops.
+  *
++ * Hades: a film from anywhere else is drawn as it has played, from the metadata of the pictures shown
++ * (DoviL1Seen.h), while the player information is open: ShowSeen().
++ *
+  * The interface reads it from properties of the home window: hades.l1graph (the image), hades.l1graph.progress
+- * (0-100), hades.l1graph.peak and hades.l1graph.mean (nits, whole numbers), hades.l1graph.duration (seconds of
++ * (0-100; empty for one drawn as it has played), hades.l1graph.peak and hades.l1graph.mean (nits, whole numbers), hades.l1graph.duration (seconds of
+  * film the graph spans).
+  */
+ class CL1Graph
+@@ -58,6 +61,13 @@ public:
+   //! within one read of 1 MiB or 50 ms of its pacing)
+   static void Stopped();
+ 
++  /*!
++   * \brief Hades: shows a film as it has played, on another thread; nothing where the whole of it is
++   * measured, where the setting is off or while the image before is still being made
++   * \param duration of the film in seconds; 0 where it is not known
++   */
++  static void ShowSeen(const L1Series& seen, double duration);
++
+   //! A frame's level 1 PQ codes, \p seconds into the film, added to the series (for the reader and the tests)
+   static void Add(L1Series& series, double seconds, uint16_t maxPq, uint16_t avgPq);
+   //! The film's figures once every frame is in: peakPq and meanAvgPq
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1GraphDraw.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1GraphDraw.cpp
+index e018ce0ddf81ba133da525000c42d276b1d423ad..715832c83cb27ed1946c577c8143778826b4a806 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1GraphDraw.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1GraphDraw.cpp
+@@ -119,15 +119,16 @@ std::vector<uint8_t> CL1Graph::Draw(const L1Series& series, double duration, int
+     }
+     const int avgRow = row(static_cast<unsigned int>(sum / count));
+     for (int y = avgRow; y < height; ++y)
+-      put(x, y, 230, 150, 40, 210); // the mean light, filled (amber)
++      put(x, y, 142, 153, 173,
++          210); // the mean light, filled (the grey blue of the film's own light)
+     const int top = row(maxPq);
+-    // the brightest frame, a line joined to the column before (light blue)
++    // the brightest frame, a line joined to the column before (the warm white of Hades)
+     const int a = lastTop < 0 ? top : std::min(top, lastTop);
+     const int b = lastTop < 0 ? top : std::max(top, lastTop);
+     for (int y = a; y <= b; ++y)
+     {
+-      put(x, y, 120, 200, 255, 255);
+-      put(x, y + 1, 120, 200, 255, 255);
++      put(x, y, 255, 222, 179, 255);
++      put(x, y + 1, 255, 222, 179, 255);
+     }
+     lastTop = top;
+   }
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Seen.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Seen.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e7d0f8d1a66fa5ae93fc713100f671aadbbb2d21
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Seen.h
+@@ -0,0 +1,106 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "DoviL1Graph.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <limits>
++
++namespace KODI::DOVI
++{
++
++/*!
++ * \brief Hades: the light of a film as it has played, for one that is not read ahead (CL1Graph): from a
++ * network share or from the internet, where a second reading would compete with the player's own.
++ *
++ * Each picture shown gives its level 1 metadata, which are at hand: a comparison and an addition. Twice a
++ * second what came in goes to its second of the film. All on the thread that presents the pictures.
++ */
++class CL1Seen
++{
++public:
++  //! A picture was shown: the brightest point and the average of its level 1, as 12-bit PQ codes
++  void Picture(int maxPq, int avgPq)
++  {
++    if (maxPq < 0 || avgPq < 0)
++      return;
++    m_max = std::max(m_max, static_cast<uint16_t>(std::min(maxPq, 4095)));
++    m_sum += static_cast<uint32_t>(std::min(avgPq, 4095));
++    ++m_count;
++  }
++
++  /*!
++   * \brief The pictures since the last look belong to this moment of the film
++   * \param video its number; another one begins again, and 0 is none
++   * \param seeks a count that a jump raises: what came before it belongs to no known moment
++   * \param film seconds
++   * \param steady it plays at its own speed: not paused, nor on its way to another place
++   */
++  void Look(unsigned int video, unsigned int seeks, double film, bool steady)
++  {
++    if (video != m_video)
++    {
++      m_series = {};
++      m_second = NONE;
++      m_new = false;
++    }
++    const bool same = video == m_video && seeks == m_seeks;
++    m_video = video;
++    m_seeks = seeks;
++    if (video != 0 && same && steady && m_count != 0 && film >= 0.0 && film < LONGEST)
++    {
++      // (half of the time between two looks before now, where these pictures are)
++      const size_t second = static_cast<size_t>(std::max(film - 0.25, 0.0));
++      if (m_series.buckets.size() <= second)
++        m_series.buckets.resize(second + 1);
++      L1Series::Bucket& bucket = m_series.buckets[second];
++      // seen before: its average is counted again, not twice
++      if (second != m_second && bucket.count != 0)
++      {
++        m_series.frames -= bucket.count;
++        bucket.avgSum = 0;
++        bucket.count = 0;
++      }
++      m_second = second;
++      bucket.maxPq = std::max(bucket.maxPq, m_max);
++      bucket.avgSum += m_sum;
++      bucket.count += m_count;
++      m_series.frames += m_count;
++      m_new = true;
++    }
++    m_max = 0;
++    m_sum = 0;
++    m_count = 0;
++  }
++
++  const L1Series& Series() const { return m_series; }
++  //! Whether anything came in since the last time this was asked
++  bool TakeNew()
++  {
++    const bool any = m_new;
++    m_new = false;
++    return any;
++  }
++
++private:
++  static constexpr size_t NONE = std::numeric_limits<size_t>::max();
++  static constexpr double LONGEST = 48.0 * 3600.0; //!< (CL1Graph::Add(): longer is not a film)
++  L1Series m_series;
++  unsigned int m_video = 0;
++  unsigned int m_seeks = 0;
++  size_t m_second = NONE;
++  bool m_new = false;
++  uint16_t m_max = 0;
++  uint32_t m_sum = 0;
++  uint32_t m_count = 0;
++};
++
++} // namespace KODI::DOVI
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 646208039e4f20cba8b109e756f8ab1ba8d4fd7e..4fadd0d2f1ce7b837df372ea58d7e8f610ddab3a 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -37,6 +37,7 @@
+ #include "cores/RetroPlayer/rendering/VideoRenderers/RPRendererOpenGLES.h"
+ #include "cores/VideoPlayer/DVDCodecs/DVDFactoryCodec.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.h"
++#include "cores/VideoPlayer/DVDDemuxers/DoviL1Graph.h"
+ #include "cores/VideoPlayer/Process/gbm/ProcessInfoGBM.h"
+ #include "cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h"
+ #include "cores/VideoSettings.h"
+@@ -7205,6 +7206,20 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+                 m_dvConvertWithout, false, false);
+   m_dvConvertShown = std::chrono::steady_clock::now();
+   m_conversionCopied = true;
++  // Hades: the light of this picture, for the player information (once for a picture shown again)
++  if (reconstructed && (serial == 0 || serial != m_convertLightSerial))
++  {
++    m_convertLightSerial = serial;
++    dvbridge_level1 light{};
++    if (dvbridge_level1_effective(metadata.Data(), metadata.Size(), &light))
++    {
++      m_convertLight = {static_cast<int>(light.l1[0]), static_cast<int>(light.l1[1]),
++                        static_cast<int>(light.l1[2])};
++      m_lightSeen.Picture(m_convertLight[1], m_convertLight[2]);
++    }
++    else
++      m_convertLight = {-1, -1, -1};
++  }
+   // Hades: a picture that the bridge drew, not one shown again (the same serial: the pause, each
+   // refresh), for the power profile of the GPU (GPUPOWER)
+   if (reconstructed && m_gpuPower && (serial == 0 || serial != m_gpuPowerSerial))
+@@ -15373,6 +15388,14 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+     if (depth == DVDepth::EIGHT)
+       info["hades.dv.depthwhy"] = HDRShallowWhy();
+   }
++  // Hades: a picture converted to HDR10 or SDR has the light of its scene too
++  if (converted && m_convertLight[0] >= 0)
++  {
++    const auto& l1 = m_convertLight; // (min, max, avg)
++    info["hades.dv.l1"] = StringUtils::Format("{:.4f} / {:.0f} / {:.0f}", PQToNits(l1[0]),
++                                              PQToNits(l1[2]), PQToNits(l1[1]));
++    info["hades.dv.l1pq"] = StringUtils::Format("{} / {} / {}", l1[0], l1[2], l1[1]);
++  }
+   if (native && m_dvBridge && m_dvBridge->GetPresentedDetail().valid)
+   {
+     const auto& d = m_dvBridge->GetPresentedDetail();
+@@ -15796,6 +15819,20 @@ void CWinSystemGbmGLESContext::WatchPlayback(const std::map<std::string, std::st
+     facts.seeks = m_dvStepSeeks.load(std::memory_order_relaxed);
+   }
+   KODI::UTILS::CPlaybackWatch::Get().Look(facts, now);
++
++  // Hades: ... and the light of the film as it plays, drawn while the player information is open: at once
++  // when it opens, and then every few seconds (CL1Graph::ShowSeen())
++  const bool steady = facts.video != 0 && !player->IsPaused() && player->GetPlaySpeed() == 1.0f &&
++                      !CServiceBroker::GetDataCacheCore().IsSeeking();
++  m_lightSeen.Look(facts.video, facts.seeks, facts.video ? player->GetTime() / 1000.0 : 0.0,
++                   steady);
++  if (!m_playerInfoPage)
++    m_lightDrawn = {};
++  else if (now - m_lightDrawn >= std::chrono::seconds(5) && m_lightSeen.TakeNew())
++  {
++    m_lightDrawn = now;
++    KODI::DOVI::CL1Graph::ShowSeen(m_lightSeen.Series(), player->GetTotalTime() / 1000.0);
++  }
+ }
+ 
+ void CWinSystemGbmGLESContext::UpdateMiniInfo(unsigned int video,
+@@ -18102,6 +18139,12 @@ void CWinSystemGbmGLESContext::DVBridgeFrameShown(bool shown, double pts, unsign
+     m_tunnelLastFailed = 0;
+     if (tunnelSerial || m_outputHandover.HeldHdr10Tunnel())
+       return; // A working HDR tunnel says nothing about Dolby Vision retries.
++    // Hades: the light of this picture, for the graph of the player information
++    if (m_dvBridge && m_dvBridge->GetPresentedDetail().valid)
++    {
++      const auto& l1 = m_dvBridge->GetPresentedDetail().l1; // (min, avg, max)
++      m_lightSeen.Picture(l1[2], l1[1]);
++    }
+     // A minute of playback shown natively (the time between distinct frames, at most 100 ms each,
+     // so a pause does not count; a few frames that could not be shown do not start it again):
+     // native output works, and a later failure waits only for the next video.
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index ad7967ddc21f0fed1d5d9affecb9113035749fe5..663bd353dd62ebfdf422d8a73693dc7e7c995469 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -72,6 +72,7 @@
+ #include "cores/VideoPlayer/VideoRenderers/HadesScopesFrames.h"
+ #include "cores/VideoPlayer/VideoRenderers/PictureExtras.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
++#include "cores/VideoPlayer/DVDDemuxers/DoviL1Seen.h"
+ #include "cores/VideoPlayer/VideoRenderers/UpscalerChoice.h"
+ #include "drm/DVBridgeLink.h"
+ #include "drm/OutputHandover.h"
+@@ -2539,6 +2540,12 @@ private:
+   CDVLearned<CDVStepDown> m_dvStep;
+   //! Seeks, changes of stream and decoder resets (DVBridgeDiscarded()), and how many were seen
+   std::atomic<unsigned int> m_dvStepSeeks{0};
++  // Hades: the light of the film as it has played, and the level 1 (min, max, avg) of the last picture
++  // of Dolby Vision that went out converted to HDR10 or SDR
++  KODI::DOVI::CL1Seen m_lightSeen;
++  std::chrono::steady_clock::time_point m_lightDrawn;
++  std::array<int, 3> m_convertLight{-1, -1, -1};
++  unsigned int m_convertLightSerial = 0;
+   unsigned int m_dvStepSeeksSeen = 0;
+   //! A frame, as CDVStepDown is told of its presentation
+   struct DVStepFrame
