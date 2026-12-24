@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Fri, 11 Dec 2026 22:25:31 +0000
+Subject: [PATCH] [Zeroconf][Avahi] Ignore replies from timed-out resolves
+
+doResolveService waits for its resolver for the given timeout, then
+returns, but the resolver keeps running. Its callback later writes the
+reply into m_resolving_service and sets m_resolved_event, which by then
+belong to the next doResolveService call. So when one service doesn't
+answer in time and the next is resolved straight after, the second call
+can return the first service's address and port, or end early on its
+failure.
+
+Keep the current resolver and ignore callbacks from any other one. A
+late callback still frees its resolver.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 3de3ffaf870eccd86348db8aeecf5f942bb005a0)
+---
+ .../network/zeroconf/ZeroconfBrowserAvahi.cpp | 20 ++++++++++++++++---
+ .../network/zeroconf/ZeroconfBrowserAvahi.h   |  2 ++
+ 2 files changed, 19 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/platform/linux/network/zeroconf/ZeroconfBrowserAvahi.cpp b/xbmc/platform/linux/network/zeroconf/ZeroconfBrowserAvahi.cpp
+index 5369712b62690228725a7ef4d362d22a03f85de3..57ebbd9d6b352837f7133ac9a76ed3ce838adc5f 100644
+--- a/xbmc/platform/linux/network/zeroconf/ZeroconfBrowserAvahi.cpp
++++ b/xbmc/platform/linux/network/zeroconf/ZeroconfBrowserAvahi.cpp
+@@ -155,9 +155,11 @@ bool CZeroconfBrowserAvahi::doResolveService ( CZeroconfBrowser::ZeroconfService
+     //start resolving
+     m_resolving_service = fr_service;
+     m_resolved_event.Reset();
+-    if ( !avahi_service_resolver_new ( mp_client, it->second.interface, it->second.protocol,
+-      it->first.GetName().c_str(), it->first.GetType().c_str(), it->first.GetDomain().c_str(),
+-                                       AVAHI_PROTO_UNSPEC, AvahiLookupFlags ( 0 ), resolveCallback, this ) )
++    mp_resolver = avahi_service_resolver_new(
++        mp_client, it->second.interface, it->second.protocol, it->first.GetName().c_str(),
++        it->first.GetType().c_str(), it->first.GetDomain().c_str(), AVAHI_PROTO_UNSPEC,
++        AvahiLookupFlags(0), resolveCallback, this);
++    if (!mp_resolver)
+     {
+       CLog::Log(LOGERROR,
+                 "CZeroconfBrowserAvahi::doResolveService Failed to resolve service '{}': {}\n",
+@@ -170,6 +172,8 @@ bool CZeroconfBrowserAvahi::doResolveService ( CZeroconfBrowser::ZeroconfService
+   m_resolved_event.Wait(std::chrono::duration<double, std::milli>(f_timeout * 1000));
+   {
+     ScopedEventLoopBlock lock ( mp_poll );
++    // If it timed out, its reply must not reach the next call
++    mp_resolver = nullptr;
+     fr_service = m_resolving_service;
+     return (!fr_service.GetIP().empty());
+   }
+@@ -321,6 +325,16 @@ void CZeroconfBrowserAvahi::resolveCallback(
+   assert ( r );
+   assert ( userdata );
+   CZeroconfBrowserAvahi* p_instance = static_cast<CZeroconfBrowserAvahi*> ( userdata );
++  // A resolver whose doResolveService call timed out can still reply, while another service
++  // is resolving
++  if (r != p_instance->mp_resolver)
++  {
++    CLog::Log(LOGDEBUG, "CZeroconfBrowserAvahi::resolveCallback ignoring late reply for '{}'",
++              name);
++    avahi_service_resolver_free(r);
++    return;
++  }
++
+   switch ( event )
+   {
+     case AVAHI_RESOLVER_FAILURE:
+diff --git a/xbmc/platform/linux/network/zeroconf/ZeroconfBrowserAvahi.h b/xbmc/platform/linux/network/zeroconf/ZeroconfBrowserAvahi.h
+index cc8c6c4be3ddb09196cc5ca754c1e858a9dd1f8e..e23e6a6b0381eb7405399df650825e89c3386147 100644
+--- a/xbmc/platform/linux/network/zeroconf/ZeroconfBrowserAvahi.h
++++ b/xbmc/platform/linux/network/zeroconf/ZeroconfBrowserAvahi.h
+@@ -91,4 +91,6 @@ class CZeroconfBrowserAvahi : public CZeroconfBrowser
+     tDiscoveredServices m_discovered_services;
+     CZeroconfBrowser::ZeroconfService m_resolving_service;
+     CEvent m_resolved_event;
++    // The resolver of the running doResolveService call, only compared, never dereferenced
++    AvahiServiceResolver* mp_resolver = nullptr;
+ };
