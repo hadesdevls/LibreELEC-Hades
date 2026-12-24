@@ -24,6 +24,7 @@ class DeviceList(unittest.TestCase):
         self.reset_devices()
 
     def reset_devices(self):
+        oe._ = str
         self.aborting = False
         oe.xbmcm = NS(abortRequested=lambda: self.aborting)
         oe.winOeMain = self.window = Mock(visible=True)
@@ -107,6 +108,97 @@ class DeviceList(unittest.TestCase):
         self.bt.discover_devices()
         bluez.system_has_bluez.assert_not_called()
         self.window.getControl.assert_not_called()
+
+    def test_late_translation(self):
+        # A lookup can read settings and the language file. This is still
+        # part of preparing a reply, before the first control is borrowed.
+        for result in ('missing', 'disabled', 'off', 'empty', 'connected', 'idle'):
+            for action in ('close', 'replace', 'abort', 'adapter'):
+                with self.subTest(result=result, action=action):
+                    self.reset_devices()
+                    if result == 'missing':
+                        self.bt.dbusBluezAdapter = None
+                    elif result == 'disabled':
+                        bluez.system_has_bluez.return_value = False
+                    elif result == 'off':
+                        bluez.adapter_get_powered.return_value = False
+                    elif result != 'empty':
+                        bluez.find_devices.return_value = {'next': {'Connected': result == 'connected'}}
+
+                    def translate(key):
+                        if action == 'close':
+                            self.window.visible = False
+                        elif action == 'replace':
+                            oe.winOeMain = Mock(visible=True)
+                        elif action == 'abort':
+                            self.aborting = True
+                        else:
+                            self.bt.dbusBluezAdapter = 'other'
+                        return str(key)
+
+                    oe._ = Mock(side_effect=translate)
+                    self.bt.discover_devices()
+                    oe._.assert_called_once()
+                    self.window.getControl.assert_not_called()
+                    self.window.clearProperty.assert_not_called()
+                    self.window.addConfigItem.assert_not_called()
+                    oe.winOeMain.getControl.assert_not_called()
+                    self.assertEqual(self.bt.dbusDevices, {'previous': {}})
+                    self.assertEqual(set(self.bt.listItems), {'previous'})
+
+    def test_window_changes_during_update(self):
+        for result in ('empty', 'populated'):
+            for stage in ('get_label', 'label', 'get_list', 'list'):
+                with self.subTest(result=result, stage=stage):
+                    self.reset_devices()
+                    if result == 'populated':
+                        bluez.find_devices.return_value = {'new': {'Name': 'Speaker'}}
+                    controls = {1300: self.items, 1301: self.label}
+                    calls = []
+
+                    def check(name):
+                        self.assertIs(oe.winOeMain, self.window)
+                        calls.append(name)
+                        if stage == name:
+                            oe.winOeMain = Mock(visible=True)
+
+                    def control(key):
+                        check('get_label' if key == 1301 else 'get_list')
+                        return controls[key]
+
+                    self.window.getControl.side_effect = control
+                    self.label.setLabel.side_effect = lambda text: check('label')
+                    self.items.reset.side_effect = lambda: check('list')
+                    self.items.getSelectedItem.side_effect = lambda: check('list')
+                    self.bt.discover_devices()
+                    self.assertIn(stage, calls)
+                    oe.winOeMain.getControl.assert_not_called()
+                    self.window.addConfigItem.assert_not_called()
+                    self.window.setProperty.assert_not_called()
+                    self.assertEqual(set(self.bt.listItems), {'previous'})
+                    self.assertEqual(self.bt.dbusDevices, {'previous': {}})
+
+    def test_connection_labels_per_refresh(self):
+        bluez.find_devices.return_value = {
+            'a': {'Connected': True}, 'b': {'Connected': False}, 'c': {'Connected': True}}
+        added = {}
+
+        def add(name, properties, control):
+            item = Mock()
+            added[properties['entry']] = properties
+            return item
+
+        self.window.addConfigItem.side_effect = add
+        oe._ = Mock(side_effect=lambda key: 'first-' + str(key))
+        self.bt.discover_devices()
+        self.assertCountEqual([args[0] for args, _ in oe._.call_args_list], [32334, 32335])
+        self.assertEqual([added[k]['ConnectedState'] for k in 'abc'],
+                         ['first-32334', 'first-32335', 'first-32334'])
+        oe._ = Mock(side_effect=lambda key: 'second-' + str(key))
+        self.bt.discover_devices()
+        self.assertEqual(oe._.call_count, 2)
+        for key, value in zip('abc', ('32334', '32335', '32334')):
+            self.bt.listItems[key].setProperty.assert_any_call('ConnectedState', 'second-' + value)
 
     def test_late_reply(self):
         for stage in ('system_has_bluez', 'adapter_get_powered', 'find_devices'):
