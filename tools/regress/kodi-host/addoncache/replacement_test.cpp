@@ -88,6 +88,7 @@ struct Info
   bool busy = false;
   string Path() const { return "home/" + id; }
   const string& ID() const { return id; }
+  const string& Name() const { return id; }
   const string& Origin() const { return origin; }
   CAddonVersion Version() const { return {version}; }
   bool HasType(AddonType type) const
@@ -309,6 +310,13 @@ struct CAddonMgr
     return IsAddonDisabled(id);
   }
   bool GetAddonsInternal(AddonType, VECADDONS&, OnlyEnabled, CheckIncompatible) const;
+  // Nothing needs the add-on of this test. The list ends by itself if it is asked for without end.
+  mutable int orphanLists = 0;
+  VECADDONS GetOrphanedDependencies() const
+  {
+    const auto addon = GetAddonInfo("skin.local");
+    return ++orphanLists < 10 && addon ? VECADDONS{addon} : VECADDONS{};
+  }
   bool IsAddonInstalled(const string&) const;
   bool activate = true;
   int attempts = 0;
@@ -453,6 +461,12 @@ struct CAddonUnInstallJob
 {
   AddonPtr m_addon;
   bool DoWork();
+};
+
+struct CAddonInstaller
+{
+  bool RemoveDependency(const AddonPtr& orphan) const { return CAddonUnInstallJob{orphan}.DoWork(); }
+  std::vector<std::string> RemoveOrphanedDepsRecursively() const;
 };
 #include <replacement.inc>
 
@@ -791,6 +805,22 @@ void uninstall()
           !job.DoWork() && m.m_changing.empty() && m.m_unloadEvents.load == 1 &&
               m.m_events.removed == 0 && s.db.rules.contains(A) && ver(m.GetAddonInfo(A)) == 1);
     check("after a failed uninstall the add-on starts again", m.m_events.installed == 1);
+  }
+  {
+    Case s(false);
+    auto& m = s.mgr;
+    check("an orphan is removed, and those that only it needed are looked for",
+          CAddonInstaller{}.RemoveOrphanedDepsRecursively() == vector<string>{A} && !m.GetAddonInfo(A) &&
+              !s.store.disk.contains(A) && m.orphanLists == 2);
+  }
+  {
+    // as when the disk can only be read
+    Case s(false);
+    auto& m = s.mgr;
+    for (int move = 1; move < 100; ++move)
+      io.fail.insert(move);
+    check("an orphan that can't be removed is not tried for ever",
+          CAddonInstaller{}.RemoveOrphanedDepsRecursively().empty() && m.orphanLists == 1 && ver(m.GetAddonInfo(A)) == 1);
   }
 }
 void activation()

@@ -72,6 +72,7 @@ def main(tree, output):
         out.write(body[:body.index('  ClearFavourites();')])
         out.write(body[start:body.index('  CAddonDatabase database;', start)])
         out.write('  return true;\n}\n')
+        print(method(installer, 'std::vector<std::string> CAddonInstaller::RemoveOrphanedDepsRecursively()'), file=out)
 
 
 def install(tree, output):
