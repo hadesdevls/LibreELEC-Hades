@@ -9,8 +9,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -22,9 +24,11 @@ enum
 {
   ACTION_PLAYER_PROCESS_INFO = 1,
   WINDOW_DIALOG_HADES_PLAYER_INFO,
+  WINDOW_DIALOG_PLAYER_PROCESS_INFO,
   SYSTEM_CPU_TEMPERATURE,
   SYSTEM_GPU_TEMPERATURE,
-  LOGINFO
+  LOGINFO,
+  LOGWARNING
 };
 namespace INFO
 {
@@ -33,6 +37,7 @@ constexpr int DEFAULT_CONTEXT = 0;
 struct CSettings
 {
   static constexpr int SETTING_VIDEOSCREEN_HADESKODIPLAYERINFO = 1;
+  static constexpr int SETTING_VIDEOSCREEN_HADESPLAYERINFOFIRST = 2;
 };
 struct CLog
 {
@@ -76,9 +81,13 @@ struct CApplicationPlayer
   bool video{true};
   bool IsPlayingVideo() const { return video; }
 };
+struct CGUIDialog;
 struct Context
 {
   CApplicationPlayer player;
+  CGUIDialog* own{nullptr};
+  CGUIDialog* hades{nullptr};
+  bool first{false};
   const TiXmlElement* included{nullptr};
   bool playing{true};
   bool original{false};
@@ -92,7 +101,13 @@ struct Context
   std::string GetSkinPath(const std::string& name) const { return name; }
   bool GetBool(int setting) const
   {
-    return setting == CSettings::SETTING_VIDEOSCREEN_HADESKODIPLAYERINFO && original;
+    return (setting == CSettings::SETTING_VIDEOSCREEN_HADESKODIPLAYERINFO && original) ||
+           (setting == CSettings::SETTING_VIDEOSCREEN_HADESPLAYERINFOFIRST && first);
+  }
+  template<class T>
+  T* GetWindow(int id) const
+  {
+    return static_cast<T*>(id == WINDOW_DIALOG_HADES_PLAYER_INFO ? hades : own);
   }
   void ActivateWindow(int id) { events += id == WINDOW_DIALOG_HADES_PLAYER_INFO ? 'H' : '?'; }
   void GetLabel(int label, int)
@@ -153,10 +168,35 @@ struct CGUIDialog : CGUIWindow
   void SetProperty(const char*, const std::string& value) { file.value = value; }
   void AllocResources(bool force) { reloaded = force; }
   bool Load(TiXmlElement* root) { ++loads; return root != nullptr; }
+  // A window that opens says its letter, and is on the screen until the call returns.
+  char letter{'?'};
+  bool loadable{true};
+  std::string opened;
+  std::function<void()> onScreen;
+  virtual ~CGUIDialog() = default;
+  bool Initialize() const { return loadable; }
+  void Open(bool loop, const std::string& param, const std::atomic<bool>* abandoned)
+  {
+    Open_Internal(loop, param, abandoned);
+  }
+  void Open() { Open_Internal(true, "", nullptr); }
+  virtual void Open_Internal(bool, const std::string& param, const std::atomic<bool>*)
+  {
+    events += letter;
+    opened = param;
+    if (onScreen)
+      onScreen();
+  }
 };
 struct CGUIDialogPlayerProcessInfo : CGUIDialog
 {
   bool m_showsHades{false};
+  bool m_afterHades{false};
+  static int WindowOfHades();
+  void OpenAfterHades();
+  void Open_Internal(bool bProcessRenderLoop,
+                     const std::string& param,
+                     const std::atomic<bool>* abandoned) override;
   void AllocResources(bool force);
   bool Load(TiXmlElement* root);
   bool OnAction(const CAction& action);
@@ -288,6 +328,79 @@ void Preference()
         "a forced skin reload still reloads");
 }
 
+// The pages of Hades with the first press (videoscreen.hadesplayerinfofirst). O and P are the
+// windows that open, of the skin and of Hades: the rest is as in Navigation().
+void HadesFirst(const std::string& root)
+{
+  CGUIDialogPlayerProcessInfo own;
+  CGUIDialogHadesPlayerInfo hades;
+  own.letter = 'O';
+  hades.letter = 'P';
+  context.own = &own;
+  context.hades = &hades;
+  auto with = File(root + "/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml");
+  auto without = Parse("<window><controls><control type='label'/></controls></window>");
+  const auto load = [&](const TiXmlElement& source)
+  {
+    own.m_windowXMLRootElement = std::make_unique<TiXmlElement>(source);
+    own.Load(own.Prepare(own.m_windowXMLRootElement).get());
+  };
+  const auto opens = [&](std::string_view expected)
+  {
+    events.clear();
+    own.Open(true, "playback", nullptr);
+    return events == expected;
+  };
+  const auto press = [&](CGUIDialog& dialog, std::string_view expected)
+  {
+    events.clear();
+    const bool taken = &dialog == &own ? own.OnAction({ACTION_PLAYER_PROCESS_INFO})
+                                       : hades.OnAction({ACTION_PLAYER_PROCESS_INFO});
+    return taken && events == expected;
+  };
+
+  load(*without);
+  Check(opens("O") && own.opened == "playback", "off, the skin's own opens first");
+  Check(press(own, "RXH"), "off, the pages of Hades are the second press");
+  Check(press(hades, "RX"), "off, the third press closes");
+  Check(CGUIDialogPlayerProcessInfo::WindowOfHades() == WINDOW_DIALOG_HADES_PLAYER_INFO,
+        "the pages of Hades are in their own window");
+
+  context.first = true;
+  own.opened.clear();
+  Check(opens("P") && hades.opened == "playback" && own.opened.empty(),
+        "on, the pages of Hades open first, on the page asked for");
+  bool closes = false;
+  own.onScreen = [&]
+  {
+    closes = events == "RXO" && press(own, "RX");
+    events = "RXO";
+  };
+  Check(press(hades, "RXO") && closes, "on, the skin's own is the second press and the third closes");
+  own.onScreen = nullptr;
+  Check(opens("P"), "on, the next time starts with the pages of Hades again");
+  hades.loadable = false;
+  Check(opens("O"), "where the pages of Hades cannot load, the skin's own opens");
+  hades.loadable = true;
+  own.loadable = false;
+  Check(press(hades, "RX"), "a skin's own that cannot load leaves the second press as a close");
+  own.loadable = true;
+  context.player.video = false;
+  Check(opens("O"), "on, music keeps the skin's own");
+  context.player.video = true;
+  context.playing = false;
+  Check(opens("O"), "on, nothing playing keeps the skin's own");
+  context.playing = true;
+
+  load(*with);
+  Check(opens("O") && press(own, "RX"), "on, a skin that has the pages opens and closes as ever");
+  Check(press(hades, "RX"), "on, that skin's pages are not opened twice");
+  Check(CGUIDialogPlayerProcessInfo::WindowOfHades() == WINDOW_DIALOG_PLAYER_PROCESS_INFO,
+        "a skin that has the pages shows them in its window");
+  context.first = false;
+  context.own = context.hades = nullptr;
+}
+
 void Temperatures()
 {
   CGUIDialogPlayerProcessInfo dialog;
@@ -321,6 +434,7 @@ int main(int argc, char** argv)
     return 2;
   Navigation(argv[1]);
   Preference();
+  HadesFirst(argv[1]);
   Temperatures();
   std::printf("PANEL %s (%d failed)\n", failures ? "FAILED" : "PASSED", failures);
   return failures ? 1 : 0;

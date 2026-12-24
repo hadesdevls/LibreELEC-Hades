@@ -2066,7 +2066,7 @@ check_built() {
   elif [ "$t" = readers ]; then
     v=$(rg_exact_checks "$L" 84 0 "READERS PASSED (0 failed)")
   elif [ "$t" = panel ]; then
-    v=$(rg_exact_checks "$L" 31 0 "PANEL PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 45 0 "PANEL PASSED (0 failed)")
   elif [ "$t" = streamindex ]; then
     v=$(rg_exact_checks "$L" 24 0 "STREAMINDEX PASSED (0 failed)")
   elif [ "$t" = pgsobjects ]; then
@@ -2259,7 +2259,7 @@ mutant_item() { # <mutant> <test> <expected>
         v=$(rg_exact_checks "$D/run.log" 84 "$want" "READERS FAILED ($want failed)" \
               "$H/ux/readers.tsv" "$name")
       elif [ "$t" = panel ]; then
-        v=$(rg_exact_checks "$D/run.log" 31 "$want" "PANEL FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 45 "$want" "PANEL FAILED ($want failed)" \
               "$H/ux/panel.tsv" "$name")
       elif [ "$t" = streamindex ]; then
         v=$(rg_exact_checks "$D/run.log" 24 "$want" "STREAMINDEX FAILED ($want failed)" \
