@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:11:11 +0000
+Subject: [PATCH] [Hades][Video] Do not read a calibration of no width
+
+A .3dl whose last two points are the same is refused, as any other grid
+that is not known. A madVR range of less than one code is not taken, as
+one that goes backwards is not.
+---
+ tools/dvbridge/dvbridge_lut.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_lut.c b/tools/dvbridge/dvbridge_lut.c
+index 2eb836b9c9e9a8c303c5bd6b4bc719c8cbe25c37..25cbf0dba53049bea6a72117ba3f8a9ccf3ff183 100644
+--- a/tools/dvbridge/dvbridge_lut.c
++++ b/tools/dvbridge/dvbridge_lut.c
+@@ -521,7 +521,7 @@ static struct dvbridge_lut *parse_3dl(const char *bytes, size_t size, struct dvb
+             bool two = false;
+             if (!uniform && n > 2 && ((top + 1) & top) == 0 && (top + 1) % (n - 1) == 0) {
+                 const long step = (top + 1) / (n - 1);
+-                two = true;
++                two = step > 1; /* with a step of 1 the last two points are the same, and nothing is between them */
+                 for (int i = 0; i < n - 1 && two; ++i)
+                     two = shaper[i] == (long)i * step;
+             }
+@@ -901,12 +901,13 @@ static struct dvbridge_lut *parse_madvr(const uint8_t *bytes, size_t size, char
+     int number_of_line = 0;
+     while (params_size && next_line(&params, &line, &number_of_line)) {
+         double a, b, xy[8];
++        /* (a range of less than one code has no width once it is a float) */
+         if (keyword(&line, "Input_Range", &rest) && number(&rest, &a) && number(&rest, &b) && a >= 0 && b <= 255 &&
+-            b > a) {
++            b - a >= 1) {
+             lut->in = (struct dvbridge_lut_range){(float)a, (float)b};
+             lut->range_declared = true;
+         } else if (keyword(&line, "Output_Range", &rest) && number(&rest, &a) && number(&rest, &b) && a >= 0 &&
+-                   b <= 255 && b > a) {
++                   b <= 255 && b - a >= 1) {
+             lut->out = (struct dvbridge_lut_range){(float)a, (float)b};
+             lut->range_declared = true;
+         } else if (keyword(&line, "Input_Primaries", &rest)) {
