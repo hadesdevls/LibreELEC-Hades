@@ -159,6 +159,27 @@ def check_assets(estuary, skin, system, local):
     print(f"OK {len(names)} textures, {len(references)} shared and {len(local_refs)} local IDs")
 
 
+def check_subtitle_rows(skin):
+    # The two overview layouts and the audio page must describe the same
+    # track, including an external subtitle without a language or codec.
+    active = "VideoPlayer.HasSubtitles + VideoPlayer.SubtitlesEnabled"
+    lang = "VideoPlayer.SubtitlesLanguage"
+    known = f"{active} + !String.IsEmpty({lang}) + !String.IsEqual({lang},und)"
+    codec = "$VAR[SubtitleCodecVar, (,)]"
+    variables = ET.parse(skin / "xml/Variables.xml")
+    choices = variables.findall("./variable[@name='HadesOvSubtitlesVar']/value")
+    check([(v.get("condition"), v.text) for v in choices] == [
+        (known, f"$INFO[{lang}]" + codec),
+        (active, "$LOCALIZE[305]" + codec),
+        (None, "$ADDON[skin.estuary 52796]"),
+    ], "subtitle status and language fallback")
+    dialog = ET.parse(skin / "xml/DialogPlayerProcessInfo.xml")
+    rows = [row for row in dialog.iter("include") if
+            row.find("param[@name='value'][@value='$VAR[HadesOvSubtitlesVar]']") is not None]
+    check(len(rows) == 3 and rows[2].find("param[@name='visible']").get("value") == active,
+          "subtitle status on both layouts and the audio page")
+
+
 def check_titles(home, fonts):
     # Measure the actual text in the active font. Character counts do not
     # predict wrapping across languages. Only long titles need a second line.
@@ -321,6 +342,9 @@ def exercise(tmp, estuary, system, before):
     print(f"OK {len(actual)} staged files including themes, playlists, fonts and notices")
     local = check_catalogs(estuary, skin)
     check_assets(estuary, skin, system, local)
+    for theme in (estuary, skin):
+        check_subtitle_rows(theme)
+    print("OK subtitle status in both skins and both overview layouts")
     home = ET.parse(skin / "xml/Home.xml")
     check_titles(home, ET.parse(skin / "xml/Font.xml"))
     check_home(home, ET.parse(skin / "xml/Includes.xml"))
