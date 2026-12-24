@@ -1263,6 +1263,62 @@ static void check_no_input(const struct layout *l)
 	      "%s, no input path: the read back does not say so (%u, %s)", l->name, rb.input, why);
 }
 
+/*
+ * Hades (linux-9905): who offers the tunnel. DCE 11.2 (Polaris) by itself; DCE 11.22, 12.0 and 12.1 (Vega M, Vega) only
+ * where a person asked; a choice, on or off, goes first on each; and the parameter reads what holds.
+ */
+int t_dce_offer(struct dc *dc, const char *val, bool *offered, bool *by_itself, char *reads);
+
+static void check_offer(void)
+{
+	static const struct {
+		enum dce_version version;
+		bool own;
+	} cores[] = { { DCE_VERSION_11_2, true }, { DCE_VERSION_11_22, false },
+		      { DCE_VERSION_12_0, false }, { DCE_VERSION_12_1, false } };
+	/* what a kernel line can say, and what comes of it: 0 as the core has it, 1 on, 2 off */
+	static const struct {
+		const char *val;
+		int is;
+		bool refused;
+	} lines[] = { { "-", 0 }, { "0", 0 }, { "0\n", 0 }, { "1", 1 }, { "y", 1 }, { "Y", 1 }, { "on", 1 }, { NULL, 1 },
+		      { "n", 2 }, { "N", 2 }, { "off", 2 }, { "2", 0, true }, { "x", 0, true }, { "", 0, true } };
+	struct dc_context ctx = { 0 };
+	struct dc *dc = calloc(1, sizeof(*dc));
+	size_t i, j;
+
+	dc->ctx = &ctx;
+	for (i = 0; i < ARRAY_SIZE(cores); i++) {
+		for (j = 0; j < ARRAY_SIZE(lines); j++) {
+			const char *val = lines[j].val ? lines[j].val : "(the name alone)";
+			const bool want = lines[j].is == 1 || (lines[j].is == 0 && cores[i].own);
+			bool offered, own;
+			char reads;
+			int ret;
+
+			ctx.dce_version = cores[i].version;
+			ret = t_dce_offer(dc, lines[j].val, &offered, &own, &reads);
+			CHECK(offered == want, "core %d, amdgpu.dvbridge_dce=%s: the tunnel is %soffered", cores[i].version, val,
+			      offered ? "" : "not ");
+			CHECK(own == cores[i].own, "core %d: by itself it is %s", cores[i].version, own ? "on" : "off");
+			CHECK(reads == (want ? 'Y' : 'N'), "core %d, amdgpu.dvbridge_dce=%s: reads %c", cores[i].version, val, reads);
+			CHECK(!ret == !lines[j].refused, "amdgpu.dvbridge_dce=%s: %d", val, ret);
+		}
+	}
+	/* a DCN does not look at it, and reads N where nobody asked */
+	for (j = 0; j < 4; j++) {
+		static const char *const val[] = { "-", "0", "n", "1" };
+		bool offered, own;
+		char reads;
+
+		ctx.dce_version = DCN_VERSION_3_0;
+		t_dce_offer(dc, val[j], &offered, &own, &reads);
+		CHECK(offered && !own, "DCN 3.0, amdgpu.dvbridge_dce=%s: offered %d, by itself %d", val[j], offered, own);
+		CHECK(reads == (j == 3 ? 'Y' : 'N'), "DCN 3.0, amdgpu.dvbridge_dce=%s: reads %c", val[j], reads);
+	}
+	free(dc);
+}
+
 /* DCN keeps its line buffer at 36 bpp with the flag set: the DCE branch is the only one that reads it. */
 static void check_dcn_untouched(void)
 {
@@ -1307,6 +1363,7 @@ static int run_tunnel(void)
 		check_no_input(&layouts[li]);
 	for (li = 0; li < ARRAY_SIZE(layouts); li++)
 		check_fmt_crc(&layouts[li]);
+	check_offer();
 	check_dcn_untouched();
 	CHECK(fake_out_of_range == 0, "%lu register accesses out of range", fake_out_of_range);
 	CHECK(shim_warnings == 0, "%d warnings of the display core (WARN_ON/ASSERT/BREAK_TO_DEBUGGER)", shim_warnings);

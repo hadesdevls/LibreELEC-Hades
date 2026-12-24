@@ -1,0 +1,218 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 06:10:55 +0000
+Subject: [PATCH] drm/amd/display: offer the Dolby Vision tunnel by itself on
+ Polaris
+
+amdgpu.dvbridge_dce was a bool, off by default, because the one display
+that had been tried with the tunnel on DCE, an LG G3 on a Radeon RX 550,
+showed its Dolby Vision logo over a black picture. That was the double
+bypass of the input path, and it went when the path that a check of the
+output measures exact came in its place (amdgpu.dvbridge_dce_input).
+Since then two people have watched Dolby Vision on DCE 11.2: that same
+RX 550, later through an AV receiver as well, and an RX 560 with a Vizio
+P65-F1.
+
+DCE 11.2 (Polaris, the Radeon RX 400 and RX 500) offers the tunnel by
+itself now, as DCN does. DCE 11.22 (Vega M), 12.0 and 12.1 (Vega 56 and
+64, Radeon VII) go on offering it only on request: nobody has said how it
+goes on them.
+
+What a person chooses goes first on each, so the parameter has three
+values: 1 is on, n is off, and 0 is no choice, what the display core has
+by itself. The boot menus of LibreELEC Hades have always said 0 where
+nobody had turned it on. A kernel of before, where this was a bool, reads
+n as off too. Read, the parameter still says Y or N: what holds on this
+PC, whoever decided it.
+
+Nothing is trusted for being offered. The kernel goes on refusing the
+tunnel on all of them until the check of the output has measured an input
+path exact on the card, and Dolby Vision plays converted to HDR10 until
+then.
+
+The kernel says in HADES_BOOT_OPTION_DEFAULT, an immutable property next
+to HADES_BOOT_OPTION, what the display core has where nobody chose (off or
+on), so that no program has to know the cards.
+---
+ .../display/amdgpu_dm/amdgpu_dm_connector.c   | 130 ++++++++++++++++--
+ 1 file changed, 116 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+index 164a1d2..1123628 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+@@ -2141,15 +2141,100 @@ MODULE_PARM_DESC(dvbridge_dce_input,
+ 
+ /*
+  * Hades: the tunnel on DCE 11.2 and 12 (Polaris, Vega) is reviewed in the code (the comment of
+- * amdgpu_dm_dvbridge_reviewed()) and its pipe reads back as the tunnel needs it, but the one display
+- * that was tried with it, an LG G3 on an RX 550 (DCE 11.2), shows its Dolby Vision logo and a black
+- * picture (issue 20): nothing of it has been seen to carry a picture. It is not offered there unless
+- * asked for, so that Dolby Vision plays converted to HDR10, as on a display without it.
++ * amdgpu_dm_dvbridge_reviewed()) and its pipe reads back as the tunnel needs it. Whether a display
++ * core offers it by itself goes by who has seen a picture with it
++ * (amdgpu_dm_dvbridge_dce_by_itself()):
++ *
++ * - DCE 11.2 (Polaris: Radeon RX 400 and RX 500) does. Two people have watched Dolby Vision with
++ *   it, each with a card and a display of their own: an RX 550 with an LG G3, later through a Denon
++ *   receiver too (issue 20), and an RX 560 with a Vizio P65-F1;
++ * - DCE 11.22 (Vega M), 12.0 and 12.1 (Vega 56 and 64, Radeon VII) do not: nobody has said how it
++ *   goes there. Dolby Vision plays converted to HDR10, as on a display without it.
++ *
++ * What a person chooses goes before that on each of them: 1 (or y) is on and n is off. 0 is no
++ * choice: what the display core has by itself. The boot menus of LibreELEC Hades have always said 0
++ * where nobody had turned it on, so a system that is updated follows its card without a change of
++ * its menus; and n is off for a kernel of before too, where this was a bool.
++ *
++ * Offered is not trusted: the kernel refuses the tunnel on all of them until a check of the output
++ * has measured an input path exact on the card (amdgpu.dvbridge_dce_input, above).
++ *
++ * Read, the parameter says what holds on this PC, Y or N, as the plain bool did: the check of the
++ * output, the diagnostics and the player read it so.
+  */
+-static bool amdgpu_dm_dvbridge_dce;
+-module_param_named(dvbridge_dce, amdgpu_dm_dvbridge_dce, bool, 0444);
++enum {
++	AMDGPU_DVBRIDGE_DCE_BY_ITSELF,
++	AMDGPU_DVBRIDGE_DCE_ON,
++	AMDGPU_DVBRIDGE_DCE_OFF,
++};
++static unsigned int amdgpu_dm_dvbridge_dce = AMDGPU_DVBRIDGE_DCE_BY_ITSELF;
++/* a display core of this PC offers the tunnel by itself (amdgpu_dm_dvbridge_dce_here()) */
++static bool amdgpu_dm_dvbridge_dce_found;
++
++static bool amdgpu_dm_dvbridge_dce_by_itself(enum dce_version version)
++{
++	return version == DCE_VERSION_11_2;
++}
++
++/* The same of a display core that this PC has, which is what the parameter reads then */
++static bool amdgpu_dm_dvbridge_dce_here(enum dce_version version)
++{
++	const bool own = amdgpu_dm_dvbridge_dce_by_itself(version);
++
++	if (own)
++		WRITE_ONCE(amdgpu_dm_dvbridge_dce_found, true);
++	return own;
++}
++
++/* Whether a display core of DCE 11.2 to 12.1 offers the tunnel */
++static bool amdgpu_dm_dvbridge_dce_on(enum dce_version version)
++{
++	switch (amdgpu_dm_dvbridge_dce) {
++	case AMDGPU_DVBRIDGE_DCE_ON:
++		return true;
++	case AMDGPU_DVBRIDGE_DCE_OFF:
++		return false;
++	default:
++		return amdgpu_dm_dvbridge_dce_by_itself(version);
++	}
++}
++
++static int amdgpu_dm_dvbridge_dce_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int *choice = kp->arg;
++	bool on = true;
++	int ret;
++
++	if (val && sysfs_streq(val, "0")) {
++		*choice = AMDGPU_DVBRIDGE_DCE_BY_ITSELF;
++		return 0;
++	}
++	/* (the name alone is on, as with a bool) */
++	ret = val ? kstrtobool(val, &on) : 0;
++	if (ret)
++		return ret;
++	*choice = on ? AMDGPU_DVBRIDGE_DCE_ON : AMDGPU_DVBRIDGE_DCE_OFF;
++	return 0;
++}
++
++static int amdgpu_dm_dvbridge_dce_get(char *buf, const struct kernel_param *kp)
++{
++	const unsigned int choice = *(unsigned int *)kp->arg;
++	const bool on = choice == AMDGPU_DVBRIDGE_DCE_ON ||
++			(choice == AMDGPU_DVBRIDGE_DCE_BY_ITSELF &&
++			 READ_ONCE(amdgpu_dm_dvbridge_dce_found));
++
++	return scnprintf(buf, PAGE_SIZE, "%c\n", on ? 'Y' : 'N');
++}
++
++static const struct kernel_param_ops amdgpu_dm_dvbridge_dce_ops = {
++	.flags = KERNEL_PARAM_OPS_FL_NOARG,
++	.set = amdgpu_dm_dvbridge_dce_set,
++	.get = amdgpu_dm_dvbridge_dce_get,
++};
++module_param_cb(dvbridge_dce, &amdgpu_dm_dvbridge_dce_ops, &amdgpu_dm_dvbridge_dce, 0444);
+ MODULE_PARM_DESC(dvbridge_dce,
+-		 "Offer the Dolby Vision tunnel on DCE 11.2 and 12 (Polaris, Vega) too, which has not been seen to show a picture (default: false)");
++		 "Offer the Dolby Vision tunnel on DCE 11.2 to 12.1 (1 = on, n = off, 0 = as the display core has it by itself: on for DCE 11.2, Polaris, and off for Vega M and Vega; default: 0)");
+ 
+ /*
+  * Hades: DCE: the dynamic expansion of the formatter (FMT_DYNAMIC_EXP_CNTL) during the tunnel. DC
+@@ -2163,7 +2248,7 @@ MODULE_PARM_DESC(dvbridge_dce,
+  * formatter was on and not judged. Off during the tunnel by default, as CroqueMr does on that card
+  * (CB1 #168, linux-9970-rx550-native-dv): the bytes go from the truncation to the encoder without
+  * it, and the read back judges it. 1 leaves it on, as 1.0 did, so that the check of the output
+- * (hades-output-check) can tell the two apart. DCE only, and only where amdgpu.dvbridge_dce=1
++ * (hades-output-check) can tell the two apart. DCE only, and only where amdgpu.dvbridge_dce
+  * offers the tunnel at all.
+  */
+ static bool amdgpu_dm_dvbridge_dce_expansion;
+@@ -3709,8 +3794,8 @@ static bool amdgpu_dm_dvbridge_reviewed(const struct amdgpu_device *adev)
+ 	case DCE_VERSION_11_22:
+ 	case DCE_VERSION_12_0:
+ 	case DCE_VERSION_12_1:
+-		/* Hades: only on request (amdgpu.dvbridge_dce=1, see its comment) */
+-		return amdgpu_dm_dvbridge_dce;
++		/* Hades: by itself on DCE 11.2, on request on the others (amdgpu.dvbridge_dce) */
++		return amdgpu_dm_dvbridge_dce_on(adev->dm.dc->ctx->dce_version);
+ 	case DCN_VERSION_1_0:
+ 	case DCN_VERSION_1_01:
+ 	case DCN_VERSION_2_0:
+@@ -6370,12 +6455,20 @@ void amdgpu_dm_connector_init_helper(struct amdgpu_display_manager *dm,
+ 	     (connector_type == DRM_MODE_CONNECTOR_DisplayPort && !aconnector->mst_root)) &&
+ 	    amdgpu_dm_dvbridge && adev->mode_info.dvbridge_dv_standard_property && adev->dm.dc &&
+ 	    amdgpu_dm_dvbridge_dce_core(adev->dm.dc->ctx->dce_version)) {
++		static const struct drm_prop_enum_list by_itself[] = { { 0, "off" }, { 1, "on" } };
+ 		const struct drm_prop_enum_list option = { 0, "amdgpu.dvbridge_dce" };
++		const enum dce_version version = adev->dm.dc->ctx->dce_version;
++		const bool own = amdgpu_dm_dvbridge_dce_here(version);
++		const bool on = amdgpu_dm_dvbridge_dce_on(version);
+ 		struct drm_property *prop;
+ 
+-		if (!amdgpu_dm_dvbridge_dce)
++		if (!on)
+ 			drm_info_once(adev_to_drm(adev),
+-				      "DVBRIDGE: the Dolby Vision tunnel is not offered on this display core (DCE 11.2 to 12: Polaris, Vega): it has not been seen to show a picture; Dolby Vision plays converted to HDR10. amdgpu.dvbridge_dce=1 offers it\n");
++				      "DVBRIDGE: the Dolby Vision tunnel is not offered on this display core, DCE %s: %s; Dolby Vision plays converted to HDR10. amdgpu.dvbridge_dce=1 offers it\n",
++				      amdgpu_dm_dvbridge_dce_name(version),
++				      amdgpu_dm_dvbridge_dce == AMDGPU_DVBRIDGE_DCE_OFF ?
++				      "it was turned off (amdgpu.dvbridge_dce)" :
++				      "nobody has said yet how it goes on it");
+ 		/*
+ 		 * Hades: the parameter that decides it, by its name on the kernel line, in an immutable
+ 		 * property of the connector: whatever it is now, so that user space can offer to turn it on
+@@ -6386,9 +6479,18 @@ void amdgpu_dm_connector_init_helper(struct amdgpu_display_manager *dm,
+ 		if (prop) {
+ 			drm_object_attach_property(&aconnector->base.base, prop, 0);
+ 			drm_info_once(adev_to_drm(adev),
+-				      "DVBRIDGE: HADES_BOOT_OPTION amdgpu.dvbridge_dce on the HDMI and DisplayPort connectors of this display core (now %s)\n",
+-				      amdgpu_dm_dvbridge_dce ? "on" : "off");
++				      "DVBRIDGE: HADES_BOOT_OPTION amdgpu.dvbridge_dce on the HDMI and DisplayPort connectors of this display core (now %s, by itself %s)\n",
++				      on ? "on" : "off", own ? "on" : "off");
+ 		}
++		/*
++		 * Hades: ... and what this display core has where nobody chose (0), so that user
++		 * space shows the choice as it is without knowing the cards
++		 */
++		prop = drm_property_create_enum(adev_to_drm(adev), DRM_MODE_PROP_IMMUTABLE,
++						"HADES_BOOT_OPTION_DEFAULT", by_itself,
++						ARRAY_SIZE(by_itself));
++		if (prop)
++			drm_object_attach_property(&aconnector->base.base, prop, own);
+ 	}
+ 	/* Hades: ... nor on a DCN whose pipe has not been reviewed (DCN 2.0.1, 6.0) */
+ 	if (connector_type == DRM_MODE_CONNECTOR_HDMIA && amdgpu_dm_dvbridge &&
+-- 
+2.53.0
+

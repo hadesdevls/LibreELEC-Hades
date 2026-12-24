@@ -71,6 +71,68 @@ for name in ('amdgpu_dm_dvbridge_dce_input_name', 'amdgpu_dm_dvbridge_dce_name',
              'amdgpu_dm_dvbridge_dce_pipe_why', 'amdgpu_dm_dvbridge_dce_readback_why',
              'amdgpu_dm_dvbridge_dce_stages_why'):
     parts.append(func(conn, name))
+# Hades (linux-9905): which display cores offer the tunnel (amdgpu.dvbridge_dce), with the little of the kernel that they
+# use and one door for the test (t_main.c, check_offer())
+m = re.search(r'^enum \{\n\tAMDGPU_DVBRIDGE_DCE_BY_ITSELF,\n.*?^\};\n(static [^\n]*\n|/\*[^\n]*\*/\n)+', conn, re.M | re.S)
+if not m or 'amdgpu_dm_dvbridge_dce_found;' not in m.group(0):
+    sys.exit('the choice of amdgpu.dvbridge_dce is not in the tree')
+parts.append('''#include <errno.h>
+#include <strings.h>
+#ifndef PAGE_SIZE
+#define PAGE_SIZE 4096
+#endif
+struct kernel_param { void *arg; };
+struct amdgpu_device { struct { struct dc *dc; } dm; };
+/* (of lib/kstrtox.c and lib/string_helpers.c: what they take of the values that are tested) */
+static int kstrtobool(const char *s, bool *res)
+{
+	if (!s)
+		return -EINVAL;
+	if (strchr("eEyYtT1", s[0]) && s[0])
+		*res = true;
+	else if (strchr("dDnNfF0", s[0]) && s[0])
+		*res = false;
+	else if (!strncasecmp(s, "on", 2))
+		*res = true;
+	else if (!strncasecmp(s, "of", 2))
+		*res = false;
+	else
+		return -EINVAL;
+	return 0;
+}
+static bool sysfs_streq(const char *a, const char *b)
+{
+	const size_t n = strcspn(a, "\\n");
+
+	return n == strlen(b) && !strncmp(a, b, n);
+}
+''')
+parts.append('/* --- the choice of amdgpu.dvbridge_dce, cut from the tree --- */\n' + m.group(0))
+for name in ('amdgpu_dm_dvbridge_dce_by_itself', 'amdgpu_dm_dvbridge_dce_here', 'amdgpu_dm_dvbridge_dce_on',
+             'amdgpu_dm_dvbridge_dce_set', 'amdgpu_dm_dvbridge_dce_get', 'amdgpu_dm_dvbridge_dce_core',
+             'amdgpu_dm_dvbridge_reviewed'):
+    parts.append(func(conn, name))
+parts.append('''/* a start with val on the kernel line (NULL: the name alone; "-": without the word) on a PC with that display core */
+int t_dce_offer(struct dc *dc, const char *val, bool *offered, bool *by_itself, char *reads);
+int t_dce_offer(struct dc *dc, const char *val, bool *offered, bool *by_itself, char *reads)
+{
+	const struct kernel_param kp = { .arg = &amdgpu_dm_dvbridge_dce };
+	const struct amdgpu_device adev = { .dm = { .dc = dc } };
+	const enum dce_version version = dc->ctx->dce_version;
+	char buf[PAGE_SIZE];
+	int ret = 0;
+
+	amdgpu_dm_dvbridge_dce = AMDGPU_DVBRIDGE_DCE_BY_ITSELF;
+	amdgpu_dm_dvbridge_dce_found = false;
+	if (!val || strcmp(val, "-"))
+		ret = amdgpu_dm_dvbridge_dce_set(val, &kp);
+	*offered = amdgpu_dm_dvbridge_reviewed(&adev);
+	*by_itself = amdgpu_dm_dvbridge_dce_core(version) && amdgpu_dm_dvbridge_dce_here(version);
+	amdgpu_dm_dvbridge_dce_get(buf, &kp);
+	*reads = buf[1] == '\\n' && !buf[2] ? buf[0] : '?';
+	return ret;
+}
+''')
 with open(OUT, 'w', encoding='utf-8') as f:
     f.write('\n'.join(parts))
 print('cut.py: %d functions' % (len(parts) - 1))

@@ -308,6 +308,22 @@ M = {
     'st-surface': (DM + 'amdgpu_dm_connector.c',
                    '''	if (rb->mi_read && (rb->grph_depth != 2 || rb->grph_format || rb->grph_expansion != 1 ||''',
                    '''	if (rb->mi_read && (rb->grph_depth != 2 || rb->grph_format ||'''),
+    # linux-9905: which display cores offer the tunnel, and what a choice does
+    'offer-vega-m': (DM + 'amdgpu_dm_connector.c', '''	return version == DCE_VERSION_11_2;''',
+                     '''	return version == DCE_VERSION_11_2 || version == DCE_VERSION_11_22;'''),
+    'offer-polaris-asked': (DM + 'amdgpu_dm_connector.c', '''	return version == DCE_VERSION_11_2;''',
+                            '''	return false;'''),
+    'offer-off-lost': (DM + 'amdgpu_dm_connector.c', '''	case AMDGPU_DVBRIDGE_DCE_OFF:
+		return false;
+''', ""),
+    'offer-on-lost': (DM + 'amdgpu_dm_connector.c', '''	case AMDGPU_DVBRIDGE_DCE_ON:
+		return true;
+''', ""),
+    'offer-zero-is-off': (DM + 'amdgpu_dm_connector.c', '''	if (val && sysfs_streq(val, "0")) {''', '''	if (0) {'''),
+    'offer-reads-choice': (DM + 'amdgpu_dm_connector.c', '''			 READ_ONCE(amdgpu_dm_dvbridge_dce_found));''',
+                           '''			 false);'''),
+    'offer-reads-any': (DM + 'amdgpu_dm_connector.c', '''	if (own)
+		WRITE_ONCE(amdgpu_dm_dvbridge_dce_found, true);''', '''	WRITE_ONCE(amdgpu_dm_dvbridge_dce_found, true);'''),
     # linux-9889: the CRC of the tunnel
     'crc-get-crtc': (DC + 'core/dc.c', '''	if (idx == 0 && stream->byte_tunnel && stream->byte_tunnel_crc_fmt &&''',
                      '''	if (0 && stream->byte_tunnel && stream->byte_tunnel_crc_fmt &&'''),

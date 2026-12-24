@@ -75,10 +75,10 @@
 #           which display is tried; and the rules of dv_unread.py on the sources of the two drivers: the property is off
 #           and only where the tunnel goes, what it is refused with, who drops it, and that nothing but the rule of the
 #           display reads it. And the other way: each mutant of dv_unread.py caught by a check.
-#   dcetunnel  Dolby Vision on AMD DCE 11.2 and 12 (the byte tunnel of linux-9969, 9970, 9888, 9889, 9280 and 9281): the
-#           display core of the source, with what every patch of the recipe changes in drivers/gpu/drm/amd and
-#           include/linux/hdmi.h (in the order of scripts/unpack and with -F0), built on the host over a fake register
-#           file (dce/t_main.c, dce/build.sh): without the tunnel, the same register writes, in the same order and from
+#   dcetunnel  Dolby Vision on AMD DCE 11.2 and 12 (the byte tunnel of linux-9969, 9970, 9888, 9889, 9280 and 9281, and
+#           where linux-9905 offers it by itself): the display core of the source, with what every patch of the recipe
+#           changes in drivers/gpu/drm/amd and include/linux/hdmi.h (in the order of scripts/unpack and with -F0), built
+#           on the host over a fake register file (dce/t_main.c, dce/build.sh): without the tunnel, the same register writes, in the same order and from
 #           the same functions, as the same source without linux-9281 (found by its content); with it, the registers of
 #           the tunnel through each input path of amdgpu.dvbridge_dce_input, the way out, the InfoFrames, the read back,
 #           the CRC and the checks of amdgpu_dm. And the other way: each mutation of dce/mutate.py, on a copy of the
@@ -805,7 +805,7 @@ stage_dcetunnel() {
   ( cd "$D/new" && find . -type f -print0 | sort -z | xargs -0 sha256sum -- ) > "$D/after.sha256" &&
     cmp -s "$D/before.sha256" "$D/after.sha256" || rg_fail "DCE reference changed"
   sha256sum "$D/after.sha256" >> "$RG_W/logs/dcetunnel-build.log"
-  if [ "$total" -ge 99 ] && [ "$caught" = "$total" ]; then
+  if [ "$total" -ge 106 ] && [ "$caught" = "$total" ]; then
     rg_item dcetunnel.mutants PASSED "$caught of $total mutations caught"
   else
     rg_item dcetunnel.mutants FAILED "$caught of $total mutations caught; not caught:${missed:- none}"
