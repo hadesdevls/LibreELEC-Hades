@@ -1993,7 +1993,7 @@ check_built() {
   elif [ "$t" = profileowner ]; then
     v=$(rg_exact_checks "$L" 53 0 "PROFILE OWNER PASSED (0 failed)")
   elif [ "$t" = profileframe ]; then
-    v=$(rg_exact_checks "$L" 52 0 "PROFILE FRAME PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 59 0 "PROFILE FRAME PASSED (0 failed)")
   elif [ "$t" = profilepreview ]; then
     v=$(rg_exact_checks "$L" 45 0 "PROFILE PREVIEW PASSED (0 failed)")
   elif [ "$t" = filmfiles ]; then
@@ -2193,7 +2193,7 @@ mutant_item() { # <mutant> <test> <expected>
         v=$(rg_exact_checks "$D/run.log" 53 "$want" "PROFILE OWNER FAILED ($want failed)" \
               "$H/profiles/owner.tsv" "$name")
       elif [ "$t" = profileframe ]; then
-        v=$(rg_exact_checks "$D/run.log" 52 "$want" "PROFILE FRAME FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 59 "$want" "PROFILE FRAME FAILED ($want failed)" \
               "$H/profiles/frame.tsv" "$name")
       elif [ "$t" = profilepreview ]; then
         v=$(rg_exact_checks "$D/run.log" 45 "$want" "PROFILE PREVIEW FAILED ($want failed)" \

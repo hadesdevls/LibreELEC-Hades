@@ -5715,7 +5715,7 @@ MUTANTS = [
         'if (!display || !m_display ||')], {'profileframe': 1}),
     m('frame-reuse', 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp',
       [('  m_dvShown = {};\n  m_dvProfileFrames.Load(',
-        '  m_dvProfileFrames.Load(')], {'profileframe': 1}),
+        '  m_dvProfileFrames.Load(')], {'profileframe': 2}),
     m('frame-timeout', 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp',
       [('  m_dvProfileFrames.Commit(false, false);',
         '  /* A stall is treated as a confirmed picture. */')], {'profileframe': 1}),
@@ -5731,6 +5731,8 @@ MUTANTS = [
     m('frame-off', 'xbmc/settings/HadesProfilesKodi.cpp',
       [('!video || !choice || !choice->on || !g_fileDecided ||',
         '!video || !choice || !g_fileDecided ||')], {'profileframe': 1}),
+    m('frame-next-film', 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp',
+      [('    m_dvProfileChanged = false;\n    DVProfileReread(true);\n', '')], {'profileframe': 5}),
 
     # The TV keeps ownership of a temporary picture comparison.
     m('owner-step', 'xbmc/settings/HadesProfileOwner.h',

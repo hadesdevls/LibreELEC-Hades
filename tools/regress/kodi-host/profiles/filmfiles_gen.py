@@ -77,6 +77,8 @@ if len(sys.argv) == 4:
                                        '// The expert settings of native output'))
         insert('PROFILE_RELOAD', section('DVProfileReread', 'CDVEngineSettings::Read read;',
                                          'DVProfileEngineRead(SettingsNow(), read);'))
+        insert('PROFILE_HANDOVER', section('SetVideoOutput', 'm_dvHandOver = false;',
+                                           '// (the GUI is composed into the picture again'))
         insert('PROFILE_PREPARE', section('RenderDVBridge', 'm_dvPrepared = frame;', '\n  }'))
         insert('PROFILE_COMMIT', section('PresentRender', 'm_dvShown = presented ? m_dvPrepared : DVPicture{};',
                                          '// ... and whether what the screen shows'))

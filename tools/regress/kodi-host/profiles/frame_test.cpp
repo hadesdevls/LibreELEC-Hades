@@ -25,13 +25,25 @@ struct Display : Output
 
   bool WaitFence(int, int) const { return received; }
 
+  int brighter{};
+
+  // What native output takes from the profile of the current film, with either reading.
+  void Take() { brighter = P::Override(setting, D::VideoNumber()).value_or(0); }
   void Start()
   {
     // PROFILE_LOAD
+    Take();
   }
   void Reload()
   {
     // PROFILE_RELOAD
+    Take();
+  }
+  void DVProfileReread(bool) { Reload(); }
+  // The renderer of a film takes native output that is already held.
+  void HandOver()
+  {
+    // PROFILE_HANDOVER
   }
   void Prepare(unsigned int decoded, bool measuredPicture = false, unsigned int hdr10Plus = 0)
   {
@@ -283,6 +295,44 @@ void OutputChecks()
   off.Submit();
   Check(!off.display.m_dvProfileFrames.Tracking() && !off.Read(), "profiles are off");
 }
+
+void NextFilm()
+{
+  Viewer tv;
+  auto& s = tv.display;
+  P::Facts facts;
+  facts.kind = P::Kind::DV7;
+  const auto profile = [&] { return P::DecisionOf(D::current); };
+  const auto comparable = [&](uint64_t at)
+  {
+    s.Prepare(D::current);
+    s.Commit();
+    return s.Collect(D::current, at).read.decision == profile();
+  };
+  Check(s.brighter == 2, "the first film has its own profile");
+
+  // Its signal goes out with the change of mode, before its first picture is decoded.
+  D::current = tv.video + 1;
+  Open(other, "/movies/");
+  s.Start();
+  Check(!s.brighter && !s.m_dvProfileFrames.Tracking(), "a film without a picture has no profile yet");
+  P::DecideFor(D::current, facts);
+  s.HandOver();
+  Check(s.brighter == 2, "the profile reaches a signal set up before the first picture");
+  Check(profile() && comparable(1), "that film can offer the comparison");
+
+  // The film after it takes the output while it is still held.
+  D::current = tv.video + 2;
+  Open(std::string(64, 'c'), "/movies/");
+  Choose(P::Chosen{false, "Night"});
+  P::DecideFor(D::current, facts);
+  s.m_dvShown.valid = true;
+  s.m_dvProfileChanged = true;
+  s.HandOver();
+  Check(s.brighter == 1, "a film does not keep the profile of the one before it");
+  Check(!s.m_dvShown.valid && !s.m_dvProfileChanged, "nothing of the film before it is pending");
+  Check(profile() && comparable(2), "the comparison belongs to the new film");
+}
 } // namespace
 
 int main()
@@ -290,6 +340,7 @@ int main()
   Switches();
   Receipts();
   OutputChecks();
+  NextFilm();
   std::printf("PROFILE FRAME %s (%d failed)\n", failed ? "FAILED" : "PASSED", failed);
   return failed ? 1 : 0;
 }
