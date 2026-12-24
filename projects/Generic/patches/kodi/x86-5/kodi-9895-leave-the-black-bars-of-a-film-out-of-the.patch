@@ -1,0 +1,320 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:25:19 +0000
+Subject: [PATCH] [Hades][Scopes] Leave the black bars of a film out of the
+ numbers
+
+A quarter of the samples of a 2.39:1 film in a 16:9 frame are its black bars.
+The analyzer counted them: the average came out a quarter low, and P95, P99
+and the histogram leaned towards black. Only the two clipping percentages were
+of the picture alone (since the bars drew a stripe of "black" over them).
+
+Count everything in the rows of the picture, which Kodi already measures for
+the clipping, but for the waveform: it shows where each thing is in the frame,
+bars included. The input, and the picture that a comparison draws aside, are
+counted in the same rows, so that the curve that is read from the histograms
+of both stays right: they are measured before the output says where the bars
+are, so they take those of the frame before, and a pass whose bars changed on
+the way is dropped. While bars are seen and not yet sure, the averages do not
+go to the history.
+---
+ .../VideoPlayer/VideoRenderers/HadesScopes.h  | 30 ++++++-------
+ .../VideoRenderers/HadesScopesBars.h          | 28 +++++++-----
+ .../VideoRenderers/HadesScopesGL.cpp          | 22 ++++------
+ .../VideoRenderers/HadesScopesNumbers.h       |  2 +-
+ .../VideoRenderers/HadesScopesService.cpp     | 44 +++++++++++++++++--
+ 5 files changed, 82 insertions(+), 44 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+index 512dcf3099c660b446f29d0af5d2494f5ecc8984..13382fa7a634a43f3ea62116088704d41c15dcc6 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+@@ -60,14 +60,14 @@ constexpr int GROUP_SIZE = 64; //!< invocations of a work group (one waveform co
+ 
+ enum Word : uint32_t
+ {
+-  W_TOTAL = 0, //!< samples counted
++  W_TOTAL = 0, //!< samples of the picture, without the black bars of a film: of every number and of the chart
+   W_MAX_CODE = 1, //!< the greatest code of the brightest channel
+   W_MIN_CODE_INV = 2, //!< 1023 less the smallest code of the brightest channel
+   W_MAX_Y = 3, //!< the greatest code of the luminance
+   W_CIE_TOTAL = 4, //!< samples that went to the chart
+   W_HIGH_TOTAL = 5, //!< samples at the limit of the highlights
+   W_LOW_TOTAL = 6, //!< samples at black
+-  W_CLIP_TOTAL = 7, //!< samples between the bars, for the two percentages only
++  W_GRID_TOTAL = 7, //!< samples of the waveform, which shows the bars too
+   HEADER_WORDS = 16
+ };
+ constexpr uint32_t OFF_HIST_Y = HEADER_WORDS; //!< histogram of the luminance, CODES words
+@@ -452,7 +452,7 @@ struct Params
+   float chartMin = 0.0f; //!< the least luminance (units of the table) that goes to the chart
+   int highCode = 1023; //!< a sample whose brightest channel is at this code or above is at the limit
+   int lowCode = 0; //!< ... and one at this code or below is black
+-  int clipFirst = 0, clipEnd = 1; //!< rows in the clipping test, first inclusive, end exclusive
++  int clipFirst = 0, clipEnd = 1; //!< rows of the picture, between its black bars, first inclusive, end exclusive
+   int black = 0; //!< the codes of black and white: the luminance is coded between them
+   int white = 1023;
+ };
+@@ -512,17 +512,21 @@ inline void AccumulateSample(uint32_t* acc, const Params& p, int x, int y, int r
+   const int yc = CodeOfLinear(p.table, lum, p.black, p.white);
+   const int mc = std::max(r, std::max(g, b));
+   const int column = ColumnOf(p, x);
++  acc[W_GRID_TOTAL]++;
++  const uint32_t wave = OFF_WAVE + static_cast<uint32_t>(column) * WAVE_LEVELS;
++  acc[wave + 0 * WAVE_COLUMNS * WAVE_LEVELS + (yc >> 2)]++;
++  acc[wave + 1 * WAVE_COLUMNS * WAVE_LEVELS + (r >> 2)]++;
++  acc[wave + 2 * WAVE_COLUMNS * WAVE_LEVELS + (g >> 2)]++;
++  acc[wave + 3 * WAVE_COLUMNS * WAVE_LEVELS + (b >> 2)]++;
++  // the bars are no part of the film: only the waveform, which shows where they are, has them
++  if (y < p.clipFirst || y >= p.clipEnd)
++    return;
+   acc[W_TOTAL]++;
+   acc[W_MAX_CODE] = std::max<uint32_t>(acc[W_MAX_CODE], static_cast<uint32_t>(mc));
+   acc[W_MIN_CODE_INV] = std::max<uint32_t>(acc[W_MIN_CODE_INV], static_cast<uint32_t>(1023 - mc));
+   acc[W_MAX_Y] = std::max<uint32_t>(acc[W_MAX_Y], static_cast<uint32_t>(yc));
+   acc[OFF_HIST_Y + yc]++;
+   acc[OFF_HIST_MAX + mc]++;
+-  const uint32_t wave = OFF_WAVE + static_cast<uint32_t>(column) * WAVE_LEVELS;
+-  acc[wave + 0 * WAVE_COLUMNS * WAVE_LEVELS + (yc >> 2)]++;
+-  acc[wave + 1 * WAVE_COLUMNS * WAVE_LEVELS + (r >> 2)]++;
+-  acc[wave + 2 * WAVE_COLUMNS * WAVE_LEVELS + (g >> 2)]++;
+-  acc[wave + 3 * WAVE_COLUMNS * WAVE_LEVELS + (b >> 2)]++;
+   if (ToChart(x, y) && lum > p.chartMin)
+   {
+     const float cx = p.toXyz[0] * lr + p.toXyz[1] * lg + p.toXyz[2] * lb;
+@@ -537,9 +541,6 @@ inline void AccumulateSample(uint32_t* acc, const Params& p, int x, int y, int r
+       acc[W_CIE_TOTAL]++;
+     }
+   }
+-  if (y < p.clipFirst || y >= p.clipEnd)
+-    return;
+-  acc[W_CLIP_TOTAL]++;
+   const int cell = ClipRowOf(p, y) * CLIP_COLUMNS + (column >> 1);
+   if (mc >= p.highCode)
+   {
+@@ -627,11 +628,8 @@ inline Stats StatsOf(const uint32_t* acc, const Signal& s)
+   st.valid = true;
+   st.averageNits = sumNits / st.samples;
+   st.averageIre = sumIre / st.samples;
+-  if (const auto tested = acc[W_CLIP_TOTAL])
+-  {
+-    st.highPercent = 100.0 * acc[W_HIGH_TOTAL] / tested;
+-    st.lowPercent = 100.0 * acc[W_LOW_TOTAL] / tested;
+-  }
++  st.highPercent = 100.0 * acc[W_HIGH_TOTAL] / st.samples;
++  st.lowPercent = 100.0 * acc[W_LOW_TOTAL] / st.samples;
+   return st;
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesBars.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesBars.h
+index d777c12a0a4a3b70489fdcf3bd1079e0b09b4b2a..f5ac105be79fa7b4e33b7306d474bb813d63dd2c 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesBars.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesBars.h
+@@ -13,9 +13,22 @@
+ 
+ namespace HADES_SCOPES
+ {
++//! The rows of the picture where it takes [first, end) of what is shown (0 to 1): those with their center there
++inline bool ClipShown(Params& p, double first, double end)
++{
++  const auto row = [&](double at) { return static_cast<int>(std::ceil(at * p.height - 0.5)); };
++  const int a = std::max(row(first), 0);
++  const int b = std::min(row(end), p.height);
++  if (b <= a)
++    return false;
++  p.clipFirst = a;
++  p.clipEnd = b;
++  return true;
++}
++
+ // The frame already excludes bars outside the destination. Map the bars inside the source through
+-// the part actually shown, including a crop or zoom. The graph grid stays in the original frame.
+-// The clip grid spans just the active picture, with sample centers in [first, end).
++// the part actually shown, including a crop or zoom. The grid of the waveform stays in the original frame.
++// Everything else is counted in the active picture alone, with sample centers in [first, end).
+ inline void ClipPicture(Params& p,
+                         float& first,
+                         float& end,
+@@ -36,18 +49,13 @@ inline void ClipPicture(Params& p,
+   const float y1 = bottom.rows > 0 ? BARS::PictureBottom(source, dest, visible, bottom) : end;
+   if (!(y1 > y0) || !std::isfinite(y0) || !std::isfinite(y1))
+     return;
+-  const auto row = [&](float y)
++  const auto at = [&](float y)
+   {
+-    const double offset = static_cast<double>(y) - static_cast<double>(first);
+     const double span = static_cast<double>(end) - static_cast<double>(first);
+-    return static_cast<int>(std::ceil(offset * p.height / span - 0.5));
++    return (static_cast<double>(y) - static_cast<double>(first)) / span;
+   };
+-  const int a = row(y0);
+-  const int b = row(y1);
+-  if (b <= a)
++  if (!ClipShown(p, at(y0), at(y1)))
+     return;
+-  p.clipFirst = a;
+-  p.clipEnd = b;
+   first = y0;
+   end = y1;
+ }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
+index f7092b6a197e1aa11b20256c46c11d3133fba359..cb746c63c60aef3f2d5f6ee07749e3da078f9c6b 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
+@@ -150,7 +150,7 @@ uniform ivec3 uGrid; // width, height, density
+ uniform vec3 uWeights;
+ uniform mat3 uToXyz;
+ uniform float uChartMin;
+-uniform ivec4 uClip; // high, low, first row, end row
++uniform ivec4 uClip; // high, low, first row of the picture, end row
+ uniform ivec2 uBlackWhite; // the codes the luminance is coded between
+ #ifdef INPUT
+ uniform highp sampler2D uPlane0;
+@@ -279,16 +279,19 @@ void main()
+     float lum = uWeights.x * lr + uWeights.y * lg + uWeights.z * lb;
+     int yc = codeOf(lum);
+     int mc = max(c.r, max(c.g, c.b));
++    atomicAdd(sWave[yc >> 2], 1u);
++    atomicAdd(sWave[256 + (c.r >> 2)], 1u);
++    atomicAdd(sWave[512 + (c.g >> 2)], 1u);
++    atomicAdd(sWave[768 + (c.b >> 2)], 1u);
++    // the black bars of a film: in the waveform, and in no number
++    if (y < uClip.z || y >= uClip.w)
++      continue;
+     total += 1u;
+     maxM = max(maxM, uint(mc));
+     minInv = max(minInv, uint(1023 - mc));
+     maxY = max(maxY, uint(yc));
+     atomicAdd(sHistY[yc], 1u);
+     atomicAdd(sHistM[mc], 1u);
+-    atomicAdd(sWave[yc >> 2], 1u);
+-    atomicAdd(sWave[256 + (c.r >> 2)], 1u);
+-    atomicAdd(sWave[512 + (c.g >> 2)], 1u);
+-    atomicAdd(sWave[768 + (c.b >> 2)], 1u);
+     if (((x + 5 * y) & 7) == 0 && lum > uChartMin)
+     {
+       vec3 xyz = uToXyz * vec3(lr, lg, lb);
+@@ -309,14 +312,7 @@ void main()
+         chart += 1u;
+       }
+     }
+-#ifdef INPUT
+-    int row = y * 72 / height;
+-#else
+-    // Measure every sample for the graphs. Test clipping only in the picture.
+-    if (y < uClip.z || y >= uClip.w)
+-      continue;
+     int row = (y - uClip.z) * 72 / (uClip.w - uClip.z);
+-#endif
+     if (mc >= uClip.x)
+     {
+       atomicAdd(sHigh[row], 1u);
+@@ -366,7 +362,7 @@ void main()
+     atomicAdd(acc[5], sStat[5]);
+     atomicAdd(acc[6], sStat[6]);
+     if (column == 0)
+-      acc[7] = uint(uGrid.x * (uClip.w - uClip.z));
++      acc[7] = uint(uGrid.x * uGrid.y);
+   }
+ }
+ )";
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h
+index 24206ee3a000128525de1d2fa97713de17d47039..95c5c5db7a6b10a3714ce40bf2ebfc5d71bc76b2 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h
+@@ -261,7 +261,7 @@ inline std::vector<std::array<float, 2>> CurveNumbers(const uint32_t* in, const
+ inline std::vector<uint8_t> WaveNumbers(const uint32_t* acc, int planes)
+ {
+   constexpr int across = WAVE_COLUMNS / NUMBER_COLUMNS, up = WAVE_LEVELS / NUMBER_LEVELS;
+-  const double samples = std::max<double>(acc[W_TOTAL], 1.0) / NUMBER_COLUMNS;
++  const double samples = std::max<double>(acc[W_GRID_TOTAL], 1.0) / NUMBER_COLUMNS;
+   std::vector<uint8_t> out(static_cast<size_t>(planes) * NUMBER_COLUMNS * NUMBER_LEVELS / 2);
+   size_t at = 0;
+   for (int p = 0; p < planes; ++p)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+index 41b262dd00916134f0fb730de441ce7a9a442723..40e2ead49a648587cc63cab4f3e6653c691dded4 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+@@ -33,6 +33,7 @@
+ #include <memory>
+ #include <mutex>
+ #include <thread>
++#include <utility>
+ 
+ extern "C"
+ {
+@@ -273,8 +274,11 @@ private:
+           (!c.output.Hdr() && (hadInput && old.input.Hdr()) != (p.hasInput && c.input.Hdr())))
+         m_history.Clear();
+       else
+-        replace = c.serial != 0 && c.serial == old.serial;
++        replace = c.serial != 0 && c.serial == old.serial && !old.clippingPending;
+     }
++    // (bars seen and not yet sure: the averages have them in)
++    if (c.clippingPending)
++      return;
+     HistoryPoint point;
+     point.outPeak = static_cast<float>(m_outStats.peakNits);
+     point.outAverage = static_cast<float>(m_outStats.averageNits);
+@@ -439,6 +443,8 @@ struct Service
+   int64_t frameStart = 0; //!< the time of the render thread spent on this frame's pass
+   double inputUs = 0.0;
+   Signal inputSignal;
++  //! PictureShown() of the last frame shown: the input is measured before its own frame says it
++  std::pair<double, double> picture{0.0, 1.0};
+   //! of this frame (TapAside()): the input is the picture of Dolby Vision as composed; the comparison;
+   //! Low-Latency
+   bool inputComposed = false;
+@@ -592,12 +598,33 @@ void LetGo(Service& s)
+ }
+ 
+ //! The input of this frame from its planes (or a picture drawn aside: compare, into the comparison's
+-//! counters), in the part of it shown; false: nothing measured
++//! counters), in the part of it shown, without the black bars that the output of the frame before had;
++//! false: nothing measured
+ bool MeasureIn(Service& s, const InputSource& in, const Signal& signal, bool compare)
+ {
+   const int density = std::min(s.cadence.Density(), MaxDensityFor(in.x1 - in.x0));
+-  return s.engine->MeasureInput(
+-      in, ParamsOf(signal, density, RowsFor(density, in.x1 - in.x0, in.y1 - in.y0), 0.0), compare);
++  Params p = ParamsOf(signal, density, RowsFor(density, in.x1 - in.x0, in.y1 - in.y0), 0.0);
++  ClipShown(p, s.picture.first, s.picture.second);
++  return s.engine->MeasureInput(in, p, compare);
++}
++
++//! Where the picture is between its black bars, from 0 to 1 of the rows of it that are shown
++std::pair<double, double> PictureShown(CBaseRenderer& renderer, CGraphicContext& gfx)
++{
++  CRect source, dest, view;
++  renderer.GetVideoRect(source, dest, view);
++  const float y0 = std::max(0.0f, std::floor(dest.y1 + 0.5f));
++  const float y1 = std::min(static_cast<float>(gfx.GetHeight()), std::floor(dest.y2 + 0.5f));
++  if (!(y1 > y0) || !renderer.BarsMeasured() || renderer.GetOrientation() != 0 ||
++      gfx.GetStereoView() != RenderStereoView::OFF)
++    return {0.0, 1.0};
++  Params p;
++  p.height = static_cast<int>(y1 - y0);
++  float first = y0, end = y1;
++  ClipPicture(p, first, end, {source.x1, source.y1, source.x2, source.y2}, {dest.x1, dest.y1, dest.x2, dest.y2},
++              renderer.SubtitleBarsTop(), renderer.SubtitleBars());
++  const auto shown = [&](float y) { return static_cast<double>((y - y0) / (y1 - y0)); };
++  return {shown(first), shown(end)};
+ }
+ 
+ //! The light of the picture that was just drawn, once each, while somebody looks at them one by one
+@@ -876,6 +903,15 @@ void TapOutput(CBaseRenderer& renderer, uint64_t serial, uint64_t boundary, doub
+     return;
+   }
+   KeepLight(s, *ws, serial, seconds);
++  // bars found or gone in this very frame: its input was measured with those of the one before
++  const auto picture = PictureShown(renderer, gfx);
++  const bool moved = picture != std::exchange(s.picture, picture);
++  if (moved && (s.inputMeasured || s.compare == Compare::MEASURED))
++  {
++    s.engine->Abandon();
++    EndFrame(s);
++    return;
++  }
+   if (!Decide(s))
+   {
+     s.engine->Abandon();
