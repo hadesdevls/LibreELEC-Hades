@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Markus=20H=C3=A4rer?= <markus.haerer@gmx.net>
+Date: Sat, 14 Nov 2026 14:25:37 +0100
+Subject: [PATCH] [guilib] Measure label text with the scale of the window on
+ refresh
+
+With smart redraw the refresh timer lets labels update their text outside
+of window processing. The text width was then scaled with whatever GUI
+scale was set last: the one of the teletext dialog after a resize, or
+none after the mouse pointer or the debug overlay was drawn. The cached
+width came out too small, so the text was cut off, and Estuary's clock
+was also shifted to the right.
+
+The screen calibration window processes its labels scaled although it
+doesn't ask for scaling, so it does the same for the refresh timer.
+
+(cherry picked from commit bb45c179504eabb4db613ac6e304960f4534ba4a)
+
+Hades: the same change; only the list of tests differs in this tree.
+---
+ xbmc/guilib/GUIWindow.cpp                     |  8 +-
+ xbmc/guilib/test/CMakeLists.txt               |  1 +
+ xbmc/guilib/test/TestGUIWindowOnMessage.cpp   | 88 +++++++++++++++++++
+ .../GUIWindowSettingsScreenCalibration.cpp    |  8 ++
+ 4 files changed, 104 insertions(+), 1 deletion(-)
+ create mode 100644 xbmc/guilib/test/TestGUIWindowOnMessage.cpp
+
+diff --git a/xbmc/guilib/GUIWindow.cpp b/xbmc/guilib/GUIWindow.cpp
+index f2ef5a8e956c52b191ff6983bca659b6e0701749..fab83ae291d5b79f002071fd15fff1bed2a63823 100644
+--- a/xbmc/guilib/GUIWindow.cpp
++++ b/xbmc/guilib/GUIWindow.cpp
+@@ -750,7 +750,13 @@ bool CGUIWindow::OnMessage(CGUIMessage& message)
+ {
+   switch ( message.GetMessage() )
+   {
+-  case GUI_MSG_WINDOW_LOAD:
++    case GUI_MSG_REFRESH_TIMER:
++      // labels measure their text with the GUI scale that is set
++      CServiceBroker::GetWinSystem()->GetGfxContext().SetScalingResolution(m_coordsRes,
++                                                                           m_needsScaling);
++      break;
++
++    case GUI_MSG_WINDOW_LOAD:
+     {
+       Initialize();
+       return true;
+diff --git a/xbmc/guilib/test/CMakeLists.txt b/xbmc/guilib/test/CMakeLists.txt
+index 2a99aa6ae713c80e205c84fb4fb81bea6aa3ae5e..9c7570b02b52b6bb80b7c39e4a5559e73ede9f0c 100644
+--- a/xbmc/guilib/test/CMakeLists.txt
++++ b/xbmc/guilib/test/CMakeLists.txt
+@@ -13,6 +13,7 @@ set(SOURCES TestFFmpegImage.cpp
+             TestGUITexture.cpp
+             TestGUIWindowOnAction.cpp
+             TestLibraryGUIInfo.cpp
++            TestGUIWindowOnMessage.cpp
+             TestSkinMapManager.cpp
+ )
+ 
+diff --git a/xbmc/guilib/test/TestGUIWindowOnMessage.cpp b/xbmc/guilib/test/TestGUIWindowOnMessage.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b07693bd97e312036262fe8584b8ec98fded29b5
+--- /dev/null
++++ b/xbmc/guilib/test/TestGUIWindowOnMessage.cpp
+@@ -0,0 +1,88 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "ServiceBroker.h"
++#include "guilib/GUIControl.h"
++#include "guilib/GUIMessage.h"
++#include "guilib/GUIWindow.h"
++#include "guilib/test/TestGUIStubs.h"
++#include "utils/TransformMatrix.h"
++#include "windowing/GraphicContext.h"
++
++#include <gtest/gtest.h>
++
++namespace
++{
++
++constexpr int WINDOW_ID = 5000;
++constexpr int CONTROL_ID = 5001;
++
++using KODI::GUILIB::TEST::CTestWinSystem;
++
++class CScopedWinSystemRegistration
++{
++public:
++  explicit CScopedWinSystemRegistration(CWinSystemBase& winSystem)
++    : m_previousWinSystem(CServiceBroker::GetWinSystem())
++  {
++    CServiceBroker::RegisterWinSystem(&winSystem);
++  }
++
++  ~CScopedWinSystemRegistration()
++  {
++    if (m_previousWinSystem)
++      CServiceBroker::RegisterWinSystem(m_previousWinSystem);
++    else
++      CServiceBroker::UnregisterWinSystem();
++  }
++
++private:
++  CWinSystemBase* m_previousWinSystem;
++};
++
++//! \brief A control that records the GUI scale it is handed a message with
++class CScaleRecordingControl : public CGUIControl
++{
++public:
++  CScaleRecordingControl(int parentId, int id, float& scaleX)
++    : CGUIControl(parentId, id, 0.0f, 0.0f, 10.0f, 10.0f),
++      m_scaleX(scaleX)
++  {
++  }
++
++  CScaleRecordingControl* Clone() const override { return new CScaleRecordingControl(*this); }
++
++  bool OnMessage(CGUIMessage& message) override
++  {
++    m_scaleX = CServiceBroker::GetWinSystem()->GetGfxContext().GetGUIScaleX();
++    return CGUIControl::OnMessage(message);
++  }
++
++private:
++  float& m_scaleX;
++};
++
++} // namespace
++
++TEST(TestGUIWindowOnMessage, RefreshTimerReplacesTheScaleLeftByAnotherWindow)
++{
++  CTestWinSystem winSystem;
++  CScopedWinSystemRegistration registration(winSystem);
++
++  float scaleX = 0.0f;
++  CGUIWindow window(WINDOW_ID, "");
++  window.AddControl(new CScaleRecordingControl(WINDOW_ID, CONTROL_ID, scaleX));
++
++  // the scale of whatever was drawn last
++  winSystem.GetGfxContext().SetTransform(TransformMatrix(), 2.0f, 2.0f);
++
++  CGUIMessage message(GUI_MSG_REFRESH_TIMER, 0, 0);
++  window.OnMessage(message);
++
++  EXPECT_FLOAT_EQ(1.0f, scaleX);
++}
+diff --git a/xbmc/settings/windows/GUIWindowSettingsScreenCalibration.cpp b/xbmc/settings/windows/GUIWindowSettingsScreenCalibration.cpp
+index d0211a943598482dc6eca8686cf2f576f07431e0..506158244468f5af1037ec48cedd89d59bee4912 100644
+--- a/xbmc/settings/windows/GUIWindowSettingsScreenCalibration.cpp
++++ b/xbmc/settings/windows/GUIWindowSettingsScreenCalibration.cpp
+@@ -168,6 +168,14 @@ bool CGUIWindowSettingsScreenCalibration::OnMessage(CGUIMessage& message)
+ {
+   switch (message.GetMessage())
+   {
++    case GUI_MSG_REFRESH_TIMER:
++    {
++      // the labels are processed scaled, see DoProcess()
++      m_needsScaling = true;
++      const bool result = CGUIWindow::OnMessage(message);
++      m_needsScaling = false;
++      return result;
++    }
+     case GUI_MSG_WINDOW_DEINIT:
+     {
+       CDisplaySettings::GetInstance().UpdateCalibrations();
