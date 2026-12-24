@@ -1,0 +1,34 @@
+From caddf107fd1de10db8dbd9846b37d8e9413998a0 Mon Sep 17 00:00:00 2001
+From: Michael Niedermayer <michael@niedermayer.cc>
+Date: Thu, 17 Dec 2026 04:57:39 +0100
+Subject: [PATCH] avcodec/parser: check the size of the buffered data plus the
+ new data in ff_combine_frame()
+
+Fixes: signed integer overflow
+Fixes: ZFhD25G20USM/make_avi_two_chunks_eac3_header.py
+Fixes: ANT-2026-974F45CC
+Found-by: Anthropic's OSS Scanner
+
+Signed integer overflow Replicated through UnModified FFmpeg (ffprobe) with UBSAN
+---
+ libavcodec/parser.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/libavcodec/parser.c b/libavcodec/parser.c
+index f64446b68e58e..96ecc633c5966 100644
+--- a/libavcodec/parser.c
++++ b/libavcodec/parser.c
+@@ -231,6 +231,13 @@ int ff_combine_frame(ParseContext *pc, int next,
+     if (!*buf_size && next == END_NOT_FOUND)
+         next = 0;
+ 
++    if ((next == END_NOT_FOUND ? *buf_size : next) >
++        INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE - pc->index) {
++        av_log(NULL, AV_LOG_ERROR, "Parser buffer too large\n");
++        pc->index = 0;
++        return AVERROR(ENOMEM);
++    }
++
+     pc->last_index = pc->index;
+ 
+     /* copy into buffer end return */

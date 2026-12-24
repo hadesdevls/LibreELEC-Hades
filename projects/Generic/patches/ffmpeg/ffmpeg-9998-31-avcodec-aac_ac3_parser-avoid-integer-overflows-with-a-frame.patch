@@ -1,0 +1,44 @@
+From 3d910339884bb96c07a1537c37f2071da0a728dc Mon Sep 17 00:00:00 2001
+From: Michael Niedermayer <michael@niedermayer.cc>
+Date: Sat, 28 Nov 2026 10:31:42 +0100
+Subject: [PATCH] avcodec/aac_ac3_parser: avoid integer overflows with a frame
+ header at the end of a 2 GiB packet
+
+Fixes: signed integer overflow
+Fixes: out of array read
+Fixes: 0zSNCYgE4KA4
+Fixes: ANT-2026-974F45CC
+Found-by: Anthropic's OSS Scanner
+
+Signed integer overflow and out of array read Replicated through UnModified FFmpeg (ffprobe) with UBSAN and ASAN
+---
+ libavcodec/aac_ac3_parser.c | 2 +-
+ libavcodec/aac_ac3_parser.h | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/libavcodec/aac_ac3_parser.c b/libavcodec/aac_ac3_parser.c
+index 0cfb0bc075c86..1de035dcb5537 100644
+--- a/libavcodec/aac_ac3_parser.c
++++ b/libavcodec/aac_ac3_parser.c
+@@ -107,7 +107,7 @@ int ff_aac_ac3_parse(AVCodecParserContext *s1,
+                     s->state=0;
+                     i-= s->header_size -1;
+                     s->remaining_size = len;
+-                    if(!new_frame_start || pc->index+i<=0){
++                    if(!new_frame_start || (int64_t)pc->index+i<=0){
+                         s->remaining_size += i;
+                         goto get_next;
+                     }
+diff --git a/libavcodec/aac_ac3_parser.h b/libavcodec/aac_ac3_parser.h
+index 027180129b6f1..1e740776f2b84 100644
+--- a/libavcodec/aac_ac3_parser.h
++++ b/libavcodec/aac_ac3_parser.h
+@@ -34,7 +34,7 @@ typedef struct AACAC3ParseContext {
+     int (*sync)(uint64_t state, int *need_next_header, int *new_frame_start);
+ 
+     const AVCRC *crc_ctx;
+-    int remaining_size;
++    int64_t remaining_size;
+     uint64_t state;
+ 
+     int need_next_header;

@@ -1,0 +1,35 @@
+From efdf1824ddb60e3754e641c8b7345a2e41935572 Mon Sep 17 00:00:00 2001
+From: Michael Niedermayer <michael@niedermayer.cc>
+Date: Sat, 28 Nov 2026 08:16:52 +0100
+Subject: [PATCH] avcodec/mjpegdec: reject scans with more components than the
+ frame
+
+T.81 B.2.3 requires the scan component selectors to follow the order of
+the frame header, so a scan cannot have more components than its frame.
+
+Fixes: out of array write
+Fixes: pk90veudny59
+Fixes: ANT-2026-KNLU0Q73
+Found-by: Anthropic's OSS Scanner
+
+Out of array write Replicated through UnModified FFmpeg with ASAN
+---
+ libavcodec/mjpegdec.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/libavcodec/mjpegdec.c b/libavcodec/mjpegdec.c
+index caa6b9d1d9cad..99f2d8370dc89 100644
+--- a/libavcodec/mjpegdec.c
++++ b/libavcodec/mjpegdec.c
+@@ -1704,6 +1704,11 @@ int ff_mjpeg_decode_sos(MJpegDecodeContext *s)
+                                       s->nb_components_sos);
+         return AVERROR_PATCHWELCOME;
+     }
++    if (s->nb_components_sos > s->nb_components) {
++        av_log(s->avctx, AV_LOG_ERROR, "decode_sos: %d components in a frame of %d\n",
++               s->nb_components_sos, s->nb_components);
++        return AVERROR_INVALIDDATA;
++    }
+     if (len != 4 + 2 * s->nb_components_sos) {
+         av_log(s->avctx, AV_LOG_ERROR, "decode_sos: len(%d) mismatch %d components\n", len, s->nb_components_sos);
+         return AVERROR_INVALIDDATA;
