@@ -14,6 +14,7 @@
 #include "cores/paplayer/PAPlayer.h"
 #include "jobs/JobManager.h"
 #include "messaging/ApplicationMessenger.h"
+#include "video/Bookmark.h"
 
 #include <algorithm>
 
@@ -44,6 +45,8 @@ public:
   }
   bool CanInit() override { return true; }
   long next = 0;
+  bool alternate{false};
+  int stream{0};
 };
 
 // The player's thread held at the end of a turn of its loop (GetTimeInternal(): the data cache's play times), from
@@ -56,6 +59,8 @@ struct Hold
   bool asked = false;
   bool held = false;
 } g_hold;
+
+std::atomic<int64_t> g_trackTime{-1};
 
 // the engine of the test, through which the player makes its stream: the last one made is kept
 class RecordingAE : public IAE
@@ -146,8 +151,9 @@ CDataCacheCore& CDataCacheCore::GetInstance()
 {
   return CServiceBroker::GetDataCacheCore();
 }
-void CDataCacheCore::SetPlayTimes(time_t, int64_t, int64_t, int64_t)
+void CDataCacheCore::SetPlayTimes(time_t, int64_t position, int64_t, int64_t)
 {
+  g_trackTime = position;
   std::unique_lock<std::mutex> l(g_hold.lock);
   if (!g_hold.asked)
     return;
@@ -183,6 +189,7 @@ CAudioDecoder::~CAudioDecoder()
 bool CAudioDecoder::Create(const CFileItem& item, int64_t seekOffset, int, const std::atomic<bool>*)
 {
   auto* codec = new TestCodec;
+  codec->alternate = item.GetPath() == "alternate.test";
   codec->m_format.m_dataFormat = AE_FMT_FLOAT;
   codec->m_format.m_sampleRate = RATE;
   if (item.HasProperty("test_rate"))
@@ -268,19 +275,22 @@ float CAudioDecoder::GetReplayGain(float& peakVal)
 }
 int CAudioDecoder::GetStreamCount() const
 {
-  return 1;
+  return m_codec && static_cast<TestCodec*>(m_codec)->alternate ? 2 : 1;
 }
 int CAudioDecoder::GetStreamIndex() const
 {
-  return 0;
+  return m_codec ? static_cast<TestCodec*>(m_codec)->stream : 0;
 }
 bool CAudioDecoder::IsUsable() const
 {
   return m_codec != nullptr;
 }
-bool CAudioDecoder::SetStream(int)
+bool CAudioDecoder::SetStream(int stream)
 {
-  return false;
+  if (!m_codec || stream < 0 || stream >= GetStreamCount() || GetStreamCount() < 2)
+    return false;
+  static_cast<TestCodec*>(m_codec)->stream = stream;
+  return true;
 }
 void CAudioDecoder::GetStreamInfo(int, AudioStreamInfo& info) const
 {
@@ -309,6 +319,9 @@ struct MusicPlayerTest : EngineTest
     CServiceBroker::GetSettingsComponent()->GetSettings()->SetInt(CSettings::SETTING_AUDIOOUTPUT_STREAMSILENCE, 0);
   }
   void CheckMusicPause(bool queued);
+  struct SeekListener;
+  void PauseMusic(PAPlayer& player, const CFileItem& song);
+  void ResumeMusic(PAPlayer& player, const SeekListener& cb, int64_t fileTime);
   std::unique_ptr<RecordingAE> m_recording;
 };
 
@@ -635,4 +648,134 @@ TEST_F(CuePlayback, HighResolutionEnd)
 TEST_F(CuePlayback, ShortSongOnASeparateStreamWaitsForItsTurn)
 {
   Play(Track(1000, 1740), {Track(1740, 1780, RATE, "disc-two.test")}, 48000, 1780 * 48);
+}
+
+struct MusicPlayerTest::SeekListener : Callback
+{
+  void OnPlayBackPaused() override { ++pauses; }
+  void OnPlayBackResumed() override { ++resumes; }
+  void OnPlayBackSeek(int64_t time, int64_t delta) override
+  {
+    last = time;
+    offset = delta;
+  }
+  void OnPlayerCloseFile(const CFileItem&, const CBookmark& bookmark) override
+  {
+    saved = bookmark.timeInSeconds;
+  }
+  unsigned int pauses{0};
+  unsigned int resumes{0};
+  int64_t last{-1};
+  int64_t offset{0};
+  double saved{-1};
+};
+
+void MusicPlayerTest::PauseMusic(PAPlayer& player, const CFileItem& song)
+{
+  ASSERT_TRUE(player.OpenFile(song, CPlayerOptions{}));
+  ASSERT_TRUE(WaitFor([&] {
+    return player.CanSeek() && std::ranges::any_of(Device::Get().Pieces(), Sounds);
+  }, 3000));
+  player.Pause();
+  // The sink can still be playing the fade. Wait for three silent periods.
+  ASSERT_TRUE(WaitFor([] {
+    Device& device = Device::Get();
+    std::lock_guard<std::mutex> lock(device.lock);
+    const auto& pieces = device.pieces;
+    const auto last = std::find_if(pieces.rbegin(), pieces.rend(), Sounds);
+    return last != pieces.rend() && last - pieces.rbegin() >= 3;
+  }, 2000));
+  Device::Get().Clear();
+}
+
+void MusicPlayerTest::ResumeMusic(PAPlayer& player, const SeekListener& cb, int64_t fileTime)
+{
+  EXPECT_EQ(cb.pauses, 1u);
+  EXPECT_EQ(cb.resumes, 0u);
+  ASSERT_TRUE(WaitFor([] { return Device::Get().Pieces().size() >= 6; }, 2000));
+  EXPECT_FALSE(std::ranges::any_of(Device::Get().Pieces(), Sounds));
+  EXPECT_EQ(g_trackTime.load(), cb.last);
+  Device::Get().Clear();
+  player.Pause();
+  EXPECT_EQ(cb.resumes, 1u);
+  ASSERT_TRUE(WaitFor([] {
+    const auto pieces = Device::Get().Pieces();
+    return std::ranges::count_if(pieces, Sounds) >= 5;
+  }, 2500));
+  unsigned int rate = 0;
+  const auto played = MusicPlayed(Device::Get().Pieces(), rate);
+  ASSERT_GT(played.size(), 4800u);
+  EXPECT_EQ(rate, RATE);
+  const auto first = fileTime * RATE / 1000;
+  double maxError = 0;
+  for (size_t i = 0; i < played.size(); ++i)
+    maxError = std::max(maxError, std::abs(played[i].n - (first + i)));
+  EXPECT_LE(maxError, 0.125);
+  printf("After paused seek: first %.4f, expected %lld, %zu frames, max error %.4f\n",
+         played.front().n, static_cast<long long>(first), played.size(), maxError);
+}
+
+TEST_F(MusicPlayerTest, SeekTwiceWhilePaused)
+{
+  SeekListener cb;
+  PAPlayer player(cb);
+  ASSERT_NO_FATAL_FAILURE(PauseMusic(player, CFileItem("music.test")));
+  player.SeekTime(2800);
+  EXPECT_EQ(g_trackTime.load(), 2800);
+  player.SeekTime(4010);
+  EXPECT_EQ(cb.last, 4010);
+  EXPECT_EQ(cb.offset, 1210);
+  ResumeMusic(player, cb, 4010);
+  player.CloseFile();
+}
+
+TEST_F(CuePlayback, SeekWhilePausedThenChangeAudioStream)
+{
+  SeekListener cb;
+  PAPlayer player(cb);
+  ASSERT_NO_FATAL_FAILURE(PauseMusic(player, Track(840, 8840, RATE, "alternate.test")));
+  player.SeekPercentage(50);
+  EXPECT_EQ(cb.last, 4000);
+  player.Seek(false, false, false);
+  EXPECT_EQ(cb.offset, -80);
+  EXPECT_EQ(cb.last, 3920);
+  ASSERT_EQ(player.GetAudioStreamCount(), 2);
+  player.SetAudioStream(1);
+  ASSERT_TRUE(WaitFor([&] { return player.GetAudioStream() == 1; }, 1500));
+  ResumeMusic(player, cb, 840 + 3920);
+  player.CloseFile();
+}
+
+TEST_F(CuePlayback, CloseAfterSeekWhilePaused)
+{
+  SeekListener cb;
+  PAPlayer player(cb);
+  ASSERT_NO_FATAL_FAILURE(PauseMusic(player, Track(1200, 9200)));
+  player.SeekTime(2800);
+  player.CloseFile();
+  EXPECT_EQ(cb.resumes, 0u);
+  EXPECT_NEAR(cb.saved, 2.8, 0.001);
+  EXPECT_FALSE(std::ranges::any_of(Device::Get().Pieces(), Sounds));
+}
+
+TEST_F(CuePlayback, SeekAgainDuringPausedSeekNotification)
+{
+  struct Nested : SeekListener
+  {
+    PAPlayer* player{nullptr};
+    void OnPlayBackSeek(int64_t time, int64_t delta) override
+    {
+      SeekListener::OnPlayBackSeek(time, delta);
+      if (time == 1600)
+        player->SeekTime(0);
+    }
+  } cb;
+  PAPlayer player(cb);
+  cb.player = &player;
+  ASSERT_NO_FATAL_FAILURE(PauseMusic(player, Track(1000, 9000)));
+  player.SeekTime(1600);
+  EXPECT_EQ(cb.last, 0);
+  EXPECT_EQ(cb.offset, -1600);
+  ResumeMusic(player, cb, 1000);
+  player.CloseFile();
 }
