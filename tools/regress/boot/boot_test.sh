@@ -19,8 +19,9 @@
 #   7  the installer's two functions of the boot menus on the fake medium (12; 13 with the look of the menu)
 #   8  the install steps of the installer against the stubs: every failure ends in "Install Failed" with nothing
 #      written after it, and only a run of every step ends in "Install Complete"; only the disk listed in the menu, and
-#      kept as it was listed, is written, and a disk that something is built on is not offered (29); and mutations of
-#      the installer that they must catch (18)
+#      kept as it was listed, and as it was shown (its model, size and serial number), is written, and a disk that
+#      something is built on is not offered (30); and mutations of the installer that they must catch (19). What draws
+#      the screens is not there (installer_screens_test.py looks at them): the installer asks with its windows
 # usage: boot_test.sh <installer scripts folder> <busybox> <menus folder: EFI_BOOT_grub.cfg, syslinux.cfg> <work folder,
 #        empty> <1: the medium carries the look of the boot menu (EFI/BOOT/hades, hades), 0: not>
 # Output: "ok   <n> ..." and "FAIL <n> ..." lines, then "RESULT pass=<n> fail=<n>".
@@ -35,7 +36,7 @@ LOOK=$5
 [ -z "$(ls -A "$R")" ] || { echo "the work folder $R is not empty"; exit 2; }
 mkdir -p "$R/bin"
 # a PATH of busybox applets only, as on the image
-for a in sh awk sed grep head tail cat cp ls rm mkdir printf tr wc chmod cut rmdir mv; do ln -s "$BB" "$R/bin/$a"; done
+for a in sh awk sed grep head tail cat cp ls rm mkdir printf tr wc chmod cut rmdir mv sort stat; do ln -s "$BB" "$R/bin/$a"; done
 # (the comparisons of the test itself use the tools of the host)
 ln -s "$(command -v cmp)" "$R/bin/cmp"
 ln -s "$(command -v diff)" "$R/bin/diff"
@@ -257,7 +258,8 @@ stub tune2fs ''
 stub blkid 'case "$*" in *"$DEV"1*) echo ID_FS_UUID=1A2B-3C4D ;; *) echo ID_FS_UUID=11111111-2222-3333-4444-555555555555 ;; esac'
 stub syslinux ''
 stub sync ''
-stub sleep 'case " $STUBFAIL " in *" late "*) "$E/kernel-table" ;; esac'
+# (what waits for the kernel does so by halves of a second; what shows the progress waits less, at the same time)
+stub sleep 'case " $STUBFAIL :$1" in *" late "*":.5") "$E/kernel-table" ;; esac'
 stub tar ''
 stub unzip ''
 # mount marks the folder as mounted (unless the mount "happens" without mounting: silentmount)
@@ -276,11 +278,9 @@ chmod 0755 "$E/stub/whiptail"
 INST=${INST:-$T/installer}
 mkinst() {
   {
-    sed -n -e '/^dbglg() {/,/^}/p' -e '/^msg_progress_install() {/,/^}/p' -e '/^hades_fail() {/,/^}/p' \
-      -e '/^hades_wait_block() {/,/^}/p' -e '/^hades_disk_chosen() {/,/^}/p' -e '/^hades_same_disk() {/,/^}/p' \
-      -e '/^hades_table_seen() {/,/^}/p' -e '/^hades_disk_id() {/,/^}/p' -e '/^hades_disk_held() {/,/^}/p' \
-      -e '/^hades_still_disk() {/,/^}/p' \
-      -e '/^hades_prepare_boot() {/,/^}/p' -e '/^hades_install_boot() {/,/^}/p' "$1"
+    # (every function of Hades: those of the steps, and those that ask)
+    sed -n -e '/^dbglg() {/,/^}/p' -e '/^msg_progress_install() {/,/^}/p' -e '/^hades_[a-z_]*() {/,/^}/p' \
+      -e '/^HADES_SCREEN=/p' -e '/^BESIDE=/p' "$1"
     echo 'run_steps() {'
     sed -n -e '/^  # start the progress bar/,/^}/p' "$1"
   } | sed -e "s|/usr/share/syslinux/|$E/syslinux/|g" -e "s|/usr/share/grub/|$F/grub/|g" -e "s|/usr/lib/libreelec/|$F/lib/|g" \
@@ -290,6 +290,8 @@ TMPDIR=$F/tmp; LOGFILE=$F/tmp/install.log; IMAGE_KERNEL=KERNEL; IMAGE_SYSTEM=SYS
 INSTALL_DEVICE=\$DEV; PART1=1; PART2=2; BACKTITLE=t; PRODUCT_NAME="LibreELEC Hades"
 PARTSIZE_SYSTEM=1024; PARTSIZE_SYSTEM_OFFSET=8192; DISKLABEL_SYSTEM=System; DISKLABEL_STORAGE=Storage
 . $E/steps.sh
+HADES_TAB=\$(printf '\\t')
+HADES_SERIALS=\$(\$BESIDE serials)
 # (the menu: the disk as it is listed; swapmenu: another disk or card in its place while the menu is open)
 HADES_DEVICE_IDS=" \$DEV=\$(hades_disk_id \$DEV)"
 case " \$STUBFAIL " in *" swapmenu "*) echo 6 > $E/sys/block/dev/diskseq ;; esac
@@ -297,13 +299,19 @@ hades_disk_chosen || exit 8
 # (swapped: another disk in the place of the one chosen, while the questions are asked)
 case " \$STUBFAIL " in *" swapped "*) echo 8 > $E/sys/block/dev/diskseq ;; esac
 hades_prepare_boot || exit 9
-rm -f "\$TMPDIR/install_failed" "\$TMPDIR/install_done" "\$TMPDIR/install_notes"
+hades_begin
+# (othershown: a disk of the same name and the same sequence number that is not the one that was shown)
+case " \$STUBFAIL " in *" othershown "*) : > $E/other ;; esac
 run_steps
 EOT
 }
+# (what the disk says of itself: hades-beside serials)
+printf '#!%s sh\n[ "$1" = serials ] || exit 1\ns=S1234; [ -e "$E/other" ] && s=S9999\necho "/dev/other|S9|Other|1"; echo "$DEV|$s|Stub_disk|1228800000"\n' \
+  "$BB" > "$F/lib/hades-beside"
+chmod 0755 "$F/lib/hades-beside"
 steps() {
   # $1: name, $2: what fails, $3: GPT, $4: UEFI, $5: backup (run by the busybox of the image)
-  rm -rf "$E/disk" "$E/calls" "$E/boxes" "$F/tmp" "$E/sys" "$E/table"
+  rm -rf "$E/other" "$E/disk" "$E/calls" "$E/boxes" "$F/tmp" "$E/sys" "$E/table"
   mkdir -p "$E/disk" "$F/tmp" "$E/sys/block/dev/queue" "$E/sys/class/block/dev1" "$E/sys/class/block/dev2"
   : > "$E/disk/dev"
   echo 7 > "$E/sys/block/dev/diskseq"
@@ -368,10 +376,13 @@ section8() {
   { failed "new partition table of the disk chosen" && ! called mkfs.vfat && ! called mke2fs; } &&
     ok "8 the kernel keeps the table of before: nothing formatted" || bad "8 stale table: $BOX"
   steps late late 1 1 0
-  { complete && called sleep; } && ok "8 the kernel takes the new table a moment later: Install Complete" || bad "8 late table: $BOX"
+  { complete && grep -q '/sleep [.]5$' "$E/calls"; } && ok "8 the kernel takes the new table a moment later: Install Complete" || bad "8 late table: $BOX"
   steps swapped swapped 1 1 0
   { failed "no longer the one that was chosen" && ! called dd && ! grep -q mklabel "$E/calls"; } &&
     ok "8 another disk in the place of the one chosen: nothing written" || bad "8 swapped: $BOX"
+  steps othershown othershown 1 1 0
+  { failed "no longer the one that was chosen" && failed "Nothing was written" && ! called dd && ! grep -q mklabel "$E/calls"; } &&
+    ok "8 a disk with another serial number than the one that was shown: nothing written" || bad "8 another serial number: $BOX"
   steps swaplate swaplate 1 1 0
   { failed "new partition table of the disk chosen" && ! called mkfs.vfat; } &&
     ok "8 another disk once the table is written: nothing formatted" || bad "8 swapped late: $BOX"
@@ -430,7 +441,8 @@ mut8 "hades_fail does not unmount" 's/umount \$m >> \$LOGFILE 2>&1 || echo/true 
 mut8 "any logical sector size taken" 's/^  \[ "\$b" = 512 \] \&\& return 0$/  return 0/'
 mut8 "the disk not checked once chosen" '/^  hades_disk_chosen || return$/d'
 mut8 "the table of the kernel not checked" 's/^    hades_table_seen ||$/    true ||/'
-mut8 "the disk not checked before it is wiped" 's/^    hades_same_disk ||$/    true ||/'
+mut8 "the disk not checked before it is wiped" 's/^    hades_same_disk \&\& hades_as_shown ||$/    true ||/'
+mut8 "the disk not compared with what was shown before it is wiped" 's/^    hades_same_disk \&\& hades_as_shown ||$/    hades_same_disk ||/'
 mut8 "the table checked on any disk" 's/ \&\& \[ "\$got" = "\$want" \] \&\& hades_same_disk; then$/ \&\& [ "$got" = "$want" ]; then/'
 mut8 "no disk sequence number kept" 's/^  HADES_DISKSEQ=\${listed%%:\*}$/  HADES_DISKSEQ=/'
 mut8 "the disk read once chosen, not as it was listed" 's/^  HADES_DISKSEQ=\${listed%%:\*}$/  listed=$now; HADES_DISKSEQ=${listed%%:*}/'

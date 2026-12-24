@@ -229,8 +229,9 @@ do_install_quick() {
     get_partition $INSTALL_DEVICE 2>>$LOGFILE
 
     msg_progress_install "5" "Wiping disk $INSTALL_DEVICE"
-    # (Hades: still the disk chosen, not another one put in its place while the questions were asked)
-    hades_same_disk ||
+    # (Hades: still the disk chosen, not another one put in its place while the questions were asked: the same for the
+    # kernel, and with the model, the size and the serial number that the person was shown)
+    hades_same_disk && hades_as_shown ||
       { hades_fail "The disk is no longer the one that was chosen (it was taken out, or another one is in its place). Nothing was written."; exit 1; }
     dd if=/dev/zero of=$INSTALL_DEVICE bs=4096 count=1024 2>>$LOGFILE ||
       { hades_fail "The disk could not be written."; exit 1; }
@@ -502,6 +503,7 @@ hades_disk_chosen() {
     [ "${e%%=*}" = "$INSTALL_DEVICE" ] && listed=${e#*=}
   done
   now=$(hades_disk_id $INSTALL_DEVICE)
+  HADES_SHOWN=$(printf '%s\n' "$HADES_SERIALS" | grep -F "$INSTALL_DEVICE|")
   HADES_DISKSEQ=${listed%%:*}
   b=$(cat /sys/block/${INSTALL_DEVICE##*/}/queue/logical_block_size 2>/dev/null)
   echo "logical sectors of $INSTALL_DEVICE: ${b:-not read}; disk sequence number and size: listed ${listed:-not}, now $now" >> $LOGFILE
@@ -524,6 +526,15 @@ hades_disk_chosen() {
 # one (hades_disk_chosen keeps none it cannot read) it is not taken as the same disk.
 hades_same_disk() {
   [ -n "$HADES_DISKSEQ" ] && [ "$(cat /sys/block/${INSTALL_DEVICE##*/}/diskseq 2>/dev/null)" = "$HADES_DISKSEQ" ]
+}
+
+# Hades: $INSTALL_DEVICE says of itself what it said when it was listed: its serial number, its model and its size, which
+# are those that the person was shown
+hades_as_shown() {
+  local now
+  now=$($BESIDE serials 2>> $LOGFILE | grep -F "$INSTALL_DEVICE|")
+  echo "shown as $HADES_SHOWN, now $now" >> $LOGFILE
+  [ "$now" = "$HADES_SHOWN" ]
 }
 
 # Hades: hades_same_disk before a step that writes to the disk once it has been wiped; 1, with the install stopped

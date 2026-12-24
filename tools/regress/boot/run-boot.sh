@@ -450,7 +450,7 @@ medium() {
   fi
   rg_log "$L" bash "$HERE/boot_test.sh" "$LT/packages/tools/installer/scripts" "$bb" "$menus" "$W" "$look"
   total=0
-  for x in "1 2" "2 2" "3 2" "4 2" "5 7" "6 9" "7 $((12 + look))" "8 47"; do
+  for x in "1 2" "2 2" "3 2" "4 2" "5 7" "6 9" "7 $((12 + look))" "8 49"; do
     set -- $x
     s=$1 want=$2 total=$((total + want))
     ok=$(grep -a -c -E "^ok   $s " "$L"); bad=$(grep -a -c -E "^FAIL $s " "$L")
