@@ -2754,7 +2754,8 @@ stage_scopeaside() {
 # luma of native output made by the packing (whole and scaled), the luma of a mapped picture made by the shader that
 # reads it, and Low-Latency packed as it is drawn (with its black, its test pattern and a 3D LUT). Mutants: each pass
 # put back (its count fails, no byte does), the roundings of the luma made in the packing, the rows of Low-Latency's
-# last steps, and libplacebo's filter of the enhancement layer with its branch (bytes fail, no count does).
+# last steps, and libplacebo's filter of the enhancement layer with its branch (bytes fail, no count does). And a GPU
+# that fails or does not make the new shaders: the same frame with the pass, its bytes right (its count fails alone).
 # passes_run <binary> <log>
 passes_run() { rg_log "$2" gpu nice -n 19 timeout 1800 "$1" "$DATA/p1200"; rg_rm "$1"; }
 # passes_verdict <name> <log> <text> <checks that must fail, a pattern> <how many>: those, and no other
@@ -2788,6 +2789,8 @@ drawn;dvbridge_render.c;(native|scaled)-passes;2;the luma of native output drawn
 round;dvbridge_source.c;(native|scaled)-bytes;2;the luma made in the packing rounded one short
 ll-composed;dvbridge_render.c;(low-latency|pattern|lut)-(bytes|passes);6;Low-Latency never drawn directly
 ll-rows;dvbridge_render.c;(low-latency|pattern|lut)-bytes;3;the rows of the target taken for those of the raster
+own-fails;dvbridge_source.c;(native|scaled)-passes;2;a GPU that fails the packing that makes its own luma (the frame drawn again, the same bytes)
+own-unmade;dvbridge_source.c;(native|scaled)-passes;2;a GPU that does not make one of the programs of that packing (the same bytes)
 M
   while IFS=';' read -r m want count text; do
     v=$(lpvar "passes-$m" "$TS/lp-mut-passes-$m.py") &&
@@ -2798,6 +2801,7 @@ M
     rg_rm "$RG_W/lp-passes-$m"
   done <<'M'
 luma-drawn;(converted|low-latency|pattern|lut)-passes;4;the luma of a mapped picture drawn in a pass of its own
+reader-fails;(converted|low-latency|pattern|lut)-passes;4;a GPU that refuses the shader that makes the luma as it reads it (the frame drawn again, the same bytes)
 branch;(converted|low-latency|lut)-bytes;3;the enhancement layer filtered with a branch in a shader that reads its neighbours
 M
 }
