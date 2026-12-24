@@ -219,13 +219,13 @@ TEST_F(Orders, SettingsDuringReconfigure)
   EXPECT_EQ(device.opens, initialOpens + 1);
 }
 
-// The default test device closes during a pause. Measure that path separately
-// so a normal reopen is never mistaken for one caused by a rate change.
+// The default test device closes while nothing plays, and a stream made paused leaves it closed. Measure that path
+// separately so a normal reopen is never mistaken for one caused by a rate change.
 TEST_F(Orders, ResumeWithKeepAliveOff)
 {
-  MakePcm(true);
-  FeedPcm(200);
   auto& device = Device::Get();
+  // (before the stream is made: one that comes while the output is still open, on a loaded host, keeps it open until it
+  // starts, which is what the stream of a player is about to do)
   ASSERT_TRUE(WaitFor(
       [&]
       {
@@ -233,11 +233,15 @@ TEST_F(Orders, ResumeWithKeepAliveOff)
         return device.opens > 0 && !device.open;
       },
       2500));
-  int opens;
+  const auto opened = [&]
   {
     std::lock_guard<std::mutex> lock(device.lock);
-    opens = device.opens;
-  }
+    return device.opens;
+  };
+  const int opens = opened();
+  MakePcm(true);
+  FeedPcm(200);
+  EXPECT_EQ(opened(), opens) << "a stream that waits paused opened the output";
   m_stream->Resume();
   ASSERT_TRUE(WaitFor([&] { return Heard(); }, 2500));
   std::lock_guard<std::mutex> lock(device.lock);
