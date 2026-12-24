@@ -37,12 +37,17 @@ case "${LINUX}" in
     PKG_PATCH_DIRS="default rockchip"
     ;;
   *)
-    # Hades: Linux 7.4-rc7 from git.kernel.org's snapshot of Linus Torvalds' signed tag v7.4-rc7 (commit
-    # 0c2bc7e77f8a46125d6da37a048612fe7dd4be24); the archive is, entry by entry, the tree of that tag (checked when
-    # it was taken).
-    PKG_VERSION="7.4-rc7"
-    PKG_SHA256="cd2dcf0b09e287d82d400897db820882f87e7a3b4824d8ea58513e0d41a0f0e4"
-    PKG_URL="https://git.kernel.org/torvalds/t/linux-${PKG_VERSION}.tar.gz"
+    if [ "${PROJECT}" = "Generic" ]; then
+      # The kernel.org archive matches the tree of the signed v7.4 tag.
+      PKG_VERSION="7.4"
+      PKG_SHA256="59e4a4492710120c2bbbb4308a230137d40e5c3addfda656ef443153f02c5db6"
+      PKG_URL="https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-${PKG_VERSION}.tar.xz"
+    else
+      # Other projects still carry patches for the release candidate.
+      PKG_VERSION="7.4-rc7"
+      PKG_SHA256="cd2dcf0b09e287d82d400897db820882f87e7a3b4824d8ea58513e0d41a0f0e4"
+      PKG_URL="https://git.kernel.org/torvalds/t/linux-${PKG_VERSION}.tar.gz"
+    fi
     PKG_PATCH_DIRS="default"
     case ${DEVICE} in
       RK3288|RK3328|RK3399)
