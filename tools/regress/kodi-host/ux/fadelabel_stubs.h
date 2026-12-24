@@ -47,6 +47,8 @@ public:
   int GetParentID() const { return m_parentID; }
 
 protected:
+  static const unsigned int DIRTY_STATE_CHILD = 2;
+
   int m_parentID;
   int m_controlID;
   float m_posX;
@@ -96,11 +98,13 @@ public:
   {
     m_pixelPos = 0;
     m_textWidth = 0;
+    m_widthValid = false;
   }
   float m_pixelPos{0};
   float m_pixelSpeed{0};
   std::u32string m_suffix;
   mutable float m_textWidth{0};
+  mutable bool m_widthValid{false};
 };
 
 class CGUITextLayout
