@@ -15,6 +15,8 @@
 #   choice   mvhevc_choice_test.cpp on Kodi's MultiviewChoice.h (AddressSanitizer, UBSan), and its mutants
 #   pack     mvhevc_pack_test.cpp on Kodi's MultiviewPacker.cpp and that FFmpeg, and its mutants: also the views as
 #            NVIDIA's decoder gives them (NV12, P010), and the disparity adjustment of Apple's spatial video
+#   halves   mvhevc_halves_gles.cpp on Kodi's HalvesUploadGLES.h, with a surfaceless OpenGL ES 3 context: the two views
+#            uploaded each to its half of the textures give every texel of the picture joined in memory, and its mutants
 #   mkv      mvhevc_mkv_test.cpp: Matroska files without the second view's sets in their private data, made of the
 #            MP4 files of 'hev1' (the sets in band: found, both views as the reference) and of 'hvc1' (none)
 #   note     mvhevc_note_test.cpp on Kodi's HadesPlayerInfo.h (what the player information says), and its mutants
@@ -47,6 +49,8 @@
 #   MVHEVC_INPUTS  for threads and base: folders of inputs named by SHA256 (default REGRESS_INPUTS): the two x265 streams below and
 #                  the single-layer conformance streams that ../ffmpeg/inputs-ffmpeg.tsv lists
 #   MVHEVC_LE      for threads and base: the LibreELEC tree whose FFmpeg patches are built (default: the one of this runner)
+#   MVHEVC_GL      for halves: a folder with the headers EGL, GLES2, GLES3 and KHR (of Mesa, as the toolchain has them);
+#                  the libraries are the host's libEGL.so.1 and libGLESv2.so.2
 #   MVHEVC_JOBS    for ffmpeg, threads and base: jobs at once (default 8)
 # usage: run-mvhevc.sh all | <stage>...     Prints MVHEVC PASSED or MVHEVC FAILED (n) at the end.
 set -uo pipefail
@@ -273,6 +277,13 @@ stage_pack() {
   try_pack pace-not-reset '  m_pace = PaceAfterFlush(m_pace, behind);' '  (void)behind;'
   try_pack pace-jump-forgets '  m_pace = PaceAfterFlush(m_pace, behind);' '  m_pace = PaceAfterFlush(m_pace, behind && false);'
   try_pack join-not-timed '  times.copyMs += std::exchange(m_packMs, 0.0);' '  m_packMs = 0.0;'
+  # the views left apart: held as references, the right one right, freed with the picture, joined where asked
+  try_pack apart-where-moved '  if (leftShift != 0 || format != packedFormat ||' '  if ((leftShift != 0 && false) || format != packedFormat ||'
+  try_pack apart-one-view-twice '  pair->m_halves[1] = av_frame_clone(halves[1]);' '  pair->m_halves[1] = av_frame_clone(halves[0]);'
+  try_pack apart-joined-again '  if (!m_joined)
+  {' '  av_frame_free(&m_joined);
+  {'
+  try_pack apart-never '  const bool apart = m_leaveApart && CanStayApart(halves, packedFormat, leftShift);' '  const bool apart = m_leaveApart && CanStayApart(halves, packedFormat, leftShift) && false;'
   try_pack halves-swapped '  const AVFrame* halves[2] = {BaseOnLeft(eye) ? base : second, BaseOnLeft(eye) ? second : base};' '  const AVFrame* halves[2] = {BaseOnLeft(eye) ? second : base, BaseOnLeft(eye) ? base : second};'
   try_pack hevc-decoder-none '  if (codecId != AV_CODEC_ID_HEVC)
     return nullptr;' '  return nullptr;'
@@ -282,6 +293,37 @@ stage_pack() {
   try_pack disparity-ignored '  const int leftShift = LeftEyeShift(m_disparity, base->width, 1 << desc->log2_chroma_w);' '  const int leftShift = 0;'
   try_pack disparity-one-way '    const int shift = half == 0 ? leftShift : -leftShift;' '    const int shift = leftShift;'
   try_pack edge-not-empty '      std::memcpy(edge + static_cast<ptrdiff_t>(x) * bytes, empty, bytes);' '      (void)edge;'
+}
+
+stage_halves() {
+  local V=xbmc/cores/VideoPlayer STUB=$W/halves-stubs
+  [ -f "${MVHEVC_GL:-}/GLES3/gl3.h" ] || { item halves FAILED "set MVHEVC_GL to a folder with the headers of EGL and GLES"; return; }
+  # (Kodi's own headers but for its log)
+  mkdir -p "$STUB/utils" && cp "$HERE/../kodi-host/fix/stubs/utils/log.h" "$STUB/utils/"
+  build_halves() { # <xbmc folder looked in first> <out>
+    nice -n 19 g++ -std=c++20 -O1 -Wall -Wextra -Wno-unused-parameter -Werror -DTARGET_POSIX -DTARGET_LINUX -DHAS_GLES=3 \
+      -DGL_GLEXT_PROTOTYPES -DEGL_EGLEXT_PROTOTYPES -DEGL_NO_X11 -DMESA_EGL_NO_X11_HEADERS -isystem "$MVHEVC_GL" \
+      -I"$STUB" -I"$1" -I"$K/xbmc" -I"$K/$V/DVDCodecs/Video" -I"$P/include" -o "$2" "$HERE/mvhevc_halves_gles.cpp" \
+      "$K/$V/DVDCodecs/Video/MultiviewPacker.cpp" -L"$P/lib" -lavcodec -lavutil -lm -lpthread -l:libEGL.so.1 -l:libGLESv2.so.2
+  }
+  build_halves "$K/xbmc" "$W/halves" > "$W/logs/halves-build.log" 2>&1 || { item halves FAILED "build"; return; }
+  LIBGL_ALWAYS_SOFTWARE=1 "$W/halves" > "$W/logs/halves.txt" 2>&1 && item halves PASSED "$(tail -n 1 "$W/logs/halves.txt")" ||
+    item halves FAILED "$(grep -m3 FAIL "$W/logs/halves.txt" | tr '\n' ' ')"
+  try_halves() { # <name> <old> <new>
+    mutant halves "$1" "$V/VideoRenderers/HalvesUploadGLES.h" "$2" "$3" || { item "halves-mutant-$1" FAILED "not applied"; return; }
+    build_halves "$W/mut/$1/xbmc" "$W/mut/$1/t" > "$W/mut/$1/build.log" 2>&1 || { item "halves-mutant-$1" FAILED "does not build"; return; }
+    LIBGL_ALWAYS_SOFTWARE=1 "$W/mut/$1/t" > "$W/mut/$1/out.txt" 2>&1
+    # (caught by a check that fails: a variant that ends in any other way proves nothing)
+    if grep -q '^FAIL' "$W/mut/$1/out.txt"; then item "halves-mutant-$1" PASSED "caught: $(grep -c '^FAIL' "$W/mut/$1/out.txt") checks fail"
+    else item "halves-mutant-$1" FAILED "NOT CAUGHT"; fi
+  }
+  try_halves eyes-swapped 'eye * half, 0, half,' '(1 - eye) * half, 0, half,'
+  try_halves rows-of-the-other 'halves.stride[eye][plane] / static_cast<int>(bytes)' 'halves.stride[1 - eye][plane] / static_cast<int>(bytes)'
+  try_halves one-eye-twice '                    halves.plane[eye][plane]);' '                    halves.plane[0][plane]);'
+  try_halves row-length-left '  glPixelStorei(rowLength, 0);' ''
+  try_halves short-row-taken 'stride < static_cast<int>(samples * bytes) ||' 'stride < static_cast<int>(0 * samples * bytes) ||'
+  try_halves any-size-taken '2 * halves.width != width || halves.height != height ||' 'height == 0 || width == 0 ||'
+  try_halves missing-plane-taken '      if (!halves.plane[half][plane] || ' '      if ('
 }
 
 stage_mkv() {
@@ -867,7 +909,7 @@ PY
   rm -rf "$T/fault-"* "$T/zero" "$T/before" "$T/kept"
 }
 
-[ "${1:-}" = all ] && set -- ffmpeg streams views files choice pack mkv note depth p20 threads base
+[ "${1:-}" = all ] && set -- ffmpeg streams views files choice pack halves mkv note depth p20 threads base
 : > "$W/logs/items.txt"
 for s in "$@"; do "stage_$s"; done
 rm -rf "$W/mut"

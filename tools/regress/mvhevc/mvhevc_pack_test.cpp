@@ -13,6 +13,10 @@
 //                and 3840x2160 per eye: the picture of the two is twice as wide, its pixels half as wide, each half
 //                the bytes of its view; a base view that says it is the right eye goes right; the side data of one
 //                view is not left on the picture of the two
+//   apart        the views left apart where the decoder wrote them (LeaveApart(), CMultiviewPair): the conformance
+//                streams again, with eight pictures waiting as in the render queue before each is read, each view as
+//                the reference both in its own planes and once joined; made-up pictures joined on demand, the bytes
+//                those of the picture joined at once; what cannot be left apart joined at once as before
 //   nvdec        the views as NVIDIA's decoder gives them copied from the card: the conformance streams in NV12 (each
 //                half the reference decoder's view), made-up 10-bit views in P010 at 1080p and 2160p per eye (into
 //                yuv420p10, each half its view), and how long a picture takes
@@ -38,9 +42,12 @@ extern "C"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace KODI::MULTIVIEW;
@@ -92,7 +99,43 @@ struct Run
   bool givenUp = false;
 };
 
-static Run Decode(const std::string& path, int threads)
+//! ... and one view of it, still apart
+static void ViewInto(AVMD5* md5, const AVFrame& view)
+{
+  const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(view.format));
+  const int bytes = d->comp[0].depth > 8 ? 2 : 1;
+  for (int p = 0; p < 3; ++p)
+    for (int y = 0; y < (p ? AV_CEIL_RSHIFT(view.height, d->log2_chroma_h) : view.height); ++y)
+      av_md5_update(md5, view.data[p] + static_cast<size_t>(y) * view.linesize[p],
+                    static_cast<size_t>(p ? AV_CEIL_RSHIFT(view.width, d->log2_chroma_w) : view.width) * bytes);
+}
+
+//! ... the picture of both that a pair gives who asks for one, as a frame (its planes are the pair's)
+static bool Joined(const AVFrame* out, AVFrame& joined)
+{
+  CMultiviewPair* pair = CMultiviewPair::Of(out);
+  if (!pair)
+    return false;
+  joined = {};
+  joined.format = out->format;
+  joined.width = out->width;
+  joined.height = out->height;
+  uint8_t* planes[3];
+  int strides[3];
+  if (!pair->GetPlanes(planes, strides))
+    return false;
+  for (int p = 0; p < 3; ++p)
+  {
+    joined.data[p] = planes[p];
+    joined.linesize[p] = strides[p];
+  }
+  return true;
+}
+
+//! the pictures that wait before one is drawn (more than the render queue has)
+constexpr size_t WAITING = 8;
+
+static Run Decode(const std::string& path, int threads, bool apart = false)
 {
   Run run;
   AVFormatContext* fmt = nullptr;
@@ -111,8 +154,41 @@ static Run Decode(const std::string& path, int threads)
         "view_ids refused");
   avcodec_open2(ctx, codec, nullptr);
   CMultiviewPacker packer(BaseEye::LEFT, true);
-  AVMD5* l = av_md5_alloc();
-  AVMD5* r = av_md5_alloc();
+  if (apart)
+    packer.LeaveApart();
+  AVMD5 *l = nullptr, *r = nullptr;
+  std::deque<AVFrame*> waiting;
+  const auto read = [&](size_t left)
+  {
+    while (waiting.size() > left)
+    {
+      AVFrame* picture = waiting.front();
+      waiting.pop_front();
+      const CMultiviewPair* pair = CMultiviewPair::Of(picture);
+      CHECK(pair && !picture->data[0], "%s: a picture that is not two views apart", path.c_str());
+      if (pair)
+      {
+        // the views as they lie, which the renderer uploads, in the MD5 of every other picture; the joined one in
+        // the others: both have to be the reference's
+        AVFrame joined;
+        CHECK(Joined(picture, joined), "%s: not joined", path.c_str());
+        if (run.pictures % 2)
+        {
+          ViewInto(l, pair->Left());
+          ViewInto(r, pair->Right());
+        }
+        else
+        {
+          HalfInto(l, &joined, 0);
+          HalfInto(r, &joined, 1);
+        }
+      }
+      ++run.pictures;
+      av_frame_free(&picture);
+    }
+  };
+  l = av_md5_alloc();
+  r = av_md5_alloc();
   av_md5_init(l);
   av_md5_init(r);
   AVPacket* pkt = av_packet_alloc();
@@ -121,6 +197,13 @@ static Run Decode(const std::string& path, int threads)
   {
     if (made != CMultiviewPacker::Result::PICTURE)
       return;
+    if (apart)
+    {
+      waiting.push_back(av_frame_alloc());
+      av_frame_move_ref(waiting.back(), f);
+      read(WAITING);
+      return;
+    }
     ++run.pictures;
     HalfInto(l, f, 0);
     HalfInto(r, f, 1);
@@ -149,6 +232,7 @@ static Run Decode(const std::string& path, int threads)
       out(packer.Add(f));
   }
   out(packer.Flush(f));
+  read(0);
   run.left = Hex(l);
   run.right = Hex(r);
   run.paired = packer.Paired();
@@ -178,9 +262,11 @@ static void Conformance(const std::string& dir)
   for (const char* n : {"A", "B", "C", "E", "F"})
   {
     const std::string base = dir + "/MVHEVCS_" + n;
-    for (int threads : {1, 8})
+    for (int threads : {1, 8, -8})
     {
-      const Run run = Decode(base + ".bit", threads);
+      const bool apart = threads < 0;
+      threads = std::abs(threads);
+      const Run run = Decode(base + ".bit", threads, apart);
       CHECK(run.left == RefMd5(base + ".md5", std::string("MVHEVCS_") + n + "_0.yuv"),
             "%s threads %d: left half %s is not the base view", n, threads, run.left.c_str());
       CHECK(run.right == RefMd5(base + ".md5", std::string("MVHEVCS_") + n + "_1.yuv"),
@@ -189,8 +275,8 @@ static void Conformance(const std::string& dir)
             "%s threads %d: %llu paired, %llu alone, given up %d", n, threads,
             static_cast<unsigned long long>(run.paired), static_cast<unsigned long long>(run.alone),
             run.givenUp);
-      std::printf("%s threads %d: %d pictures of two views, halves as the reference\n", n, threads,
-                  run.pictures);
+      std::printf("%s threads %d: %d pictures of two views%s, halves as the reference\n", n, threads,
+                  run.pictures, apart ? ", left apart" : "");
     }
   }
   // D: a second view of another size, which the decoder refuses: the base view alone, in both halves
@@ -295,6 +381,125 @@ static void LargePairs()
     av_frame_free(&a);
     av_frame_free(&b);
   }
+}
+
+static AVFrame* EightBits(const AVFrame* in)
+{
+  AVFrame* f = av_frame_alloc();
+  f->format = AV_PIX_FMT_YUV420P;
+  f->width = in->width;
+  f->height = in->height;
+  av_frame_copy_props(f, in);
+  av_frame_get_buffer(f, 0);
+  for (int p = 0; p < 3; ++p)
+    for (int y = 0; y < (p ? (in->height + 1) / 2 : in->height); ++y)
+      for (int x = 0; x < (p ? in->width / 2 : in->width); ++x)
+        f->data[p][static_cast<size_t>(y) * f->linesize[p] + x] =
+            static_cast<uint8_t>(reinterpret_cast<const uint16_t*>(in->data[p] + static_cast<size_t>(y) * in->linesize[p])[x]);
+  return f;
+}
+
+// Two views left apart, and joined when somebody asks for one picture: the bytes of the picture joined at once
+static void Apart()
+{
+  for (const auto& [w, h] : {std::pair{1920, 1080}, std::pair{3840, 2160}, std::pair{1282, 721}})
+    for (const bool tenBits : {true, false})
+      for (const bool alone : {false, true})
+        for (const int eye : {0, 2})
+        {
+          AVFrame* out[2] = {};
+          AVFrame* second = nullptr;
+          for (const bool apart : {false, true})
+          {
+            CMultiviewPacker packer(BaseEye::LEFT, true);
+            if (apart)
+              packer.LeaveApart();
+            AVFrame* base = Made(w, h, 0, 1000, 1, eye);
+            AVFrame* other = Made(w, h, 1, 1000, 2, 0);
+            if (!tenBits)
+              for (AVFrame** f : {&base, &other})
+              {
+                AVFrame* eight = EightBits(*f);
+                av_frame_free(f);
+                *f = eight;
+              }
+            if (apart)
+              second = av_frame_clone(alone ? base : other);
+            packer.Add(base);
+            if (alone)
+              av_frame_unref(other);
+            const auto made = alone ? packer.Flush(other) : packer.Add(other);
+            CHECK(made == CMultiviewPacker::Result::PICTURE, "apart %d: %dx%d: no picture", apart, w, h);
+            CHECK((CMultiviewPair::Of(other) != nullptr) == apart && (other->data[0] == nullptr) == apart,
+                  "%dx%d: apart %d, but not so", w, h, apart);
+            out[apart] = other;
+            av_frame_free(&base);
+          }
+          // (the packer that made it is gone: the picture holds all it needs)
+          const CMultiviewPair* pair = CMultiviewPair::Of(out[1]);
+          AVFrame joined;
+          uint8_t* first = nullptr;
+          if (pair && Joined(out[1], joined))
+          {
+            first = joined.data[0];
+            // two threads at once, as the renderer and who takes a thumbnail: one picture is made, and it is the
+            // one there was (a mark left in it stays: the memory of one made again could be the same)
+            const uint8_t sample = first[0];
+            first[0] = static_cast<uint8_t>(~sample);
+            AVFrame again[2];
+            std::thread other([&] { Joined(out[1], again[0]); });
+            Joined(out[1], again[1]);
+            other.join();
+            CHECK(again[0].data[0] == first && again[1].data[0] == first &&
+                      first[0] == static_cast<uint8_t>(~sample),
+                  "joined more than once");
+            first[0] = sample;
+            CHECK((pair->Left().data[0] == pair->Right().data[0]) == alone, "alone %d: the halves", alone);
+            CHECK((eye == 2 || alone ? pair->Left() : pair->Right()).data[0] == second->data[0],
+                  "eye %d: the view is a copy, or in the other half", eye);
+          }
+          else
+            CHECK(false, "%dx%d: not joined", w, h);
+          const int bytes = tenBits ? 2 : 1;
+          bool same = first && out[0]->width == out[1]->width && out[0]->height == out[1]->height &&
+                      out[0]->format == out[1]->format && out[0]->pts == out[1]->pts &&
+                      out[0]->best_effort_timestamp == out[1]->best_effort_timestamp &&
+                      out[0]->sample_aspect_ratio.den == out[1]->sample_aspect_ratio.den &&
+                      av_dict_get(out[1]->metadata, "stereo_mode", nullptr, 0) &&
+                      !av_frame_get_side_data(out[1], AV_FRAME_DATA_VIEW_ID);
+          for (int p = 0; p < 3 && same; ++p)
+          {
+            same = joined.linesize[p] == out[0]->linesize[p];
+            for (int y = 0; y < (p ? (h + 1) / 2 : h) && same; ++y)
+              same = !std::memcmp(joined.data[p] + static_cast<size_t>(y) * joined.linesize[p],
+                                  out[0]->data[p] + static_cast<size_t>(y) * out[0]->linesize[p],
+                                  static_cast<size_t>(p ? w : 2 * w) * bytes);
+          }
+          CHECK(same, "%dx%d, %d bits, alone %d, eye %d: not the picture joined at once", w, h, tenBits ? 10 : 8,
+                alone, eye);
+          // the last reference frees the views
+          av_frame_free(&out[1]);
+          CHECK(av_buffer_get_ref_count(second->buf[0]) == 1, "%d references to a view left",
+                av_buffer_get_ref_count(second->buf[0]));
+          av_frame_free(&out[0]);
+          av_frame_free(&second);
+        }
+  // an eye moved by the disparity adjustment is a copy anyway: joined at once, as before
+  CMultiviewPacker moved(BaseEye::LEFT, true);
+  moved.LeaveApart();
+  moved.SetDisparityAdjustment(200);
+  AVFrame* base = Made(1920, 1080, 0, 1, 1, 0);
+  AVFrame* other = Made(1920, 1080, 1, 1, 2, 0);
+  moved.Add(base);
+  CHECK(moved.Add(other) == CMultiviewPacker::Result::PICTURE && other->data[0] && !CMultiviewPair::Of(other),
+        "a moved eye left apart");
+  av_frame_free(&base);
+  av_frame_free(&other);
+  // a picture of one view, and nothing, hold no pair
+  AVFrame* one = Made(64, 32, 0, 1, 1, 0);
+  CHECK(!CMultiviewPair::Of(one) && !CMultiviewPair::Of(nullptr), "a pair where there is none");
+  av_frame_free(&one);
+  std::printf("apart: joined on demand as at once, in 8 and 10 bits, alone, with either eye first\n");
 }
 
 static void Sizes()
@@ -743,6 +948,7 @@ int main(int argc, char** argv)
   }
   Sizes();
   LargePairs();
+  Apart();
   ConformanceNv12(argv[1]);
   P010Views();
   Disparity();
