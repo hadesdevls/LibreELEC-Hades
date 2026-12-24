@@ -1,0 +1,1098 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:05:37 +0000
+Subject: [PATCH] [Hades][GLES] Give the limited range the codes of the
+ output's depth
+
+Where the driver cannot limit the range, Kodi compresses the picture itself.
+The video, its 3D LUT and the Dolby Vision copy used the fractions of 10
+bits at every depth, and the GUI those of 8. In 8 bits the white of the
+video fell on 234 and its black, once dithered, on 15 in some pixels; in
+10 bits the white of the GUI was 943 instead of 940.
+
+Black and white are now 16 and 235 times 2^(n-8) of 2^n-1 for the n bits of
+the output, or of its link where the window has floating-point components:
+in the video's matrix, the 3D LUT, the shaders of the GUI and its composite,
+the bars and the copy of the bridge. The shaders are made again when the
+depth changes. A screenshot and the scopes read the range at that depth.
+
+Nothing changes in full range, nor for the GUI in 8 bits and the video in
+10.
+---
+ .../shaders/GLES/2.0/gles_gui_composite.frag  |  9 ++-
+ system/shaders/GLES/2.0/gles_lut3d.frag       |  2 +-
+ .../shaders/GLES/2.0/gles_shader_default.frag |  4 +-
+ .../shaders/GLES/2.0/gles_shader_fonts.frag   |  4 +-
+ .../shaders/GLES/2.0/gles_shader_multi.frag   |  4 +-
+ ...les_shader_multi_111r_111r_blendcolor.frag |  4 +-
+ .../2.0/gles_shader_multi_blendcolor.frag     |  4 +-
+ .../GLES/2.0/gles_shader_multi_rgba_111r.frag |  4 +-
+ ...les_shader_multi_rgba_111r_blendcolor.frag |  4 +-
+ .../GLES/2.0/gles_shader_rgba_blendcolor.frag |  4 +-
+ .../shaders/GLES/2.0/gles_shader_texture.frag |  4 +-
+ .../GLES/2.0/gles_shader_texture_111r.frag    |  4 +-
+ .../GLES/2.0/gles_shader_texture_noalpha.frag |  4 +-
+ .../GLES/2.0/gles_shader_texture_noblend.frag |  4 +-
+ tools/dvbridge/dvbridge_gl_pack.c             | 25 ++++++--
+ tools/dvbridge/dvbridge_gl_pack.h             |  4 ++
+ .../VideoRenderers/DVBridgeGLES.cpp           |  3 +-
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  5 +-
+ .../VideoPlayer/VideoRenderers/HadesScopes.h  | 21 ++++++-
+ .../VideoRenderers/HadesScopesService.cpp     |  1 +
+ .../HwDecRender/RendererDRMPRIMEGLES.cpp      |  6 +-
+ .../VideoRenderers/LinuxRendererGLES.cpp      |  6 ++
+ .../VideoShaders/ConversionMatrix.cpp         | 13 +++-
+ .../VideoShaders/ConversionMatrix.h           |  6 ++
+ .../VideoRenderers/VideoShaders/Lut3dGLES.cpp |  8 ++-
+ .../VideoRenderers/VideoShaders/Lut3dGLES.h   |  6 +-
+ .../VideoShaders/YUV2RGBShaderGLES.cpp        | 21 ++++++-
+ .../VideoShaders/YUV2RGBShaderGLES.h          |  3 +
+ xbmc/guilib/iimage.h                          |  2 +
+ xbmc/rendering/capture/CaptureConvert.cpp     | 10 ++-
+ xbmc/rendering/capture/CaptureMetadata.cpp    |  1 +
+ xbmc/rendering/gles/GuiCompositeClear.h       | 10 +--
+ xbmc/rendering/gles/RenderSystemGLES.cpp      | 11 ++--
+ xbmc/rendering/gles/RenderSystemGLES.h        |  2 +
+ xbmc/utils/LimitedRange.h                     | 63 +++++++++++++++++++
+ xbmc/windowing/WinSystem.h                    |  4 ++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 47 +++++++++-----
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  | 14 +++--
+ 38 files changed, 267 insertions(+), 84 deletions(-)
+ create mode 100644 xbmc/utils/LimitedRange.h
+
+diff --git a/system/shaders/GLES/2.0/gles_gui_composite.frag b/system/shaders/GLES/2.0/gles_gui_composite.frag
+index 5923ca06782d98e82c1325cf227a6b2958cb3f86..ee80f1a08fbeecab9c0140aa711c62cbfb8a7509 100644
+--- a/system/shaders/GLES/2.0/gles_gui_composite.frag
++++ b/system/shaders/GLES/2.0/gles_gui_composite.frag
+@@ -126,7 +126,7 @@ void main()
+       light = bt709_to_bt2020 * light;
+     vec3 wide = pow(max(light, vec3(0.0)), vec3(1.0 / 2.4));
+ #ifdef KODI_LIMITED_RANGE
+-    wide = wide * ((235.0 - 16.0) / 255.0) + (16.0 / 255.0);
++    wide = wide * KODI_LIMITED_SCALE + KODI_LIMITED_BLACK;
+ #endif
+     gl_FragColor = vec4(wide, gui.a);
+     return;
+@@ -198,11 +198,10 @@ void main()
+ #endif
+   }
+ 
+-  // Limited-range encoding at the BO write boundary. Canonical normalized
+-  // ratios (bit-depth-agnostic in float space; BO write quantizes to the
+-  // active surface bit depth).
++  // Limited-range encoding at the BO write boundary (Hades: with the codes
++  // of the depth of the output, utils/LimitedRange.h).
+ #ifdef KODI_LIMITED_RANGE
+-  result = result * ((235.0 - 16.0) / 255.0) + (16.0 / 255.0);
++  result = result * KODI_LIMITED_SCALE + KODI_LIMITED_BLACK;
+ #endif
+ 
+   // The FBO holds coverage; squaring compensates for PQ/HLG blending and keeps opaque GUI opaque.
+diff --git a/system/shaders/GLES/2.0/gles_lut3d.frag b/system/shaders/GLES/2.0/gles_lut3d.frag
+index 6427e8b681617d9d9e25edd2ee19ba191f8ce346..3edebfa86f1fb3c827bc971ecc16c5a4f85163c2 100644
+--- a/system/shaders/GLES/2.0/gles_lut3d.frag
++++ b/system/shaders/GLES/2.0/gles_lut3d.frag
+@@ -21,7 +21,7 @@ uniform highp vec2 m_lut3dIn;
+ uniform highp vec4 m_lut3dShaper;
+ // the output range of the LUT back to full: scale, offset
+ uniform highp vec2 m_lut3dOut;
+-// the range of the picture's signal (full: 1, 0; limited: 876 / 1023, 64 / 1023), and whether the LUT is applied
++// the range of the picture's signal (full: 1, 0; limited: utils/LimitedRange.h), and whether the LUT is applied
+ // (0: a picture drawn elsewhere than into the window)
+ uniform highp vec3 m_lut3dSignal;
+ 
+diff --git a/system/shaders/GLES/2.0/gles_shader_default.frag b/system/shaders/GLES/2.0/gles_shader_default.frag
+index 5f0bcd28c454cd80d2f899a95026248d3e6fdd6c..43185adb1502bce474734f49ac0640a2bb59286e 100644
+--- a/system/shaders/GLES/2.0/gles_shader_default.frag
++++ b/system/shaders/GLES/2.0/gles_shader_default.frag
+@@ -31,8 +31,8 @@ void main ()
+   rgb = m_unicol;
+ 
+ #if defined(KODI_LIMITED_RANGE)
+-  rgb.rgb *= (235.0 - 16.0) / 255.0;
+-  rgb.rgb += 16.0 / 255.0;
++  rgb.rgb *= KODI_LIMITED_SCALE;
++  rgb.rgb += KODI_LIMITED_BLACK;
+ #endif
+ 
+ #if defined(KODI_TRANSFER_PQ)
+diff --git a/system/shaders/GLES/2.0/gles_shader_fonts.frag b/system/shaders/GLES/2.0/gles_shader_fonts.frag
+index a26d28b593bfc753d265997b3a88aebbeb209f22..e8bbf9a670cb4824210cc8a689aa0f7b8d353ea8 100644
+--- a/system/shaders/GLES/2.0/gles_shader_fonts.frag
++++ b/system/shaders/GLES/2.0/gles_shader_fonts.frag
+@@ -34,8 +34,8 @@ void main ()
+   rgb.a = m_colour.a * texture2D(m_samp0, m_cord0.xy).a;
+ 
+ #if defined(KODI_LIMITED_RANGE)
+-  rgb.rgb *= (235.0 - 16.0) / 255.0;
+-  rgb.rgb += 16.0 / 255.0;
++  rgb.rgb *= KODI_LIMITED_SCALE;
++  rgb.rgb += KODI_LIMITED_BLACK;
+ #endif
+ 
+ #if defined(KODI_TRANSFER_PQ)
+diff --git a/system/shaders/GLES/2.0/gles_shader_multi.frag b/system/shaders/GLES/2.0/gles_shader_multi.frag
+index f4c608d1508e542f8509314c38cc6422ca763ca7..00f8abafd62622eb5fd37ffeb34a37feb950caff 100644
+--- a/system/shaders/GLES/2.0/gles_shader_multi.frag
++++ b/system/shaders/GLES/2.0/gles_shader_multi.frag
+@@ -34,8 +34,8 @@ void main ()
+   rgb = texture2D(m_samp0, m_cord0.xy) * texture2D(m_samp1, m_cord1.xy);
+ 
+ #if defined(KODI_LIMITED_RANGE)
+-  rgb.rgb *= (235.0 - 16.0) / 255.0;
+-  rgb.rgb += 16.0 / 255.0;
++  rgb.rgb *= KODI_LIMITED_SCALE;
++  rgb.rgb += KODI_LIMITED_BLACK;
+ #endif
+ 
+ #if defined(KODI_TRANSFER_PQ)
+diff --git a/system/shaders/GLES/2.0/gles_shader_multi_111r_111r_blendcolor.frag b/system/shaders/GLES/2.0/gles_shader_multi_111r_111r_blendcolor.frag
+index 9f34048804b3bab2044d0f6d32a2b1db53c906f9..4a38a5daea42c1da2e205ada78ff25ab12c90d2c 100644
+--- a/system/shaders/GLES/2.0/gles_shader_multi_111r_111r_blendcolor.frag
++++ b/system/shaders/GLES/2.0/gles_shader_multi_111r_111r_blendcolor.frag
+@@ -23,8 +23,8 @@ void main()
+   gl_FragColor.a *= texture2D(m_samp1, m_cord1.xy).r;
+ 
+ #if defined(KODI_LIMITED_RANGE)
+-  gl_FragColor.rgb *= (235.0 - 16.0) / 255.0;
+-  gl_FragColor.rgb += 16.0 / 255.0;
++  gl_FragColor.rgb *= KODI_LIMITED_SCALE;
++  gl_FragColor.rgb += KODI_LIMITED_BLACK;
+ #endif
+ 
+ #if defined(KODI_TRANSFER_PQ)
+diff --git a/system/shaders/GLES/2.0/gles_shader_multi_blendcolor.frag b/system/shaders/GLES/2.0/gles_shader_multi_blendcolor.frag
+index 98e5f7e7df98014e49c23f3efa4c7f9a98129ba3..2f21185f51440fc82a56d951f637de3bbe431c78 100644
+--- a/system/shaders/GLES/2.0/gles_shader_multi_blendcolor.frag
++++ b/system/shaders/GLES/2.0/gles_shader_multi_blendcolor.frag
+@@ -35,8 +35,8 @@ void main ()
+   rgb = m_unicol * texture2D(m_samp0, m_cord0.xy) * texture2D(m_samp1, m_cord1.xy);
+ 
+ #if defined(KODI_LIMITED_RANGE)
+-  rgb.rgb *= (235.0 - 16.0) / 255.0;
+-  rgb.rgb += 16.0 / 255.0;
++  rgb.rgb *= KODI_LIMITED_SCALE;
++  rgb.rgb += KODI_LIMITED_BLACK;
+ #endif
+ 
+ #if defined(KODI_TRANSFER_PQ)
+diff --git a/system/shaders/GLES/2.0/gles_shader_multi_rgba_111r.frag b/system/shaders/GLES/2.0/gles_shader_multi_rgba_111r.frag
+index 0e2231e640df097c9f99b22c2c996cf7b76ed382..94d91000a22cf2247e74e27cfc0d699752688314 100644
+--- a/system/shaders/GLES/2.0/gles_shader_multi_rgba_111r.frag
++++ b/system/shaders/GLES/2.0/gles_shader_multi_rgba_111r.frag
+@@ -21,8 +21,8 @@ void main()
+   gl_FragColor.a *= texture2D(m_samp1, m_cord1.xy).r;
+ 
+ #if defined(KODI_LIMITED_RANGE)
+-  gl_FragColor.rgb *= (235.0 - 16.0) / 255.0;
+-  gl_FragColor.rgb += 16.0 / 255.0;
++  gl_FragColor.rgb *= KODI_LIMITED_SCALE;
++  gl_FragColor.rgb += KODI_LIMITED_BLACK;
+ #endif
+ 
+ #if defined(KODI_TRANSFER_PQ)
+diff --git a/system/shaders/GLES/2.0/gles_shader_multi_rgba_111r_blendcolor.frag b/system/shaders/GLES/2.0/gles_shader_multi_rgba_111r_blendcolor.frag
+index f4374382aecec37278e0d9b622b311730737d2a5..8c4aceca05665565ce9e417a35b62cbf00ce7c00 100644
+--- a/system/shaders/GLES/2.0/gles_shader_multi_rgba_111r_blendcolor.frag
++++ b/system/shaders/GLES/2.0/gles_shader_multi_rgba_111r_blendcolor.frag
+@@ -23,8 +23,8 @@ void main()
+   gl_FragColor.a *= texture2D(m_samp1, m_cord1.xy).r;
+ 
+ #if defined(KODI_LIMITED_RANGE)
+-  gl_FragColor.rgb *= (235.0 - 16.0) / 255.0;
+-  gl_FragColor.rgb += 16.0 / 255.0;
++  gl_FragColor.rgb *= KODI_LIMITED_SCALE;
++  gl_FragColor.rgb += KODI_LIMITED_BLACK;
+ #endif
+ 
+ #if defined(KODI_TRANSFER_PQ)
+diff --git a/system/shaders/GLES/2.0/gles_shader_rgba_blendcolor.frag b/system/shaders/GLES/2.0/gles_shader_rgba_blendcolor.frag
+index 3f08da0fd742a453409ec416e0e93f2d9d380b75..9242b16e022aab8d75fcece5bb882ac84c866a5b 100644
+--- a/system/shaders/GLES/2.0/gles_shader_rgba_blendcolor.frag
++++ b/system/shaders/GLES/2.0/gles_shader_rgba_blendcolor.frag
+@@ -35,8 +35,8 @@ void main ()
+   rgb = texture2D(m_samp0, m_cord0.xy).rgba * m_colour;
+ 
+ #if defined(KODI_LIMITED_RANGE)
+-  rgb.rgb *= (235.0 - 16.0) / 255.0;
+-  rgb.rgb += 16.0 / 255.0;
++  rgb.rgb *= KODI_LIMITED_SCALE;
++  rgb.rgb += KODI_LIMITED_BLACK;
+ #endif
+ 
+   gl_FragColor = rgb;
+diff --git a/system/shaders/GLES/2.0/gles_shader_texture.frag b/system/shaders/GLES/2.0/gles_shader_texture.frag
+index ef1609c7f12887e5e8d9cfc81c720b0e71e8abcc..dab6d77afb17f3e9d5355557a29d89c639b21487 100644
+--- a/system/shaders/GLES/2.0/gles_shader_texture.frag
++++ b/system/shaders/GLES/2.0/gles_shader_texture.frag
+@@ -33,8 +33,8 @@ void main ()
+   rgb = texture2D(m_samp0, m_cord0.xy).rgba * m_unicol;
+ 
+ #if defined(KODI_LIMITED_RANGE)
+-  rgb.rgb *= (235.0 - 16.0) / 255.0;
+-  rgb.rgb += 16.0 / 255.0;
++  rgb.rgb *= KODI_LIMITED_SCALE;
++  rgb.rgb += KODI_LIMITED_BLACK;
+ #endif
+ 
+ #if defined(KODI_TRANSFER_PQ)
+diff --git a/system/shaders/GLES/2.0/gles_shader_texture_111r.frag b/system/shaders/GLES/2.0/gles_shader_texture_111r.frag
+index 54a39d075f42383bec4b966da1a1f8ecdc39d6ff..e677ce7c7d40b76875bba63c3ef09b11ff5c97dd 100644
+--- a/system/shaders/GLES/2.0/gles_shader_texture_111r.frag
++++ b/system/shaders/GLES/2.0/gles_shader_texture_111r.frag
+@@ -20,8 +20,8 @@ void main()
+   gl_FragColor.a *= texture2D(m_samp0, m_cord0.xy).r;
+ 
+ #if defined(KODI_LIMITED_RANGE)
+-  gl_FragColor.rgb *= (235.0 - 16.0) / 255.0;
+-  gl_FragColor.rgb += 16.0 / 255.0;
++  gl_FragColor.rgb *= KODI_LIMITED_SCALE;
++  gl_FragColor.rgb += KODI_LIMITED_BLACK;
+ #endif
+ 
+ #if defined(KODI_TRANSFER_PQ)
+diff --git a/system/shaders/GLES/2.0/gles_shader_texture_noalpha.frag b/system/shaders/GLES/2.0/gles_shader_texture_noalpha.frag
+index 7db591c84e7b63d8c3a1c3a8cf706d96c25bd60f..55a3f415ad9a53c0c7e50d6c6a1b686abb7fc18d 100644
+--- a/system/shaders/GLES/2.0/gles_shader_texture_noalpha.frag
++++ b/system/shaders/GLES/2.0/gles_shader_texture_noalpha.frag
+@@ -18,8 +18,8 @@ void main ()
+   vec3 rgb = texture2D(m_samp0, m_cord0.xy).rgb;
+ 
+ #if defined(KODI_LIMITED_RANGE)
+-  rgb *= (235.0 - 16.0) / 255.0;
+-  rgb += 16.0 / 255.0;
++  rgb *= KODI_LIMITED_SCALE;
++  rgb += KODI_LIMITED_BLACK;
+ #endif
+ 
+ #if defined(KODI_TRANSFER_PQ)
+diff --git a/system/shaders/GLES/2.0/gles_shader_texture_noblend.frag b/system/shaders/GLES/2.0/gles_shader_texture_noblend.frag
+index f8939927aa44eb1c891183433fb5698343e7c196..2704a3d4d0d54f175bd8fd3873370c576318d1c9 100644
+--- a/system/shaders/GLES/2.0/gles_shader_texture_noblend.frag
++++ b/system/shaders/GLES/2.0/gles_shader_texture_noblend.frag
+@@ -33,8 +33,8 @@ void main ()
+   rgb = texture2D(m_samp0, m_cord0.xy);
+ 
+ #if defined(KODI_LIMITED_RANGE)
+-  rgb.rgb *= (235.0 - 16.0) / 255.0;
+-  rgb.rgb += mix(1.0, rgb.a, m_pma) * 16.0 / 255.0;
++  rgb.rgb *= KODI_LIMITED_SCALE;
++  rgb.rgb += mix(1.0, rgb.a, m_pma) * KODI_LIMITED_BLACK;
+ #endif
+ 
+ #if defined(KODI_TRANSFER_PQ)
+diff --git a/tools/dvbridge/dvbridge_gl_pack.c b/tools/dvbridge/dvbridge_gl_pack.c
+index 3adfdf35f06c3553bc5cc642a88c1fc985186e34..7902ecc45e904f9c343bcd2e1fff16122510cd63 100644
+--- a/tools/dvbridge/dvbridge_gl_pack.c
++++ b/tools/dvbridge/dvbridge_gl_pack.c
+@@ -245,6 +245,8 @@ struct dvbridge_gl_copier {
+     /* Hades: the thresholds of the dither into 255 levels (dvbridge_gl_blue_noise()); 0: none, rounded */
+     GLuint noise;
+     GLint noise_unit, dither;
++    /* Hades: the bits of the codes that a floating-point target becomes (dvbridge_gl_copier_code_bits()) */
++    int code_bits;
+ };
+ 
+ void dvbridge_gl_blue_noise(float out[DVBRIDGE_GL_NOISE * DVBRIDGE_GL_NOISE])
+@@ -338,7 +340,8 @@ static const char COPY_VERTEX[] =
+  * Hades: the limited range is that of the target's depth: 16 to 235 times 2^(n - 8) of 2^n - 1
+  * (64 to 940 of 1023 at 10 bits, 16 to 235 of 255 at 8). The range of 10 bits was taken for all,
+  * which put the white of an 8-bit target at 234 and its black at 16, the white 1 code low. A
+- * 10-bit target, and a floating-point one, get what they always got. */
++ * 10-bit target, and a floating-point one, get what they always got; a floating-point one whose
++ * link has 8 or 12 bits gets the range of those (limited: those bits, else 1). */
+ static const char COPY_FRAGMENT[] =
+     "#version 300 es\n"
+     "precision highp float;\n"
+@@ -360,7 +363,10 @@ static const char COPY_FRAGMENT[] =
+     "    float step8 = (levels + 1.0) / 256.0;\n"
+     "    if (limited != 0 && levels > 0.0 && levels != 1023.0)\n"
+     "        c = (c * (219.0 * step8) + 16.0 * step8) / levels;\n"
+-    "    else if (limited != 0)\n"
++    "    else if (limited > 1) {\n"
++    "        float unit = float(1 << (limited - 8));\n"
++    "        c = (c * (219.0 * unit) + 16.0 * unit) / (256.0 * unit - 1.0);\n"
++    "    } else if (limited != 0)\n"
+     "        c = (c * 876.0 + 64.0) / 1023.0;\n"
+     "    if (levels > 0.0) {\n"
+     "        float threshold = 0.5;\n"
+@@ -371,6 +377,12 @@ static const char COPY_FRAGMENT[] =
+     "    color = vec4(c, 1.0);\n"
+     "}\n";
+ 
++void dvbridge_gl_copier_code_bits(struct dvbridge_gl_copier *c, int bits)
++{
++    if (c)
++        c->code_bits = bits == 8 || bits == 12 ? bits : 0;
++}
++
+ struct dvbridge_gl_copier *dvbridge_gl_copier_create(void)
+ {
+     GLuint vs = compile(GL_VERTEX_SHADER, COPY_VERTEX, NULL, false);
+@@ -518,11 +530,13 @@ static bool rect_within(const struct dvbridge_gl_rect *r, int width, int height)
+ 
+ /* Hades: the value that the copy writes for 0 (COPY_FRAGMENT, with the same levels and range, and
+  * the same 1/256 of a step above the level, for a framebuffer that cuts off what it is given) */
+-static float copy_black(float levels, bool limited)
++static float copy_black(float levels, int limited)
+ {
+     float black = 0.0f;
+     if (limited && levels > 0.0f && levels != 1023.0f)
+         black = 16.0f * ((levels + 1.0f) / 256.0f) / levels;
++    else if (limited > 1)
++        black = (float)(16 << (limited - 8)) / (float)((256 << (limited - 8)) - 1);
+     else if (limited)
+         black = 64.0f / 1023.0f;
+     if (levels > 0.0f)
+@@ -628,9 +642,10 @@ bool dvbridge_gl_copy_moved(struct dvbridge_gl_copier *c, unsigned texture, unsi
+     glEnable(GL_SCISSOR_TEST);
+     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+     const float levels = (float)held;
++    const int range = !limited ? 0 : held == 0 && c->code_bits ? c->code_bits : 1;
+     /* Hades: the bands of the area that the picture does not cover, black */
+     if (count) {
+-        const float black = copy_black(levels, limited);
++        const float black = copy_black(levels, range);
+         glClearColor(black, black, black, 1.0f);
+         for (int i = 0; i < count; ++i) {
+             glScissor(bands[i].x, flip ? height - bands[i].y - bands[i].height : bands[i].y,
+@@ -647,7 +662,7 @@ bool dvbridge_gl_copy_moved(struct dvbridge_gl_copier *c, unsigned texture, unsi
+         glUniform1i(c->picture, 0);
+         glUniform1i(c->flip_height, flip ? height : 0);
+         glUniform1f(c->levels, levels);
+-        glUniform1i(c->limited, limited);
++        glUniform1i(c->limited, range);
+         /* Hades: the texel of each pixel, from where the picture was moved (from the top left: down
+          * is up in a flipped framebuffer, as the picture's rows are read there) */
+         glUniform2i(c->shift, dx, dy);
+diff --git a/tools/dvbridge/dvbridge_gl_pack.h b/tools/dvbridge/dvbridge_gl_pack.h
+index 15dbf9479937e84d237d2e3bddf4f1376399baaf..4a442464e7f29f4549fe7bf8db35f61df92920aa 100644
+--- a/tools/dvbridge/dvbridge_gl_pack.h
++++ b/tools/dvbridge/dvbridge_gl_pack.h
+@@ -266,6 +266,10 @@ void dvbridge_gl_drain_errors(void);
+ struct dvbridge_gl_copier;
+ struct dvbridge_gl_copier *dvbridge_gl_copier_create(void);
+ void dvbridge_gl_copier_destroy(struct dvbridge_gl_copier *copier);
++/* Hades: the bits of the codes that a floating-point framebuffer becomes, those of its link, for the
++ * limited range of the copies that follow: 8, 10 (without this call) or 12. A fixed-point one has
++ * the codes of its own depth. */
++void dvbridge_gl_copier_code_bits(struct dvbridge_gl_copier *copier, int bits);
+ bool dvbridge_gl_copy(struct dvbridge_gl_copier *copier, unsigned texture, unsigned framebuffer,
+                      int width, int height, int x, int y, int w, int h, bool flip_y,
+                      bool limited);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 8d5f16ec733b4b5f65b6c407ac77fa4241fc0a04..4f8a37be4b1c6f685e67f3dabd9619e308112327 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -3415,8 +3415,9 @@ void CDVBridgeGLES::LogConversion() const
+               m_convertedFel, m_convertedReshaped, m_convertFailed);
+ }
+ 
+-void CDVBridgeGLES::SetConversionTarget(unsigned int framebuffer, bool limited)
++void CDVBridgeGLES::SetConversionTarget(unsigned int framebuffer, bool limited, int codeBits)
+ {
++  dvbridge_gl_copier_code_bits(m_copier, codeBits);
+   if (!m_renderer)
+     return;
+   const int levels = dvbridge_gl_copy_levels(framebuffer);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 91dc5c9b0b6e832439443276dc41fdf698c3eda0..3694f7c9b06d11d8cf4a31661a4edfb28128c635 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -709,8 +709,9 @@ public:
+   //! Hades: the framebuffer that CopyConversion() copies the pictures that follow to, and the range
+   //! it writes (dvbridge_render_hdr10_store()): before PrepareConversion() or PreparePlain(), after
+   //! InitializeConversion(). Into a 10-bit window in full range the picture is kept as its codes. A
+-  //! picture that was drawn in the other form is drawn again.
+-  void SetConversionTarget(unsigned int framebuffer, bool limited);
++  //! picture that was drawn in the other form is drawn again. codeBits: the bits of the codes that
++  //! a floating-point window becomes (CWinSystemBase::GetOutputCodeBits()), for its limited range.
++  void SetConversionTarget(unsigned int framebuffer, bool limited, int codeBits);
+   //! The mapping to the display of the pictures that follow (dvbridge_render_hdr10_mapping()),
+   //! after InitializeConversion(). A picture that was drawn with another one is drawn again.
+   void SetConversionMapping(const dvbridge_hdr10_mapping& mapping);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+index 64d764b2578f3475dfff3c9b303ad3b647773024..4c64ab52330a760f938b46cfb2912f4d0fdcf36e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+@@ -30,12 +30,15 @@
+  * the signal, and their lines in nits are where that light is.
+  */
+ 
++#include "utils/LimitedRange.h"
++
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
+ #include <cstdint>
+ #include <cstring>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ namespace HADES_SCOPES
+@@ -105,6 +108,7 @@ struct Signal
+   Transfer transfer = Transfer::SDR;
+   Primaries primaries = Primaries::BT709;
+   bool limited = false; //!< codes 64-940 (black to white); else 0-1023
++  int limitedBits = 10; //!< ... of an output of these bits: 16-235 of 255 at 8 (LimitedRange.h)
+   double sdrWhite = 100.0; //!< cd/m2 of SDR white, for its nits
+   double sdrGamma = 2.4;
+ 
+@@ -126,6 +130,7 @@ struct Signal
+   bool operator==(const Signal& o) const
+   {
+     return transfer == o.transfer && primaries == o.primaries && limited == o.limited &&
++           limitedBits == o.limitedBits &&
+            sdrWhite == o.sdrWhite && sdrGamma == o.sdrGamma;
+   }
+   bool operator!=(const Signal& o) const { return !(*this == o); }
+@@ -181,16 +186,28 @@ inline double SceneToHlg(double e)
+   return e <= 1.0 / 12.0 ? std::sqrt(3.0 * e) : HLG_A * std::log(12.0 * e - HLG_B) + HLG_C;
+ }
+ 
++//! Black of a limited range, and from there to white, in codes of 0-1023 (64 and 876 at 10 bits)
++inline std::pair<double, double> LimitedCodes(const Signal& s)
++{
++  const int step = 1 << (KODI::UTILS::LIMITED_RANGE::CodeBits(s.limitedBits) - 8);
++  const double top = 256.0 * step - 1.0;
++  return {16.0 * step * 1023.0 / top, 219.0 * step * 1023.0 / top};
++}
++
+ //! The value of a code in the signal, 0 at black and 1 at white (beyond them outside 0-1)
+ inline double NormOfCode(const Signal& s, double code)
+ {
+-  return s.limited ? (code - 64.0) / 876.0 : code / 1023.0;
++  if (!s.limited)
++    return code / 1023.0;
++  const auto [black, span] = LimitedCodes(s);
++  return (code - black) / span;
+ }
+ 
+ //! The code of a value, rounded and kept to 0-1023
+ inline int CodeOfNorm(const Signal& s, double v)
+ {
+-  const double code = s.limited ? 64.0 + 876.0 * v : 1023.0 * v;
++  const auto [black, span] = s.limited ? LimitedCodes(s) : std::pair{0.0, 1023.0};
++  const double code = black + span * v;
+   return static_cast<int>(std::clamp(std::floor(code + 0.5), 0.0, 1023.0));
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+index 669d5469b02b3501e1015d5859d754e43617f13e..becb961a6a463b054ccae7bd6b7f6ca692fa99ca 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+@@ -486,6 +486,7 @@ Signal OutputSignal(CWinSystemBase& ws, double& limitNits)
+   Signal s;
+   s.primaries = color.primaries == AVCOL_PRI_BT2020 ? Primaries::BT2020 : Primaries::BT709;
+   s.limited = color.range == AVCOL_RANGE_MPEG;
++  s.limitedBits = color.rangeBits;
+   s.transfer = color.transfer == AVCOL_TRC_SMPTE2084      ? Transfer::PQ
+                : color.transfer == AVCOL_TRC_ARIB_STD_B67 ? Transfer::HLG
+                                                           : Transfer::SDR;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp
+index b95572eccfc004591ae3ca64d700ab91d9359d83..7a06f16317b3b4e61b95ab683664b8c8e678741f 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp
+@@ -21,6 +21,7 @@
+ #include "utils/EGLFence.h"
+ #include "utils/EGLImage.h"
+ #include "utils/GLUtils.h"
++#include "utils/LimitedRange.h"
+ #include "utils/log.h"
+ #include "windowing/GraphicContext.h"
+ #include "windowing/WinSystem.h"
+@@ -431,7 +432,10 @@ void CRendererDRMPRIMEGLES::RenderUpdate(
+       DrawBlackBars();
+     else
+     {
+-      const float bg = CServiceBroker::GetWinSystem()->UseLimitedColor() ? (16.0f / 0xff) : 0.0f;
++      const auto winSystem = CServiceBroker::GetWinSystem();
++      const float bg = winSystem->UseLimitedColor()
++                           ? KODI::UTILS::LIMITED_RANGE::Of(winSystem->GetOutputCodeBits()).black
++                           : 0.0f;
+       glClearColor(bg, bg, bg, 0);
+       glClear(GL_COLOR_BUFFER_BIT);
+       glClearColor(0, 0, 0, 0);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 121a99cc335c75375203853c6f278990e1027724..a9e729fa7da86cf5b2be7493f8e2a7f60b242e2a 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -3686,6 +3686,9 @@ void CLinuxRendererGLES::RenderSinglePass(int index, int field)
+   }
+ 
+   pYUVShader->SetMatrices(glMatrixProject.Get(), glMatrixModview.Get());
++#ifdef HAVE_DVBRIDGE
++  m_lut3d.SetCodeBits(pYUVShader->CodeBits());
++#endif
+   pYUVShader->Enable();
+ 
+   GLubyte idx[4] = {0, 1, 3, 2}; // determines order of triangle strip
+@@ -3908,6 +3911,9 @@ void CLinuxRendererGLES::RenderToFBO(int index, int field)
+   glMatrixProject.Load();
+ 
+   pYUVShader->SetMatrices(glMatrixProject.Get(), glMatrixModview.Get());
++#ifdef HAVE_DVBRIDGE
++  m_lut3d.SetCodeBits(pYUVShader->CodeBits());
++#endif
+ 
+   CRect viewport;
+   m_renderSystem->GetViewPort(viewport);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/ConversionMatrix.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/ConversionMatrix.cpp
+index 6a84ea1ce3e035cb0c4fdb6c8638a5ac68831b97..27f9db7537cf9e521ed35ed1d83323e30350a411 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/ConversionMatrix.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/ConversionMatrix.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include "ConversionMatrix.h"
+ 
++#include "utils/LimitedRange.h"
++
+ #include <stdexcept>
+ #include <string>
+ 
+@@ -420,6 +422,12 @@ CConvertMatrix& CConvertMatrix::SetDestinationLimitedRange(bool limited)
+   return *this;
+ }
+ 
++CConvertMatrix& CConvertMatrix::SetDestinationBitDepth(int bits)
++{
++  m_dstBits = bits;
++  return *this;
++}
++
+ const CMatrix<3>& CConvertMatrix::GenPrimMat()
+ {
+   if (m_matPrim)
+@@ -595,8 +603,9 @@ Matrix4 CConvertMatrix::GetYuvMat()
+   float offset = m_contrast * m_black + 0.0f;
+   if (m_limitedDst)
+   {
+-    offset += m_contrast * (64.0f / 1023.0f);
+-    scale *= (940.0f - 64.0f) / 1023.0f;
++    const KODI::UTILS::LIMITED_RANGE::Range range = KODI::UTILS::LIMITED_RANGE::Of(m_dstBits);
++    offset += m_contrast * range.black;
++    scale *= range.scale;
+   }
+ 
+   Matrix4 dst;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/ConversionMatrix.h b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/ConversionMatrix.h
+index 44c7e827ebb09357475f2924bd8e31cb19bb83c6..9b127013c4ed4ddeb19b8a4fb70a2821ebf2cb81 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/ConversionMatrix.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/ConversionMatrix.h
+@@ -206,6 +206,11 @@ public:
+    */
+   CConvertMatrix& SetDestinationLimitedRange(bool limited);
+ 
++  /**
++   * @brief Hades: set the bits of the codes of the destination, for its limited range.
++   */
++  CConvertMatrix& SetDestinationBitDepth(int bits);
++
+   /**
+    * @brief Get the YUV Matrix for the YUV to RGB conversion.
+    */
+@@ -245,6 +250,7 @@ private:
+   AVColorPrimaries m_colPrimariesDst = AVCOL_PRI_BT709;
+   float m_gammaDst = 2.2f;
+   bool m_limitedDst = false;
++  int m_dstBits = 10;
+   int m_srcBits = 8;
+   int m_srcTextureBits = 8;
+   Packing m_packing{Packing::DEFAULT};
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/Lut3dGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/Lut3dGLES.cpp
+index 813303778c591581cac268e4e5cda6752f8e2008..d39044080105bf27e36607940168cc6177746d1e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/Lut3dGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/Lut3dGLES.cpp
+@@ -9,6 +9,7 @@
+ #include "Lut3dGLES.h"
+ 
+ #include "guilib/Shader.h"
++#include "utils/LimitedRange.h"
+ #include "utils/StringUtils.h"
+ 
+ using namespace Shaders::GLES;
+@@ -200,9 +201,10 @@ void CLut3dGLES::Bind(const Handles& handles) const
+   glUniform2fv(handles.in, 1, m_in);
+   glUniform4fv(handles.shaper, 1, m_shaper);
+   glUniform2fv(handles.out, 1, m_out);
+-  // (the limited range of the output as CConvertMatrix::GetYuvMat() makes it: 64 to 940 of 1023)
+-  glUniform3f(handles.signal, m_limited ? (940.0f - 64.0f) / 1023.0f : 1.0f, m_limited ? 64.0f / 1023.0f : 0.0f,
+-              m_apply && Valid() ? 1.0f : 0.0f);
++  // (the limited range of the output as CConvertMatrix::GetYuvMat() makes it)
++  const KODI::UTILS::LIMITED_RANGE::Range range = m_limited ? KODI::UTILS::LIMITED_RANGE::Of(m_codeBits)
++                                                            : KODI::UTILS::LIMITED_RANGE::Range{1.0f, 0.0f};
++  glUniform3f(handles.signal, range.scale, range.black, m_apply && Valid() ? 1.0f : 0.0f);
+   if (handles.curveTable >= 0)
+   {
+     glActiveTexture(GL_TEXTURE0 + CURVE_UNIT);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/Lut3dGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/Lut3dGLES.h
+index 65b32d4d6dcdb31634fbeaae800614eec3f5e438..9e4d553537f6e3750a60864eb777b457e37032a4 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/Lut3dGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/Lut3dGLES.h
+@@ -77,10 +77,13 @@ public:
+   float m_curve[4]{1.0f, 1.0f, 1.0f, 1.0f};
+ 
+   /*!
+-   * \brief The range of the picture's signal (limited: 64 to 940 of 1023, as CConvertMatrix makes it) and whether the
++   * \brief The range of the picture's signal (limited: as CConvertMatrix makes it, SetCodeBits()) and whether the
+    *        LUT is applied to the pictures drawn from now on (not to one drawn elsewhere than into the window)
+    */
+   void SetSignal(bool limited, bool apply);
++  //! The bits of the codes that a limited signal is made for (utils/LimitedRange.h): those of the shader that makes the
++  //! picture (BaseYUV2RGBGLSLShader::CodeBits()), also where a second pass applies the LUT
++  void SetCodeBits(int bits) { m_codeBits = bits; }
+   bool Applied() const { return m_apply; }
+ 
+   //! Puts the shader files of the LUT into a pixel shader: its functions before main(), its call before marker (the
+@@ -112,6 +115,7 @@ private:
+   size_t m_bytes{0};
+   bool m_ready{false};
+   bool m_limited{false};
++  int m_codeBits{10};
+   bool m_apply{true};
+ };
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp
+index 0a62e6ad8d3d30a0cda40f3454413eb1e92fef87..d2c9913368284b6407a03a214a5765f61ac58dbd 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp
+@@ -15,6 +15,7 @@
+ #include "ToneMappers.h"
+ #include "settings/AdvancedSettings.h"
+ #include "utils/GLUtils.h"
++#include "utils/LimitedRange.h"
+ #include "utils/log.h"
+ #include "windowing/WinSystem.h"
+ 
+@@ -171,6 +172,15 @@ void BaseYUV2RGBGLSLShader::OnCompiledAndLinked()
+   VerifyGLState();
+ }
+ 
++int BaseYUV2RGBGLSLShader::CodeBits() const
++{
++  // (a dither with a scale of its own, LinkDither.h, leaves the top bits of the output's codes)
++  if (m_dither && m_ditherTex && m_ditherEnabled && m_ditherQuant <= 0.0f)
++    return static_cast<int>(m_ditherDepth);
++  const auto* winSystem = CServiceBroker::GetWinSystem();
++  return winSystem ? winSystem->GetOutputCodeBits() : 8;
++}
++
+ bool BaseYUV2RGBGLSLShader::OnEnabled()
+ {
+   // set shader attributes once enabled
+@@ -192,7 +202,8 @@ bool BaseYUV2RGBGLSLShader::OnEnabled()
+   const bool limitedAfter = m_conversionAlone && !m_convertFullRange && m_hRangeAfter >= 0;
+   m_convMatrix.SetDestinationContrast(m_contrast)
+       .SetDestinationBlack(m_black)
+-      .SetDestinationLimitedRange(!m_convertFullRange && !limitedAfter);
++      .SetDestinationLimitedRange(!m_convertFullRange && !limitedAfter)
++      .SetDestinationBitDepth(m_convertFullRange ? 8 : CodeBits());
+ 
+   Matrix4 yuvMat = m_convMatrix.GetYuvMat();
+   glUniformMatrix4fv(m_hYuvMat, 1, GL_FALSE, yuvMat.ToRaw());
+@@ -214,8 +225,12 @@ bool BaseYUV2RGBGLSLShader::OnEnabled()
+     glUniform1f(m_hGammaDstInv, 1 / (m_conversionAlone ? alone : m_convMatrix.GetGammaDst()));
+     // ... and the range of the output after it, as CConvertMatrix::GetYuvMat() applies it
+     if (m_hRangeAfter >= 0)
+-      glUniform2f(m_hRangeAfter, limitedAfter ? (940.0f - 64.0f) / 1023.0f : 1.0f,
+-                  limitedAfter ? 64.0f / 1023.0f : 0.0f);
++    {
++      const KODI::UTILS::LIMITED_RANGE::Range range =
++          limitedAfter ? KODI::UTILS::LIMITED_RANGE::Of(CodeBits())
++                       : KODI::UTILS::LIMITED_RANGE::Range{1.0f, 0.0f};
++      glUniform2f(m_hRangeAfter, range.scale, range.black);
++    }
+   }
+ 
+   if (m_toneMapping)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.h
+index 8d29d521df1762803b6e0c34c31e5a63e900c2c7..47ef5abcd5b502eee7367332abb3c058bff367ea 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.h
+@@ -44,6 +44,9 @@ class BaseYUV2RGBGLSLShader : public CGLSLShaderProgram
+     void SetBlack(float black) { m_black = black; }
+     void SetContrast(float contrast) { m_contrast = contrast; }
+     void SetConvertFullColorRange(bool convertFullRange) { m_convertFullRange = convertFullRange; }
++    //! Hades: the bits of the codes that this shader's picture is made for, for its limited range:
++    //! those that its dither leaves, else those of the output
++    int CodeBits() const;
+     //! (Hades, 2.0: ditherQuant, where not 0, quantises in place of (1 << ditherDepth) - 1: the
+     //! codes of 8 bits in the scale of a pipe that drops bits, windowing/gbm/LinkDither.h)
+     void SetDitherUniforms(bool enabled,
+diff --git a/xbmc/guilib/iimage.h b/xbmc/guilib/iimage.h
+index 2acbcd799cac12317f7f782309762ec48b4860c9..79db5ed131d3e8260b32e5efbd38b3c48105b6b4 100644
+--- a/xbmc/guilib/iimage.h
++++ b/xbmc/guilib/iimage.h
+@@ -18,6 +18,8 @@ struct ImageColorMetadata
+   int primaries = -1;
+   int transfer = -1;
+   int range = -1;
++  //! Hades: the bits of the codes of a limited range (utils/LimitedRange.h)
++  int rangeBits = 8;
+   //! Hades: the mastering display (the PNG mDCV chunk): the chromaticities x and y of red, green
+   //! and blue, and of the white point, and its highest and lowest luminance in cd/m2; used only
+   //! where hasMastering (guilib/ImageHdrMetadata.h)
+diff --git a/xbmc/rendering/capture/CaptureConvert.cpp b/xbmc/rendering/capture/CaptureConvert.cpp
+index ff8cb6631144cefb86af23e44bc81e8e66ae9d80..65c0f242332f8b4796ca7db1c1257646bf1acf8b 100644
+--- a/xbmc/rendering/capture/CaptureConvert.cpp
++++ b/xbmc/rendering/capture/CaptureConvert.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "rendering/capture/CapturePixels.h"
+ #include "rendering/capture/CaptureTypes.h"
++#include "utils/LimitedRange.h"
+ #include "utils/log.h"
+ 
+ #include <algorithm>
+@@ -102,9 +103,12 @@ bool ExpandRange(const CaptureResult& result, const uint8_t* src0, std::vector<u
+   sws_scale(context, src, srcStride, 0, static_cast<int>(result.height), dst, dstStride);
+   sws_freeContext(context);
+ 
+-  // 16..235 scaled by 257 to 16-bit -> full 0..65535, alpha left alone
+-  constexpr int64_t lo = 16 * 257;
+-  constexpr int64_t hi = 235 * 257;
++  // black..white of the limited range, scaled to 16-bit -> full 0..65535, alpha left alone
++  // (Hades: at the depth of the output: 16 * 257 and 235 * 257 at 8 bits)
++  const KODI::UTILS::LIMITED_RANGE::Range range =
++      KODI::UTILS::LIMITED_RANGE::Of(result.color.rangeBits);
++  const int64_t lo = std::lround(range.black * 65535.0f);
++  const int64_t hi = std::lround((range.black + range.scale) * 65535.0f);
+   uint16_t* samples = reinterpret_cast<uint16_t*>(out.data());
+   const size_t count = out.size() / 2;
+   for (size_t i = 0; i < count; i++)
+diff --git a/xbmc/rendering/capture/CaptureMetadata.cpp b/xbmc/rendering/capture/CaptureMetadata.cpp
+index 428b4bb3671f6a5cdcaf68697dfd79e858bec600..549948a0d142a3407507ca3bc5dac11adf4d94a8 100644
+--- a/xbmc/rendering/capture/CaptureMetadata.cpp
++++ b/xbmc/rendering/capture/CaptureMetadata.cpp
+@@ -63,6 +63,7 @@ ImageColorMetadata GetOutputColorMetadata(CWinSystemBase& winSystem)
+ 
+   // Display output is limited-range whenever videoscreen.limitedrange is on.
+   color.range = winSystem.UseLimitedColor() ? AVCOL_RANGE_MPEG : AVCOL_RANGE_JPEG;
++  color.rangeBits = winSystem.GetOutputCodeBits();
+   return color;
+ }
+ 
+diff --git a/xbmc/rendering/gles/GuiCompositeClear.h b/xbmc/rendering/gles/GuiCompositeClear.h
+index 1d1a8831c2df2cc21479f798cd6aefcf1d04464a..c20c84cff0aa3927b5459082b0f9e31949481209 100644
+--- a/xbmc/rendering/gles/GuiCompositeClear.h
++++ b/xbmc/rendering/gles/GuiCompositeClear.h
+@@ -8,6 +8,8 @@
+ 
+ #pragma once
+ 
++#include "utils/LimitedRange.h"
++
+ namespace KODI
+ {
+ namespace RENDERING
+@@ -22,14 +24,14 @@ namespace GLES
+  * The picture is drawn by RenderEx() without its black bars (Kodi draws them in the GUI pass,
+  * DrawBlackBars(), which the composite leaves out), so the clear is what the bars are. Where the
+  * composite encodes limited range (KODI_LIMITED_RANGE, into PQ, HLG or SDR of BT.2020), that is the
+- * black of that range: 16 of 255, which a 10-bit buffer stores as 64 of 1023, as Kodi draws the
+- * bars of SDR there; a clear to 0 put the bars below black. Where the GUI has a plane of its own
++ * black of that range at the depth of the output (codeBits; 0: full range), as Kodi draws the bars
++ * of SDR there; a clear to 0 put the bars below black. Where the GUI has a plane of its own
+  * (the picture on the video plane), the buffer is the GUI plane, blended over the picture by the
+  * display: it stays transparent black, or the black of the range would be added to the picture.
+  */
+-constexpr float GuiCompositeClearBlack(bool limitedRange, bool guiPlaneOfItsOwn)
++constexpr float GuiCompositeClearBlack(int codeBits, bool guiPlaneOfItsOwn)
+ {
+-  return limitedRange && !guiPlaneOfItsOwn ? 16.0f / 255.0f : 0.0f;
++  return codeBits && !guiPlaneOfItsOwn ? KODI::UTILS::LIMITED_RANGE::Of(codeBits).black : 0.0f;
+ }
+ 
+ } // namespace GLES
+diff --git a/xbmc/rendering/gles/RenderSystemGLES.cpp b/xbmc/rendering/gles/RenderSystemGLES.cpp
+index ed0327aafb559890ef94746732c0dca76d7830dc..f3bc97e8dae4bc541b0caf7aa83a83583c1e6e56 100644
+--- a/xbmc/rendering/gles/RenderSystemGLES.cpp
++++ b/xbmc/rendering/gles/RenderSystemGLES.cpp
+@@ -19,6 +19,7 @@
+ #include "settings/SettingsComponent.h"
+ #include "utils/FileUtils.h"
+ #include "utils/GLUtils.h"
++#include "utils/LimitedRange.h"
+ #include "utils/MathUtils.h"
+ #include "utils/SystemInfo.h"
+ #include "utils/TimeUtils.h"
+@@ -182,8 +183,10 @@ bool CRenderSystemGLES::BeginRender()
+   const bool useLimited = CServiceBroker::GetWinSystem()->UseLimitedColor() &&
+                           !CServiceBroker::GetWinSystem()->IsGuiComposite();
+   const bool usePQ = CServiceBroker::GetWinSystem()->GetGfxContext().IsTransferPQ();
++  // (Hades: limited range has other codes at another depth of the output)
++  const int codeBits = useLimited ? CServiceBroker::GetWinSystem()->GetOutputCodeBits() : 0;
+ 
+-  if (m_limitedColorRange != useLimited || m_transferPQ != usePQ)
++  if (m_limitedColorRange != useLimited || m_limitedCodeBits != codeBits || m_transferPQ != usePQ)
+   {
+     ReleaseShaders();
+ 
+@@ -451,10 +454,10 @@ void CRenderSystemGLES::InitialiseShaders()
+   std::string defines;
+   m_limitedColorRange = CServiceBroker::GetWinSystem()->UseLimitedColor() &&
+                         !CServiceBroker::GetWinSystem()->IsGuiComposite();
++  m_limitedCodeBits =
++      m_limitedColorRange ? CServiceBroker::GetWinSystem()->GetOutputCodeBits() : 0;
+   if (m_limitedColorRange)
+-  {
+-    defines += "#define KODI_LIMITED_RANGE 1\n";
+-  }
++    defines += KODI::UTILS::LIMITED_RANGE::Defines(m_limitedCodeBits);
+ 
+   if (m_transferPQ)
+   {
+diff --git a/xbmc/rendering/gles/RenderSystemGLES.h b/xbmc/rendering/gles/RenderSystemGLES.h
+index fe9d81bcb93244dd562a674b85fbf65a8727f4f8..d90d12d6342fc30b74bbe1b2ce4a87285afc4fa7 100644
+--- a/xbmc/rendering/gles/RenderSystemGLES.h
++++ b/xbmc/rendering/gles/RenderSystemGLES.h
+@@ -161,6 +161,8 @@ protected:
+ 
+   std::map<ShaderMethodGLES, std::unique_ptr<CGLESShader>> m_pShader;
+   ShaderMethodGLES m_method = ShaderMethodGLES::SM_DEFAULT;
++  //! Hades: the bits of the codes that the shaders of a limited range are made for, 0: full range
++  int m_limitedCodeBits{0};
+ 
+   GLint      m_viewPort[4];
+ };
+diff --git a/xbmc/utils/LimitedRange.h b/xbmc/utils/LimitedRange.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..19055d78dde7417df7894689dbeafeee0274107d
+--- /dev/null
++++ b/xbmc/utils/LimitedRange.h
+@@ -0,0 +1,63 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <string>
++
++/*!
++ * \brief Hades: the limited range of an RGB signal, as Kodi draws it where it compresses the range itself
++ *        (CWinSystemBase::UseLimitedColor())
++ *
++ * CTA-861 puts black and white of a signal of n bits at the codes 16 and 235 times 2^(n - 8): 16 and 235 of 255, 64
++ * and 940 of 1023, 256 and 3760 of 4095. As parts of the whole they are not the same at each depth: the values of 10
++ * bits drawn into 8 put white at 234 and black just below 16 (a dither made some of its pixels 15), and those of 8 bits
++ * drawn into 10 put white at 943.
++ *
++ * Nothing of the output is here: a test runs it on the host.
++ */
++namespace KODI::UTILS::LIMITED_RANGE
++{
++
++//! The bits of the codes that an output of this many bits per component takes. Values of floating-point components
++//! (16) become codes in the link: 10 bits where nothing says another depth (CWinSystemBase::GetOutputCodeBits()).
++constexpr int CodeBits(int bits)
++{
++  if (bits > 12)
++    return 10;
++  return bits < 8 ? 8 : bits;
++}
++
++//! What a value from 0 to 1 is multiplied by, and what is added to it
++struct Range
++{
++  float scale;
++  float black;
++};
++
++constexpr Range Of(int bits)
++{
++  const int step = 1 << (CodeBits(bits) - 8);
++  const float top = static_cast<float>(256 * step - 1);
++  return {static_cast<float>(219 * step) / top, static_cast<float>(16 * step) / top};
++}
++
++//! The same for Kodi's shaders of the GUI on OpenGL ES
++inline std::string Defines(int bits)
++{
++  const int step = 1 << (CodeBits(bits) - 8);
++  const std::string top = std::to_string(256 * step - 1);
++  return "#define KODI_LIMITED_RANGE 1\n"
++         "#define KODI_LIMITED_SCALE (" +
++         std::to_string(219 * step) + ".0 / " + top +
++         ".0)\n"
++         "#define KODI_LIMITED_BLACK (" +
++         std::to_string(16 * step) + ".0 / " + top + ".0)\n";
++}
++
++} // namespace KODI::UTILS::LIMITED_RANGE
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index e052f6820f66bef67a99ad3603902b56f53f98a1..d8481d787888430a1330cdbbc13eac319b1f4aa1 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -103,6 +103,10 @@ public:
+   virtual int GetBufferAge() { return 2; }
+   //! \brief Bits per color channel of the presented output.
+   virtual int GetOutputBitDepth() const { return 8; }
++  //! \brief Hades: bits per color channel of the codes that what is drawn becomes, for the limited
++  //! range that Kodi makes itself (utils/LimitedRange.h): those of the output, or of its link where
++  //! the output has floating-point components.
++  virtual int GetOutputCodeBits() const { return GetOutputBitDepth(); }
+   //! \brief The presented output has floating-point components: nothing clamps what is drawn
+   //! to it.
+   virtual bool HasFloatOutput() const { return false; }
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 862e5652c7d6f575a04628a336786f6773d0d1ef..f0ef776ecead84f7372e717fe4578cbf5e4611b9 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -105,6 +105,7 @@ extern "C"
+ #include "utils/HDR10PlusVsif.h"
+ #include "utils/HDRUtils.h"
+ #include "utils/HadesPlayerInfo.h"
++#include "utils/LimitedRange.h"
+ #include "utils/PlayerInfoPicture.h"
+ #include "utils/MemUtils.h"
+ #include "utils/SdrWide.h"
+@@ -3141,12 +3142,9 @@ bool CWinSystemGbmGLESContext::SetGuiCompositing(int colorTransfer)
+     if (!m_compositeShader)
+     {
+       std::string defines;
+-      m_compositeLimited = false;
+-      if (CompositeLimited())
+-      {
+-        defines += "#define KODI_LIMITED_RANGE 1\n";
+-        m_compositeLimited = true;
+-      }
++      m_compositeCodeBits = CompositeCodeBits();
++      if (m_compositeCodeBits)
++        defines += KODI::UTILS::LIMITED_RANGE::Defines(m_compositeCodeBits);
+       m_compositeShader = std::make_unique<CGuiCompositeShaderGLES>(defines);
+       ++m_compositeRevision;
+       if (!m_compositeShader->CompileAndLink())
+@@ -3210,13 +3208,24 @@ bool CWinSystemGbmGLESContext::SetGuiCompositing(int colorTransfer)
+   return m_guiCompositing;
+ }
+ 
+-bool CWinSystemGbmGLESContext::CompositeLimited()
++int CWinSystemGbmGLESContext::CompositeCodeBits()
++{
++#ifdef HAVE_DVBRIDGE
++  if (m_outputHandover.HoldsOutput())
++    return 0;
++#endif
++  return UseLimitedColor() ? GetOutputCodeBits() : 0;
++}
++
++int CWinSystemGbmGLESContext::GetOutputCodeBits() const
+ {
+-  return UseLimitedColor()
++  const int bits = GetOutputBitDepth();
+ #ifdef HAVE_DVBRIDGE
+-         && !m_outputHandover.HoldsOutput()
++  // (half floats go out at the depth of the link: the one that nvidia-drm said with HDR on)
++  if (const int link = static_cast<int>(m_outNvidiaBpc.load()); link && HasFloatOutput())
++    return link;
+ #endif
+-      ;
++  return KODI::UTILS::LIMITED_RANGE::CodeBits(bits);
+ }
+ 
+ KODI::UTILS::SDRWIDE::Facts CWinSystemGbmGLESContext::SdrWideFacts(bool mapped, int container) const
+@@ -3419,8 +3428,9 @@ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
+   // Hades: the range is a define of the composite shader (KODI_LIMITED_RANGE), set when the shader
+   // is made: made again where who compresses the range changed since (the colour range, once the
+   // kernel has it: CRgbRange; native Dolby Vision that holds the output or gives it back), as
+-  // Kodi's b4fd1ce does. A skipped GUI walk would leave the GUI plane in the old range.
+-  if (m_compositeShader && m_compositeLimited != CompositeLimited())
++  // Kodi's b4fd1ce does, or the depth of its codes. A skipped GUI walk would leave the GUI plane in
++  // the old range.
++  if (m_compositeShader && m_compositeCodeBits != CompositeCodeBits())
+   {
+     m_compositeShader.reset();
+     if (!SetGuiCompositing(m_compositeTransfer))
+@@ -3657,7 +3667,7 @@ void CWinSystemGbmGLESContext::EndGuiComposite()
+   // GUI and video playback.
+   // (Hades: in limited range, the black of that range on a single plane, for PQ, HLG and SDR of
+   // BT.2020 alike: KODI::RENDERING::GLES::GuiCompositeClearBlack())
+-  const float black = KODI::RENDERING::GLES::GuiCompositeClearBlack(m_compositeLimited, isD2P);
++  const float black = KODI::RENDERING::GLES::GuiCompositeClearBlack(m_compositeCodeBits, isD2P);
+   // (Hades: the whole buffer: in a 3D output the passes of the eyes leave the viewport and the
+   // scissor box of the left eye's place, and the right eye kept what the buffer had where its video
+   // draws nothing, its black bars: CWholeBuffer)
+@@ -6748,7 +6758,8 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+   // mapped to the display as the output was told when the renderer was configured
+   m_dvConvertBridge->SetConversionMapping(m_dvConvertMapping);
+   // Hades: kept in the form that the copy into the window needs (dvbridge_render_hdr10_store())
+-  m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor());
++  m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor(),
++                                         GetOutputCodeBits());
+   // Hades: with the upscaler of the video, or none (BridgeUpscaler(): one that cannot be loaded is turned
+   // off, and the picture is drawn without it; and none is left on the bridge from a video before). The
+   // upscaler goes first where the GPU cannot keep up, never the fidelity of the picture: while it draws,
+@@ -7083,7 +7094,8 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   if (!ConversionBridge(false))
+     return -1;
+   m_dvConvertBridge->SetConversionMapping(m_dvConvertMapping);
+-  m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor());
++  m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor(),
++                                         GetOutputCodeBits());
+   // Hades: adapted to the display (an HDR10 target): what it costs, in the line of every 10 s
+   const bool adapted = m_dvConvertMapping.enabled &&
+                        m_dvConvertMapping.target == DVBRIDGE_HDR10_TARGET_HDR10;
+@@ -7486,7 +7498,8 @@ int CWinSystemGbmGLESContext::RenderUpscaled(const CDVBridgeGLES::Layer& layer,
+   if (!ConversionBridge(false))
+     return -1;
+   m_dvConvertBridge->SetConversionMapping(dvbridge_hdr10_mapping{});
+-  m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor());
++  m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor(),
++                                         GetOutputCodeBits());
+   if (!BridgeUpscaler())
+     return -1;
+   Hdr10AdaptTimerCollect();
+@@ -10483,7 +10496,7 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+   float guiInPlace = 0.0f;
+   float guiInPlaceStandard = 0.0f;
+   if (!overlayFree && !captured && drawnTiles && m_guiFbo.IsValid() && m_compositeShader &&
+-      m_compositeShader->IsPQ() && !m_compositeLimited &&
++      m_compositeShader->IsPQ() && !m_compositeCodeBits &&
+       (!drawnSettings || drawnSettings->GetAdvancedSettings()->m_videoDVGuiInPlace))
+   {
+     // (the source transport reads the GUI in place only in the frames presented a frame ahead,
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 003b83cffc172fba5971454ff7bdf474de24bd6d..9bbe6fd80a9a3530cab92bfca1b3a5a7a810ebdc 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -148,6 +148,7 @@ public:
+ 
+   // GUI compositing for HDR
+   bool SetGuiCompositing(int colorTransfer) override;
++  int GetOutputCodeBits() const override;
+   bool BeginGuiComposite(bool guiWillRender) override;
+   void EndGuiComposite() override;
+   void CompositeGui() override;
+@@ -976,9 +977,9 @@ private:
+   //! Hades: a new value whenever the program or the tables of the GUI composite are made: the key
+   //! of the composite for the Dolby Vision bridge's GUI cache (CDVBridgeGLES::SetDrawnOver())
+   uint64_t m_compositeRevision{1};
+-  //! Hades: the composite shader was made with KODI_LIMITED_RANGE (the packer of native Dolby Vision
+-  //! output does not composite the GUI itself then)
+-  bool m_compositeLimited{false};
++  //! Hades: the composite shader was made with KODI_LIMITED_RANGE for codes of these bits, 0: without
++  //! it (the packer of native Dolby Vision output composites the GUI itself only then)
++  int m_compositeCodeBits{0};
+   //! Hades: the packer composited the GUI itself (said once in the log)
+   bool m_dvGuiInPlaceSaid{false};
+   //! Hades: ... in Dolby Vision Low-Latency (said once in the log)
+@@ -1009,9 +1010,10 @@ private:
+   //! (videoscreen.hadesguiwhite), within the peak of the display's target in Dolby Vision Low-Latency
+   //! (CDVMenus::LowLatencyWhite())
+   int GuiWhiteForOutput() const;
+-  //! Hades: the composite shader is made with KODI_LIMITED_RANGE: Kodi compresses the range
+-  //! (UseLimitedColor()), and native Dolby Vision does not hold the output
+-  bool CompositeLimited();
++  //! Hades: the bits of the codes that the composite shader is made for with KODI_LIMITED_RANGE:
++  //! Kodi compresses the range (UseLimitedColor()), and native Dolby Vision does not hold the
++  //! output; else 0
++  int CompositeCodeBits();
+   int m_compositeToldPQ{-1};
+   int m_compositeToldWhite{-1};
+   float m_compositeToldGamma{-1.0f};
