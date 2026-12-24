@@ -1203,7 +1203,8 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
                 $CXX -DNDEBUG -DHAVE_SSE=1 $SAN -pthread -DTARGET_POSIX -DTARGET_LINUX -I $S/fix/stubs -I $X -I $X/platform/posix \
                   -isystem $FF/include -I $GT $A/test/TestAEPackIEC61937.cpp $A/test/TestAEStreamParser.cpp \
                   $A/test/TestAEChannelLayout.cpp $A/test/TestAESoftClamp.cpp \
-                  $A/test/TestAEPeqText.cpp $A/test/TestAEPeqDesign.cpp $A/AEPeqDesign.cpp \
+                  $A/test/TestAEPeqText.cpp $A/test/TestAEPeqDesign.cpp $A/test/TestAEPeqImport.cpp \
+                  $A/AEPeqDesign.cpp $A/AEPeqImport.cpp \
                   $A/AEPackIEC61937.cpp $A/AEStreamInfo.cpp $A/AEUtil.cpp $A/AEChannelInfo.cpp \
                   $S/cefix/ae_clock.cpp \
                   $RG_SHARED/gtest/main.o $RG_SHARED/gtest/gtest-all.o $FF/lib/libavutil.a -lm -o $D/t ;;
