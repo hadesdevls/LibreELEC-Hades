@@ -6,15 +6,17 @@
 # "stop" after it with systemd's SERVICE_RESULT, EXIT_CODE and EXIT_STATUS. Its paths (/dev/tty1, /run, /proc/uptime,
 # /etc/os-release, /flash) are moved into a folder, and the busybox of a system runs it.
 #
-# Usage: failed_notice_test.sh <busybox> <kodi-failed-notice>
+# Usage: failed_notice_test.sh <busybox> <kodi-failed-notice> <functions>
+# (functions: packages/sysutils/busybox/scripts)
 # With a script that does nothing, 12 checks fail; with one that does not look for the drive, 5. Exit 0 when every check passes, 1 when one fails, 2 when the test
 # could not run.
 set -u
-BBI=${1:-}; S=${2:-}
-[ -x "$BBI" ] && [ -f "$S" ] || { echo "usage: $0 <busybox> <kodi-failed-notice>"; exit 2; }
+BBI=${1:-}; S=${2:-}; F=${3:-}
+[ -x "$BBI" ] && [ -f "$S" ] && [ -f "$F" ] || { echo "usage: $0 <busybox> <kodi-failed-notice> <functions>"; exit 2; }
 # Work inside the fixture so replacing /run/ cannot rewrite a path inserted for /sys/ or /dev/tty1.
 [[ $BBI = /* ]] || BBI=$PWD/$BBI
 [[ $S = /* ]] || S=$PWD/$S
+[[ $F = /* ]] || F=$PWD/$F
 work=$(mktemp -d) || exit 2
 [[ $work = /* ]] || work=$PWD/$work
 trap 'rm -rf -- "$work"' EXIT
@@ -24,8 +26,10 @@ mkdir -p "$T/bb" "$T/run" "$T/flash" "$T/etc"
 for a in $("$BBI" --list); do ln -s "$BBI" "$T/bb/$a"; done
 printf 'PRETTY_NAME="LibreELEC (Hades 1.0): devel-test"\n' > "$T/etc/os-release"
 sed -e "s#^TTY=/dev/tty1#TTY=$T/tty1#" -e "s#/run/#$T/run/#g" -e "s#/proc/uptime#$T/uptime#" \
-    -e "s#/etc/os-release#$T/etc/os-release#" -e "s#ls /flash #ls $T/flash #" \
+    -e "s#/etc/os-release#$T/etc/os-release#" -e "s#^FLASH=/flash\$#FLASH=$T/flash#" \
+    -e "s#/usr/lib/libreelec/functions#$T/functions.sh#" -e "s#/usr/lib/hades-diag/#$T/none/#" \
     -e "s#/proc/self/mountinfo#$T/mountinfo#" -e "s#/sys/dev/block#$T/sys#" "$S" > "$T/s.sh"
+sed -e "s#/dev/\.#$T/.#g" -e "s#/storage/#$T/storage/#g" "$F" > "$T/functions.sh"
 rm -f "$T/bb/systemctl"
 printf '#!%s/bb/sh\necho "systemctl $*" >> %s/systemctl.log\n' "$PWD" "$PWD" > "$T/bb/systemctl"; chmod +x "$T/bb/systemctl"
 # the drive of the system: a USB drive (8:1 the boot partition, 8:2 the storage), with the system image on the first
@@ -54,7 +58,7 @@ check "two quick failures: no notice yet" "$(shown)" no
 start 22; stop 26 exit-code 255
 check "the third quick failure in a row: the notice is on the console" "$(shown)" yes
 check "in English and in Spanish, with the count and the version" \
-  "$(grep -c "could not start its interface (Kodi). It stopped 3 times in a row" "$T/tty1")/$(grep -c "no ha podido iniciar su interfaz (Kodi). Se ha detenido 3 veces seguidas" "$T/tty1")/$(grep -c "LibreELEC (Hades 1.0): devel-test" "$T/tty1")" "1/1/1"
+  "$(grep -c "(Kodi) is taking long to start: it stopped 3 times in a row" "$T/tty1")/$(grep -c "(Kodi) tarda en arrancar: se ha detenido 3 veces seguidas" "$T/tty1")/$(grep -c "LibreELEC (Hades 1.0): devel-test" "$T/tty1")" "1/1/1"
 check "with the diagnostics off it says how to turn them on" "$(grep -c "rename" "$T/tty1")/$(grep -c "DIAG-OFF.TXT a DIAG-ON.TXT" "$T/tty1")" "1/1"
 check "no middle dot and no long dash in the notice" "$(grep -c "·\|—\|–" "$T/tty1")" 0
 check "the journal says what happened" "$(grep -c "the notice is on the console" "$T/out")/$(grep -c "3 time(s) in a row" "$T/out")" "1/1"

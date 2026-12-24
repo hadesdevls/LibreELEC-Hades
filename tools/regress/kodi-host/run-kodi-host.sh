@@ -5410,5 +5410,43 @@ stage_gpuclock() {
 }
 STAGES="$STAGES gpuclock"
 
+# (3.0) The display that the notice of a start with several displays names (kodi-which-display of the recipe of Kodi):
+# always the one that Kodi's own rule takes, whatever is found out later, or none (output/whichdisplay_test.cpp); and the
+# same without each of the four things that keep it from an answer that it cannot be sure of
+stage_whichdisplay() {
+  local P=packages/mediacenter/kodi/hades/which-display.h D=$RG_W/whichdisplay m n what old new L v
+  rg_fresh "$D"
+  rg_le_tree "$D/le" $P
+  mkdir -p "$D/tree" && cp "$D/le/$P" "$D/tree/" || { rg_item which-display FAILED "no which-display.h at $REGRESS_LE_REF"; return 1; }
+  while IFS='~' read -r m n what old new; do
+    mkdir -p "$D/$m"
+    if [ "$m" != tree ]; then
+      python3 -I - "$D/le/$P" "$D/$m/which-display.h" "$old" "$new" << 'PY' || { rg_item which-display.mut.$m FAILED "the mutation does not apply"; continue; }
+import sys
+t = open(sys.argv[1], encoding='utf-8').read()
+sys.exit(1) if t.count(sys.argv[3]) != 1 else open(sys.argv[2], 'w', encoding='utf-8').write(t.replace(sys.argv[3], sys.argv[4]))
+PY
+    fi
+    L=$RG_W/logs/which-display-$m.log
+    $CXX ${WERR:-} -O1 -I "$D/$m" -I "$KT/xbmc" "$H/output/whichdisplay_test.cpp" -o "$D/$m/t" > "$L" 2>&1 < /dev/null ||
+      { rg_item which-display.$m FAILED "it did not compile: $(rg_last "$L")"; continue; }
+    rg_log "$L" timeout 60 "$D/$m/t"
+    if [ "$m" = tree ]; then
+      v=$(rg_pass "$L" '^WHICH-DISPLAY: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
+      rg_item which-display "$(rg_say "$v")" "$(rg_rest "$v"); $(grep ' answers on ' "$L")"
+    else
+      v=$(rg_fails "$L" "$n" '^FAIL ')
+      rg_item which-display.mut.$m "$(rg_say "$v")" "$what: $(rg_rest "$v")"
+    fi
+  done << 'EOF'
+tree~0~~~
+dolby~2~a display that takes Dolby Vision is not thought of~        hdmi.emplace_back(~        (void)std::make_pair(
+off~2~an output that is off is taken to stay off~{false, true}~{false}
+unfit~1~a card that Kodi may not be able to use is not told apart~connected && !card.fit~connected && false
+first~3~the first answer is taken without the others~*answer != best~false
+EOF
+}
+STAGES="$STAGES whichdisplay"
+
 . "$RG_LIB/run_parts.sh"
 rg_parts_main audio mode48 "$STAGES" "$@"

@@ -16,6 +16,13 @@
 #                           made from the copy that the system has of it
 #        switch.sh off      a file whose name starts with DIAG-ON becomes DIAG-OFF.TXT, and any other such file goes
 #                           (each of them would keep the switch on); where DIAG-OFF.TXT is there already, they all go
+#        switch.sh on by-itself, off by-itself
+#                           for the system, when its interface does not start (kodi-failed-notice). On: only where
+#                           DIAG-OFF.TXT is there (whoever deleted it does not want this), and noted in
+#                           /storage/.cache/hades-diag/on-by-itself. The kernel line stays as it is: the start of the
+#                           drivers is not what fails then, and a sealed system would restart once more to change it.
+#                           Off: only what was turned on so, and is still noted. What a person asks for, on or off,
+#                           takes that note away: from then on it is theirs
 # What the diagnostics do once it is on begins with the next start (start.sh is run before Kodi, and the init keeps
 # the journal of a start in the storage while it is on). Turned off, the diagnostics that are running write nothing
 # more (they look at the switch before each write), and what they saved stays.
@@ -66,6 +73,7 @@ OFF_COPY=/usr/lib/hades-diag/DIAG-OFF.TXT
 OFF=DIAG-OFF.TXT
 ON=DIAG-ON.TXT
 KERNEL_LINE=/usr/lib/hades-diag/kernel-line.sh
+MINE=/storage/.cache/hades-diag/on-by-itself
 
 say() {
   echo "switch: $1" >&2
@@ -211,18 +219,36 @@ not_files() {
   done
 }
 
-# $1: on or off
-change() {
-  local want=$1 was before
+# When the change is over, with the status $1: the note stays only beside what was turned on so
+noted() {
+  if [ "$want $by" = "on by-itself" ]; then
+    [ "$(state)" = on ] || rm -f "$MINE"
+  elif [ "$1" -eq 0 ]; then
+    rm -f "$MINE"
+  fi
+}
 
+# $1: on or off; $2: by-itself, or nothing
+change() {
+  local want=$1 by=$2 was before
+
+  if [ "$want $by" = "off by-itself" ] && [ ! -f "$MINE" ]; then
+    state
+    exit 0
+  fi
   if [ "$(flash_is)" = not-mounted ]; then
     say "$FLASH is not mounted"
     exit 10
   fi
   if [ "$(state)" = "$want" ]; then
+    [ "$want $by" = "on by-itself" ] || rm -f "$MINE"
     echo "$want"
     kernel_line
     exit 0
+  fi
+  if [ "$want $by" = "on by-itself" ] && [ -z "$(off_name)" ]; then
+    say "$OFF is not on $FLASH: the diagnostics are turned on by a person only"
+    exit 20
   fi
   if [ "$want" = off ] && [ -n "$(not_files)" ]; then
     say "$(not_files | head -n 1) is not a file: it is left as it is, and the switch stays on"
@@ -230,7 +256,7 @@ change() {
   fi
 
   # (with the switch as asked for, and the partition read-only again and the lock given back: the kernel line)
-  trap 'st=$?; leave || exit 22; [ $st -eq 0 ] && kernel_line; exit $st' EXIT
+  trap 'st=$?; leave || exit 22; noted $st; [ $st -eq 0 ] && kernel_line; exit $st' EXIT
   trap 'stopped' HUP INT QUIT TERM USR1 USR2 ALRM
   if ! lock; then
     say "something else is writing to $FLASH"
@@ -248,6 +274,10 @@ change() {
   fi
   if [ "$want" = off ] && [ -n "$(not_files)" ]; then
     say "$(not_files | head -n 1) is not a file: it is left as it is, and the switch stays on"
+    exit 20
+  fi
+  if [ "$want $by" = "on by-itself" ] && ! { mkdir -p "${MINE%/*}" && : > "$MINE"; } 2>/dev/null; then
+    say "$MINE could not be written"
     exit 20
   fi
   # (the names at the top of the partition before the change: what "as it was" is)
@@ -286,6 +316,10 @@ if [ $# -eq 1 ]; then
     status) do_status ;;
     on|off) change "$1" ;;
   esac
+elif [ $# -eq 2 ] && [ "$2" = by-itself ]; then
+  case "$1" in
+    on|off) change "$1" by-itself ;;
+  esac
 fi
-echo "usage: switch.sh status|on|off" >&2
+echo "usage: switch.sh status|on|off, or on|off by-itself" >&2
 exit 1

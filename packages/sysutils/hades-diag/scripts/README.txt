@@ -6,7 +6,8 @@ While a file named DIAG-ON.TXT is at the top of this drive (the boot partition o
 Hades leaves in this folder what is needed to find out why something does not work on a PC. It changes no
 setting and turns nothing off. To stop it, turn off "Save diagnostics at every start" in the settings of
 LibreELEC Hades (System), put OFF back in the name of that file (DIAG-OFF.TXT), or delete it. (Any name that
-starts with DIAG-ON counts as on.) "Create a diagnostic report", in the same place, makes one file with what
+starts with DIAG-ON counts as on.) LibreELEC Hades turns it on by itself when its interface could not start three
+times in a row, and off again once it runs. "Create a diagnostic report", in the same place, makes one file with what
 is in this folder and what the system is doing at that moment.
 
 It only reads what the system is doing, with three exceptions, all of them a minute after each start and

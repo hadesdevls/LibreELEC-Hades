@@ -36,7 +36,7 @@
 #                joined on every screen of the theme; a corner a row off and a line a column short must fail
 #   scripts      what boot-picture, kodi-display-notice and kodi-failed-notice ask hades-picture to draw, with a
 #                hades-picture of the test and the busybox of the image (picture_scripts_test.sh); scripts that do
-#                nothing must fail its 17 checks
+#                nothing must fail 27 of its 39 checks
 #   netwait      the wait of "Wait for network before starting Kodi": network-wait (packages/sysutils/wait-time-sync)
 #                and what clock-measure keeps for it (clock-trusted), with the busybox of the image and fakes of
 #                wait-time-sync, connmand-wait-online and logger (network_wait_test.sh); each of its 7 mutations (a
@@ -469,18 +469,18 @@ stage_oldertext() { medium older-text "$MN/menus-older-text" 0; }
 stage_notice() {
   local bb L v S=$RG_W/le-notice/packages/mediacenter/kodi/scripts/kodi-failed-notice
   bb=$(busybox_of_image)
-  rg_le_tree "$RG_W/le-notice" packages/mediacenter/kodi/scripts/kodi-failed-notice
+  rg_le_tree "$RG_W/le-notice" packages/mediacenter/kodi/scripts/kodi-failed-notice packages/sysutils/busybox/scripts/functions
   if [ -z "$bb" ] || [ ! -f "$S" ]; then
     rg_item failed-notice FAILED "no busybox of the image, or no kodi-failed-notice at $REGRESS_LE_REF"
     rg_item failed-notice.empty FAILED "no busybox of the image"; return 1
   fi
   L=$RG_W/logs/failed-notice.log
-  rg_log "$L" bash "$HERE/failed_notice_test.sh" "$bb" "$S"
+  rg_log "$L" bash "$HERE/failed_notice_test.sh" "$bb" "$S" "$RG_W/le-notice/packages/sysutils/busybox/scripts/functions"
   v=$(rg_pass "$L" '^failed-notice: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
   rg_item failed-notice "$(rg_say "$v")" "$(rg_rest "$v")"
   : > "$RG_W/empty-notice"
   L=$RG_W/logs/failed-notice-empty.log
-  rg_log "$L" bash "$HERE/failed_notice_test.sh" "$bb" "$RG_W/empty-notice"
+  rg_log "$L" bash "$HERE/failed_notice_test.sh" "$bb" "$RG_W/empty-notice" "$RG_W/le-notice/packages/sysutils/busybox/scripts/functions"
   v=$(rg_fails "$L" 12 "^FAIL ")
   rg_item failed-notice.empty "$(rg_say "$v")" "$(rg_rest "$v")"
 }
@@ -619,20 +619,28 @@ stage_scripts() {
   local bb L v T=$RG_W/le-scripts E=$RG_W/empty-scripts
   local BP=packages/sysutils/hades-picture/scripts/boot-picture K=packages/mediacenter/kodi/scripts
   bb=$(busybox_of_image)
-  rg_le_tree "$T" $BP $K/kodi-display-notice $K/kodi-failed-notice
+  local F=packages/sysutils/busybox/scripts/functions D=packages/sysutils/hades-diag/scripts/switch.sh
+  rg_le_tree "$T" $BP $K/kodi-display-notice $K/kodi-failed-notice $F $D
   if [ -z "$bb" ] || [ ! -f "$T/$BP" ]; then
     rg_item picture-scripts FAILED "no busybox of the image, or no boot-picture at $REGRESS_LE_REF"
     rg_item picture-scripts.empty FAILED "the same"; return 1
   fi
   L=$RG_W/logs/picture-scripts.log
-  rg_log "$L" bash "$HERE/picture_scripts_test.sh" "$bb" "$T/$BP" "$T/$K/kodi-display-notice" "$T/$K/kodi-failed-notice"
+  rg_log "$L" bash "$HERE/picture_scripts_test.sh" "$bb" "$T/$BP" "$T/$K/kodi-display-notice" "$T/$K/kodi-failed-notice" \
+    "$T/$F" "$T/$D"
   v=$(rg_pass "$L" '^picture-scripts: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
   rg_item picture-scripts "$(rg_say "$v")" "$(rg_rest "$v")"
+  # a program that the image does not have (it was "timeout", with a stand-in in this test: only a whole start saw it)
+  sed 's/"$(sh ${DIAG} on by-itself/"$(timeout 60 sh ${DIAG} on by-itself/' "$T/$K/kodi-failed-notice" > "$T/absent"
+  L=$RG_W/logs/picture-scripts-absent.log
+  rg_log "$L" bash "$HERE/picture_scripts_test.sh" "$bb" "$T/$BP" "$T/$K/kodi-display-notice" "$T/absent" "$T/$F" "$T/$D"
+  v=$(rg_fails "$L" 4 '^FAIL ')
+  rg_item picture-scripts.mut.absent "$(rg_say "$v")" "$(rg_rest "$v")"
   rg_fresh "$E"
   : > "$E/bp"; : > "$E/dn"; : > "$E/fn"
   L=$RG_W/logs/picture-scripts-empty.log
-  rg_log "$L" bash "$HERE/picture_scripts_test.sh" "$bb" "$E/bp" "$E/dn" "$E/fn"
-  v=$(rg_fails "$L" 17 '^FAIL ')
+  rg_log "$L" bash "$HERE/picture_scripts_test.sh" "$bb" "$E/bp" "$E/dn" "$E/fn" "$T/$F" "$T/$D"
+  v=$(rg_fails "$L" 27 '^FAIL ')
   rg_item picture-scripts.empty "$(rg_say "$v")" "$(rg_rest "$v")"
 }
 

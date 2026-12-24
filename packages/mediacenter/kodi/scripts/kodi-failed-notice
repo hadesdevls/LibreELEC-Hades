@@ -6,13 +6,14 @@
 # When Kodi cannot start, say so on the screen. kodi.service starts Kodi again 2 s after it stops, for ever; the
 # start shows the picture of the start (the console of the kernel stays off the screen until it has text to show),
 # so a Kodi that stops at every start would leave that picture on the screen with nothing to say why. After the
-# third stop in a row that came within a minute of its start and was not a clean exit, a notice in English and
-# Spanish goes on the screen with what to do and the version of the system: the splash screen with the notice on a
-# card under the name (packages/mediacenter/kodi/brand/notice, failed-on or failed-off as the diagnostics are on or
-# off; the version written on it with the letters of notice/font-<height>), drawn by
-# hades-picture on every display at its own size, as kodi-display-notice draws its notice; as text on the console
-# (which then takes the screen whenever Kodi lets go of it), with the count and the version of the system, where the
-# picture cannot be drawn. It is shown again after every such stop, and stays while Kodi tries again
+# third stop in a row that came within a minute of its start and was not a clean exit, a notice goes on the screen, in
+# the language that the person chose, or in English and Spanish where nobody chose one yet: that the system keeps
+# trying, what to do if nothing comes, that the diagnostics are being saved, a code that a phone opens the help with
+# (docs/screens.md), and the version of the system. Turning the PC off and on is sound advice: a start in which the
+# interface did not come up is counted, and after three of them the next one offers a clean start (the init).
+# hades-picture draws it on every display at its own size, as kodi-display-notice draws its notice; as text on the
+# console (which then takes the screen whenever Kodi lets go of it), with the count and the version of the system,
+# where the picture cannot be drawn. It is shown again after every such stop, and stays while Kodi tries again
 # (kodi-display-notice leaves it). The journal has the count and the version in any case. A clean exit, or a Kodi
 # that ran for a minute or more, starts the count again and takes the notice away: a normal start never shows it.
 # When the drive that the system runs from is gone (a USB drive that lost its connection, issue 74), Kodi goes on with
@@ -22,12 +23,20 @@
 # a drive that left stay dead when it is connected again, and only a restart of the PC brings them back. The PC is not
 # restarted by itself: where another system starts first, that one would come up. Nothing of that path reads the
 # drive: this script is in memory since "start", and it uses the shell alone (a picture would have to be read).
+#
+# The diagnostics are turned on by this, at the first such notice (hades-diag, switch.sh on by-itself): what happened
+# is saved without taking the drive to another computer to rename a file on it. Nothing leaves the drive, and the
+# notice says so. They are turned off again by the first Kodi that runs for a minute, unless a person asked for them
+# meanwhile. Whoever does not want that deletes DIAG-OFF.TXT from the boot partition: without that file they are only
+# turned on by a person.
 #   kodi-failed-notice start   (ExecStartPre: when Kodi starts)
 #   kodi-failed-notice stop    (ExecStopPost: reads SERVICE_RESULT, EXIT_CODE and EXIT_STATUS from systemd)
 
 TTY=/dev/tty1
-SPLASH=/usr/share/splash/splash
-NOTICE=/usr/lib/kodi/notice
+FUNCTIONS=/usr/lib/libreelec/functions
+DIAG=/usr/lib/hades-diag/switch.sh
+DIAG_MINE=/storage/.cache/hades-diag/on-by-itself
+FLASH=/flash
 # (these two in a folder of their own: hades-rescue.service sees it, and nothing else of /run)
 STARTED=/run/kodi-failed-notice/start
 COUNT=/run/kodi-failed-notice/count
@@ -118,6 +127,10 @@ if [ -f ${STARTED} ]; then
 fi
 if [ "${SERVICE_RESULT:-success}" = "success" ] || [ -z "${ran}" ] || [ ${ran} -ge ${QUICK} ]; then
   rm -f ${COUNT}
+  if [ -n "${ran}" ] && [ ${ran} -ge ${QUICK} ] && [ -f ${DIAG_MINE} ]; then
+    sh ${DIAG} off by-itself >/dev/null 2>&1 &&
+      echo "kodi-failed-notice: Kodi ran: the diagnostics, on by themselves since it could not start, are off again"
+  fi
   # the notice of before goes: from the frame buffer where it was drawn there (a picture held on the displays was let
   # go of when Kodi started, and Kodi has shown its own since; "kodi-display-notice clear", next, wipes the console)
   if [ -f ${SHOWN} ]; then
@@ -134,24 +147,43 @@ echo ${n} >${COUNT}
 echo "kodi-failed-notice: Kodi stopped ${ran} s after it started (${SERVICE_RESULT}, ${EXIT_CODE:-?} ${EXIT_STATUS:-?}): ${n} time(s) in a row; ${PRETTY_NAME}"
 [ ${n} -ge ${SHOW_AT} ] || exit 0
 
-if ls /flash 2>/dev/null | grep -qi '^diag-on'; then
-  card=failed-on
-  en="The diagnostics are on: they are saved in the folder hades-diag of the boot partition (LIBREELEC)."
-  es="El diagnóstico está activado: se guarda en la carpeta hades-diag de la partición de arranque (LIBREELEC)."
-else
-  card=failed-off
-  en="To keep what happened for a report, turn on the diagnostics: on the boot partition (LIBREELEC), rename
-    DIAG-OFF.TXT to DIAG-ON.TXT and start again."
-  es="Para guardar lo ocurrido para un informe, activa el diagnóstico: en la partición de arranque (LIBREELEC),
-    cambia el nombre de DIAG-OFF.TXT a DIAG-ON.TXT y vuelve a arrancar."
+# The diagnostics: on already, or turned on here (asked once in a start: what could not be written is not tried again)
+diag=off
+if ls ${FLASH} 2>/dev/null | grep -qi '^diag-on'; then
+  diag=on
+elif [ ${n} = ${SHOW_AT} ]; then
+  # (it waits 20 s at most for who else writes there; systemd gives all of this 30 s, TimeoutStopSec)
+  if said="$(sh ${DIAG} on by-itself 2>&1)"; then
+    diag=on
+    echo "kodi-failed-notice: the diagnostics are on now, until Kodi runs for a minute"
+    # (Kodi starts again after what they save of this start: hades-diag.service)
+    systemctl --no-block start hades-diag.service
+  else
+    echo "kodi-failed-notice: the diagnostics stay off: ${said##*
+}"
+  fi
 fi
 
-# on every display at its own size, or in the console's frame buffer (hades-picture: kodi-display-notice says how),
-# with the version of the system written on the card, as the text has it
-said="$(hades-picture show fit kodi ${SPLASH} ${NOTICE}/${card} "text=${PRETTY_NAME}" 2>&1)"
+. ${FUNCTIONS}
+langs=$(screen_langs)
+screen_new side
+screen_each "${langs}" title 34757 34758
+screen_line card again plain
+screen_each "${langs}" cardtitle 34759 34760
+if [ ${diag} = on ]; then
+  screen_line card report plain
+  screen_each "${langs}" cardtitle 34761 34762
+fi
+screen_line card - plain
+screen_line code
+screen_each "${langs}" cardtitle 34744 34745
+screen_line cardline "$(screen_text "${PRETTY_NAME}")"
+
+# on every display at its own size, or in the console's frame buffer (hades-picture: kodi-display-notice says how)
+said="$(printf '%s' "${SCREEN_HEAD}" | hades-picture show scene kodi 2>&1)"
 r=$?
 if [ ${r} != 0 ]; then
-  said="${said}; then $(hades-picture fb fit ${SPLASH} ${NOTICE}/${card} "text=${PRETTY_NAME}" 2>&1)"
+  said="${said}; then $(printf '%s' "${SCREEN_HEAD}" | hades-picture fb scene 2>&1)"
   case "${said##*; then }" in ok*) r=0 ;; esac
 fi
 if [ ${r} = 0 ]; then
@@ -159,19 +191,28 @@ if [ ${r} = 0 ]; then
     "ok kms"*) echo kms >${SHOWN} ;;
     *) echo fb >${SHOWN} ;;
   esac
-  echo "kodi-failed-notice: the notice is on the screen (${card}): ${said}"
+  echo "kodi-failed-notice: the notice is on the screen (diagnostics ${diag}): ${said}"
   exit 0
 fi
 echo "kodi-failed-notice: ${said}"
 
+if [ ${diag} = on ]; then
+  en="The diagnostics are on: they are saved in the folder hades-diag of the boot partition (LIBREELEC)."
+  es="El diagnóstico está activado: se guarda en la carpeta hades-diag de la partición de arranque (LIBREELEC)."
+else
+  en="To keep what happened for a report, turn on the diagnostics: on the boot partition (LIBREELEC), rename
+    DIAG-OFF.TXT to DIAG-ON.TXT and start again."
+  es="Para guardar lo ocurrido para un informe, activa el diagnóstico: en la partición de arranque (LIBREELEC),
+    cambia el nombre de DIAG-OFF.TXT a DIAG-ON.TXT y vuelve a arrancar."
+fi
 {
   printf '\033[2J\033[H\n\n'
-  printf '    LibreELEC Hades could not start its interface (Kodi). It stopped %s times in a row,\n' "${n}"
-  printf '    and it keeps trying.\n'
+  printf '    The interface of LibreELEC Hades (Kodi) is taking long to start: it stopped %s times in a row,\n' "${n}"
+  printf '    and it keeps trying. If it does not appear in a minute, turn the PC off with its button, and on again.\n'
   printf '    %s\n' "${en}"
   printf '    Kodi log: /storage/.kodi/temp/kodi.log\n\n'
-  printf '    LibreELEC Hades no ha podido iniciar su interfaz (Kodi). Se ha detenido %s veces seguidas,\n' "${n}"
-  printf '    y lo sigue intentando.\n'
+  printf '    La interfaz de LibreELEC Hades (Kodi) tarda en arrancar: se ha detenido %s veces seguidas,\n' "${n}"
+  printf '    y lo sigue intentando. Si no aparece en un minuto, apaga el PC con su botón y vuelve a encenderlo.\n'
   printf '    %s\n' "${es}"
   printf '    Registro de Kodi: /storage/.kodi/temp/kodi.log\n\n'
   printf '    %s\n' "${PRETTY_NAME}"

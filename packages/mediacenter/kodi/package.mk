@@ -410,6 +410,9 @@ post_make_target() {
     ${PKG_BUILD}/xbmc/network/hadesweb/rescue/Rescue.cpp \
     ${PKG_BUILD}/xbmc/network/hadesweb/{Noise,Phones,Channel,Service}.cpp ${LDFLAGS} -lcrypto \
     $(${PKG_CONFIG} --cflags --libs libseccomp) -o hades-rescue
+  # Hades: which display Kodi is going to show itself on, by Kodi's own rule (kodi-display-notice)
+  ${CXX} ${CPPFLAGS} ${CXXFLAGS} -std=c++20 -I${PKG_BUILD}/xbmc -I${SYSROOT_PREFIX}/usr/include/libdrm \
+    ${PKG_DIR}/hades/kodi-which-display.cpp ${LDFLAGS} -ldrm -o kodi-which-display
 }
 
 post_makeinstall_target() {
@@ -449,15 +452,11 @@ post_makeinstall_target() {
 
   mkdir -p ${INSTALL}/usr/lib/kodi
   cp ${PKG_DIR}/scripts/kodi-config ${INSTALL}/usr/lib/kodi
+  # Hades: the notices of a start with several displays (kodi-which-display: the one that Kodi takes) and of a Kodi that
+  # stops at every start (kodi.service); hades-picture draws them
   cp ${PKG_DIR}/scripts/kodi-display-notice ${INSTALL}/usr/lib/kodi
-  # Hades: the notice on the screen when Kodi stops at every start (kodi.service)
+  cp ${PKG_BUILD}/.${TARGET_NAME}/kodi-which-display ${INSTALL}/usr/lib/kodi
   cp ${PKG_DIR}/scripts/kodi-failed-notice ${INSTALL}/usr/lib/kodi
-  # Hades: the cards of the notices "one display" and "Kodi could not start" (brand/notice), which
-  # kodi-display-notice and kodi-failed-notice lay over the splash screen with hades-picture, and the
-  # letters with which it writes the version of the system on the second
-  mkdir -p ${INSTALL}/usr/lib/kodi/notice
-  cp ${PKG_DIR}/brand/notice/display-*.png ${PKG_DIR}/brand/notice/failed-o*-*.png \
-     ${PKG_DIR}/brand/notice/font-*.png ${PKG_DIR}/brand/notice/font-*.txt ${INSTALL}/usr/lib/kodi/notice
   cp ${PKG_DIR}/scripts/kodi-safe-mode ${INSTALL}/usr/lib/kodi
   cp ${PKG_BUILD}/.${TARGET_NAME}/kodi-log-finish ${INSTALL}/usr/lib/kodi
   mkdir -p ${INSTALL}/usr/lib/hades-web

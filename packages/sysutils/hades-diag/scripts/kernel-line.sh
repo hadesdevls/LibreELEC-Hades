@@ -18,6 +18,8 @@
 # writers of the boot partition, each menu written beside the old one, through to the device and read back before it
 # takes its place; a menu that this system does not make is never written to. It holds from the next start.
 #
+# While the switch is on because the system turned it on by itself (switch.sh, on by-itself) the menus stay as they are.
+#
 # Usage: kernel-line.sh        run by switch.sh after it has turned the switch, and by hades-diag-kernel-line.service
 #                              at every start (a switch turned by hand, in Windows for example, has its kernel line
 #                              from the start after that one)
@@ -44,7 +46,10 @@ say() {
 }
 
 want=off
-ls $FLASH 2>/dev/null | grep -qi '^diag-on' && want=on
+# (not while the system turned them on by itself for an interface that does not start: switch.sh)
+if [ ! -f /storage/.cache/hades-diag/on-by-itself ] && ls $FLASH 2>/dev/null | grep -qi '^diag-on'; then
+  want=on
+fi
 [ -x $ID ] || { say "internal-disks is not there: initcall_debug is left as the menus have it"; exit 1; }
 now=$($ID option $OPTION 2>/dev/null)
 # (while the system is sealed, what was asked for already comes with "requested" on a second line)

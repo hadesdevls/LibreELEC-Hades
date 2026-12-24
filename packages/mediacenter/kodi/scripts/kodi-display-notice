@@ -5,16 +5,20 @@
 
 # Kodi shows on one display (an HDMI output, normally the TV, when several are connected) and
 # turns the other outputs off a few seconds after it starts. Before Kodi starts, say so on every
-# connected display: the splash screen of the start with the notice on a card under the name
-# (packages/mediacenter/kodi/brand/notice), so that only the card appears. hades-picture draws it
-# on each display at the size of that display, in the mode it has, where they differ (the console's
-# frame buffer has the size of the smallest: a picture there sits small in the upper left corner of
-# the others), and keeps it there until Kodi shows its own; else into that frame buffer. As text
-# where neither can be done. "clear" wipes the notice again.
+# connected display. Where it is sure which one Kodi takes (kodi-which-display, which asks Kodi's own
+# rule), that one keeps the picture of the start with a card that says so, and each of the others says
+# that it turns off, and the name of the one to look at. Where it is not sure, they all have the same
+# card, which says the rule and names none. In the language that the person chose, or in English and
+# Spanish where nobody chose one yet. hades-picture draws it on each display at the size of that
+# display, in the mode it has, where they differ (the console's frame buffer has the size of the
+# smallest: a picture there sits small in the upper left corner of the others), and keeps it there
+# until Kodi shows its own; else into that frame buffer, one picture for all of them. As text where
+# neither can be done. "clear" wipes the notice again.
 
 TTY=/dev/tty1
 SPLASH=/usr/share/splash/splash
-NOTICE=/usr/lib/kodi/notice
+FUNCTIONS=/usr/lib/libreelec/functions
+WHICH=/usr/lib/kodi/kodi-which-display
 DRAWN=/run/kodi-display-notice.drawn
 FAILED=/run/kodi-failed-notice.shown
 
@@ -64,12 +68,50 @@ if [ -f ${FAILED} ]; then
   exit 0
 fi
 
+. ${FUNCTIONS}
+langs=$(screen_langs)
+
+# the card for every display alike ($1: the word of its picture)
+rule() {
+  screen_new card
+  screen_line splash ${SPLASH} fit
+  screen_line card tv plain
+  screen_each "${langs}" cardtitle 34755 34756
+}
+
+which="$(${WHICH} 2>/dev/null)"
+if [ -n "${which}" ]; then
+  name="${which#*	}"
+  which="${which%%	*}"
+  echo "kodi-display-notice: Kodi is going to show itself on ${which} (${name:-a display without a name})"
+  screen_new plain
+  if [ -n "${name}" ]; then
+    screen_each "${langs}" title 34753 34754 "${name}"
+  else
+    screen_each "${langs}" title 34753 34755
+  fi
+  screen_line on "${which}"
+  screen_line layout card
+  screen_line splash ${SPLASH} fit
+  screen_line card tv on
+  screen_each "${langs}" cardtitle 34752
+else
+  rule
+fi
+
 # each display its own picture (held until Kodi shows its own), or the console's frame buffer where they all show it
-# at its full size; then the frame buffer at its size, as before (the picture of its height, or of 1080 lines)
-said="$(hades-picture show fit kodi ${SPLASH} ${NOTICE}/display 2>&1)"
+# at its full size: that one cannot tell them apart, so it gets the card that names none; then the frame buffer at its
+# size, as before
+said="$(printf '%s' "${SCREEN_HEAD}" | hades-picture show scene kodi 2>&1)"
 r=$?
+if [ -n "${which}" ]; then
+  case "${r} ${said}" in
+    "0 ok kms"*) ;;
+    *) rule; r=1 ;;
+  esac
+fi
 if [ ${r} != 0 ]; then
-  said="${said}; then $(hades-picture fb fit ${SPLASH} ${NOTICE}/display 2>&1)"
+  said="${said}; then $(printf '%s' "${SCREEN_HEAD}" | hades-picture fb scene 2>&1)"
   case "${said##*; then }" in ok*) r=0 ;; esac
 fi
 if [ ${r} = 0 ]; then

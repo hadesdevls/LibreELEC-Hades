@@ -1,0 +1,75 @@
+# Help with what the screen says
+
+You are probably here because a screen of LibreELEC Hades showed a code for your phone. Find the words at the top of that screen below and follow the steps. Nothing on this page erases anything unless the step says so.
+
+- [The interface is taking long to start](#the-interface-is-taking-long-to-start)
+- [LibreELEC Hades stopped before it started](#libreelec-hades-stopped-before-it-started)
+- [The drive needs a repair](#the-drive-needs-a-repair)
+- [The drive could not be repaired](#the-drive-could-not-be-repaired)
+- [Other screens](#other-screens)
+
+**To answer a question at the PC,** press its power button once, briefly, for yes. Or type on the keyboard or the remote the arrows that the screen shows, then OK or Enter. For no, do nothing.
+
+## The interface is taking long to start
+
+LibreELEC Hades is running and the interface (Kodi) has stopped three times in a row. It keeps trying by itself.
+
+1. **Wait a minute.** If the interface appears, there is nothing else to do.
+2. **Turn the PC off and on again.** Press its power button once. If it is still on after half a minute, hold the button down for five seconds. Wait ten seconds, then turn it on.
+3. **Say yes to a clean start.** After three starts in which the interface did not appear, the next one asks at the PC whether to start with nothing of yours. It is for one start only: nothing is deleted, and the next start has everything again.
+4. **If the clean start works,** something that you installed or set is what stops the interface. In that start, open *Settings > LibreELEC > System > Seal > Things that start by themselves*, turn off what you added last and restart. Or put back a copy of your settings from before the problem.
+5. **If the clean start does not work either,** try another HDMI socket and another cable, and take out the USB devices that you do not need to start. Then [report it](#reporting-it): this one is for LibreELEC Hades to solve, not for you.
+
+To ask for a clean start without waiting for the question, put the drive in another computer and make an empty folder named `clean-start` on the partition `LIBREELEC`. More in [A clean start](security-and-defaults.md#a-clean-start).
+
+## LibreELEC Hades stopped before it started
+
+The start needed a yes at the PC and nobody gave it, or something was not as it has to be. The third line of the screen says which. Nothing of yours was deleted.
+
+1. Turn the PC off with Enter, or let the count end.
+2. Turn it on again. If it asked a question, it asks again: read it, and answer yes if it was you who made the change.
+3. If you did not make any change, unplug the drives that you do not know, and turn the PC on again.
+4. If it stops again with the same line, put the drive in a Windows PC and open the installer of LibreELEC Hades: *Tools > Check and repair* looks at the system of the drive and puts it right without touching your settings. For a disk inside the PC, start Windows on that PC and do the same.
+5. If it still stops, [report it](#reporting-it) with a photo of the screen.
+
+## The drive needs a repair
+
+The PC was turned off, or the drive unplugged, while something was being written, and the quick check of the start could not put it right. A longer repair starts by itself when the count ends, after two minutes.
+
+- **Let it run.** It can take several minutes, more on a large or slow drive. Keep the PC on; it restarts at the end.
+- **Press a key only if you want to copy your files first:** the PC turns off, and nothing is repaired. The partition of your settings and add-ons can be read from any Linux.
+
+To avoid it, turn the PC off from the menu on screen and wait until it is off before you unplug the drive.
+
+## The drive could not be repaired
+
+The repair ran and the drive still has errors. That is often a drive at the end of its life, and sometimes only a bad connection.
+
+1. Press Enter to turn the PC off. Connect the drive to another USB socket, without a hub, and try once more.
+2. If it says the same, put the drive in a Windows PC and open the installer of LibreELEC Hades. *Tools > Copy the settings* saves your add-ons, accounts and settings if they can still be read.
+3. Write the drive again with the installer. **This erases the drive.** You can bring the copy of your settings back at the end.
+4. If it happens again soon, use another drive: this one is failing.
+
+## Other screens
+
+These have no code, as they say what to do by themselves:
+
+| It says | What it is |
+| --- | --- |
+| Updating LibreELEC Hades | The new version is being put in place. Keep the PC on until it restarts. If the power goes, the next start puts the version of before back. |
+| LibreELEC Hades starts without the update | The file of the update was not whole, or was not for this PC. Your system is as it was: look for the update again in *Settings > LibreELEC > Updates*. |
+| Getting your drive ready | The first start of a new drive. It happens once, and the PC restarts at the end. |
+| Is this your LibreELEC Hades drive? | The PC cannot tell whether it started this drive before, as happens the first time in another PC. If you connected it, say yes. |
+| Is the system on this drive yours? | Something in the system is not as it was signed. If you put another build there, or changed it, say yes. If not, write the drive again with the installer. |
+| A blue screen comes next | The firmware of the PC asks for a code to accept the Secure Boot key. The screen says which buttons to choose. |
+| LibreELEC Hades shows on one screen | With several displays connected, the interface shows on one of them, normally the TV connected over HDMI. *Settings > System > Display > Monitor* chooses another. |
+| Clean start | This start has nothing of yours, because somebody asked for it. The next one is as always. |
+
+## Reporting it
+
+After the interface fails three times, LibreELEC Hades turns its diagnostics on by itself and saves what it saw on the drive, in the folder `hades-diag`. They turn off again once the interface has been up for a minute. Nothing is sent anywhere.
+
+1. Put the drive in a Windows PC and open the installer of LibreELEC Hades: *Tools > Save the diagnostics here*. For a disk inside the PC, do it from the Windows of that PC. Without the installer, copy the folder `hades-diag` of the partition `LIBREELEC`.
+2. [Open a report](https://github.com/hadesdevls/LibreELEC-Hades/issues/new/choose) and attach it. Say what the screen showed (a photo helps), the graphics card, and how the TV is connected.
+
+To keep the diagnostics from turning on by themselves, delete the file `DIAG-OFF.TXT` at the top of the partition `LIBREELEC`. What they save, and what is taken out of it, is in [Diagnostics and logs](diagnostics.md).
