@@ -163,7 +163,7 @@ These come from your logs, and most were checked with simulated hardware. If one
 
 ### Details
 
-- The Kodi changes of this version are `kodi-9035` to `kodi-9991` in `projects/Generic/patches/kodi/x86-5`. 304 of them are changes of other developers, from Kodi's `Piers` and `master` branches and its pull requests, with their authors; `kodi-9233` to `kodi-9418` are most of them, and `kodi-9972` to `kodi-9975` the last. The Linux patches named here are in `projects/Generic/patches/linux/x86`, unless another folder is given.
+- The Kodi changes of this version are `kodi-9035` to `kodi-9992` in `projects/Generic/patches/kodi/x86-5`. 304 of them are changes of other developers, from Kodi's `Piers` and `master` branches and its pull requests, with their authors; `kodi-9233` to `kodi-9418` are most of them, and `kodi-9972` to `kodi-9975` the last. The Linux patches named here are in `projects/Generic/patches/linux/x86`, unless another folder is given.
 
 **The interface, the player and the browser**
 
