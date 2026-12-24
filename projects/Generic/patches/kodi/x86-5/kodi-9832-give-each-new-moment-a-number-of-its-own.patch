@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:16:43 +0000
+Subject: [PATCH] [Hades][Web] Give each new moment a number of its own
+
+A new moment took the number after the highest one there was: the one of
+the last moment, if that had been deleted. A key for home automation
+goes by the number, so it would do from then on something that nobody
+gave it. The last number is kept with the moments.
+
+Fixes: cd482f677050 ("[Hades][Web] Change several things at once, by hand or at an hour")
+---
+ xbmc/network/hadesweb/Moments.h      |  8 ++++++++
+ xbmc/network/hadesweb/WebMoments.cpp | 13 ++++++++++---
+ 2 files changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/network/hadesweb/Moments.h b/xbmc/network/hadesweb/Moments.h
+index 6f6fb05a33329654445fb5214ff0bf3d02347253..54a3812175c8fff6c3e8b136f3f3fbb10a511a1f 100644
+--- a/xbmc/network/hadesweb/Moments.h
++++ b/xbmc/network/hadesweb/Moments.h
+@@ -51,6 +51,14 @@ inline int64_t LastTime(int minute, int64_t now)
+   return today <= now ? today : at(now, 1);
+ }
+ 
++//! The number of a new one: of no other before it either, as a key for home automation goes by it
++inline int NewNumber(const std::vector<int>& there, int last)
++{
++  for (const int number : there)
++    last = std::max(last, number);
++  return last + 1;
++}
++
+ /*!
+  * \brief Which of them is due: the one whose hour came last, after `since` and not more than a quarter of an hour ago
+  *
+diff --git a/xbmc/network/hadesweb/WebMoments.cpp b/xbmc/network/hadesweb/WebMoments.cpp
+index 93b606fe4b2e350d14ae979bf3914ba20d4eae69..335ad4fcb84108799d81727df4adc9644d394ae9 100644
+--- a/xbmc/network/hadesweb/WebMoments.cpp
++++ b/xbmc/network/hadesweb/WebMoments.cpp
+@@ -47,6 +47,7 @@ namespace
+ constexpr size_t MOST = 12;
+ constexpr size_t MOST_VALUES = 40;
+ constexpr size_t MOST_FILE = 256 * 1024;
++constexpr int MOST_NUMBER = 1000000000;
+ 
+ struct Moment
+ {
+@@ -60,6 +61,7 @@ std::vector<Moment> g_moments;
+ std::unique_ptr<CTimer> g_tick;
+ int64_t g_looked = 0; //!< when the hours were last looked at, in seconds since 1970
+ int g_last = 0; //!< the one that was put last
++int g_number = 0; //!< the last number that was given, whether that one is still there or not
+ int g_changes = 0;
+ 
+ //! One of a user of Kodi: that of the profile that is loaded
+@@ -116,6 +118,7 @@ std::optional<Moment> FromJson(const CVariant& in)
+ void Read()
+ {
+   g_moments.clear();
++  g_number = 0;
+   ++g_changes;
+   std::ifstream file(File(), std::ios::binary);
+   if (!file)
+@@ -128,9 +131,11 @@ void Read()
+     return;
+   }
+   for (auto one = all["moments"].begin_array(); one != all["moments"].end_array() && g_moments.size() < MOST; ++one)
+-    if (auto moment = FromJson(*one); moment && moment->id > 0 &&
++    if (auto moment = FromJson(*one); moment && moment->id > 0 && moment->id < MOST_NUMBER &&
+                                       std::ranges::find(g_moments, moment->id, &Moment::id) == g_moments.end())
+       g_moments.push_back(std::move(*moment));
++  if (const int64_t number = all["number"].asInteger(); number > 0 && number < MOST_NUMBER)
++    g_number = static_cast<int>(number);
+ }
+ 
+ void Save()
+@@ -140,6 +145,7 @@ void Save()
+   for (const Moment& moment : g_moments)
+     moments.push_back(AsJson(moment));
+   all["moments"] = std::move(moments);
++  all["number"] = g_number;
+   // Two changes in a row are two jobs, that could be carried out at once or in the other order: one writes at a time,
+   // and only the last
+   static std::atomic<uint64_t> last{0};
+@@ -236,9 +242,10 @@ Result Keep(const Order& order)
+   {
+     if (g_moments.size() >= MOST)
+       return Result::BUSY;
+-    moment->id = 1;
++    std::vector<int> numbers;
+     for (const Moment& one : g_moments)
+-      moment->id = std::max(moment->id, one.id + 1);
++      numbers.push_back(one.id);
++    moment->id = g_number = NewNumber(numbers, g_number);
+     g_moments.push_back(std::move(*moment));
+   }
+   else
