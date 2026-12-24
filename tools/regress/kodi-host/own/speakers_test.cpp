@@ -17,6 +17,11 @@
 #include <cstdio>
 #include <string>
 
+// The cache compares identities only. It never calls a player.
+class IPlayer
+{
+};
+
 CDataCacheCore& CServiceBroker::GetDataCacheCore()
 {
   static CDataCacheCore cache;
@@ -124,6 +129,63 @@ int main()
   Check(Speakers(cache.GetAudioChannels(), cache.GetAudioPresentation().bedName) == lit712,
         "told again, the plane lights the stream's speakers",
         Speakers(cache.GetAudioChannels(), cache.GetAudioPresentation().bedName));
+
+  // 5. The sink can be open and the source can have a rate with no frames accepted.
+  const auto first = cache.BeginPlayerAudio();
+  cache.SetAudioSampleRate(48000);
+  Check(!cache.StartedPlayerAudio(), "source metadata alone does not own the output");
+  cache.SetPlayerAudioStarted(first, true);
+  Check(cache.StartedPlayerAudio() == first && first, "the first payload identifies the active stream");
+  cache.ResetAudioCache();
+  Check(cache.StartedPlayerAudio() == first, "a cleared format while paused preserves the active stream");
+  const auto second = cache.BeginPlayerAudio();
+  const auto third = cache.BeginPlayerAudio();
+  cache.SetPlayerAudioStarted(first, true);
+  cache.SetPlayerAudioStarted(second, true);
+  Check(!cache.StartedPlayerAudio(), "delayed payloads from two earlier streams are ignored");
+  cache.SetPlayerAudioStarted(third, true);
+  cache.SetPlayerAudioStarted(second, false);
+  Check(cache.StartedPlayerAudio() == third && third != first, "the old close cannot retire the new stream");
+  cache.SetPlayerAudioStarted(third, false);
+  Check(!cache.StartedPlayerAudio(), "a closed output says nothing");
+  cache.SetPlayerAudioStarted(third, true);
+  Check(cache.StartedPlayerAudio() == third, "the output has accepted audio again");
+  cache.Reset();
+  cache.SetPlayerAudioStarted(third, true);
+  Check(!cache.StartedPlayerAudio(), "video reset retires the ticket even with a late payload");
+
+  // 6. Another thread can keep a player alive until its successor already plays.
+  IPlayer oldPlayer, nextPlayer;
+  cache.SetPlayerOwner(&oldPlayer);
+  const auto movie = cache.BeginPlayerAudio(true);
+  cache.SetPlayerAudioStarted(movie, true);
+  bool sync = false;
+  Check(cache.StartedPlayerAudio(&sync) == movie && sync, "the current movie explains decoding");
+  cache.SetPlayerOwner(nullptr);
+  cache.Reset();
+  cache.SetPlayerOwner(&nextPlayer);
+  const auto song = cache.BeginPlayerAudio();
+  cache.SetAudioSampleRate(44100);
+  cache.SetPlayerAudioStarted(song, true);
+  Check(cache.StartedPlayerAudio(&sync) == song && !sync, "music has no display sync reason");
+  Check(!cache.ResetForPlayer(&oldPlayer) && cache.StartedPlayerAudio() == song &&
+            cache.GetAudioSampleRate() == 44100,
+        "closing the old player again preserves its successor");
+  Check(cache.ResetForPlayer(&nextPlayer) && !cache.StartedPlayerAudio() &&
+            !cache.GetAudioSampleRate(),
+        "the owner can clear both the output and the source");
+  cache.SetPlayerOwner(nullptr);
+  const auto last = cache.BeginPlayerAudio();
+  cache.SetPlayerAudioStarted(last, true);
+  Check(cache.ResetForPlayer(&nextPlayer) && !cache.StartedPlayerAudio(),
+        "closing without a successor still clears the output");
+
+  class WrappingCache : public CDataCacheCore
+  {
+  public:
+    WrappingCache() { m_audioTicket = UINT64_MAX; }
+  } wrapping;
+  Check(wrapping.BeginPlayerAudio() == 1, "zero remains reserved across wraparound");
 
   std::printf("SPEAKERS-TEST: %d checks, %d failed\n", checks, failed);
   std::printf("%s\n", failed ? "SPEAKERS-TEST FAILED" : "SPEAKERS-TEST PASSED");

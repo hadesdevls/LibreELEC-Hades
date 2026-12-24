@@ -51,6 +51,8 @@ dvinfo = body(C, 'void CWinSystemGbmGLESContext::PublishDVInfo(bool force)')
 summ = body(C, 'void CWinSystemGbmGLESContext::PublishPlaybackSummary(')
 pinfo = body(C, 'void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary)')
 present = body(C, 'void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)')
+sound = body(C, 'PlayingSound ReadPlayingSound(')
+audio = read('xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp')
 
 # ---- where it is looked at
 calls = [l for l in C.split('\n') if 'PublishPlaybackSummary(' in l and not l.strip().startswith('//')]
@@ -69,8 +71,9 @@ need(re.search(r'if \(!summary && !publishing\.values && !m_playerInfoShown\)\n\
 # ---- its facts: from memory
 for bad in ('drmModeGetPropertyBlob', 'ReadPropertyValue', 'drmGetVersion', 'ifstream', 'fopen', 'ioctl',
             'ReadOutputEotf', 'GetConnector', 'Edid', 'SoundOutputs'):
-    need(bad not in summ, 'the facts of the summary are not read with ' + bad)
-need('ae->GetCurrentSinkFormat(format)' in summ and 'player->GetAudioStream()' in summ and
+    need(bad not in summ and bad not in sound, 'the facts of the summary are not read with ' + bad)
+need('ReadPlayingSound(*player)' in summ and 'ae->GetCurrentSinkFormat(sound.sink)' in sound and
+     'std::to_string(sound.ticket)' in summ and
      'm_DRM->GetSelectedMode()' in summ and 'DVBRIDGE::VideoNumber()' in summ and
      'value("hades.dv.layers")' in summ and 'value("hades.out.hdrtype")' in summ,
      'the facts: the sink, the stream of sound, the mode as set, the video, the badge with its layers, the output')
@@ -80,8 +83,100 @@ need('VrrVideoApplied()' in summ and 'VrrVideoMeasuredHz() > 0.0' in summ and 'm
      'm_stereo3dSignal.load(' in summ and 'cache.GetVideoWidth()' in summ,
      'what settles by itself after the video began is among the facts: what became of VRR and its measured rate, '
      'HDR10 adapted and whether it was drawn in the last second, HDR10+, the 3D signal, the size of the video')
-need('audio.codecName' in summ and 'cache.GetAudioChannels()' in summ and 'presentation.bedName' in summ,
+need('sound.track.codecName' in summ and 'sound.track.channels' in summ and 'sound.channels' in summ and
+     'cache.GetAudioChannels()' in sound and 'sound.presentation.bedName' in summ,
      'the sound as its decoder says it is among the facts: its codec, its channels and the bed of its objects')
+
+# An idle output can still be PCM. A dropped frame can still have a sample rate.
+need('player.GetAudioStreamInfo(CURRENT_STREAM, sound.track);' in sound and
+     'if (!sound.track.valid)\n    return {};' in sound and 'GetAudioStream()' not in sound + summ + pinfo,
+     'use the current track under the player lock, never the cached index')
+need('sound.ticket = cache.StartedPlayerAudio(&sound.syncToDisplay);' in sound and
+     'if (!sound.missing && sound.ticket)\n      sound.ready = ae->GetCurrentSinkFormat(sound.sink)' in sound and
+     'if (sound.ticket != cache.StartedPlayerAudio())\n      return {};' in sound,
+     'the selected stream owns the output throughout the read, including audio-only VideoPlayer')
+need('if (ae && !ae->IsSuspended())' in sound and 'sound.missing = ae->HasNoSink();' in sound and
+     'sound.sink.m_dataFormat != AE_FMT_INVALID && sound.sink.m_sampleRate &&' in sound and
+     'sound.sink.m_channelLayout.Count();' in sound and 'ReadPlayingSound(*player)' in pinfo and
+     'if (sound.missing)\n        info["hades.audio.path"] = "none";\n      else if (sound.ready)' in pinfo and
+     'if (sound.ready)\n      info["hades.sum.abadge"] =' in pinfo,
+     'a usable output and its badge, an unavailable output or an unknown route')
+need(audio.count('ReportOutput(true);') == 1 and
+     'framesOutput = m_audioSink.AddPackets(audioframe);\n\n    if (framesOutput > 0)\n    {\n      ReportOutput(true);' in audio
+     and audio.count('m_audioSink.Destroy(') == len(re.findall(r'ReportOutput\(false\);\s+m_audioSink\.Destroy\(', audio)) > 0,
+     'only a frame actually accepted starts the output, every destruction retires it')
+need(0 < audio.find('const uint64_t ticket = CServiceBroker::GetDataCacheCore().BeginPlayerAudio(syncKeeps);') <
+     audio.find('m_messageQueue.Put(std::make_shared<CDVDMsgAudioCodecChange>') and
+     'm_outputTicket = msg->m_ticket;\n      OpenStream(msg->m_hints' in audio and
+     'm_outputTicket = ticket;\n    OpenStream(hints' in audio and
+     'm_processInfo.ResetAudioCodecInfo();\n  m_outputReported = false;' in audio and
+     'if (m_outputReported != started)' in audio,
+     'the new ticket precedes the queued codec change and starts fresh even with the same output')
+music = read('xbmc/cores/paplayer/PAPlayer.cpp')
+pa_info = body(music, 'void PAPlayer::GetAudioStreamInfo(')
+pa_queue = body(music, 'bool PAPlayer::QueueData(')
+pa_start = body(music, 'inline bool PAPlayer::ProcessStream(')
+pa_switch = body(music, 'void PAPlayer::ProcessAudioStreamChange(')
+pa_data = body(music, 'void PAPlayer::UpdateGUIData(')
+need('index == CURRENT_STREAM ? m_currentStream : PlayingStream();' in pa_info and
+     'if (index != si->m_audioStream)' in pa_info and
+     'if (si != m_currentStream || !si->m_outputTicket)' in pa_info,
+     'music: only a current stream can speak for playback, numbered queries can still see the queue')
+need(pa_queue.count('accepted = added > 0;') == 2 and
+     0 < pa_queue.find('if (added != size)') < pa_queue.rfind('accepted = added > 0;') and
+     'if (accepted && !si->m_outputAccepted)' in pa_queue and
+     'if (si->m_started && si->m_outputTicket)' in pa_queue and
+     'if (si->m_outputAccepted)' in pa_start and
+     'if (!sameStream && si->m_started && si->m_outputAccepted)' in pa_data and
+     all('SetPlayerAudioStarted(si->m_outputTicket, true);' in text for text in (pa_queue, pa_start, pa_data)),
+     'music: first accepted PCM data or complete bitstream, primed or already started')
+need(0 < pa_switch.find('SetPlayerAudioStarted(si->m_outputTicket, false);') <
+     pa_switch.find('si->m_outputTicket = 0;') < pa_switch.find('si->m_outputAccepted = false;') <
+     pa_switch.find('= RecreateStream(si, lock);') and
+     0 < pa_data.find('si->m_outputTicket = dataCache.BeginPlayerAudio();') <
+     pa_data.find('dataCache.SetAudioPresentation({});') < pa_data.find('SetPlayerAudioStarted('),
+     'music: withdraw the previous stream before recreation and refresh its metadata before publication')
+need('if (sound.syncToDisplay)' in pinfo and
+     0 < audio.find('if(!codec)') < audio.find('BeginPlayerAudio(syncKeeps)'),
+     'a failed codec cannot change an active display sync reason')
+reset = body(read('xbmc/cores/DataCacheCore.cpp'), 'bool CDataCacheCore::ResetForPlayer(')
+need(reset.count('m_timeInfo = {};') == 1 and
+     re.search(r'\{\s*std::unique_lock lock\(m_stateSection\);\s*m_stateInfo = \{\};\s*m_timeInfo = \{\};', reset),
+     'a clock reset uses the same lock as position and duration reads')
+release = body(music, 'void PAPlayer::ReleaseCurrentStream(')
+need(music.count('ReleaseCurrentStream();') == 5 and
+     0 < release.find('SetPlayerAudioStarted(m_currentStream->m_outputTicket, false);') <
+     release.find('m_currentStream->m_outputTicket = 0;') < release.find('m_currentStream = nullptr;'),
+     'music: withdraw the current stream while its ticket is still valid')
+need('UpdateGUIData(m_currentStream, true);' in music and
+     'if (!sameStream)\n    si->m_outputTicket = dataCache.BeginPlayerAudio();' in pa_data,
+     'music: refreshing a duration leaves the current track intact')
+music_h = read('xbmc/cores/paplayer/PAPlayer.h')
+loop = body(music, 'void PAPlayer::PlayLoop(')
+for field,method in (('m_newForcedPlayerTime', 'ApplyPendingTime'),
+                     ('m_newForcedTotalTime', 'ApplyPendingDuration')):
+    apply_time = body(music, 'void PAPlayer::' + method + '(')
+    need('std::atomic<int64_t> ' + field + '{-1};' in music_h and
+         field + '.store(time, std::memory_order_relaxed);' in music and
+         field + '.load(std::memory_order_relaxed) != -1)' in loop and
+         0 < apply_time.find('if (!m_currentStream)') <
+         apply_time.find(field + '.exchange(-1, std::memory_order_relaxed);') <
+         apply_time.find('if (time == -1)') and music.count(field) == 3,
+         'music: take a pending time once and leave later updates for the next pass in ' + method)
+app = read('xbmc/application/ApplicationPlayer.cpp')
+video = body(read('xbmc/cores/VideoPlayer/VideoPlayer.cpp'), 'bool CVideoPlayer::CloseFile(')
+need('SetPlayerOwner(m_pPlayer.get());' in body(app, 'void CApplicationPlayer::CreatePlayer(') and
+     'SetPlayerOwner(nullptr);' in body(app, 'std::shared_ptr<IPlayer> CApplicationPlayer::LetGoOfPlayer(') and
+     'if (CServiceBroker::GetDataCacheCore().ResetForPlayer(this))\n    m_processInfo->SetDataCache(' in video and
+     'ResetForPlayer(this);' in body(music, 'bool PAPlayer::CloseFile(') and
+     'ResetForPlayer(this);' in body(read('xbmc/cores/ExternalPlayer/ExternalPlayer.cpp'),
+                                    'bool CExternalPlayer::CloseFile(') and
+     body(read('xbmc/network/upnp/UPnPPlayer.cpp'), 'bool CUPnPPlayer::CloseFile(').count('ResetForPlayer(this);') == 2,
+     'a late close resets only the cache it still owns')
+for path in ('addons/skin.estuary/xml/Variables.xml', 'system/hades/HadesIncludes.xml'):
+    overview = read(path).partition('<variable name="HadesOvAudioOutVar">')[2].partition('</variable>')[0]
+    need('condition="!String.IsEmpty(Window(Home).Property(hades.audio.path))">$VAR[HadesAudioOutVar]' in overview and
+         '<value>' not in overview, 'no guessed output on the overview in ' + path)
 
 # ---- the order: emptied, the values, then the video and the state
 clear = summ.find('if (step.clear)')

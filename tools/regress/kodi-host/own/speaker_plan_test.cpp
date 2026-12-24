@@ -485,7 +485,7 @@ int main(int argc, char** argv)
             ctx.find("SP::Folded(inOrdered, outOrdered, matrix, SP::SWR_MATRIX_STRIDE, dropped);") != std::string::npos,
         "Kodi gives libswresample the whole block it writes (1.2.2: the layouts' channels alone, the heap corrupted)");
   Check(ctx.find("  const SP::Path path = !sound               ? SP::Path::NOT_KNOWN\n") != std::string::npos &&
-            ctx.find("SpeakerPlanInfo(info, speakers.lit, channels, audio.codecName, player->GetAudioStream() >= 0);") !=
+            ctx.find("SpeakerPlanInfo(info, speakers.lit, channels, audio.codecName, sound.ready);") !=
                 std::string::npos,
         "a video without a stream of sound: no speaker gets sound (the sink only plays silence)");
   Check(ctx.find("Player information: what the player said of the sound names no speaker") != std::string::npos,
