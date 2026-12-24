@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Fri, 18 Dec 2026 02:34:47 +0000
+Subject: [PATCH] [VideoPlayer] Do not demux the interactive graphics of a
+ Blu-ray menu
+
+libbluray reads a menu's interactive graphics stream itself. FFmpeg has
+no codec for that stream type and can probe it as mp3. The audio player
+then never starts, so the menu never finishes opening.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit b474b82f1631938a17fc07161843f9e2f0233cc6)
+
+Hades: the same change; only what surrounds it differs in this tree.
+---
+ .../VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp      | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index f2b4cb89e849ddfa9864a1d94e104d4bde438db9..121543bf4a3e70f7e2cea7e4e53d08d235649073 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -5015,6 +5015,19 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
+         delete stream;
+         return nullptr;
+       }
++
++      // Menus are drawn by libbluray, which reads the interactive graphics stream itself. FFmpeg
++      // has no codec for it and can probe it as audio that never decodes, stalling playback.
++      if (HDMV_PID_IG_FIRST <= pStream->id && pStream->id <= HDMV_PID_IG_LAST)
++      {
++        CLog::Log(LOGDEBUG,
++                  "CDVDDemuxFFmpeg::AddStream - discarding bluray interactive graphics stream "
++                  "0x{:04x}",
++                  pStream->id);
++        pStream->discard = AVDISCARD_ALL;
++        delete stream;
++        return nullptr;
++      }
+       stream->dvdNavId = pStream->id;
+ 
+       auto it = std::find_if(m_streams.begin(), m_streams.end(),
