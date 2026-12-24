@@ -221,7 +221,8 @@ svc = open(os.path.join(ADDON, 'service.py'), encoding='utf-8').read()
 check('threading.Thread(target=first_start).start()' in svc and
       re.search(r'def first_start\(\):\n(?:    #.*\n)*    oe\.openWizard\(\)\n    try:\n        import hades_skin\n'
                 r'        hades_skin\.after_wizard\(\)\n    except Exception', svc) is not None, '8: after the wizard')
-check(re.search(r'def proposals\(\):\n(?:    #.*\n)*    propose_skin\(\)\n', svc) is not None and
+# (none of them in a clean start)
+check(re.search(r'def proposals\(\):\n(?:    #.*\n)*    if is_clean\(\):\n        return\n    propose_skin\(\)\n', svc) is not None and
       re.search(r'def propose_skin\(\):\n(?:    #.*\n)*    try:\n        import hades_skin\n        hades_skin\.propose\(\)\n'
                 r'    except Exception', svc) is not None, '8: the first of the questions of each minute')
 print('ALL PASSED' if not fails else f'FAILED ({fails})')

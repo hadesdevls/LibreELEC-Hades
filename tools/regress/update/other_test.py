@@ -290,13 +290,13 @@ class Switch(unittest.TestCase):
             join=os.path.join)), os_tools=power, hades_update=client,
             shutil=SimpleNamespace(disk_usage=lambda d: SimpleNamespace(free=1 << 40 if ok else 1)))
         handler = method('updates', 'install_another_build', env)
-        instance = SimpleNamespace()
+        instance = SimpleNamespace(HADES_DRIVE=str(self.storage))
         if busy:
             instance.update_in_progress = True
         put = other.stage
-        stage = Mock(side_effect=lambda *args: put(*args, **self.paths))
+        stage = Mock(side_effect=put)
         with (patch.dict(sys.modules, hades_other=other, xbmcvfs=vfs),
-              patch.object(other, 'UPDATE', str(self.updates)), patch.object(other, 'stage', stage),
+              patch.object(other, 'stage', stage),
               patch.object(client, 'room_needed', lambda size: size * 2),
               patch.object(client, 'secure_boot', lambda: secure)):
             handler(instance, object())
