@@ -178,11 +178,11 @@ struct CGUIDialogSelect : CGUIDialog
     void AddItems(std::vector<CFileItemPtr>&& next) {items=std::move(next);}
   } list;
   List* m_vecList{&list};
-  std::string title;
+  std::string title, m_countdown;
   std::vector<int> selected;
   bool m_handlingRequest{false}, multiple{false}, details{false}, confirmed{false};
   int timeout{};
-  void Reset() {list.items.clear();selected.clear();title.clear();timeout=0;confirmed=false;}
+  void Reset() {list.items.clear();selected.clear();title.clear();m_countdown.clear();timeout=0;confirmed=false;}
   bool IsDialogRunning() const {return m_active;}
   void SetMultiSelection(bool value) {multiple=value;}
   void SetHeading(const CVariant& value) {title=value;}
@@ -360,6 +360,7 @@ int main()
     request->multiple=request->useDetails=multi;
     request->items.push_back(std::make_shared<int>(multi?10:20));
     request->autoClose=multi?0:500;
+    if (multi) request->countdown="{} left";
     if (multi) request->items.push_back(std::make_shared<int>(11));
     request->selected={0};
     return request;
@@ -404,7 +405,7 @@ int main()
       }
       queue.deliver(b.get());
       if(stage!=1)check(wait(y)==0,"busy selector declines the second request");
-      check(choice.title=="First"&&choice.multiple&&choice.details&&choice.timeout==0&&
+      check(choice.title=="First"&&choice.multiple&&choice.details&&choice.timeout==0&&choice.m_countdown=="{} left"&&
             choice.list.items.size()==2&&*choice.list.items[1]==11&&
             choice.selected==std::vector<int>{0},"retain the choices of the first request");
       choice.confirmed=true;

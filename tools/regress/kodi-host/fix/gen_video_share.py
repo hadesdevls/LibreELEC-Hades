@@ -80,7 +80,8 @@ def generate():
                    + body(window, "void CGUIMediaWindow::ResendDeferredPathUpdates(")
                    + body(window, "bool CGUIMediaWindow::Refresh(")
                    + body(window, "void CGUIMediaWindow::SaveSelectedItemInHistory(")
-                   + body(window, "void CGUIMediaWindow::RestoreSelectedItemFromHistory("),
+                   + body(window, "void CGUIMediaWindow::RestoreSelectedItemFromHistory(")
+                   + body(window, "int CGUIMediaWindow::GetFirstItemIndex("),
     }
     for key, source in bits.items():
         marker = "// @" + key + "@"

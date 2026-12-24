@@ -128,7 +128,7 @@ struct CWinSystemGbmGLESContext : CWinSystemGbm, MockWindow {
   unsigned m_sdrMenusHotplugs{}, events{1};
   Port port;
   Port* m_DRM{&port};
-  bool enabled{},dvSetting{},stereo{},blocked{},due{},partial{},disconnected{},shaderFails{},sdr{};
+  bool enabled{},dvSetting{},stereo{},blocked{},due{},switching{},partial{},disconnected{},shaderFails{},sdr{};
   int m_nWidth{3840},m_nHeight{2160},attempts{};
   Wide::Facts facts{};
   static constexpr auto DV_MENUS_AFTER_WAKE = 1s;
@@ -146,6 +146,7 @@ struct CWinSystemGbmGLESContext : CWinSystemGbm, MockWindow {
   bool DVMenusSetting() const { return dvSetting; }
   bool OutputMoveBlocked() const { return blocked; }
   bool ModesLookDue() const { return due; }
+  bool DisplaySwitching() const { return switching; }
   bool DVMenusPartialRedraws() const { return partial; }
   bool DisplayDisconnected() const { return disconnected; }
   CWinSystemGbmGLESContext& GetGfxContext() { return *this; }
@@ -181,7 +182,7 @@ int main()
   assert(w.attempts==0 && w.port.reads==0 && CServiceBroker::dirty==0);
   w.enabled=true;
   for (bool* f : {&w.m_displayAsleep,&w.m_videoOutputUp,&w.m_dvRendererNative,&w.m_dvMenus,
-                  &w.m_hdr10Menus,&w.m_hdr10MenusVideoHdr,&w.dvSetting,&w.stereo,&w.blocked,&w.due,
+                  &w.m_hdr10Menus,&w.m_hdr10MenusVideoHdr,&w.dvSetting,&w.stereo,&w.blocked,&w.due,&w.switching,
                   &w.partial,&w.disconnected,&playerState.video,&playerState.game}) {
     *f=true; w.SdrMenusTry(1); w.check(false); *f=false;
   }
@@ -189,7 +190,7 @@ int main()
   w.m_hdr10MenusHotplugAt={};
   w.m_wokeAt=std::chrono::steady_clock::now(); w.SdrMenusTry(1); w.check(false); w.m_wokeAt={};
   assert(w.attempts==0);
-  puts("ok: default and 16 start exclusions, no GPU attempt");
+  puts("ok: default and 17 start exclusions, no GPU attempt");
   for (bool* f : {&w.facts.display,&w.facts.driver}) {
     *f=false; w.SdrMenusTry(w.events); w.check(false); *f=true;
     w.SdrMenusTry(w.events); w.check(false);

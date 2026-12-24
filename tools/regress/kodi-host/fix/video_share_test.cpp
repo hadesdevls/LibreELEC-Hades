@@ -343,6 +343,7 @@ struct CFileItem
   string name;
   void SetPath(const string&) {}
   void SetFolder(bool) {}
+  bool IsParentFolder() const { return name == ".."; }
   void SetIsShareOrDrive(bool) {}
 };
 using CFileItemPtr = std::shared_ptr<CFileItem>;
@@ -488,6 +489,7 @@ struct CGUIMediaWindow : CGUIWindow
   Value filter{"movie"};
   int id{WINDOW_VIDEO_NAV}, m_iLastControl{};
   bool m_listingCancelled{}, m_backgroundLoad{true}, m_canFilterAdvanced{}, m_listing{};
+  bool m_isFirstEntry{}, m_skipParentItem{};
   std::vector<string> m_deferredPathUpdates;
   void ResendDeferredPathUpdates();
   unsigned int m_profileGeneration{}, m_itemsProfile{};
@@ -529,6 +531,7 @@ struct CGUIMediaWindow : CGUIWindow
   bool OnMessage(CGUIMessage&);
   void SaveSelectedItemInHistory() override;
   void RestoreSelectedItemFromHistory();
+  int GetFirstItemIndex() const;
   void Leave(int next = WINDOW_FULLSCREEN_VIDEO)
   {
     CGUIMessage close(GUI_MSG_WINDOW_DEINIT, 0, 0, next);
@@ -553,7 +556,7 @@ struct CGUIMediaWindow : CGUIWindow
     return contents.path == folderPath && contents.Size() == 3 &&
            contents.Get(0)->name == ".." && contents.Get(1)->name == "movie B" &&
            contents.Get(2)->name == "movie A" && filter.text == "movie" &&
-           m_viewControl.selected == 2 && session.rootsRead == 0 &&
+           m_viewControl.selected == 2 && !m_isFirstEntry && session.rootsRead == 0 &&
            session.cacheLookups == 1 && session.direct == 0;
   }
 };
