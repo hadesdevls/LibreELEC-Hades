@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Cl=C3=A9ment=20P=C3=A9ron?= <peron.clem@gmail.com>
+Date: Tue, 10 Nov 2026 14:29:25 +0100
+Subject: [PATCH] [TextureCache] Don't clear the cleaning flag of a running
+ cleanup
+
+The cleanup job cleared m_cleaningInProgress even when a manual
+CleanAllUnusedImages() had set it, so another cleanup could start
+while that one was still running.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 1cf60f9dd72fc70519e849dad5af70f6aa14af05)
+---
+ xbmc/TextureCache.cpp | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/TextureCache.cpp b/xbmc/TextureCache.cpp
+index c2be4f21bc184b6db091e9271ef2e674a3638508..a231b2f922d595761aceb1b0a4ebfad6e5a8bd08 100644
+--- a/xbmc/TextureCache.cpp
++++ b/xbmc/TextureCache.cpp
+@@ -502,8 +502,12 @@ void CTextureCache::CleanTimer()
+   Submit(
+       [this]()
+       {
+-        auto next = m_cleaningInProgress.test_and_set() ? 1h : ScanOldestCache();
+-        m_cleaningInProgress.clear();
++        std::chrono::milliseconds next = 1h;
++        if (!m_cleaningInProgress.test_and_set())
++        {
++          next = ScanOldestCache();
++          m_cleaningInProgress.clear();
++        }
+         m_cleanTimer.Stop(true);
+         m_cleanTimer.Start(next);
+       });
