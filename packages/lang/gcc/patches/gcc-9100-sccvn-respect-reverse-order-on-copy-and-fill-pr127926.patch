@@ -1,0 +1,144 @@
+From d788ba2d1982ad255a9f4b55b578592e8a2f3bef Mon Sep 17 00:00:00 2001
+From: Eric Botcazou <ebotcazou@adacore.com>
+Date: Tue, 15 Dec 2026 13:00:45 +0100
+Subject: [PATCH] Fix incorrect memcpy & memset optimization with reverse SSO
+
+The incorrect memcpy optimization is a regression in GCC 11 and later, while
+the incorrect memset optimization is a regression in GCC 10 and later.  They
+come from a loophole in their respective path in the vn_reference_lookup_3
+function, which already has appropriate guards on the other paths.
+
+gcc/
+	PR tree-optimization/127926
+	* tree-ssa-sccvn.cc (vn_reference_lookup_3): In the memset case,
+	flip the endianness test if the reference is in reverse order.
+	Fold a guard for the reverse order in a couple of other cases.
+	In the memcpy case, add guards for the reverse order.
+
+gcc/testsuite/
+	* gcc.dg/sso-25.c: New test.
+	* gcc.dg/sso-26.c: Likewise.
+(cherry picked from commit d788ba2d1982ad255a9f4b55b578592e8a2f3bef)
+---
+ gcc/testsuite/gcc.dg/sso-25.c | 26 ++++++++++++++++++++++++++
+ gcc/testsuite/gcc.dg/sso-26.c | 23 +++++++++++++++++++++++
+ gcc/tree-ssa-sccvn.cc         | 13 ++++++-------
+ 3 files changed, 55 insertions(+), 7 deletions(-)
+ create mode 100644 gcc/testsuite/gcc.dg/sso-25.c
+ create mode 100644 gcc/testsuite/gcc.dg/sso-26.c
+
+diff --git a/gcc/testsuite/gcc.dg/sso-25.c b/gcc/testsuite/gcc.dg/sso-25.c
+new file mode 100644
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/sso-25.c
+@@ -0,0 +1,26 @@
++/* PR middle-end/127926 */
++
++/* { dg-do run } */
++/* { dg-options "-O" } */
++
++struct __attribute__((scalar_storage_order("big-endian"))) S
++{
++  unsigned int a;
++  unsigned int pad[15];
++};
++
++static const unsigned char src[64] = { 0x11, 0x22, 0x33, 0x44 };
++
++__attribute__ ((noipa)) unsigned int f (struct S *p)
++{
++  __builtin_memcpy (p, src, 64);
++  return p->a;
++}
++
++int main (void)
++{
++  struct S s;
++  if (f(&s) != 0x11223344)
++    __builtin_abort ();
++  return 0;
++}
+diff --git a/gcc/testsuite/gcc.dg/sso-26.c b/gcc/testsuite/gcc.dg/sso-26.c
+new file mode 100644
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/sso-26.c
+@@ -0,0 +1,23 @@
++/* PR middle-end/127926 */
++
++/* { dg-do run } */
++/* { dg-options "-O" } */
++
++struct __attribute__((scalar_storage_order("big-endian"))) S
++{
++  unsigned a : 5;
++};
++
++__attribute__((noipa)) unsigned f (void)
++{
++  struct S s;
++  __builtin_memset (&s, 0x5a, sizeof s);
++  return s.a;   /* top 5 bits of 0x5a = 11 */
++}
++
++int main (void)
++{
++  if (f () != 11)
++    __builtin_abort ();
++  return 0;
++}
+diff --git a/gcc/tree-ssa-sccvn.cc b/gcc/tree-ssa-sccvn.cc
+--- a/gcc/tree-ssa-sccvn.cc
++++ b/gcc/tree-ssa-sccvn.cc
+@@ -3124,7 +3124,8 @@ vn_reference_lookup_3 (ao_ref *ref, tree vuse, void *data_,
+ 	      unsigned char *buf = XALLOCAVEC (unsigned char, buflen);
+ 	      memset (buf, TREE_INT_CST_LOW (gimple_call_arg (def_stmt, 1)),
+ 		      buflen);
+-	      if (BYTES_BIG_ENDIAN)
++	      if (reverse_storage_order_for_component_p (vr->operands)
++		  ? !BYTES_BIG_ENDIAN : BYTES_BIG_ENDIAN)
+ 		{
+ 		  unsigned int amnt
+ 		    = (((unsigned HOST_WIDE_INT) offseti + sizei)
+@@ -3250,15 +3251,13 @@ vn_reference_lookup_3 (ao_ref *ref, tree vuse, void *data_,
+       tree base2;
+       poly_int64 offset2, size2, maxsize2;
+       HOST_WIDE_INT offset2i, size2i;
+-      bool reverse;
+       gcc_assert (lhs_ref_ok);
+       base2 = ao_ref_base (&lhs_ref);
+       offset2 = lhs_ref.offset;
+       size2 = lhs_ref.size;
+       maxsize2 = lhs_ref.max_size;
+-      reverse = reverse_storage_order_for_component_p (lhs);
+       if (base2
+-	  && !reverse
++	  && !reverse_storage_order_for_component_p (lhs)
+ 	  && !storage_order_barrier_p (lhs)
+ 	  && known_eq (maxsize2, size2)
+ 	  && adjust_offsets_for_equal_base_address (base, &offset,
+@@ -3406,15 +3405,13 @@ vn_reference_lookup_3 (ao_ref *ref, tree vuse, void *data_,
+       tree base2;
+       poly_int64 offset2, size2, maxsize2;
+       HOST_WIDE_INT offset2i, size2i, offseti;
+-      bool reverse;
+       gcc_assert (lhs_ref_ok);
+       base2 = ao_ref_base (&lhs_ref);
+       offset2 = lhs_ref.offset;
+       size2 = lhs_ref.size;
+       maxsize2 = lhs_ref.max_size;
+-      reverse = reverse_storage_order_for_component_p (lhs);
+       tree def_rhs = gimple_assign_rhs1 (def_stmt);
+-      if (!reverse
++      if (!reverse_storage_order_for_component_p (lhs)
+ 	  && !storage_order_barrier_p (lhs)
+ 	  && known_size_p (maxsize2)
+ 	  && known_eq (maxsize2, size2)
+@@ -3906,6 +3903,8 @@ vn_reference_lookup_3 (ao_ref *ref, tree vuse, void *data_,
+      can modify the storage order of objects (see storage_order_barrier_p).  */
+   else if (data->vn_walk_kind == VN_WALKREWRITE
+ 	   && is_gimple_reg_type (vr->type)
++	   && !reverse_storage_order_for_component_p (vr->operands)
++	   && !contains_storage_order_barrier_p (vr->operands)
+ 	   /* ???  Handle BCOPY as well.  */
+ 	   && (gimple_call_builtin_p (def_stmt, BUILT_IN_MEMCPY)
+ 	       || gimple_call_builtin_p (def_stmt, BUILT_IN_MEMCPY_CHK)
