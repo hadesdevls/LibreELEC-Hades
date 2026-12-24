@@ -38,7 +38,7 @@ post_makeinstall_target() {
 
   ADDON_INSTALL_DIR=${INSTALL}/usr/share/kodi/addons/service.libreelec.settings
 
-  # Hades: the windows of the add-on are drawn with the build's own pictures (LibreELEC-settings-9973 to 9976;
+  # Hades: the windows of the add-on are drawn with the build's own pictures (LibreELEC-settings-9973 to 9978;
   # packages/mediacenter/kodi/brand/README.md says how each is made): the logo and the side of the first start, which
   # carried the logo of LibreELEC and its words "Just enough OS for KODI", the ground, the icons and the switches, and
   # the two looks as the question of LibreELEC-settings-9926 shows them, with their round corners

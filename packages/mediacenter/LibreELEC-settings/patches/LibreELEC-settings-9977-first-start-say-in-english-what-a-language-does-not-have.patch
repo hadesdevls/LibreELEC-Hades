@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:10:22 -0500
+Subject: [PATCH] first start: say in English what a language does not have
+
+Before Kodi changes to the language chosen at the first start, which it
+does at the end, the add-on reads the texts itself. A text that the
+language has not translated came out empty: a page without its words, a
+button without its name. It is said in English now, as Kodi does it once
+the first start is over.
+
+A text with quotation marks lost them and kept the backslashes, a number
+could be found in an entry that is commented out, and the file was read
+and cut again for each text. It is read once for each language.
+---
+ resources/lib/oe.py | 43 ++++++++++++++++++++++++-------------------
+ 1 file changed, 24 insertions(+), 19 deletions(-)
+
+diff --git a/resources/lib/oe.py b/resources/lib/oe.py
+index c8a6cca..3c0ef34 100644
+--- a/resources/lib/oe.py
++++ b/resources/lib/oe.py
+@@ -302,27 +302,32 @@ def with_own_name(code, text):
+     return ''.join(parts) + text[done:]
+ 
+ 
++# Hades (3.0): the texts of the language chosen at the first start, by the name of the language: Kodi changes to it only when
++# the first start ends
++chosen_texts = {}
++
++
++def chosen_text(language, code):
++    '''The text of that id in the language chosen at the first start: '' where that language does not have it.'''
++    if language not in chosen_texts:
++        texts = {}
++        with open(os.path.join(__cwd__, 'resources', 'language', language, 'strings.po'), encoding='utf-8') as fp:
++            for ident, text in re.findall(r'^msgctxt "#(\d+)"\n(?:(?!msgstr).*\n)*msgstr ((?:".*"\n?)+)', fp.read(), re.M):
++                text = ''.join(re.findall(r'^"(.*)"$', text, re.M))
++                texts[int(ident)] = re.sub(r'\\(.)', lambda m: {'n': '\n', 't': '\t'}.get(m[1], m[1]), text)
++        chosen_texts.clear()
++        chosen_texts[language] = texts
++    return chosen_texts[language].get(int(code), '')
++
++
+ def _(code):
+-    wizardComp = read_setting('libreelec', 'wizard_completed')
+-    if wizardComp == "True":
+-        codeNew = __addon__.getLocalizedString(code)
+-    else:
++    codeNew = ''
++    if read_setting('libreelec', 'wizard_completed') != "True":
+         curLang = read_setting("system", "language")
+-        if curLang is not None:
+-            lang_file = os.path.join(__cwd__, 'resources', 'language', str(curLang), 'strings.po')
+-            with open(lang_file, encoding='utf-8') as fp:
+-                contents = fp.read().split('\n\n')
+-                for strings in contents:
+-                    if str(code) in strings:
+-                        subString = strings.split('msgstr ')[1]
+-                        subStringClean = re.sub('"', '', subString)
+-                        codeNew = subStringClean
+-                        break
+-                    else:
+-                        codeNew = __addon__.getLocalizedString(code)
+-        else:
+-            codeNew = __addon__.getLocalizedString(code)
+-    return with_own_name(code, codeNew)
++        if curLang:
++            codeNew = chosen_text(str(curLang), code)
++    # Hades: and one that the language does not have is said in English, as Kodi does it, not left out
++    return with_own_name(code, codeNew or __addon__.getLocalizedString(code))
+ 
+ 
+ @log.log_function()

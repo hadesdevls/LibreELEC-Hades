@@ -1,0 +1,474 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 17:13:22 +0000
+Subject: [PATCH] first start: the languages in the first page itself
+
+The first page had the language on a button that opened a list of Kodi in
+another drawing, with 24 languages by their English names, in English:
+somebody who does not read it had to find the button and then a name in
+it. That failed with an error when Kodi was in a language that the list
+did not have.
+
+The page has the list now: every language that the add-on has and that
+the image has the letters of, 64, each by its own name, with the one that
+there is marked. Choosing one turns the page into it and leads to Next;
+the one that there is goes on by itself. The name of the system is the
+title of the page, and the text under it says what to do. The 8 left out
+(Amharic, Burmese, Hindi, Malayalam, Sinhala, Tamil, Telugu and Thai)
+would be boxes: no font of the image has their letters.
+
+After Kodi has failed to start, the first page has no languages, as
+before.
+---
+ .../resource.language.en_gb/strings.po        |   4 +
+ .../resource.language.es_ar/strings.po        |   4 +
+ .../resource.language.es_es/strings.po        |   4 +
+ .../resource.language.es_mx/strings.po        |   4 +
+ resources/lib/oeWindows.py                    | 126 ++++++++----
+ .../service-LibreELEC-Settings-wizard.xml     | 185 +++++++++++++++++-
+ 6 files changed, 289 insertions(+), 38 deletions(-)
+
+diff --git a/resources/language/resource.language.en_gb/strings.po b/resources/language/resource.language.en_gb/strings.po
+index f8cca1e..04fd850 100644
+--- a/resources/language/resource.language.en_gb/strings.po
++++ b/resources/language/resource.language.en_gb/strings.po
+@@ -4764,6 +4764,10 @@ msgctxt "#34942"
+ msgid "The choice is kept and is used from the next start, but the network adapter did not take it now: the log of Kodi says why."
+ msgstr ""
+ 
++msgctxt "#34950"
++msgid "Choose your language. Everything can be changed later, in Settings."
++msgstr ""
++
+ msgctxt "#34800"
+ msgid "Putting in place what you chose in the installer…"
+ msgstr ""
+diff --git a/resources/language/resource.language.es_ar/strings.po b/resources/language/resource.language.es_ar/strings.po
+index e79b5f4..2edc8e2 100644
+--- a/resources/language/resource.language.es_ar/strings.po
++++ b/resources/language/resource.language.es_ar/strings.po
+@@ -5409,3 +5409,7 @@ msgstr "Activado (predeterminado), un teléfono, una aplicación de control remo
+ msgctxt "#34942"
+ msgid "The choice is kept and is used from the next start, but the network adapter did not take it now: the log of Kodi says why."
+ msgstr "La elección se guarda y se usará desde el próximo arranque, pero el adaptador de red no la aceptó ahora: el registro de Kodi dice por qué."
++
++msgctxt "#34950"
++msgid "Choose your language. Everything can be changed later, in Settings."
++msgstr "Elegí tu idioma. Todo se puede cambiar después, en Ajustes."
+diff --git a/resources/language/resource.language.es_es/strings.po b/resources/language/resource.language.es_es/strings.po
+index 0e2913e..f5c4852 100644
+--- a/resources/language/resource.language.es_es/strings.po
++++ b/resources/language/resource.language.es_es/strings.po
+@@ -5435,3 +5435,7 @@ msgstr "Activado (de serie), un teléfono, una aplicación de control remoto u o
+ msgctxt "#34942"
+ msgid "The choice is kept and is used from the next start, but the network adapter did not take it now: the log of Kodi says why."
+ msgstr "La elección se guarda y se usará desde el próximo arranque, pero el adaptador de red no la aceptó ahora: el registro de Kodi dice por qué."
++
++msgctxt "#34950"
++msgid "Choose your language. Everything can be changed later, in Settings."
++msgstr "Elige tu idioma. Todo se puede cambiar después, en Ajustes."
+diff --git a/resources/language/resource.language.es_mx/strings.po b/resources/language/resource.language.es_mx/strings.po
+index ff17a26..fb2043b 100644
+--- a/resources/language/resource.language.es_mx/strings.po
++++ b/resources/language/resource.language.es_mx/strings.po
+@@ -5421,3 +5421,7 @@ msgstr "Activado (predeterminado), un teléfono, una aplicación de control remo
+ msgctxt "#34942"
+ msgid "The choice is kept and is used from the next start, but the network adapter did not take it now: the log of Kodi says why."
+ msgstr "La elección se guarda y se usará desde el próximo arranque, pero el adaptador de red no la aceptó ahora: el registro de Kodi dice por qué."
++
++msgctxt "#34950"
++msgid "Choose your language. Everything can be changed later, in Settings."
++msgstr "Elige tu idioma. Todo se puede cambiar después, en Ajustes."
+diff --git a/resources/lib/oeWindows.py b/resources/lib/oeWindows.py
+index 62e074a..7a4c071 100644
+--- a/resources/lib/oeWindows.py
++++ b/resources/lib/oeWindows.py
+@@ -4,6 +4,7 @@
+ # Copyright (C) 2019-present Team LibreELEC (https://libreelec.tv)
+ 
+ import ipaddress
++import json
+ import re
+ from threading import Lock, Thread
+ 
+@@ -509,6 +510,26 @@ class pinkeyWindow(xbmcgui.WindowXMLDialog):
+ 
+ class wizard(xbmcgui.WindowXMLDialog):
+ 
++    # Hades (3.0): the languages of the first page, each by its own name and in the order of those: all that the add-on has
++    # but those whose letters are in no font of the image and would be boxes (Amharic, Burmese, Hindi, Malayalam, Sinhala,
++    # Tamil, Telugu and Thai)
++    LANGUAGES = (
++        ('af_za', 'Afrikaans'), ('ast_es', 'Asturianu'), ('az_az', 'Azərbaycanca'), ('id_id', 'Bahasa Indonesia'),
++        ('ms_my', 'Bahasa Melayu'), ('bs_ba', 'Bosanski'), ('ca_es', 'Català'), ('cs_cz', 'Čeština'),
++        ('cy_gb', 'Cymraeg'), ('da_dk', 'Dansk'), ('de_de', 'Deutsch'), ('et_ee', 'Eesti'), ('en_gb', 'English'),
++        ('es_ar', 'Español (Argentina)'), ('es_es', 'Español (España)'), ('es_mx', 'Español (México)'),
++        ('eo', 'Esperanto'), ('eu_es', 'Euskara'), ('fo_fo', 'Føroyskt'), ('fr_ca', 'Français (Canada)'),
++        ('fr_fr', 'Français (France)'), ('gl_es', 'Galego'), ('hr_hr', 'Hrvatski'), ('is_is', 'Íslenska'),
++        ('it_it', 'Italiano'), ('lv_lv', 'Latviešu'), ('lt_lt', 'Lietuvių'), ('hu_hu', 'Magyar'), ('mt_mt', 'Malti'),
++        ('mi', 'Māori'), ('nl_nl', 'Nederlands'), ('nb_no', 'Norsk bokmål'), ('uz_uz', 'Oʻzbekcha'),
++        ('pl_pl', 'Polski'), ('pt_br', 'Português (Brasil)'), ('pt_pt', 'Português (Portugal)'), ('ro_ro', 'Română'),
++        ('sq_al', 'Shqip'), ('szl', 'Ślōnski'), ('sk_sk', 'Slovenčina'), ('sl_si', 'Slovenščina'),
++        ('sr_rs@latin', 'Srpski'), ('fi_fi', 'Suomi'), ('sv_se', 'Svenska'), ('vi_vn', 'Tiếng Việt'),
++        ('tr_tr', 'Türkçe'), ('el_gr', 'Ελληνικά'), ('be_by', 'Беларуская'), ('bg_bg', 'Български'),
++        ('mk_mk', 'Македонски'), ('mn_mn', 'Монгол'), ('ru_ru', 'Русский'), ('sr_rs', 'Српски'), ('tg_tj', 'Тоҷикӣ'),
++        ('uk_ua', 'Українська'), ('hy_am', 'Հայերեն'), ('he_il', 'עברית'), ('ar_sa', 'العربية'), ('fa_af', 'دری'),
++        ('fa_ir', 'فارسی'), ('ko_kr', '한국어'), ('ja_jp', '日本語'), ('zh_cn', '简体中文'), ('zh_tw', '繁體中文'))
++
+     # Hades (3.0): what the line of the steps calls the page of each module
+     STEPS = {'connman': 32305, 'system': 32190, 'netaccess': 34140, 'services': 32001, 'display': 33890, 'about': 32317}
+ 
+@@ -518,6 +539,8 @@ class wizard(xbmcgui.WindowXMLDialog):
+         self.lastMenu = -1
+         self.guiMenList = 1000
+         self.guiNetList = 1200
++        self.guiLangList = 1201
++        self.wizNoLangs = 1392
+         self.wizTextbox = 1400
+         self.wizTitle = 1399
+         self.wizBtnTitle = 1403
+@@ -575,25 +598,23 @@ class wizard(xbmcgui.WindowXMLDialog):
+         self.setProperty('version', oe.VERSION)
+         self.setProperty('build', oe.BUILD)
+         oe.dictModules['system'].do_init()
+-        self.getControl(self.wizWinTitle).setLabel(self.welcome())
+         self.getControl(self.buttons[3]['id']).setVisible(False)
+         self.getControl(self.buttons[4]['id']).setVisible(False)
+         self.getControl(self.radiobuttons[1]['id']).setVisible(False)
+         self.getControl(self.radiobuttons[2]['id']).setVisible(False)
+         self.getControl(self.buttons[2]['id']).setVisible(False)
+         if oe.BOOT_STATUS == "SAFE":
++            self.getControl(self.wizNoLangs).setLabel('1')
++            self.getControl(self.wizWinTitle).setLabel(self.welcome())
+             # (Hades: a colour by its number: a skin need not have one that is called red)
+             self.set_wizard_title(f"[COLOR FFFF8A7A]{oe._(32393)}[/COLOR]")
+             self.set_wizard_text(oe._(32394))
++            self.say_first_page()
++            self.setFocusId(self.buttons[1]['id'])
+         else:
+-            self.set_wizard_title(oe._(32301))
+-            self.set_wizard_text(oe._(32302))
+-            oe.winOeMain.set_wizard_button_title(oe._(32310))
+-            cur_lang = xbmc.getLanguage()
+-            oe.winOeMain.set_wizard_button_1(cur_lang, self, 'wizard_set_language')
+-        self.show_steps(None)
+-        self.showButton(1, 32303)
+-        self.setFocusId(self.buttons[1]['id'])
++            self.show_languages()
++            self.say_first_page()
++            self.setFocusId(self.guiLangList)
+         # Hades (3.0): the first page asks for the language: where the installer asked it, on to the next one, once (the
+         # button Back comes here all the same)
+         begun, self.begun = self.begun, True
+@@ -604,36 +625,58 @@ class wizard(xbmcgui.WindowXMLDialog):
+         # Hades: the name of this system, whole: the line of every language has only its first word
+         return oe._(32300).replace('LibreELEC', 'LibreELEC Hades')
+ 
++    def say_first_page(self):
++        """Hades (3.0): the words of the first page, in the language that there is now."""
++        if oe.BOOT_STATUS != "SAFE":
++            self.getControl(self.wizWinTitle).setLabel('')
++            self.set_wizard_title(self.welcome())
++            self.set_wizard_text(oe._(34950))
++        self.show_steps(None)
++        self.showButton(1, 32303)
++
++    def language(self):
++        """Hades (3.0): the language that there is: the one chosen here, before Kodi changes to it, or that of Kodi."""
++        now = lang_new or oe.read_setting('system', 'language')
++        if not now:
++            reply = xbmc.executeJSONRPC(json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'Settings.GetSettingValue',
++                                                    'params': {'setting': 'locale.language'}}))
++            now = json.loads(reply).get('result', {}).get('value', '')
++        return now.replace('resource.language.', '')
++
+     @log.log_function()
+-    def wizard_set_language(self):
++    def show_languages(self):
++        """Hades (3.0): the languages, in the page itself, on the one that there is, which is marked."""
++        now = self.language()
++        codes = [code for code, name in self.LANGUAGES]
++        at = codes.index(now if now in codes else 'en_gb')
++        rows = self.getControl(self.guiLangList)
++        rows.reset()
++        for code, name in self.LANGUAGES:
++            item = xbmcgui.ListItem(label=name)
++            item.setProperty('code', code)
++            item.setProperty('chosen', '1' if code == now else '')
++            rows.addItem(item)
++        # (the first of the two brings those after it into sight, not only those before it)
++        rows.selectItem(min(at + 2, len(codes) - 1))
++        rows.selectItem(at)
++        self.getControl(self.wizNoLangs).setLabel('')
++        # (Kodi gives the focus only to what it has drawn: after a page without the list, a moment)
++        oe.xbmcm.waitForAbort(0.1)
++        for button in (self.buttons[1]['id'], self.buttons[2]['id']):
++            self.getControl(button).controlUp(rows)
++            self.getControl(button).controlLeft(rows)
++
++    @log.log_function()
++    def wizard_set_language(self, code):
+         global lang_new
+-        log.log('enter_function', log.DEBUG)
+-        langCodes = {"Bulgarian":"resource.language.bg_bg","Czech":"resource.language.cs_cz","German":"resource.language.de_de","English":"resource.language.en_gb","Spanish":"resource.language.es_es","Basque":"resource.language.eu_es","Finnish":"resource.language.fi_fi","French":"resource.language.fr_fr","Hebrew":"resource.language.he_il","Hungarian":"resource.language.hu_hu","Italian":"resource.language.it_it","Lithuanian":"resource.language.lt_lt","Latvian":"resource.language.lv_lv","Norwegian":"resource.language.nb_no","Dutch":"resource.language.nl_nl","Polish":"resource.language.pl_pl","Portuguese (Brazil)":"resource.language.pt_br","Portuguese":"resource.language.pt_pt","Romanian":"resource.language.ro_ro","Russian":"resource.language.ru_ru","Slovak":"resource.language.sk_sk","Swedish":"resource.language.sv_se","Turkish":"resource.language.tr_tr","Ukrainian":"resource.language.uk_ua"}
+-        languagesList = sorted(list(langCodes.keys()))
+-        cur_lang = xbmc.getLanguage()
+-        for index, lang in enumerate(languagesList):
+-            if cur_lang in lang:
+-                langIndex = index
+-                break
+-            else:
+-                pass
+-        selLanguage = xbmcDialog.select(oe._(32310), languagesList, preselect=langIndex)
+-        if selLanguage >= 0:
+-            langKey = languagesList[selLanguage]
+-            lang_new = langCodes[langKey]
+-            if lang_new == "resource.language.en_gb":
+-                oe.write_setting("system", "language", "")
+-            else:
+-                oe.write_setting("system", "language", str(lang_new))
+-            self.getControl(self.wizWinTitle).setLabel(self.welcome())
+-            self.set_wizard_title(oe._(32301))
+-            self.set_wizard_text(oe._(32302))
+-            oe.winOeMain.set_wizard_button_title(oe._(32310))
+-            oe.winOeMain.set_wizard_button_1(langKey, self, 'wizard_set_language')
+-            self.show_steps(None)
+-            self.showButton(1, 32303)
+-            self.setFocusId(self.buttons[1]['id'])
+-        log.log('exit_function', log.DEBUG)
++        lang_new = f'resource.language.{code}'
++        oe.write_setting('system', 'language', '' if code == 'en_gb' else lang_new)
++        rows = self.getControl(self.guiLangList)
++        for row in range(rows.size()):
++            item = rows.getListItem(row)
++            item.setProperty('chosen', '1' if item.getProperty('code') == code else '')
++        self.say_first_page()
++        self.setFocusId(self.buttons[1]['id'])
+ 
+     @log.log_function()
+     def set_wizard_text(self, text):
+@@ -768,6 +811,13 @@ class wizard(xbmcgui.WindowXMLDialog):
+                 if hasattr(oe.dictModules[self.last_wizard], selectedItem.getProperty('action')):
+                     getattr(oe.dictModules[self.last_wizard], selectedItem.getProperty('action'))(selectedItem)
+                     return
++        # Hades (3.0): a language turns the page into it; the one that there is goes on, as Next
++        if controlID == self.guiLangList:
++            code = self.getControl(controlID).getSelectedItem().getProperty('code')
++            if code == self.language():
++                controlID = 1500
++            else:
++                self.wizard_set_language(code)
+         if controlID in (1500, 1501):
+             self.activePage = None
+         if controlID == 1501:
+@@ -787,6 +837,8 @@ class wizard(xbmcgui.WindowXMLDialog):
+             oe.xbmcm.waitForAbort(0.5)
+             self.is_last_wizard = True
+             self.getControl(1391).setLabel('')
++            self.getControl(self.wizNoLangs).setLabel('1')
++            self.getControl(self.wizWinTitle).setLabel(self.welcome())
+             self.getControl(self.buttons[3]['id']).setVisible(False)
+             self.getControl(self.buttons[4]['id']).setVisible(False)
+             self.getControl(self.radiobuttons[1]['id']).setVisible(False)
+diff --git a/resources/skins/Default/1080i/service-LibreELEC-Settings-wizard.xml b/resources/skins/Default/1080i/service-LibreELEC-Settings-wizard.xml
+index 5321beb..8050720 100644
+--- a/resources/skins/Default/1080i/service-LibreELEC-Settings-wizard.xml
++++ b/resources/skins/Default/1080i/service-LibreELEC-Settings-wizard.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+ <window id="5535">
+-    <defaultcontrol always="true">1500</defaultcontrol>
++    <defaultcontrol always="true">1201</defaultcontrol>
+     <allowoverlay>no</allowoverlay>
+     <controls>
+         <control type="group">
+@@ -96,6 +96,189 @@
+                         <label />
+                         <aligny>top</aligny>
+                     </control>
++                    <!-- the languages, on the first page -->
++                    <control type="group">
++                        <left>0</left>
++                        <top>0</top>
++                        <width>1000</width>
++                        <height>484</height>
++                        <visible>String.IsEmpty(Control.GetLabel(1392))</visible>
++                        <control type="label" id="1392">
++                            <left>0</left>
++                            <top>0</top>
++                            <width>1</width>
++                            <height>1</height>
++                            <label />
++                            <visible>false</visible>
++                        </control>
++                        <control type="image">
++                            <left>0</left>
++                            <top>12</top>
++                            <width>966</width>
++                            <height>472</height>
++                            <texture border="28" colordiffuse="FF2A2C33">special://xbmc/system/hades/shapes/r28.png</texture>
++                            <aspectratio>stretch</aspectratio>
++                            <colordiffuse>FFFFFFFF</colordiffuse>
++                            <bordertexture />
++                            <bordersize>0</bordersize>
++                            <fadetime>0</fadetime>
++                        </control>
++                        <control type="image">
++                            <left>1</left>
++                            <top>13</top>
++                            <width>964</width>
++                            <height>470</height>
++                            <texture border="28" colordiffuse="FF15171C">special://xbmc/system/hades/shapes/r28.png</texture>
++                            <aspectratio>stretch</aspectratio>
++                            <colordiffuse>FFFFFFFF</colordiffuse>
++                            <bordertexture />
++                            <bordersize>0</bordersize>
++                            <fadetime>0</fadetime>
++                        </control>
++                        <control type="list" id="1201">
++                            <left>8</left>
++                            <top>20</top>
++                            <width>950</width>
++                            <height>456</height>
++                            <ondown>1500</ondown>
++                            <onright>1500</onright>
++                            <pagecontrol>1097</pagecontrol>
++                            <scrolltime>200</scrolltime>
++                            <itemlayout height="76" width="950">
++                                <control type="label">
++                                    <left>28</left>
++                                    <top>0</top>
++                                    <width>830</width>
++                                    <height>76</height>
++                                    <font>HadesTab</font>
++                                    <textcolor>FFF7F6F2</textcolor>
++                                    <shadowcolor>00000000</shadowcolor>
++                                    <align>left</align>
++                                    <aligny>center</aligny>
++                                    <textoffsetx>0</textoffsetx>
++                                    <scroll>false</scroll>
++                                    <info>ListItem.Label</info>
++                                    <textoffsety>0</textoffsety>
++                                    <angle>0</angle>
++                                    <wrapmultiline>false</wrapmultiline>
++                                    <scrollspeed>40</scrollspeed>
++                                    <haspath>false</haspath>
++                                </control>
++                                <control type="image">
++                                    <left>878</left>
++                                    <top>16</top>
++                                    <width>44</width>
++                                    <height>44</height>
++                                    <aspectratio>keep</aspectratio>
++                                    <texture colordiffuse="FFFFDEB3">selected.png</texture>
++                                    <visible>String.IsEqual(ListItem.Property(chosen), 1)</visible>
++                                    <colordiffuse>FFFFFFFF</colordiffuse>
++                                    <bordertexture />
++                                    <bordersize>0</bordersize>
++                                    <fadetime>0</fadetime>
++                                </control>
++                            </itemlayout>
++                            <focusedlayout height="76" width="950">
++                                <control type="group">
++                                    <visible>Control.HasFocus(1201)</visible>
++                                    <control type="image">
++                                        <left>0</left>
++                                        <top>0</top>
++                                        <width>950</width>
++                                        <height>76</height>
++                                        <texture border="22" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r22.png</texture>
++                                        <aspectratio>stretch</aspectratio>
++                                        <colordiffuse>FFFFFFFF</colordiffuse>
++                                        <bordertexture />
++                                        <bordersize>0</bordersize>
++                                        <fadetime>0</fadetime>
++                                    </control>
++                                    <control type="label">
++                                        <left>28</left>
++                                        <top>0</top>
++                                        <width>830</width>
++                                        <height>76</height>
++                                        <font>HadesTab</font>
++                                        <textcolor>FF0B0B0D</textcolor>
++                                        <shadowcolor>00000000</shadowcolor>
++                                        <align>left</align>
++                                        <aligny>center</aligny>
++                                        <textoffsetx>0</textoffsetx>
++                                        <scroll>false</scroll>
++                                        <info>ListItem.Label</info>
++                                        <textoffsety>0</textoffsety>
++                                        <angle>0</angle>
++                                        <wrapmultiline>false</wrapmultiline>
++                                        <scrollspeed>40</scrollspeed>
++                                        <haspath>false</haspath>
++                                    </control>
++                                    <control type="image">
++                                        <left>878</left>
++                                        <top>16</top>
++                                        <width>44</width>
++                                        <height>44</height>
++                                        <aspectratio>keep</aspectratio>
++                                        <texture colordiffuse="FF0B0B0D">selected.png</texture>
++                                        <visible>String.IsEqual(ListItem.Property(chosen), 1)</visible>
++                                        <colordiffuse>FFFFFFFF</colordiffuse>
++                                        <bordertexture />
++                                        <bordersize>0</bordersize>
++                                        <fadetime>0</fadetime>
++                                    </control>
++                                </control>
++                                <control type="group">
++                                    <visible>!Control.HasFocus(1201)</visible>
++                                    <control type="label">
++                                        <left>28</left>
++                                        <top>0</top>
++                                        <width>830</width>
++                                        <height>76</height>
++                                        <font>HadesTab</font>
++                                        <textcolor>FFF7F6F2</textcolor>
++                                        <shadowcolor>00000000</shadowcolor>
++                                        <align>left</align>
++                                        <aligny>center</aligny>
++                                        <textoffsetx>0</textoffsetx>
++                                        <scroll>false</scroll>
++                                        <info>ListItem.Label</info>
++                                        <textoffsety>0</textoffsety>
++                                        <angle>0</angle>
++                                        <wrapmultiline>false</wrapmultiline>
++                                        <scrollspeed>40</scrollspeed>
++                                        <haspath>false</haspath>
++                                    </control>
++                                    <control type="image">
++                                        <left>878</left>
++                                        <top>16</top>
++                                        <width>44</width>
++                                        <height>44</height>
++                                        <aspectratio>keep</aspectratio>
++                                        <texture colordiffuse="FFFFDEB3">selected.png</texture>
++                                        <visible>String.IsEqual(ListItem.Property(chosen), 1)</visible>
++                                        <colordiffuse>FFFFFFFF</colordiffuse>
++                                        <bordertexture />
++                                        <bordersize>0</bordersize>
++                                        <fadetime>0</fadetime>
++                                    </control>
++                                </control>
++                            </focusedlayout>
++                            <orientation>vertical</orientation>
++                            <preloaditems>0</preloaditems>
++                        </control>
++                        <control type="scrollbar" id="1097">
++                            <left>982</left>
++                            <top>30</top>
++                            <width>10</width>
++                            <height>436</height>
++                            <texturesliderbackground border="5" colordiffuse="14FFFFFF">special://xbmc/system/hades/shapes/bar.png</texturesliderbackground>
++                            <texturesliderbar border="5" colordiffuse="70FFFFFF">special://xbmc/system/hades/shapes/bar.png</texturesliderbar>
++                            <texturesliderbarfocus border="5" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/bar.png</texturesliderbarfocus>
++                            <textureslidernib />
++                            <textureslidernibfocus />
++                            <showonepage>false</showonepage>
++                            <orientation>vertical</orientation>
++                        </control>
++                    </control>
+                     <!-- the networks there are -->
+                     <control type="group" id="1397">
+                         <left>0</left>
