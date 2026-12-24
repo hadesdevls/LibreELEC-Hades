@@ -1,0 +1,117 @@
+From c0357a2492ccceda8c8eb23e60806485570b268e Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 06:33:56 +0000
+Subject: [PATCH 1/2] efi_gop: prefer the output that a screen is on
+
+A computer with several outputs (the connectors of a graphics card, or
+two graphics cards) may give each of them its own handle with the
+Graphics Output Protocol. GRUB took the first one with a usable mode,
+also where no screen is on it: the menu was then drawn where nobody sees
+it, and the screen that is on kept what the firmware had left there.
+
+Take the first usable output that has the EDID of a screen, the one in
+use or the one that the firmware read. Where none has one, or there is
+only one output, the choice is the one of before. It is too where the
+first usable output is not a device: the console of the firmware is an
+output without a device path, which draws on all of its screens at once,
+and leaving it for one of them would take the menu off the others.
+
+get_edid falls back to a variable of some Apple firmware that is not
+about one output or another, so it is not asked here.
+---
+ grub-core/video/efi_gop.c | 58 +++++++++++++++++++++++++++++++++------
+ 1 file changed, 49 insertions(+), 9 deletions(-)
+
+diff --git a/grub-core/video/efi_gop.c b/grub-core/video/efi_gop.c
+index 1ad2e70..ceef24c 100644
+--- a/grub-core/video/efi_gop.c
++++ b/grub-core/video/efi_gop.c
+@@ -61,12 +61,34 @@ check_protocol_hook (const struct grub_video_mode_info *info __attribute__ ((unu
+ }
+ 
+ 
++/* Whether HANDLE has the EDID of a screen: the one in use, or the one that
++   the firmware read from the screen.  */
++static int
++has_edid (grub_efi_handle_t handle)
++{
++  struct grub_efi_active_edid *edid;
++
++  edid = grub_efi_open_protocol (handle, &active_edid_guid,
++				 GRUB_EFI_OPEN_PROTOCOL_GET_PROTOCOL);
++  if (edid && edid->size_of_edid >= 128)
++    return 1;
++  edid = grub_efi_open_protocol (handle, &discovered_edid_guid,
++				 GRUB_EFI_OPEN_PROTOCOL_GET_PROTOCOL);
++  return edid && edid->size_of_edid >= 128;
++}
++
++/* Choose the output to draw on.  A computer with several of them (the
++   connectors of a graphics card, two graphics cards) may give each one its
++   own handle, and one that no screen is on can be the first: the first
++   usable one that has the EDID of a screen is taken then.  Where none has
++   one, or where the first usable one is not a device but the console of the
++   firmware, which has no device path and draws on all of its screens, it is
++   the first usable one, as if the others were not there.  */
+ static int
+ check_protocol (void)
+ {
+-  grub_efi_handle_t *handles;
++  grub_efi_handle_t *handles, best = 0;
+   grub_efi_uintn_t num_handles, i;
+-  int have_usable_mode = 0;
+ 
+   handles = grub_efi_locate_handle (GRUB_EFI_BY_PROTOCOL,
+ 				    &graphics_output_guid, NULL, &num_handles);
+@@ -78,23 +100,41 @@ check_protocol (void)
+ 
+   for (i = 0; i < num_handles; i++)
+     {
++      int have_usable_mode = 0;
++
+       gop_handle = handles[i];
+       gop = grub_efi_open_protocol (gop_handle, &graphics_output_guid,
+ 				    GRUB_EFI_OPEN_PROTOCOL_GET_PROTOCOL);
+       grub_video_gop_iterate (check_protocol_hook, &have_usable_mode);
+-      if (have_usable_mode)
++      if (!have_usable_mode)
++	continue;
++      grub_dprintf ("video", "GOP: usable mode on output %d of %d, EDID: %s\n",
++		    (int) i, (int) num_handles, has_edid (gop_handle) ? "yes" : "no");
++      if (!best)
+ 	{
+-	  grub_dprintf ("video", "GOP: found usable mode\n");
+-	  grub_free (handles);
+-	  return 1;
++	  best = gop_handle;
++	  if (!grub_efi_get_device_path (gop_handle))
++	    break;
++	}
++      if (has_edid (gop_handle))
++	{
++	  best = gop_handle;
++	  break;
+ 	}
+     }
+ 
+-  gop = 0;
+-  gop_handle = 0;
++  gop_handle = best;
++  gop = best ? grub_efi_open_protocol (best, &graphics_output_guid,
++				       GRUB_EFI_OPEN_PROTOCOL_GET_PROTOCOL) : 0;
++  grub_free (handles);
++  if (gop)
++    {
++      grub_dprintf ("video", "GOP: found usable mode\n");
++      return 1;
++    }
+ 
++  gop_handle = 0;
+   grub_dprintf ("video", "GOP: no usable mode\n");
+-  grub_free (handles);
+   return 0;
+ }
+ 
+-- 
+2.53.0
+
