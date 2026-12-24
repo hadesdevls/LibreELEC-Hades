@@ -127,6 +127,7 @@ Since 2.0 these are published with the player information closed too: once the p
 | `hades.video.hdr10plus` | `yes` where its frames carry HDR10+ metadata |
 | `hades.out.mode` | The mode of the output, such as `3840x2160 @ 23.976 Hz`; with VRR following a video at its own rate, the rate of its flips as measured; in frame packing, the raster that the display gets |
 | `hades.out.signal` | The signal reported for the display. Values are `dv` (native Dolby Vision), `pq`, `hdr10plus`, `hlg`, `hdrgamma` or `sdr`. If HDR metadata are present but unreadable, the value is empty unless native Dolby Vision identifies the signal. |
+| `hades.out.sdrashdr10` | Since 3.0. An SDR video that goes out in HDR10: `exact` (as mastered), `highlights` or `midtones`; empty for any other |
 | `hades.out.depth` and `hades.out.depthkind` | The bit depth of the output, and how it is known: `reported` by the driver, `fixed` at 8, `upto` a limit, or left to the `driver` |
 | `hades.out.linkformat` | The format on the link: `RGB`, `YCbCr 4:4:4`, `YCbCr 4:2:2` or `YCbCr 4:2:0` |
 | `hades.out.vrr` | VRR: `follows` (a video at its own rate), `repeats` (each picture shown more than once, below the display's VRR minimum), `dv` (native Dolby Vision, which changes the mode), `on`, `nomode`, `setting`, `held`, `offered`, `none` or `unknown` |

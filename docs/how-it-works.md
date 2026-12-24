@@ -341,6 +341,28 @@ With *Keep the wide colours of SDR videos (BT.2020)* on (`videoscreen.hadessdrbt
 
 HDR mapped to SDR can go out in a wider container too, for a projector or a TV that takes SDR in BT.2020 or DCI-P3: *HDR to SDR: gamut of the output* (`videoscreen.hadessdrhdrgamut`, Expert, BT.709 by default). The picture is mapped into the container, not into BT.709 and then put in it: the bridge's mapping (Dolby Vision rebuilt, HDR10, HDR10+ and HLG with the tone mapping method of a reference display) takes the container as the display's gamut and maps into it with the same curve and the same perceptual gamut mapping (`dvbridge_sdr_primaries()`); Kodi's own tone mapping methods, and HLG that Kodi draws, draw into its primaries (`CConvertMatrix` has DCI-P3 with the white of D65 as a destination, with the 2.4 of BT.2020's SDR signal). The display is told `BT2020_RGB`, or `DCI-P3_RGB_D65` (DCI-P3 RGB (D65) of CTA-861, which the CTA colorimetry data block declares by its bit of SMPTE ST 2113 RGB, "DCI-P3" before CTA-861-H), with the HDR InfoFrame of SDR, and the GUI and subtitles are composited over the picture converted into the container by the same BT.2087 conversion, with the matrix of BT.709 to DCI-P3 (D65) for DCI-P3 (made from the CIE xy of SMPTE EG 432-1, as BT.2087's is from BT.2020's). It is set up only where the EDID declares the container and the connector offers its value in `Colorspace` (amdgpu offers no DCI-P3 in Linux 7.3, `supported_colorspaces` in `amdgpu_dm_connector.c`; i915 and xe offer it; NVIDIA's driver is not verified), in 3D too where the eyes are split (side by side, top and bottom, frame packing) or a 3D video is shown in 2D, but never where both eyes are put into one picture (anaglyph, interlaced, checkerboard) or while native Dolby Vision has the output; elsewhere the picture goes out in BT.709, and `kodi.log` says why once for each video (`SDR output gamut: ...`). The white and the gamma stay those of *HDR to SDR: the display it is made for*. Checked on the software bridge (`tools/regress/dvbridge`, stage `sdrgamut`): on the PQ chart (mastered in DCI-P3) and the HLG chart (BT.2020), the colors well inside BT.709 come out the same in the three containers (within 0.00013 of the signal), the wide pictures hold 2.2 to 2.6 million pixels of 8.3 million outside BT.709, and a DCI-P3 master stays within DCI-P3 in BT.2020; and the composite of the GUI on Mesa's llvmpipe, every pixel against the conversion computed exactly (`tools/regress/kodi-host`, `sdrcontainer_gl`). Not seen on a display: the signal on a TV, the colors on a projector.
 
+## SDR videos in HDR10
+
+Since 3.0, *SDR videos in HDR10* (`videoscreen.hadessdrashdr10`, off by default) sends an SDR video as HDR10 to a display that takes it. It is a matter of taste and not the most faithful: a film in SDR was graded to be seen in SDR.
+
+The video is drawn as any SDR video is, into a picture of its own at 10 bits a component. The shader that converts the menus for HDR then converts that picture once: BT.1886 light, BT.2020 colors and the PQ curve, with the white of the video at the white of *GUI and subtitle brightness in HDR* (203 cd/m² by default). *As mastered* stops there. *Highlights* and *Highlights and mid-tones* add the curve of *Brighter than mastered*, the one that Dolby Vision uses for SDR too. With the default white and a display of 1000 cd/m², the white of the video goes to 420 cd/m². The display's peak is the one it declares, or *Peak brightness of the display* while *Adapt Dolby Vision to my display (projectors)* is on, or 1000 cd/m² where there is neither.
+
+The display is told what is drawn: BT.709 primaries, and as MaxCLL the brightest level that the curve can give. Against the studio's own HDR10 of the same 117 frames of two films, the mean difference (ΔE ITP, lower is closer) is:
+
+| | *Sparks* | *Sol Levante* |
+| --- | --- | --- |
+| SDR shown at 100 cd/m² | 39.4 | 64.7 |
+| As mastered | 39.1 | 32.6 |
+| Highlights | 38.5 | 27.8 |
+| Highlights and mid-tones | 35.8 | 23.0 |
+
+None of them gives back the studio's HDR: what the SDR grade left out is not in the video.
+
+- **Precision.** Each of the 220 levels of an 8-bit SDR video keeps a level of its own in HDR10. A 10-bit SDR video has 877 levels, and 517 of them are left at that white, because the 10 bits of HDR10 also cover much brighter light. On an Intel link that carries HDR at 8 bits, the video goes back to SDR, which has fewer bands there.
+- **Not used for it.** The 3D LUT of the display for SDR, and SDR in BT.2020 or DCI-P3: they belong to the display's SDR mode.
+- **Left in SDR.** An SDR video in 3D or in BT.2020 colors; every SDR video while *Adjust display HDR mode* is off or *Play HDR videos as SDR* is on; and any video for which one of the steps fails, for which `kodi.log` says why. An SDR video that goes out in Dolby Vision with the menus stays there.
+- **Off**, nothing is asked of the display, and the video goes out as before.
+
 ## A 3D LUT of the display
 
 A calibration program (Calman, ColourSpace, DisplayCAL, madVR) measures a display and writes a 3D LUT: for every color of the signal, the color to send so that the display shows the one asked for. Hades applies it as the last step of the color of the video, on the signal as it goes out: in the bridge for what it maps to the display (`tools/dvbridge/dvbridge_lut.c`, `dvbridge_render_set_lut()`), after the tone mapping, the trims, the lift of the display's black and the hold of its peak, and before the picture is quantized; and in Kodi's own video shaders for the pictures that Kodi draws itself (below):

@@ -273,6 +273,14 @@ The rate is the one Kodi first gives the video renderer. When Kodi detects inter
 
 **Where.** *Settings > System > HDR > HDR10 for the menus*, Advanced, off. Not tried on hardware yet.
 
+### SDR videos in HDR10
+
+**What it does.** For a TV with HDR10 and without Dolby Vision, since 3.0. An SDR video goes out in HDR10, either as it was mastered or with its brighter tones taken up toward your TV's peak, on the same curve as *SDR videos expanded to HDR* and *Brighter than mastered*. The menus and the subtitles over it keep their brightness. The refresh rate is the one that Kodi chooses for the video, as before. It is a matter of taste: a film in SDR was made to be seen in SDR, so SDR stays the most faithful, and that is why this is off.
+
+**You would notice** the TV switching to its HDR picture mode for an SDR video, and, with *Highlights* or *Highlights and mid-tones*, brighter lights.
+
+**Where.** *Settings > System > HDR > SDR videos in HDR10 (not the most faithful)*, Expert, off. The player information (key O) says *HDR10 (PQ), from SDR*, or *SDR > HDR10, brighter*. How it is done and what it does not cover: [how-it-works.md](how-it-works.md#sdr-videos-in-hdr10). Not tried on hardware yet.
+
 ### HDR in 4:2:2 at 12 bits on Intel and AMD
 
 **What it does.** At 3840x2160 and 50 or 60 Hz, Intel graphics and some AMD graphics (such as those of the Ryzen 7000 series) sent HDR in YCbCr 4:2:0, which halves the color detail of the menus and subtitles drawn over the video. Hades now sends HDR10, HLG and HDR10+ there as YCbCr 4:2:2 at 12 bits, inside the same signal that carries Dolby Vision, where the TV takes 4:2:2. The video arrives exactly as decoded, and the text over it keeps its color edges.
