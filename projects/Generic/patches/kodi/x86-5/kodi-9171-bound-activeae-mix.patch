@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 07:06:26 +0000
+Subject: [PATCH] [AE] Stop the limiter at the end of the contributing stream
+
+Sync can leave a secondary stream shorter than the output packet.
+Walking the full packet mixes discarded frames into the first stream
+and even changes limiter history for the next packet. Bound the loop
+by the available frames without skipping the limiter when one remains.
+
+The per-frame path dates to 45d41f8ed537 ("ActiveAE: fix volume amplification").
+---
+ xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 5b0632e5b23e7fb36df716f69e51c312f2cbb487..b1244b6140e54b61c018d8e5fbef07d76b126e0f 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -3916,7 +3916,11 @@ bool CActiveAE::RunStages()
+               nb_loops = out->pkt->nb_samples;
+             }
+ 
+-            for(int i=0; i<nb_loops; i++)
++            // Sync may have shortened this stream. Keep the limiter for a last
++            // single frame, but never mix or advance the fade past the valid data.
++            const bool runLimiter = nb_loops > 1;
++            nb_loops = std::min(nb_loops, mix->pkt->nb_samples);
++            for (int i = 0; i < nb_loops; ++i)
+             {
+               if ((*it)->m_fadingSamples > 0)
+               {
+@@ -3936,7 +3940,7 @@ bool CActiveAE::RunStages()
+ 
+               // volume for stream
+               float volume = (*it)->m_volume * (*it)->m_rgain;
+-              if(nb_loops > 1)
++              if (runLimiter)
+                 volume *= (*it)->m_limiter.Run((float**)mix->pkt->data, mix->pkt->config.channels, i*nb_floats, mix->pkt->planes > 1);
+ 
+               for(int j=0; j<out->pkt->planes && j<mix->pkt->planes; j++)
