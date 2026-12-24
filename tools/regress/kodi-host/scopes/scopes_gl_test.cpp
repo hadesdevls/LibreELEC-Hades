@@ -693,11 +693,11 @@ static void Held(const SmallPicture& got, const Small& small, int x0, int y0, in
       {
         std::vector<std::array<int, 3>> codes;
         bool edge = false; // (a sample between two pixels may be of either: such a pixel is not judged)
-        for (int j = 0; j < SMALL_TAPS; ++j)
-          for (int i = 0; i < SMALL_TAPS; ++i)
+        for (int j = 0; j < small.taps; ++j)
+          for (int i = 0; i < small.taps; ++i)
           {
-            const double fx = x0 + (x + (i + 0.5) / SMALL_TAPS) * (x1 - x0) / small.width;
-            const double fy = y0 + (y + (j + 0.5) / SMALL_TAPS) * (y1 - y0) / small.height;
+            const double fx = x0 + (x + (i + 0.5) / small.taps) * (x1 - x0) / small.width;
+            const double fy = y0 + (y + (j + 0.5) / small.taps) * (y1 - y0) / small.height;
             edge = edge || std::abs(fx - std::round(fx)) < 0.01 || std::abs(fy - std::round(fy)) < 0.01;
             codes.push_back(picture(static_cast<int>(fx), static_cast<int>(fy)));
           }
@@ -733,15 +733,21 @@ static void Preview(CEngine& e)
   const int objects = CEngine::LiveObjects();
   expect(MeasureOut(e, out, p, pass) && pass.small[0].pixels.empty() && pass.small[1].pixels.empty() && CEngine::LiveObjects() == objects,
          "small: nothing of it is made where nobody asks");
-  const Small small = SmallOf(Pq(), w, h, 1000.0);
-  for (int i = 0; i < 2000 && pass.small[0].pixels.empty(); ++i)
+  // (each size, and the first one again after them)
+  const std::array names{"small: HDR, the window's picture", "small: twice as large", "small: as large as it is made", "small: and small again"};
+  for (size_t size = 0; size < names.size(); ++size)
   {
-    e.AskSmall(small, false);
-    if (!MeasureOut(e, out, p, pass))
-      break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const Small small = SmallOf(Pq(), w, h, 1000.0, size % SMALL_WIDTHS.size());
+    pass.small[0].pixels.clear();
+    for (int i = 0; i < 2000 && pass.small[0].pixels.empty(); ++i)
+    {
+      e.AskSmall(small, false);
+      if (!MeasureOut(e, out, p, pass))
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Held(pass.small[0], small, 0, 0, w, h, picture, names[size]);
   }
-  Held(pass.small[0], small, 0, 0, w, h, picture, "small: HDR, the window's picture");
   expect(MeasureOut(e, out, p, pass) && pass.small[0].pixels.empty(), "small: asked for once, it is made once");
 
   // the comparison's: a part of a picture that was drawn aside, in SDR
@@ -756,8 +762,9 @@ static void Preview(CEngine& e)
   in.height = hc;
   in.x0 = 64;
   in.y0 = 36;
-  in.x1 = wc - 64;
-  in.y1 = hc - 36;
+  // (of a size whose samples fall inside the pixels, and not between two of them, that are not judged)
+  in.x1 = wc - 73;
+  in.y1 = hc - 41;
   Signal sdr;
   sdr.transfer = Transfer::SDR;
   sdr.primaries = Primaries::BT2020;

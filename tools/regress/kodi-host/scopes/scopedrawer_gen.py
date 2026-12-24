@@ -21,5 +21,5 @@ for point, probe in (
     code = code.replace(point, probe + '\n' + point)
 start = service.index('  void Unavailable(State ')
 method = service[start:service.index('\n  ~Service()', start)]
-code += 'struct Service {\n  CDrawer drawer;\n  std::map<uint64_t, Context> contexts;\n' + method + '};\n'
+code += 'struct Service {\n  CDrawer drawer;\n  std::map<uint64_t, Context> contexts;\n  std::mutex lastLock;\n  CLastPictures last;\n' + method + '};\n'
 (Path(sys.argv[2]) / 'scopedrawer.inc').write_text(code)

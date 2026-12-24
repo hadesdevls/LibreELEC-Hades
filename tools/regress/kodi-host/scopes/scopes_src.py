@@ -113,7 +113,7 @@ for fn, after in (('int CWinSystemGbmGLESContext::RenderPlainMapping(', '  if (!
 ALLOWED = {
     'RenderManager.cpp': {'IsActive', 'TapOutput'},
     'WinSystemGbmGLESContext.cpp': {'IsActive', 'TapInput', 'TapAside', 'AsideAsk', 'AsidePicture', 'Compare',
-                                    'Signal', 'Transfer', 'Primaries'},
+                                    'Signal', 'Transfer', 'Primaries', 'CurveLight'},
     'LinuxRendererGLES.cpp': {'IsActive', 'TapKodiInput', 'InputSource'},
 }
 LR = read(VR + 'LinuxRendererGLES.cpp')
@@ -528,6 +528,16 @@ for i in range(7):
         need(good, k + ': #%d as the core #%d, %s' % (est, core, 'in English' if k == 'en_gb' else 'translated'))
     need(re.search(r'GetHadesString\(%d,\s*%d\)' % (core, est), DLG) is not None,
          'the dialog says #%d (#%d)' % (core, est))
+
+# ---- (3.0) the light of the last pictures, for the page: kept only while somebody asks, before it is decided whether this
+# frame is measured; it goes on while the measuring rests, and never from one film, or place of it, to another
+KEEP, TAP, GONE = code(body(SERVICE, 'void KeepLight(')), code(body(SERVICE, 'void TapOutput(')), code(SERVICE)
+need('NowUs() - s.lastAsked > PICTURE_ASKED_US' in KEEP and KEEP.find('s.lastAsked') < KEEP.find('LightOfCurve()') and
+     0 < TAP.find('KeepLight(') < TAP.find('if (!Decide(s))'), 'the last pictures: only while asked for, measured or not')
+need(re.search(r'if \(state == State::STOPPED\)\s*return;\s*const std::lock_guard lock\(lastLock\);\s*last\.Clear\(\);', GONE) is not None,
+     'the last pictures: gone with the film and with a seek, not with a rest')
+METERS = code(body(read('xbmc/network/hadesweb/WebPicture.cpp'), 'CVariant Meters('))
+need(0 < METERS.find('TakeLastPictures(') < METERS.find('if (!TakeAfar('), 'the last pictures: told also while nothing is measured')
 
 print('SCOPES-SRC ' + ('PASSED' if not fails else 'FAILED (%d)' % len(fails)))
 sys.exit(1 if fails else 0)

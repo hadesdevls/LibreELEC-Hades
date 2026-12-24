@@ -17,6 +17,8 @@ V = 'xbmc/cores/VideoPlayer/DVDSubtitles/'
 T = 'xbmc/settings/HadesProfileTrial.h'
 P = 'xbmc/settings/HadesProfilesKodi.cpp'
 N = 'xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesNumbers.h'
+G = 'xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h'
+F = 'xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesFrames.h'
 MUTANTS = {
     # name: (test, file, text, in its place, failed checks)
     'addons': ('core', H + 'Windows.h', 'Window{WINDOW_ADDON_BROWSER, Place::SETUP}', 'Window{WINDOW_ADDON_BROWSER, Place::REMOTE}',
@@ -147,6 +149,21 @@ MUTANTS = {
     'numbers-clipped': ('numbers', N, '    small.peak = static_cast<float>(SmallTop(peakNits));\n', '',
                         '^FAIL: small: (the peak of HDR|the pixels that the page)'),
     'numbers-primaries': ('numbers', N, 'const Mat3 to = RgbToXyz(s.primaries);', 'const Mat3 to = RgbToXyz(Primaries::P3D65);', '^FAIL: small: (a red|the pixels that the page)'),
+    'address-http': ('core', H + 'Orders.h', 'address.starts_with("https://")', 'address.starts_with("http")', '^FAIL: address: '),
+    'address-bytes': ('core', H + 'Orders.h', "return c > ' ' && c < 0x7F;", 'return c != 0;', '^FAIL: address: '),
+    'address-marks': ('core', H + 'Orders.h', 'address.find_first_of("\\"<>\\\\") == std::string_view::npos', 'true', '^FAIL: address: '),
+    'numbers-limit-cells': ('numbers', N, '<< (6 - at % 4 * 2));', '<< (at % 4 * 2));', '^FAIL: limit: '),
+    'numbers-limit-black': ('numbers', G, 'mark(c, r, high >= 0.02 * samples);', 'mark(c, r, low < 0.02 * samples);', '^FAIL: limit: the cells'),
+    'numbers-size-wider': ('numbers', N, 'std::min(SMALL_WIDTHS[std::min(size, SMALL_WIDTHS.size() - 1)], width)', 'SMALL_WIDTHS[std::min(size, SMALL_WIDTHS.size() - 1)]',
+                           '^FAIL: small: in the size'),
+    'numbers-taps': ('numbers', N, 'std::clamp((width + small.width - 1) / small.width, 1, SMALL_TAPS)', 'SMALL_TAPS', '^FAIL: small: and no more'),
+    'numbers-size-stays': ('numbers', N, '    m_until = now + m_rest;\n', '', '^FAIL: size: (tried again|and later still)'),
+    'numbers-size-again': ('numbers', N, '    m_rest = std::min(m_rest * 2, MOST_REST_US);\n', '', '^FAIL: size: (tried again|and later still)'),
+    'numbers-size-twice': ('numbers', N, '    if (size > m_most) // (one that was on its way)\n      return true;\n', '', '^FAIL: size: (tried again|and later still)'),
+    'numbers-size-first': ('numbers', N, 'for (size_t size = m_asked.size(); size-- > 0;)', 'for (size_t size = 0; size < m_asked.size(); ++size)', '^FAIL: size: '),
+    'numbers-last-back': ('numbers', F, 'seconds < last || seconds > last + GAP', 'seconds > last + GAP', '^FAIL: last: back in'),
+    'numbers-last-long': ('numbers', F, 'return p.seconds >= from; });', 'return from <= from; });', '^FAIL: last: (those of|when|only|the same|never)'),
+    'numbers-last-unknown': ('numbers', F, '    if (!(light >= 0.0f))\n      return 65535;\n', '', '^FAIL: last: '),
     'psk': ('core', H + 'Noise.cpp', 'if (!CRYPTO::Hkdf(m_chain, m_psk, out)', 'if (!CRYPTO::Hkdf(m_chain, Key{}, out)',
             '^FAIL: handshake XXpsk0'),
     'again': ('channel', H + 'Channel.cpp', 'if (n < session->in || n >> 56 ||', 'if (n >> 56 ||', '^FAIL: again: '),

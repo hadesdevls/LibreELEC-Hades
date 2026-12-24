@@ -684,6 +684,16 @@ static void Curve()
   Check(CurveHertz(0) == 20 && std::abs(CurveHertz(CURVE_POINTS - 1) - 20000) < 1e-6, "curve: from 20 Hz to 20 kHz");
 }
 
+static void Addresses()
+{
+  Check(IsHttps("https://github.com/hadesdevls/LibreELEC-Hades/releases/tag/v3.0.1"), "address: the one of the notes of a version");
+  for (const char* no : {"", "https://", "http://example.org/", "HTTPS://example.org/", "javascript:alert(1)", " https://example.org/",
+                         "https://example.org/a b", "https://example.org/\"onclick=x", "https://example.org/<b>", "https://example.org\\@a.org/",
+                         "https://example.org/\n", "https://example.org/\xC3\xB1", "https://example.org/\x7F"})
+    Check(!IsHttps(no), "address: \"" + std::string(no) + "\" is offered");
+  Check(IsHttps("https://" + std::string(2040, 'a')) && !IsHttps("https://" + std::string(2041, 'a')), "address: of any length");
+}
+
 static void Settings(const char* table)
 {
   // Those of Hades that the TV shows and the page has not, and why. One that is neither here nor in the page fails.
@@ -882,6 +892,7 @@ int main(int argc, char** argv)
   UndoTogether();
   Curve();
   Safe();
+  Addresses();
   Settings(argv[2]);
   std::printf(g_failed ? "FAILED: %d failed of %d checks\n" : "PASSED: %d failed of %d checks\n", g_failed, g_checks);
   return g_failed != 0;

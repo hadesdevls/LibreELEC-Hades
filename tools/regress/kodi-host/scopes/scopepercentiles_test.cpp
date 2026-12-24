@@ -3,6 +3,7 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+#include "HadesScopesFrames.h"
 #include "HadesScopesGL.h"
 #include "HadesScopesService.h"
 

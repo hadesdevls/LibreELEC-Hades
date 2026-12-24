@@ -114,17 +114,25 @@ public:
   {
     const std::string op = std::to_string(static_cast<int>(order.op));
     const bool look = order.op == Op::LOOK;
-    for (const std::string& key : {op + "." + (order.name.empty() ? order.text : order.name), op + "." + (look ? std::to_string(order.number & 1) : std::to_string(order.number)), op})
+    // (the small picture: the one of now or the one before, in the size that is asked for if there is one for it)
+    const std::string which = std::to_string(look ? order.number & 1 : order.number), size = which + "." + std::to_string(order.number >> 1 & 3);
+    for (const std::string& key : {op + "." + (order.name.empty() ? order.text : order.name), op + "." + (look ? size : which), op + "." + which, op})
     {
       const auto one = gifts.find(key);
       if (one == gifts.end())
         continue;
       gift = {one->second.what, {one->second.files[static_cast<size_t>(std::abs(order.number)) % one->second.files.size()]}};
-      if (look && order.number >> 1 == seen)
+      if (look && order.number >> 4 == seen)
         result = Result::NOTHING;
       const std::string none = "{\"g\":" + std::to_string(seen) + "}";
-      if (order.op == Op::METERS && order.number >> 4 == seen)
+      if (order.op == Op::METERS && order.number >> 8 == seen)
         gift.files.front().assign(none.begin(), none.end());
+      // (where it is at its limit, or that it is not known: a file of its own, "give marks")
+      if (const auto marks = gifts.find("marks"); look && order.number & 8)
+      {
+        const Bytes unknown(1, 0), &told = marks == gifts.end() ? unknown : marks->second.files.front();
+        gift.files.front().insert(gift.files.front().begin(), told.begin(), told.end());
+      }
       if (look)
         for (int i = 0; i < 4; ++i)
           gift.files.front().insert(gift.files.front().begin() + i, static_cast<uint8_t>(seen >> (8 * i)));

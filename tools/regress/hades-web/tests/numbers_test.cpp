@@ -4,6 +4,7 @@
  */
 // What the video analyser gives a phone (HadesScopesNumbers.h): the graphs as numbers, and the picture small and in SDR.
 // The counts are made as the shader makes them (AccumulateSample()), of pictures whose answer is known.
+#include "HadesScopesFrames.h"
 #include "HadesScopesNumbers.h"
 #include "windowing/ScreenShape.h"
 
@@ -138,8 +139,13 @@ void Pictures()
   Signal sdr;
   const Small plain = SmallOf(sdr, 3840, 1608, 0.0);
   Check(plain.width == 480 && plain.height == 201 && plain.peak == 1.0f, "small: the shape of the picture");
-  Check(SmallOf(sdr, 1080, 1920, 0.0).height == SMALL_MOST_HEIGHT && SmallOf(sdr, 3840, 2, 0.0).height == 8 && SmallOf(sdr, 0, 0, 0.0).height == 8,
+  Check(SmallOf(sdr, 1080, 1920, 0.0).height == 480 && SmallOf(sdr, 3840, 2, 0.0).height == 8 && SmallOf(sdr, 0, 0, 0.0).height == 8,
         "small: tall, flat or none");
+  const Small large = SmallOf(sdr, 3840, 1608, 0.0, 1), whole = SmallOf(sdr, 3840, 1608, 0.0, 2), own = SmallOf(sdr, 1280, 536, 0.0, 9);
+  Check(large.width == 960 && large.height == 402 && whole.width == 1440 && whole.height == 603 && own.width == 1280 && own.height == 536 &&
+            SmallOf(sdr, 320, 240, 0.0, 2).width == 480,
+        "small: in the size that is asked for, and no wider than the picture");
+  Check(plain.taps == 4 && large.taps == 4 && whole.taps == 3 && own.taps == 1, "small: and no more samples than there are");
   const auto of = [](const Small& small, int r, int g, int b) { return SmallPixel(small, std::vector<std::array<int, 3>>(16, {r, g, b})); };
   Check(of(plain, 0, 0, 0) == std::array<int, 3>{0, 0, 0} && of(plain, 1023, 1023, 1023) == std::array<int, 3>{255, 255, 255},
         "small: black and white of SDR");
@@ -176,6 +182,98 @@ void Pictures()
   std::vector<std::array<int, 3>> mixed(8, {0, 0, 0});
   mixed.resize(16, {1023, 1023, 1023});
   Check(std::abs(SmallPixel(plain, mixed)[0] - static_cast<int>(std::lround(SmallCoded(0.5f) * 255.0f))) <= 1, "small: light is what is averaged");
+}
+
+//! Where a picture is at its limit, a cell of 10 x 10 pixels each
+void Clip()
+{
+  Signal s;
+  Params p = ParamsOf(s, 1280, 720, 0.0);
+  // the brightest in the first cell and in one of the last row, black in the second one, both in the third
+  Counts counts(WORDS);
+  for (int y = 0; y < p.height; ++y)
+    for (int x = 0; x < p.width; ++x)
+    {
+      const int c = x * CLIP_COLUMNS / p.width, r = y * CLIP_ROWS / p.height;
+      const bool first = x % 2 == 0;
+      const int code = (r == 0 && c == 0) || (r == CLIP_ROWS - 1 && c == 5) || (r == 0 && c == 2 && first) ? 1023
+                       : r == 0 && (c == 1 || c == 2)                                                         ? 0
+                                                                                                              : 512;
+      AccumulateSample(counts.data(), p, x, y, code, code, code);
+    }
+  const auto cells = ClipNumbers(counts.data(), p);
+  const auto at = [&cells](int c, int r)
+  {
+    const int i = r * CLIP_COLUMNS + c;
+    return static_cast<Clipped>(cells[static_cast<size_t>(i / 4)] >> (6 - i % 4 * 2) & 3);
+  };
+  int some = 0;
+  for (int r = 0; r < CLIP_ROWS; ++r)
+    for (int c = 0; c < CLIP_COLUMNS; ++c)
+      some += at(c, r) != Clipped::NO;
+  Check(cells.size() == static_cast<size_t>(CLIP_COLUMNS) * CLIP_ROWS / 4 && at(0, 0) == Clipped::HIGH && at(1, 0) == Clipped::LOW &&
+            at(2, 0) == Clipped::HIGH && at(5, CLIP_ROWS - 1) == Clipped::HIGH && some == 4,
+        "limit: the cells at it, those of the highlights before black, and no others");
+  Image marks;
+  DrawClipMarks(marks, counts.data(), p);
+  bool same = true;
+  for (int r = 0; r < CLIP_ROWS; ++r)
+    for (int c = 0; c < CLIP_COLUMNS; ++c)
+      same = same && marks.Get(c, r) == (at(c, r) == Clipped::HIGH ? 0x90FF2020u : at(c, r) == Clipped::LOW ? 0x902060FFu : 0u);
+  Check(same, "limit: the same ones that the TV draws");
+}
+
+//! Who looks and how large, and what is done when it takes time from the film
+void Sizes()
+{
+  constexpr int64_t S = 1000000;
+  CSmallSize size;
+  Check(!size.Now(0) && !size.Now(100 * S), "size: none where nobody looks");
+  size.Ask(0, 100 * S);
+  size.Ask(2, 101 * S);
+  Check(size.Now(102 * S) == 2u && size.Now(103 * S + S / 2) == 2u && size.Now(104 * S) != 2u, "size: the largest that is looked at, while it is");
+  size.Ask(0, 104 * S);
+  size.Ask(7, 104 * S);
+  Check(size.Now(105 * S) == 2u, "size: none is larger than the last");
+  Check(!size.Costly(0, 105 * S) && size.Now(105 * S) == 2u, "size: the smallest is not what costs");
+  Check(size.Costly(2, 105 * S) && size.Now(105 * S) == 1u && size.Costly(2, 105 * S) && size.Now(105 * S) == 1u,
+        "size: too much, one less, and once for the same one");
+  Check(size.Costly(1, 106 * S) && size.Now(106 * S) == 0u, "size: and still too much, the smallest");
+  const auto after = [&size](int64_t seconds) { size.Ask(2, seconds * S); return size.Now(seconds * S).value_or(9); };
+  // (the second time it rested twice as long)
+  Check(after(106 + 119) == 0 && after(106 + 120) == 2, "size: tried again later");
+  size.Costly(2, 230 * S);
+  Check(after(230 + 239) == 1 && after(230 + 240) == 2, "size: and later still each time");
+}
+
+//! The light of the last pictures, one by one
+void Frames()
+{
+  const auto word = [](const std::vector<uint8_t>& f, size_t i) { return f[2 * i] | f[2 * i + 1] << 8; };
+  CLastPictures last;
+  Check(last.Empty() && last.Coded().empty() && last.From() == 0.0, "last: none");
+  for (int i = 0; i < 480; ++i)
+    last.Add(100.0 + i / 24.0, {static_cast<float>(i), i % 2 ? -1.0f : 100.0f, 1000.0f});
+  const auto all = last.Coded();
+  Check(all.size() == 289 * CLastPictures::BYTES && std::abs(last.From() - (100.0 + 191 / 24.0)) < 1e-9, "last: those of 12 seconds, and no more");
+  Check(word(all, 0) == 0 && word(all, 1) == CLastPictures::CodeOf(191.0f) && word(all, 2) == 65535 &&
+            word(all, 3) == CLastPictures::CodeOf(1000.0f) && word(all, 4) == 42 && word(all, 4 * 288) == 12000 &&
+            word(all, 4 * 288 + 1) == CLastPictures::CodeOf(479.0f),
+        "last: when, the film, the screen and what the curve counts with; and what is not known");
+  Check(CLastPictures::CodeOf(10000.0f) == 65534 && CLastPictures::CodeOf(1e6f) == 65534 && CLastPictures::CodeOf(0.0f) == 0 &&
+            std::abs(CLastPictures::CodeOf(100.0f) / 65534.0 - 0.508078) < 1e-4 && CLastPictures::CodeOf(NAN) == 65535,
+        "last: a light on the scale of ST 2084");
+  Check(last.Coded(1.0).size() == 25 * CLastPictures::BYTES, "last: only the newest, for who has the others");
+  last.Add(100.0 + 479 / 24.0, {5.0f, 5.0f, 5.0f});
+  Check(last.Coded().size() == all.size() && word(last.Coded(), 4 * 288 + 1) == CLastPictures::CodeOf(5.0f), "last: the same one again takes its place");
+  last.Add(110.0, {1.0f, 1.0f, 1.0f});
+  Check(last.Coded().size() == CLastPictures::BYTES && last.From() == 110.0, "last: back in the film, from there");
+  last.Add(112.0, {1.0f, 1.0f, 1.0f});
+  Check(last.Coded().size() == CLastPictures::BYTES && last.From() == 112.0, "last: and on to another place");
+  last.Add(NAN, {1.0f, 1.0f, 1.0f});
+  for (int i = 0; i < 4000; ++i)
+    last.Add(112.0 + i / 1000.0, {1.0f, 1.0f, 1.0f});
+  Check(last.Coded().size() == CLastPictures::MOST * CLastPictures::BYTES, "last: never more than so many");
 }
 
 // What the page makes of the small picture, where a person points at it, is tried with these (tests/page): the white of
@@ -271,6 +369,9 @@ int main(int argc, char** argv)
   Chart();
   Curve();
   Pictures();
+  Clip();
+  Sizes();
+  Frames();
   const std::string page = argc > 1 ? argv[1] : "";
   OfThePage((page + "/pixels.txt").c_str(), argc > 2);
   ShapesOfThePage((page + "/shapes.txt").c_str(), argc > 2);

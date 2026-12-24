@@ -89,9 +89,12 @@ int main(void)
     const char *c = "late before";
     dvbridge_measured_reset(m, false);
     add(m, 0, DIM);
-    take(m, 0, 0, NULL);
-    take(m, 1, 0, &found);
+    l1 = take(m, 0, 0, NULL);
+    check(l1.own_light == (float)DIM, c, "picture 0 tells its own light as it was measured (thousandths of PQ)",
+          (unsigned)(l1.own_light * 1000), (unsigned)((float)DIM * 1000));
+    l1 = take(m, 1, 0, &found);
     check(!found, c, "picture 1 not measured in time (found 0)", found, 0);
+    check(l1.own_light < 0, c, "picture 1 tells no light of its own, nor that of picture 0 (told 0)", l1.own_light >= 0, 0);
     take(m, 2, 1, &found);
     check(!found, c, "picture 2, the cut, not measured in time (found 0)", found, 0);
     add(m, 1, BRIGHT);

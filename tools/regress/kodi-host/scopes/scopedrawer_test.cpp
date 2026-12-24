@@ -3,6 +3,7 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "HadesScopesBars.h"
+#include "HadesScopesFrames.h"
 #include "HadesScopesGL.h"
 #include "HadesScopesService.h"
 
@@ -185,6 +186,25 @@ void CheckAfar(Service& service, Shown& shown)
   Check(told() && drawer.TakePicture(picture, picture.generation) && picture.now.width == 2 &&
             !drawer.TakePicture(picture, picture.generation),
         "the small picture, once");
+  const auto limits = [&](bool pending, bool mapped, bool lowLatency)
+  {
+    auto job = Frame(CODES - 1);
+    job->first.small[0] = {2, 1, {0xFF000000, 0xFFFFFFFF}};
+    job->second.clippingPending = pending;
+    job->second.displayMaps = mapped;
+    job->second.lowLatency = lowLatency;
+    drawer.Post(std::move(job));
+    Await(idle);
+    told();
+    drawer.TakePicture(picture, picture.generation);
+    return picture.clipped;
+  };
+  Check(limits(false, false, false).size() == CLIP_COLUMNS * CLIP_ROWS / 4 && picture.clipped.front() >> 6 == static_cast<int>(Clipped::HIGH) &&
+            picture.generation == afar.generation && picture.rows == std::array{0.0f, 1.0f},
+        "where the small picture is at its limit, under the number of what was measured in it");
+  Check(limits(true, false, false).empty(), "and nothing of it while the black bars are looked for");
+  Check(limits(false, true, false).empty() && !limits(false, true, true).empty(),
+        "nor where the display maps the picture; but in Low-Latency, that Hades maps");
   drawer.Late(true);
   Check(told() && afar.shown.late && afar.shown.state == State::MEASURED, "late frames are said afar too");
   drawer.Late(false);
