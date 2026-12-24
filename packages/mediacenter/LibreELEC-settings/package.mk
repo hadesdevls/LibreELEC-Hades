@@ -38,18 +38,23 @@ post_makeinstall_target() {
 
   ADDON_INSTALL_DIR=${INSTALL}/usr/share/kodi/addons/service.libreelec.settings
 
-  # Hades: the two pictures of the add-on that carry the logo of LibreELEC and its words "Just
-  # enough OS for KODI" are the build's own (packages/mediacenter/kodi/brand/README.md): this is not
-  # LibreELEC's build, and it does not show itself as Kodi.
-  for f in logo.png wizard.png; do
-    [ -f ${ADDON_INSTALL_DIR}/resources/skins/Default/media/${f} ] || die "LibreELEC-settings: its picture ${f} is not where it was"
-    cp ${PKG_DIR}/brand/${f} ${ADDON_INSTALL_DIR}/resources/skins/Default/media/${f}
+  # Hades: the windows of the add-on are drawn with the build's own pictures (LibreELEC-settings-9973 to 9976;
+  # packages/mediacenter/kodi/brand/README.md says how each is made): the logo and the side of the first start, which
+  # carried the logo of LibreELEC and its words "Just enough OS for KODI", the ground, the icons and the switches, and
+  # the two looks as the question of LibreELEC-settings-9926 shows them, with their round corners
+  ADDON_MEDIA_DIR=${ADDON_INSTALL_DIR}/resources/skins/Default/media
+  # ... and the pictures of the add-on that nothing in it names now go. icon.png and fanart.png, of addon.xml, stay
+  for f in arrowdown.png bg.jpg black-back.png bt.png bt-audio-card.png bt-audio-headphones.png bt-audio-headset.png \
+           bt-camera-photo.png bt-camera-video.png bt-computer.png bt-input-gaming.png bt-input-keyboard.png \
+           bt-input-mouse.png bt-input-tablet.png bt-modem.png bt-phone.png bt-printer.png button-fo.png \
+           button-nofo.png connected.png dialog-bg.png dialog-bg-solid.png do.png eth.png favorite.png floor.png \
+           focus.png icon_button_back.png key.png logo.png radio-button-off.png radio-button-on.png separator.png \
+           separator-grey.png unlock.png vpn.png wizard.png wlan.png; do
+    [ -f ${ADDON_MEDIA_DIR}/${f} ] || die "LibreELEC-settings: its picture ${f} is not where it was"
+    rm ${ADDON_MEDIA_DIR}/${f}
   done
-  # Hades: the two looks as the question of LibreELEC-settings-9926 shows them (what is on their
-  # screens was drawn for these pictures), and their round corners
-  for f in skin-estuary.jpg skin-hades.jpg skin-mask.png; do
-    cp ${PKG_DIR}/brand/${f} ${ADDON_INSTALL_DIR}/resources/skins/Default/media/${f}
-  done
+  cp ${PKG_DIR}/brand/*.jpg ${PKG_DIR}/brand/*.png ${PKG_DIR}/brand/media/*.png ${ADDON_MEDIA_DIR}
+
   python_compile ${ADDON_INSTALL_DIR}/resources/lib/
 }
 

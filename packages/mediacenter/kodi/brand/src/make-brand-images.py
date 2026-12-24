@@ -17,8 +17,9 @@
 #   make-brand-images.py --jost Jost-VariableFont_wght.ttf --out <folder>
 #
 # writes three folders: kodi/ (what the recipe of Kodi installs), boot/ (the splash screen of the start of the
-# system, distributions/LibreELEC/splash) and settings/ (the two pictures of the settings add-on of LibreELEC
-# that carried its logo). The screens of the start with words on them are drawn by hades-picture.
+# system, distributions/LibreELEC/splash) and settings/ (the logo of the settings add-on of LibreELEC, and what is
+# behind its window and behind its first-run wizard). The screens of the start with words on them are drawn by
+# hades-picture.
 #
 # Needs Python 3 with Pillow (FreeType) and NumPy. The light is computed in floating point and brought
 # to 8 bits with noise (dither): a soft glow on black shows bands on a good display otherwise. Where
@@ -48,9 +49,8 @@ RAISE = 70
 # The heights of screen that have a picture of their own for the start of the system. Another height
 # gets the one of 1080 lines, made larger or smaller by the program that draws it.
 BOOT_HEIGHTS = (720, 768, 800, 900, 1024, 1050, 1080, 1200, 1440, 1600, 2160)
-# The side of the first-run wizard is drawn into a place of 270 by 676 of a window of 1080 lines,
-# whatever the proportions of the picture: it has those proportions, at twice the size.
-WIZARD = (540, 1352)
+# The settings window is lit from its upper left, from the one of these to the other
+GROUND = np.array([23.0, 24.0, 29.0]) / 255.0, np.array([5.0, 6.0, 8.0]) / 255.0
 
 
 def smoothstep(a, b, x):
@@ -280,15 +280,11 @@ def icon(n):
     return out
 
 
-def panel(w, h):
-    """The mark over the name on a dark panel with round corners: the side of the first-run wizard."""
-    s = w / 662.0
-    img = tall(w, h, s, h / 2.0 - 62 * s)
-    img = TILE[None, None, :] + img * (1.0 - TILE[None, None, :])
-    out = np.empty((h, w, 4), np.uint8)
-    out[..., :3] = to8(img, TILE)
-    out[..., 3] = np.clip(np.rint(rounded(w, h, 0.05 * w) * 255.0), 0, 255).astype(np.uint8)
-    return out
+def ground(w, h):
+    """What is behind the settings: nearly black, a little lighter around its upper left."""
+    y, x = np.mgrid[0:h, 0:w] + 0.5
+    away = np.clip(np.hypot((x - 0.30 * w) / (0.60 * w), (y - 0.20 * h) / (0.70 * h)), 0.0, 1.0)[..., None]
+    return to8(GROUND[0] * (1.0 - away) + GROUND[1] * away)
 
 
 def boot(h, splash):
@@ -336,9 +332,11 @@ def main():
             raise SystemExit("the splash screen of %d lines is not black where the card of a notice goes" % h)
         save("boot/splash-%d.png" % h, strip, optimize=True)
 
-    # the settings add-on of LibreELEC: the logo at the foot of its window, and the side of its wizard
+    # the settings add-on of LibreELEC: the logo at the foot of its window, what is behind it, and the first-run
+    # wizard, with the mark where the screens of the start that ask something have it
     save("settings/logo.png", white(wide(440, 128)), optimize=True)
-    save("settings/wizard.png", panel(*WIZARD), optimize=True)
+    save("settings/ground.jpg", ground(1920, 1080), quality=98, subsampling=0, optimize=True)
+    save("settings/wizard.jpg", to8(mark(1920, 1080, 400, 540, 248, streak=(0.55, 1.0))), quality=98, subsampling=0, optimize=True)
 
 
 if __name__ == "__main__":

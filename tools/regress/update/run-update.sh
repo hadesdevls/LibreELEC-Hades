@@ -135,11 +135,12 @@ must_fail() {
 # 9730 changes the client of 9200, and 9731 texts of 9613; the patches made on top of these leave with them: 9720 (on
 # 9200), 9740, 9790, 9791, 9795 and 9798 (on 9731), 9796 and 9797 (on 9730), and 9867 (on 9798))
 # (and 9870 to 9873, 9907 and 9923, on the client as these leave it; 9910, 9911, 9913, 9921, 9922, 9924, 9925, 9927 to 9929,
-# 9931, 9933, 9935, 9945, 9946, 9955, 9965 to 9968 and 9970, on the pages and the texts of 9795, 9798 and 9893; 9944, on the Spanish of 9867)
+# 9931, 9933, 9935, 9945, 9946, 9955, 9965 to 9968 and 9970, on the pages and the texts of 9795, 9798 and 9893; 9944, on the Spanish of 9867;
+# 9975, on the wizard of 9945)
 WITHOUT="9200 9201 9610 9612 9613 9730 9731 9720 9740 9790 9791 9795 9796 9797 9798 9867 9870 9871 9872 9873 9893 9907 9910 9911 9913 9921
-  9922 9923 9924 9925 9927 9928 9929 9931 9933 9935 9944 9945 9946 9955 9965 9966 9967 9968 9970"
+  9922 9923 9924 9925 9927 9928 9929 9931 9933 9935 9944 9945 9946 9955 9965 9966 9967 9968 9970 9975"
 # (made on top of the pages and the texts of the patches that these tests leave out, and nothing that they look at)
-LATER="9910 9911 9913 9921 9922 9924 9925 9927 9928 9929 9931 9933 9935 9944 9945 9946 9955 9965 9966 9967 9968 9970"
+LATER="9910 9911 9913 9921 9922 9924 9925 9927 9928 9929 9931 9933 9935 9944 9945 9946 9955 9965 9966 9967 9968 9970 9975"
 # (a third argument: one patch more, which must fail alone too: <name>.without-<patch>; a fourth: the patches made on
 # top of it, which leave with it; a fifth: the start of the names of its own checks, one of which must fail then)
 addon_stage() {
@@ -225,7 +226,7 @@ stage_restore() {
   for kind in with alone without; do
     mkdir -p "$T/$kind"
     if [ $kind != without ]; then
-      why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF" $([ $kind = with ] || echo 9907 9929 9945 9955)) &&
+      why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF" $([ $kind = with ] || echo 9907 9929 9945 9955 9975)) &&
         git -C "$REGRESS_LE_GIT" show "$REGRESS_LE_REF:$SP/scripts/backup-restore" >"$T/$kind/backup-restore"
     else
       why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF" 9612 9613 9731 9740 9790 9791 9795 9798 9867 9872 9893 9907 $LATER) &&
@@ -242,7 +243,7 @@ stage_restore() {
   rg_item restore.without "$(rg_say "$v")" \
     "without LibreELEC-settings-9612, 9613, 9731, 9740, 9790, 9791, 9795, 9798, 9867, 9872, 9893, 9907, ${LATER// /, }, backup-restore of $BEFORE: $(rg_rest "$v")"
   v=$(must_fail "$RG_W/logs/restore-alone.log")
-  rg_item restore.without-9907 "$(rg_say "$v")" "without LibreELEC-settings-9907 alone (and 9929, 9945 and 9955, made on top of it): $(rg_rest "$v")"
+  rg_item restore.without-9907 "$(rg_say "$v")" "without LibreELEC-settings-9907 alone (and 9929, 9945, 9955 and 9975, made on top of it): $(rg_rest "$v")"
   rg_rm "$T"
 }
 

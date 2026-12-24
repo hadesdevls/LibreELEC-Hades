@@ -26,11 +26,13 @@ Elsewhere in the tree:
 | File | What it is |
 | --- | --- |
 | `distributions/LibreELEC/splash/splash-720.png` to `splash-2160.png` | the screen while the system starts, one for each of eleven heights of screen. LibreELEC's five carried its logo and the words "Just enough OS for KODI" |
-| `packages/mediacenter/LibreELEC-settings/brand/logo.png`, `wizard.png` | the logo at the foot of the window of LibreELEC's settings and the side of its first-run wizard, which carried the same; installed by the recipe of that add-on |
+| `packages/mediacenter/LibreELEC-settings/brand/logo.png` | the mark and the name, at the foot of the pages in the window of LibreELEC's settings, where LibreELEC's logo was; installed by the recipe of that add-on, like the ones below |
+| `packages/mediacenter/LibreELEC-settings/brand/ground.jpg`, `wizard.jpg` | since 3.0, what is behind that window and behind its first-run wizard: the dark ground of the screens of the start, and the same with the mark at the left |
+| `packages/mediacenter/LibreELEC-settings/brand/media/*.png` | since 3.0, the icons of those windows: the kinds of connection and of Bluetooth device, the switches, the locks. White on nothing; the window gives them their colour |
 | `packages/mediacenter/kodi/hades/cal_ratio.png` | the figure of the video calibration window that is stretched until it is as wide as it is high, in the place of Estuary's, which has the logo of Kodi in its middle: the same square frame with the ring of the mark. The recipe of `kodi` puts it in the skin (`post_patch`), and the skin Hades takes it from there. Drawn by `packages/mediacenter/kodi/hades/make-calibration-figure.py` |
 | `packages/mediacenter/kodi/hades/processinfo.png` | not a picture of the build's name: the icon of the button of Estuary's video OSD that opens the player information (`kodi-9027`), drawn for this build by `make-processinfo-icon.py` next to it (a panel with three lines, 128 by 128, white with alpha like Estuary's other OSD buttons); nothing of it comes from Estuary or from any other source. The recipe of Kodi copies it into the skin |
 
-`logo.png` has the size of the file that it replaces. `wizard.png` has not: the add-on draws it into a place of 270 by 676 whatever its proportions, so it has those proportions, at twice that size (LibreELEC's own, 318 by 732, is drawn narrower than it is).
+`logo.png` has the size of the file that it replaces. `ground.jpg` and `wizard.jpg` are as large as the window, 1920 by 1080. The recipe removes the pictures of LibreELEC's windows that nothing names any more, one by one, and stops the build if one of them is not there; the icon and the background of the add-on itself stay.
 
 The mark and the name stand 70 lines (of 1080) higher than the middle of the screen in every splash screen, to leave the card of a notice its place (2026-11-03): which display LibreELEC Hades shows on, where several are connected. The splash screen is black where the card goes (`make-brand-images.py` checks it), and `hades-picture` draws the card over it, in the language of the person since 3.0: the mark and the name do not move by a pixel when it shows. The other screens of the start with words on them are drawn by the same program.
 
@@ -58,6 +60,8 @@ On a UEFI computer the same picture is on the screen from the moment an entry of
 - Where there is no light the picture is exactly black, so that an OLED panel stays off there. (In the JPEG, a few pixels within some eight pixels of the light are not: that is the compression.)
 - The splash screen of the interface is a JPEG without colour subsampling at quality 98.
 
+The icons of the windows of the settings are not pictures of the build's name. `packages/mediacenter/LibreELEC-settings/brand/src/make-icons.py` draws most of them, with the stroke of the icons of the Hades skin; `back`, `bt-audio-headphones`, `bt-input-gaming`, `favorite`, `lock` and the four of the switch are those of that skin, unchanged (`packages/mediacenter/kodi-theme-Hades`, own work under CC BY-SA 4.0, as its `HADES-LICENSE.txt` says), so that the windows have them in any skin.
+
 The ones here were made with Pillow 12.1.1 (FreeType 2.14.2, libjpeg-turbo and zlib as Ubuntu 26.04 has them) and NumPy 2.3.5. The noise has a fixed seed, the letters are placed with Pillow's basic layout whether or not it has another, and a value is rounded before the noise decides its pixel, so that the last digits of the arithmetic do not: two runs gave the same files, also with the fast paths of the processor that NumPy uses turned off. Other versions of those libraries may give other files.
 
 ## The typeface
@@ -68,7 +72,7 @@ Jost, by indestructible type* (The Jost Project Authors, https://github.com/inde
 
 Jost is the source typeface of the pictures. The optional Hades skin also includes the unchanged font file and its license.
 
-The pictures and the script are this project's own work, under the licence of the recipe (GPL-2.0-or-later).
+The pictures and the scripts are this project's own work, under the licence of the recipe (GPL-2.0-or-later), but for the icons taken from the Hades skin, which say theirs above.
 
 ## What does not change
 

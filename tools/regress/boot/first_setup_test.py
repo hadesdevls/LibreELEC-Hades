@@ -253,7 +253,9 @@ class Base:
 env = window.__dict__
 env.update({'xbmcgui': types.SimpleNamespace(WindowXMLDialog=Base), 'xbmc': xbmc, 'oe': oe, 'log': sys.modules['log'], 'defaults': defaults,
             'xbmcDialog': None, 'lang_new': '', 'strModule': '', 'prevModule': ''})
-exec(compile(ast.Module([n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'wizard'], []), 'oeWindows.py', 'exec'), env)
+# (and the colours of its texts)
+exec(compile(ast.Module([n for n in tree.body if getattr(n, 'name', '') in ('wizard', 'in_colours') or
+                         isinstance(n, ast.Assign) and n.targets[0].id == 'COLOURS'], []), 'oeWindows.py', 'exec'), env)
 
 
 class Page:
