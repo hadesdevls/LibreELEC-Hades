@@ -2,8 +2,8 @@
 # Copyright (C) 2016-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="strace"
-PKG_VERSION="7.3"
-PKG_SHA256="529634c40910895a9a1f3c5c1e65da2ca9ed72fb158dfc4bcc89efdf05e39b72"
+PKG_VERSION="7.4"
+PKG_SHA256="0f25f761009ddf1da342570ee30ebcda48306a30a88c3689aa99f7ee8f4ec2b4"
 PKG_LICENSE="LGPL-2.1-or-later"
 PKG_SITE="https://strace.io/"
 PKG_URL="https://strace.io/files/${PKG_VERSION}/strace-${PKG_VERSION}.tar.xz"
@@ -15,9 +15,8 @@ PKG_BUILD_FLAGS="-cfg-libs"
 # Hades: stack tracing (strace -k) with libunwind, declared: configure finds libdw, libunwind or
 # libiberty by itself, depending on what other packages have installed when strace is configured, so
 # builds of the same tree differed.
-# Build against the kernel headers that strace bundles, not the newer ones of the toolchain: Linux 7.4
-# renames a field that strace 7.3 parses (io_uring_rsrc_update2.resv is now flags) and strace has not
-# caught up yet (upstream keeps that header back until its parser is updated).
+# Build against the kernel headers that strace bundles, the ones that its parsers are written for, and not
+# those of the toolchain: Linux 7.4 renamed a field that strace 7.3 read (io_uring_rsrc_update2.resv).
 PKG_CONFIGURE_OPTS_TARGET="--enable-stacktrace=yes --with-libunwind --without-libdw --without-libiberty --enable-bundled=yes"
 
 if [ "${TARGET_ARCH}" = x86_64 -o "${TARGET_ARCH}" = "aarch64" ]; then
