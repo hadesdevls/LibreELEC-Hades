@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 09:30:44 +0000
+Subject: [PATCH] bluetooth: reconcile device rows once per refresh
+
+The removal and selection loops ran once for each device. Only query
+the selection when the membership changes. Collect removed indexes
+in one pass and subtract earlier removals from the selected index.
+Stop when all required rows are known.
+
+Return after a close during a row update instead of writing to the
+next list after the original one has been cleared.
+---
+ resources/lib/modules/bluetooth.py | 77 +++++++++++++++++++-----------
+ 1 file changed, 50 insertions(+), 27 deletions(-)
+
+diff --git a/resources/lib/modules/bluetooth.py b/resources/lib/modules/bluetooth.py
+index 0f26553..950f0c1 100644
+--- a/resources/lib/modules/bluetooth.py
++++ b/resources/lib/modules/bluetooth.py
+@@ -373,9 +373,13 @@ class bluetooth(modules.Module):
+         deactivated_devices = existing_devices - found_devices
+
+         selected_dbus_device = None
+-        selected_item = control_list.getSelectedItem()
+-        if selected_item:
+-            selected_dbus_device = selected_item.getProperty('entry')
++        changed = new_devices or deactivated_devices
++        if changed:
++            selected_item = control_list.getSelectedItem()
++            if not current():
++                return
++            if selected_item:
++                selected_dbus_device = selected_item.getProperty('entry')
+         if not current():
+             return
+         self.dbusDevices = devices
+@@ -405,32 +409,51 @@ class bluetooth(modules.Module):
+                     if self.properties[prop]['type'] == 4:
+                         value = str(int(value))
+                     dictProperties[name] = value
++            if not current():
++                return
+             if dbusDevice in new_devices:
+-                self.listItems[dbusDevice] = window.addConfigItem(apName, dictProperties, oe.listObject['btlist'])
++                item = window.addConfigItem(apName, dictProperties, oe.listObject['btlist'])
++                if not current():
++                    return
++                self.listItems[dbusDevice] = item
+             else:
+-                if dbusDevice in self.listItems:
+-                    self.listItems[dbusDevice].setLabel(apName)
+-                    for dictProperty in dictProperties:
+-                        try:
+-                            self.listItems[dbusDevice].setProperty(dictProperty, dictProperties[dictProperty])
+-                        except KeyError as e:
+-                            log.log(f'Suppressed error: {repr(e)}', log.INFO)
+-            for dbusDevice in deactivated_devices:
+-                for i in range(control_list.size()):
+-                    list_item = control_list.getListItem(i)
+-                    if list_item.getProperty('entry') == dbusDevice and dbusDevice in self.listItems:
+-                        control_list.removeItem(i)
+-                        try:
+-                            del self.listItems[dbusDevice]
+-                        except KeyError as e:
+-                            log.log(f'Suppressed error: {repr(e)}', log.INFO)
+-                        break
+-            if (new_devices or deactivated_devices) and selected_dbus_device is not None:
+-                for i in range(control_list.size()):
+-                    list_item = control_list.getListItem(i)
+-                    if list_item.getProperty('entry') == selected_dbus_device:
+-                        control_list.selectItem(i)
+-                        break
++                item = self.listItems.get(dbusDevice)
++                if item is None:
++                    continue
++                item.setLabel(apName)
++                for name, value in dictProperties.items():
++                    if not current():
++                        return
++                    item.setProperty(name, value)
++
++        # Reconcile the list once, in display order. Removing from the end
++        # preserves the original indexes of the remaining removals.
++        if not changed or not current():
++            return
++        restore = selected_dbus_device in found_devices
++        if not deactivated_devices and not restore:
++            return
++        removed = []
++        selection = None
++        for i in range(control_list.size()):
++            if not current():
++                return
++            entry = control_list.getListItem(i).getProperty('entry')
++            if entry in deactivated_devices:
++                removed.append((i, entry))
++            elif restore and entry == selected_dbus_device:
++                selection = i - len(removed)
++            if len(removed) == len(deactivated_devices) and (not restore or selection is not None):
++                break
++        for i, entry in reversed(removed):
++            if not current():
++                return
++            control_list.removeItem(i)
++            if not current():
++                return
++            self.listItems.pop(entry, None)
++        if selection is not None and current():
++            control_list.selectItem(selection)
+
+     @log.log_function()
+     def open_context_menu(self, listItem):

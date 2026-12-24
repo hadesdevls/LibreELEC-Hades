@@ -200,6 +200,98 @@ class DeviceList(unittest.TestCase):
         for key, value in zip('abc', ('32334', '32335', '32334')):
             self.bt.listItems[key].setProperty.assert_any_call('ConnectedState', 'second-' + value)
 
+    def test_batch_selection(self):
+        for selected in ('four', 'two', None):
+            with self.subTest(selected=selected):
+                self.reset_devices()
+                rows = []
+                self.bt.listItems = {}
+
+                def add(name, properties, control):
+                    self.assertEqual(control, 1300)
+                    item = Mock()
+                    item.getProperty.side_effect = properties.get
+                    rows.append(item)
+                    return item
+
+                for key in ('one', 'two', 'three', 'four', 'five'):
+                    self.bt.listItems[key] = add(key, {'entry': key}, 1300)
+                self.window.addConfigItem.side_effect = add
+                self.items.getListItem.side_effect = rows.__getitem__
+                self.items.getSelectedItem.return_value = self.bt.listItems.get(selected)
+                self.items.size.side_effect = lambda: len(rows)
+                self.items.removeItem.side_effect = rows.pop
+                bluez.find_devices.return_value = {
+                    'six': {'Alias': 'Remote'}, 'four': {'Name': 'Headphones', 'RSSI': -30},
+                    'seven': {'Name': 'Pad'}, 'two': {'Name': 'Speaker', 'Connected': True}}
+                self.bt.discover_devices()
+                self.assertEqual([r.getProperty('entry') for r in rows], ['two', 'four', 'six', 'seven'])
+                self.assertEqual(set(self.bt.listItems), set(bluez.find_devices.return_value))
+                self.assertEqual(self.items.removeItem.call_count, 3)
+                self.assertEqual(self.window.addConfigItem.call_count, 2)
+                self.assertEqual(self.window.addConfigItem.call_args_list[0].args[0], 'Remote')
+                rows[1].setProperty.assert_any_call('Strength', '100')
+                rows[0].setProperty.assert_any_call('ConnectedState', '32334')
+                if selected == 'four':
+                    self.items.selectItem.assert_called_once_with(1)
+                elif selected == 'two':
+                    self.items.selectItem.assert_called_once_with(0)
+                else:
+                    self.items.selectItem.assert_not_called()
+                self.assertLessEqual(self.items.getListItem.call_count, 5)
+
+    def test_unchanged_list_and_removed_selection(self):
+        gone = self.bt.listItems['previous']
+        gone.getProperty.return_value = 'previous'
+        self.items.getSelectedItem.return_value = gone
+        bluez.find_devices.return_value = {'previous': {'Name': 'Headphones'}}
+        self.bt.discover_devices()
+        gone.setLabel.assert_called_once_with('Headphones')
+        self.items.getSelectedItem.assert_not_called()
+        self.items.getListItem.assert_not_called()
+        bluez.find_devices.return_value = {'other': {'Name': 'Remote'}}
+        self.bt.discover_devices()
+        self.items.selectItem.assert_not_called()
+        self.assertEqual(set(self.bt.listItems), {'other'})
+        self.items.getSelectedItem.return_value = None
+        self.items.getListItem.reset_mock()
+        bluez.find_devices.return_value = {'other': {}, 'new': {}}
+        self.bt.discover_devices()
+        self.items.getListItem.assert_not_called()
+        self.assertEqual(set(self.bt.listItems), {'other', 'new'})
+
+    def test_close_during_row_update(self):
+        for stage in ('add', 'rename', 'property', 'remove'):
+            with self.subTest(stage=stage):
+                self.reset_devices()
+                old = self.bt.listItems['previous']
+                old.getProperty.return_value = 'previous'
+                self.items.getSelectedItem.return_value = old
+                entered = []
+
+                def close(*args):
+                    entered.append(stage)
+                    self.bt.visible = False
+                    self.bt.clear_list()
+                    return Mock()
+
+                if stage in ('rename', 'property'):
+                    bluez.find_devices.return_value = {'previous': {'Name': 'Headphones'}, 'new': {}}
+                    (old.setLabel if stage == 'rename' else old.setProperty).side_effect = close
+                else:
+                    bluez.find_devices.return_value = {'new': {}, 'next': {}}
+                    if stage == 'add':
+                        self.window.addConfigItem.side_effect = close
+                    else:
+                        self.items.removeItem.side_effect = close
+                self.bt.discover_devices()
+                self.assertEqual(entered, [stage])
+                self.assertEqual(self.bt.listItems, {})
+                self.items.selectItem.assert_not_called()
+                if stage in ('rename', 'property'):
+                    self.window.addConfigItem.assert_not_called()
+                    self.assertEqual(old.setProperty.call_count, int(stage == 'property'))
+
     def test_late_reply(self):
         for stage in ('system_has_bluez', 'adapter_get_powered', 'find_devices'):
             for action in ('abort', 'close', 'replace', 'change_adapter'):

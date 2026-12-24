@@ -656,24 +656,40 @@ stage_servicessettings() {
   local S=$RG_W/servicessettings L n v m
   rg_fresh $S/src
   addon_of_recipe $S/src services-settings || return 1
-  # The BlueZ query may outlive its settings window. Check the add-on of
-  # this recipe and require a stale reset on the earlier implementation.
+  # A device query, translation or control update may outlive the window.
+  # Check all refresh cases on the recipe and exercise failures without
+  # the fixes even if an older bug masks one of the individual calls.
   L=$RG_W/logs/bluetooth-refresh.log
-  rg_log "$L" python3 -IB "$HERE/bluetooth_refresh_test.py" "$S/src/resources/lib/modules/bluetooth.py"
-  v=$(rg_pass "$L" '^Ran [1-9][0-9]* tests in ' '^(FAIL|ERROR)|skipped=')
-  if ! grep -q '^test_late_reply .* ok$' "$L" || ! grep -q '^test_keep_last_good_result_and_recover .* ok$' "$L" ||
-     ! grep -q '^test_nonempty_reply_after_reopen .* ok$' "$L"; then
-    v="FAILED missing Bluetooth refresh checks"
+  rg_log "$L" timeout 30 python3 -IB "$HERE/bluetooth_refresh_test.py" "$S/src/resources/lib/modules/bluetooth.py"
+  v=$(rg_pass "$L" '^Ran 12 tests in ' '^(FAIL|ERROR)|skipped=|unexpected success|expected failure')
+  local check
+  if [ "$(grep -c '^== exit ' "$L")" != 1 ] || [ "$(rg_last "$L")" != OK ] ||
+     [ "$(grep -c '^test_.* (.*) \.\.\. ok$' "$L")" != 12 ] || [ "$(grep -c '^Ran ' "$L")" != 1 ]; then
+    v="FAILED incomplete Bluetooth refresh checks"
   fi
+  for check in results keep_last_good_result_and_recover replace_device_keep_selection \
+               nonempty_reply_after_reopen already_stopping late_reply late_translation \
+               window_changes_during_update connection_labels_per_refresh batch_selection \
+               unchanged_list_and_removed_selection close_during_row_update; do
+    if ! grep -q "^test_$check (.*) \.\.\. ok$" "$L"; then
+      v="FAILED missing Bluetooth refresh check $check"
+    fi
+  done
   rg_item bluetooth-refresh "$(rg_say "$v")" "$(rg_rest "$v")"
   if addon_without "$S/src" 9898 "$S/without"; then
     L=$RG_W/logs/bluetooth-refresh.without-9898.log
-    rg_log "$L" python3 -IB "$HERE/bluetooth_refresh_test.py" "$S/without/resources/lib/modules/bluetooth.py"
-    if [ "$(rg_exit "$L")" = 1 ] && grep -q '^FAIL: test_late_reply ' "$L" &&
+    rg_log "$L" timeout 30 python3 -IB "$HERE/bluetooth_refresh_test.py" "$S/without/resources/lib/modules/bluetooth.py"
+    if [ "$(rg_exit "$L")" = 1 ] && [ "$(grep -c '^== exit ' "$L")" = 1 ] &&
+       [ "$(grep -c '^Ran ' "$L")" = 1 ] && grep -q '^Ran 12 tests in ' "$L" &&
+       grep -q '^FAIL: test_late_reply ' "$L" &&
        grep -q '^FAIL: test_keep_last_good_result_and_recover ' "$L" &&
        grep -q '^FAIL: test_nonempty_reply_after_reopen ' "$L" &&
-       grep -q '^FAILED (failures=[1-9][0-9]*)$' "$L" && ! grep -q '^ERROR:' "$L"; then
-      rg_item bluetooth-refresh.without-9898 PASSED "the previous code resets a stale list"
+       grep -q '^FAIL: test_late_translation ' "$L" &&
+       grep -q '^FAIL: test_window_changes_during_update ' "$L" &&
+       grep -q '^FAIL: test_batch_selection ' "$L" &&
+       grep -q '^FAIL: test_close_during_row_update ' "$L" &&
+       [ "$(rg_san "$L")" = 0 ] && grep -q '^FAILED (failures=[1-9][0-9]*)$' "$L" && ! grep -Eq '^ERROR:|skipped=|unexpected success|expected failure' "$L"; then
+      rg_item bluetooth-refresh.without-9898 PASSED "the previous code updates stale controls and rescans rows"
     else
       rg_item bluetooth-refresh.without-9898 FAILED "unexpected result: $(rg_last "$L")"
     fi
