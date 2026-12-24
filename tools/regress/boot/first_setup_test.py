@@ -342,7 +342,8 @@ check(there() == {'language': 'es_es'}, f'3: the passwords are gone from the fil
 check(calls[-1] == ('close',) and 'Clave' not in ' '.join(LOG), '3: nothing left on the screen, and no password in the log')
 pages = through(wizard(s))
 check(pages == ['connman', 'netaccess', 'services', 'about'], f'3: the wizard asks the rest ({pages})')
-check(('builtin', 'InstallAddon(resource.language.es_es)') in calls and there() is None, '3: the language is installed at its end, and the file is gone')
+check(oe.settings.get(('hades', 'language')) == 'resource.language.es_es' and there() is None and [c for c in calls if c[0] == 'builtin'] == [('builtin', 'UpdateAddonRepos')],
+      '3: the language is left said at its end, for hades_language to put it, and the file is gone')
 fresh(slot('language=en_gb', 'timezone=Europe/Madrid'))
 s = hs.Setup(FILE)
 s.apply()
@@ -514,10 +515,11 @@ check([c[1] for c in calls if c[0] == 'page'] == ['netaccess', 'netaccess', 'ser
 # ---- 7. service.py
 text = open(os.path.join(ADDON, 'service.py'), encoding='utf-8').read()
 tree = ast.parse(text)
-names = ('installer_answers', 'forget_installer_answers', 'first_start')
+names = ('installer_answers', 'forget_installer_answers', 'first_start', 'put_language')
 env = {'oe': oe, 'log': sys.modules['log']}
 exec(compile(ast.Module([n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names], []), 'service.py', 'exec'), env)
 sys.modules['hades_skin'] = types.SimpleNamespace(after_wizard=lambda: calls.append(('looks',)))
+sys.modules['hades_language'] = types.SimpleNamespace(after_wizard=lambda: calls.append(('language',)))
 oe.openWizard = lambda setup=None: calls.append(('wizard', setup))
 
 
@@ -534,11 +536,16 @@ real = hs.Setup, hs.forget
 hs.Setup, hs.forget = Fake, lambda: calls.append(('forget',))
 fresh()
 env['first_start']()
-check([c[0] for c in calls] == ['apply', 'wizard', 'looks'] and isinstance(calls[1][1], Fake), '7: the answers, the wizard with them, the looks')
+check([c[0] for c in calls] == ['apply', 'wizard', 'language', 'looks'] and isinstance(calls[1][1], Fake),
+      '7: the answers, the wizard with them, its language, the looks')
 fresh()
 Fake.fail = True
 env['first_start']()
-check([c[0] for c in calls] == ['apply', 'wizard', 'looks'], '7: whatever goes wrong with them, the wizard opens')
+check([c[0] for c in calls] == ['apply', 'wizard', 'language', 'looks'], '7: whatever goes wrong with them, the wizard opens')
+fresh()
+sys.modules['hades_language'].after_wizard = lambda: 1 / 0
+env['first_start']()
+check([c[0] for c in calls] == ['apply', 'wizard', 'looks'], '7: whatever goes wrong with the language, the looks come')
 fresh()
 oe.BOOT_STATUS = 'SAFE'
 env['first_start']()

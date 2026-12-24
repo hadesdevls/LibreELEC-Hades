@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:58:18 +0000
+Subject: [PATCH] first start: keep the language that was chosen until it is
+ there
+
+Kodi's image has English only: any other language is an add-on of its
+repository. As the wizard ended, it asked Kodi for the language once,
+pressed whatever dialog was open and waited ten seconds. A new storage
+has not read the repository by then, or has no network yet, so Kodi often
+stayed in English and nothing said why.
+
+The language is now kept in the settings of the add-on. It is put right
+after the wizard, once the repository has been read, and otherwise tried
+once a minute while Kodi rests on its home screen in English; a language
+that somebody chooses in Kodi meanwhile stays. Only Kodi's own question
+about that add-on is answered.
+---
+ resources/lib/hades_language.py | 138 ++++++++++++++++++++++++++++++++
+ resources/lib/oeWindows.py      |  16 +---
+ service.py                      |  13 ++-
+ 3 files changed, 153 insertions(+), 14 deletions(-)
+ create mode 100644 resources/lib/hades_language.py
+
+diff --git a/resources/lib/hades_language.py b/resources/lib/hades_language.py
+new file mode 100644
+index 0000000..a6b9982
+--- /dev/null
++++ b/resources/lib/hades_language.py
+@@ -0,0 +1,138 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++# Copyright (C) 2026-present LibreELEC Hades
++
++'''(3.0) The language chosen in the first start, put in Kodi as soon as it can be had.
++
++The image has Kodi in English: any other language is an add-on of Kodi's repository, which a new storage has not read
++yet when the wizard ends, and cannot read without a network. The wizard asked Kodi for it once and waited ten seconds;
++when that was too early, Kodi stayed in English and nobody was told. So what was chosen is kept (hades/language, in the
++settings of the add-on) until it is in place. It is tried as the wizard ends and, from then on, once a minute while Kodi
++rests on its home screen (also with the picture dimmed), and forgotten as soon as Kodi speaks it or somebody chooses
++another one in Kodi's own settings.
++
++Kodi asks before it installs an add-on. That was answered already in the wizard, so it is answered here, and only that
++question: a dialog with any other title is somebody else's, and nothing is pressed in it.'''
++
++import json
++import threading
++import time
++
++import xbmc
++import xbmcgui
++
++import hades_skin
++import log
++import oe
++
++ENGLISH = 'resource.language.en_gb'
++# Kodi's title of "Would you like to download this add-on?" (CAddonInstaller::InstallModal), the control that has it and
++# the one that says yes
++TITLE, TITLE_AT, DIALOG, YES = 24076, 1, 10100, 11
++# how many seconds the question is waited for (there is none while the repository has not been read), what it takes to
++# read it, and the download
++ASKED, READ, DOWNLOAD = 3, 8, 60
++# how many times a start tries: a language that no repository has is not asked for all day
++TRIES = 20
++
++_PUTTING = threading.Lock()
++_tries = 0
++
++
++def want(addon):
++    '''The language that the wizard ends with: resource.language.xx, or nothing.'''
++    oe.write_setting('hades', 'language', '' if addon == ENGLISH else addon or '')
++
++
++def _in_use():
++    try:
++        asked = {'jsonrpc': '2.0', 'id': 1, 'method': 'Settings.GetSettingValue', 'params': {'setting': 'locale.language'}}
++        return json.loads(xbmc.executeJSONRPC(json.dumps(asked)))['result']['value']
++    except (ValueError, KeyError, TypeError):
++        return None
++
++
++def _resting(idle):
++    '''As hades_skin.resting(), and also while Kodi dims the picture: nobody is looking then.'''
++    return not (oe.read_setting('libreelec', 'wizard_completed') is None or xbmc.Player().isPlaying() or
++                xbmcgui.getCurrentWindowId() != hades_skin.HOME or
++                xbmcgui.getCurrentWindowDialogId() != hades_skin.NO_DIALOG or xbmc.getGlobalIdleTime() < idle)
++
++
++def _has(addon):
++    return xbmc.getCondVisibility(f'System.HasAddon({addon})')
++
++
++def _install(addon, monitor):
++    '''Has Kodi install it, and answers its question. Returns whether it is there.'''
++    asked = False
++    xbmc.executebuiltin(f'InstallAddon({addon})')
++    for _ in range(ASKED * 10):
++        if monitor.waitForAbort(0.1):
++            return False
++        if xbmc.getCondVisibility(f'Window.IsActive({DIALOG})'):
++            if xbmc.getInfoLabel(f'Control.GetLabel({TITLE_AT})') != xbmc.getLocalizedString(TITLE):
++                return False
++            # (again while it is there: a press is lost while the dialog comes in)
++            xbmc.executebuiltin(f'SendClick({DIALOG},{YES})')
++            asked = True
++        elif asked:
++            break
++    for _ in range(DOWNLOAD * 2 if asked else 0):
++        if _has(addon):
++            return True
++        if monitor.waitForAbort(0.5):
++            return False
++    return _has(addon)
++
++
++def put(idle=hades_skin.IDLE, monitor=None):
++    '''Once, as said above. Returns the language that was put, or the reason why none was.'''
++    global _tries
++    addon = oe.read_setting('hades', 'language')
++    if not addon:
++        return 'nothing to put'
++    if not _PUTTING.acquire(blocking=False):
++        return 'busy'
++    try:
++        monitor = monitor or xbmc.Monitor()
++        now = _in_use()
++        if now is None:
++            return 'not told'
++        if now != ENGLISH:
++            want('')
++            return 'another one'
++        if not _resting(idle):
++            return 'not resting'
++        if not _has(addon):
++            if xbmc.getIPAddress() in ('', '127.0.0.1', '0.0.0.0'):
++                return 'no network'
++            if _tries >= TRIES:
++                return 'tried enough'
++            _tries += 1
++            if not _install(addon, monitor):
++                # (most often, the repository has not been read since there is a network)
++                xbmc.executebuiltin('UpdateAddonRepos')
++                if monitor.waitForAbort(READ) or not _resting(idle) or not _install(addon, monitor):
++                    return 'not there yet'
++        xbmc.executebuiltin(f'SetGUILanguage({addon})')
++        want('')
++        log.log(f'first start: Kodi in {addon}', log.INFO)
++        return addon
++    finally:
++        _PUTTING.release()
++
++
++def after_wizard(monitor=None, seconds=40):
++    '''Right after the wizard: what was chosen in it is put before anything else is shown, while that takes little.'''
++    monitor = monitor or xbmc.Monitor()
++    until = time.monotonic() + seconds
++    while True:
++        done = put(idle=0, monitor=monitor)
++        if done not in ('not resting', 'not there yet', 'not told') or time.monotonic() >= until:
++            break
++        if monitor.waitForAbort(1):
++            return 'stopping'
++    if done.startswith('resource.language.'):
++        # (Kodi loads its texts and the look again)
++        monitor.waitForAbort(3)
++    return done
+diff --git a/resources/lib/oeWindows.py b/resources/lib/oeWindows.py
+index 7a4c071..53646bc 100644
+--- a/resources/lib/oeWindows.py
++++ b/resources/lib/oeWindows.py
+@@ -886,24 +886,14 @@ class wizard(xbmcgui.WindowXMLDialog):
+                         self.is_last_wizard = False
+                         break
+             if self.is_last_wizard == True:
+-                if lang_new and xbmc.getCondVisibility(f'System.HasAddon({lang_new})') == False:
+-                    xbmc.executebuiltin(f'InstallAddon({lang_new})')
+-                oe.xbmcm.waitForAbort(0.5)
+-                xbmc.executebuiltin('SendClick(10100,11)')
++                # Hades (3.0): put once this window is closed, and tried again later if it can't be had yet
++                import hades_language
++                hades_language.want(lang_new)
+                 oe.write_setting('libreelec', 'wizard_completed', 'True')
+                 if self.setup is not None:
+                     self.setup.end()
+                 self.visible = False
+                 self.close()
+-                if lang_new:
+-                    for _ in range(20):
+-                        if xbmc.getCondVisibility(f'System.HasAddon({lang_new})'):
+-                            break
+-                        oe.xbmcm.waitForAbort(0.5)
+-                    if xbmc.getCondVisibility(f'System.HasAddon({lang_new})') == True:
+-                        xbmc.executebuiltin(f'SetGUILanguage({str(lang_new)})')
+-                    else:
+-                        log.log(f'{str(controlID)}: ERROR: Unable to switch language to: {lang_new}. Language addon is not installed.', log.INFO)
+         log.log(f'{str(controlID)}: exit_function', log.DEBUG)
+ 
+     def onFocus(self, controlID):
+diff --git a/service.py b/service.py
+index 2397eaf..7ce9f47 100644
+--- a/service.py
++++ b/service.py
+@@ -143,8 +143,9 @@ def forget_installer_answers():
+ 
+ 
+ def first_start():
+-    # (Hades, 3.0) the wizard, and after it the two looks, side by side
++    # (Hades, 3.0) the wizard, after it the language that was chosen in it, and then the two looks, side by side
+     oe.openWizard(installer_answers())
++    put_language(first=True)
+     try:
+         import hades_skin
+         hades_skin.after_wizard()
+@@ -152,6 +153,15 @@ def first_start():
+         log.log(f'the two looks: {e!r}', log.ERROR)
+ 
+ 
++def put_language(first=False):
++    # (Hades, 3.0: hades_language, the language of the wizard; whatever goes wrong there stays there)
++    try:
++        import hades_language
++        hades_language.after_wizard() if first else hades_language.put()
++    except Exception as e:
++        log.log(f'the language of the first start: {e!r}', log.ERROR)
++
++
+ def propose_skin():
+     # (Hades, 3.0: hades_skin.propose(), the two looks, once; whatever goes wrong there stays there)
+     try:
+@@ -183,6 +193,7 @@ def proposals():
+     # (Hades, 2.0) one after the other, so that two questions never come up at once
+     if is_clean():
+         return
++    put_language()
+     propose_skin()
+     propose_passthrough()
+     propose_clock_zone()
