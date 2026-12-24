@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Malard <malard@gmail.com>
+Date: Sat, 10 Oct 2026 22:23:47 +0100
+Subject: [PATCH] [favourites] Keep a favourite's thumbnail when "Current
+ thumb" or "No thumb" is chosen
+
+Choosing a favourite's thumbnail stored whatever the image browser
+returned as the thumbnail, including the two entries that stand for a
+choice: "Current thumb" replaced the thumbnail with thumb://Current, and
+"No thumb" with thumb://None, so either left the favourite showing no
+image at all.
+
+SetChosenThumbnail() applies the choice: "Current thumb" leaves the
+favourite unchanged, "No thumb" clears the thumbnail, and an image
+replaces it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 66c60bb67e877c777781af3bee770b833c15cc60)
+
+Hades: the same change; the two choices are written out, as this tree has
+no names for them.
+---
+ cmake/treedata/common/tests.txt              |  1 +
+ xbmc/favourites/FavouritesUtils.cpp          | 14 +++++--
+ xbmc/favourites/FavouritesUtils.h            |  3 ++
+ xbmc/favourites/test/CMakeLists.txt          |  3 ++
+ xbmc/favourites/test/TestFavouritesUtils.cpp | 43 ++++++++++++++++++++
+ 5 files changed, 60 insertions(+), 4 deletions(-)
+ create mode 100644 xbmc/favourites/test/CMakeLists.txt
+ create mode 100644 xbmc/favourites/test/TestFavouritesUtils.cpp
+
+diff --git a/cmake/treedata/common/tests.txt b/cmake/treedata/common/tests.txt
+index 3f992efb2865130345deb6bc3603f5fabf51e94d..bbb830f5a853b544d38c0c9cbb8f67b232b55472 100644
+--- a/cmake/treedata/common/tests.txt
++++ b/cmake/treedata/common/tests.txt
+@@ -19,6 +19,7 @@ xbmc/cores/VideoPlayer/Edl/test   test/edl
+ xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/test test/videoshaders
+ xbmc/dbwrappers/test              test/dbwrappers
+ xbmc/dialogs/test                 test/dialogs
++xbmc/favourites/test              test/favourites
+ xbmc/filesystem/test              test/filesystem
+ xbmc/filesystem/VideoDatabaseDirectory/test test/videodatabasedirectory
+ xbmc/games/addons/test            test/games/addons
+diff --git a/xbmc/favourites/FavouritesUtils.cpp b/xbmc/favourites/FavouritesUtils.cpp
+index 133210b92e726dda1a2ac04558f9cb245e602557..d5f29507b189a3d1f493d3d0c37a49eeb54960ea 100644
+--- a/xbmc/favourites/FavouritesUtils.cpp
++++ b/xbmc/favourites/FavouritesUtils.cpp
+@@ -69,13 +69,19 @@ bool ChooseAndSetNewThumbnail(CFileItem& item)
+           prefilledItems, sources,
+           CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(1030),
+           thumb)) // Browse for image
+-  {
+-    item.SetArt("thumb", thumb);
+-    return true;
+-  }
++    return SetChosenThumbnail(item, thumb);
+   return false;
+ }
+ 
++bool SetChosenThumbnail(CFileItem& item, const std::string& choice)
++{
++  if (choice == "thumb://Current")
++    return false;
++
++  item.SetArt("thumb", choice == "thumb://None" ? "" : choice);
++  return true;
++}
++
+ bool MoveItem(CFileItemList& items, const std::shared_ptr<CFileItem>& item, int amount)
+ {
+   if (items.Size() < 2 || amount == 0)
+diff --git a/xbmc/favourites/FavouritesUtils.h b/xbmc/favourites/FavouritesUtils.h
+index fa4aa8b8faad00779ab1eae24b8f8dc424f4c00e..ad066c65e11ed302b36574b3e4e79b4bbdde1188 100644
+--- a/xbmc/favourites/FavouritesUtils.h
++++ b/xbmc/favourites/FavouritesUtils.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include <memory>
++#include <string>
+ 
+ class CFavouritesURL;
+ class CFileItem;
+@@ -18,6 +19,8 @@ namespace FAVOURITES_UTILS
+ {
+ bool ChooseAndSetNewName(CFileItem& item);
+ bool ChooseAndSetNewThumbnail(CFileItem& item);
++//! \brief Apply the \p choice made in the image browser to \p item. False when \p item is unchanged.
++bool SetChosenThumbnail(CFileItem& item, const std::string& choice);
+ bool MoveItem(CFileItemList& items, const std::shared_ptr<CFileItem>& item, int amount);
+ bool RemoveItem(CFileItemList& items, const std::shared_ptr<CFileItem>& item);
+ bool ShouldEnableMoveItems();
+diff --git a/xbmc/favourites/test/CMakeLists.txt b/xbmc/favourites/test/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b69b7a9b9b26ee6e95cc05acba640360b6c477e
+--- /dev/null
++++ b/xbmc/favourites/test/CMakeLists.txt
+@@ -0,0 +1,3 @@
++set(SOURCES TestFavouritesUtils.cpp)
++
++core_add_test_library(favourites_test)
+diff --git a/xbmc/favourites/test/TestFavouritesUtils.cpp b/xbmc/favourites/test/TestFavouritesUtils.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9160073bcb048097de5b7cbabe51613f3a3e9834
+--- /dev/null
++++ b/xbmc/favourites/test/TestFavouritesUtils.cpp
+@@ -0,0 +1,43 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "FileItem.h"
++#include "favourites/FavouritesUtils.h"
++
++#include <gtest/gtest.h>
++
++namespace
++{
++CFileItem FavouriteWithThumb()
++{
++  CFileItem item{"favourites://test", false};
++  item.SetArt("thumb", "special://home/current.png");
++  return item;
++}
++} // namespace
++
++TEST(TestFavouritesUtils, KeepingTheCurrentThumbChangesNothing)
++{
++  CFileItem item{FavouriteWithThumb()};
++  EXPECT_FALSE(FAVOURITES_UTILS::SetChosenThumbnail(item, "thumb://Current"));
++  EXPECT_EQ(item.GetArt("thumb"), "special://home/current.png");
++}
++
++TEST(TestFavouritesUtils, NoThumbClearsIt)
++{
++  CFileItem item{FavouriteWithThumb()};
++  EXPECT_TRUE(FAVOURITES_UTILS::SetChosenThumbnail(item, "thumb://None"));
++  EXPECT_EQ(item.GetArt("thumb"), "");
++}
++
++TEST(TestFavouritesUtils, AnImageReplacesIt)
++{
++  CFileItem item{FavouriteWithThumb()};
++  EXPECT_TRUE(FAVOURITES_UTILS::SetChosenThumbnail(item, "special://home/new.png"));
++  EXPECT_EQ(item.GetArt("thumb"), "special://home/new.png");
++}
