@@ -208,6 +208,11 @@ stage_harness() {
   if [ "$(rg_exit "$L")" = 0 ] && grep -q -x OK "$L" && got=$(grep -E '^Ran [1-9][0-9]* tests? in ' "$L"); then
     rg_item partitions PASSED "${got% in *}"
   else rg_item partitions FAILED "$(rg_last "$L")"; fi
+  L=$RG_W/logs/census.log
+  rg_log "$L" $RG_PY "$RG_LIB/test_census.py"
+  if [ "$(rg_exit "$L")" = 0 ] && grep -q -x OK "$L" && got=$(grep -E '^Ran [1-9][0-9]* tests? in ' "$L"); then
+    rg_item census PASSED "${got% in *}"
+  else rg_item census FAILED "$(rg_last "$L")"; fi
   rg_rm "$D"
 }
 
