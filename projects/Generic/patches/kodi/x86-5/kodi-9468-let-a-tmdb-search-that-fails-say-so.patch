@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:46:57 +0000
+Subject: [PATCH] [Hades][Scrapers] Let a TMDb search that fails say so
+
+Kodi now tells a python scraper's search that fails from one that finds
+nothing, by how the add-on ends its listing. The two TMDb scrapers that
+come with Kodi, the default ones, ended every search as done: without a
+network, or with TMDb down, a film or a show was still taken for one
+that TMDb does not have, and its folder could be marked as scanned.
+
+They now end the listing as failed when TMDb did not answer. An id that
+TMDb does not know (404) is an answer, and stays a search that finds
+nothing, as does a search with no result.
+---
+ .../python/lib/tmdbscraper/api_utils.py               |  3 +++
+ .../metadata.themoviedb.org.python/python/scraper.py  | 11 +++++++----
+ .../lib/api/tmdb.py                                   |  3 +++
+ .../lib/scraper.py                                    |  3 ++-
+ 4 files changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/addons/metadata.themoviedb.org.python/python/lib/tmdbscraper/api_utils.py b/addons/metadata.themoviedb.org.python/python/lib/tmdbscraper/api_utils.py
+index d722332474ee9dd1037e81de65dbfbaa2765a0da..729efaa3d85539e810d4a94c905b425c405fa59a 100644
+--- a/addons/metadata.themoviedb.org.python/python/lib/tmdbscraper/api_utils.py
++++ b/addons/metadata.themoviedb.org.python/python/lib/tmdbscraper/api_utils.py
+@@ -76,6 +76,9 @@ def load_info(url, params=None, default=None, resp_type = 'json'):
+             theerror = {'error': 'failed to reach the remote site\nReason: {}'.format(e.reason)}
+         elif hasattr(e, 'code'):
+             theerror = {'error': 'remote site unable to fulfill the request\nError code: {}'.format(e.code)}
++        # Hades: nothing under that id is an answer, and no failure of the search
++        if theerror and getattr(e, 'code', None) == 404:
++            theerror['notfound'] = True
+         if default is not None:
+             return default
+         else:
+diff --git a/addons/metadata.themoviedb.org.python/python/scraper.py b/addons/metadata.themoviedb.org.python/python/scraper.py
+index f1f5edae787b15579e352ed33fa81e7ae940dbd6..28d208ca2d7860d966192ebba840ac195c60d9d9 100644
+--- a/addons/metadata.themoviedb.org.python/python/scraper.py
++++ b/addons/metadata.themoviedb.org.python/python/scraper.py
+@@ -40,19 +40,21 @@ def search_for_movie(title, year, handle, settings):
+         if not search_results:
+             search_results = scraper.search(title)
+     if not search_results:
+-        return
++        return True
+ 
+     if 'error' in search_results:
+         header = "The Movie Database Python error searching with web service TMDB"
+         xbmcgui.Dialog().notification(header, search_results['error'], xbmcgui.NOTIFICATION_WARNING)
+         log(header + ': ' + search_results['error'], xbmc.LOGWARNING)
+-        return
++        # Hades: Kodi tells a search that failed from one that found nothing (see run())
++        return 'notfound' in search_results
+ 
+     for movie in search_results:
+         listitem = _searchresult_to_listitem(movie)
+         uniqueids = {'tmdb': str(movie['id'])}
+         xbmcplugin.addDirectoryItem(handle=handle, url=build_lookup_string(uniqueids),
+             listitem=listitem, isFolder=True)
++    return True
+ 
+ _articles = [prefix + article for prefix in (', ', ' ') for article in ("the", "a", "an")]
+ def _strip_trailing_article(title):
+@@ -202,12 +204,13 @@ def parse_lookup_string(uniqueids):
+ def run():
+     params = get_params(sys.argv[1:])
+     enddir = True
++    succeeded = True
+     if 'action' in params:
+         settings = ADDON_SETTINGS if not params.get('pathSettings') else \
+             PathSpecificSettings(json.loads(params['pathSettings']), lambda msg: log(msg, xbmc.LOGWARNING))
+         action = params["action"]
+         if action == 'find' and 'title' in params:
+-            search_for_movie(params["title"], params.get("year"), params['handle'], settings)
++            succeeded = search_for_movie(params["title"], params.get("year"), params['handle'], settings)
+         elif action == 'getdetails' and ('url' in params or 'uniqueIDs' in params):
+             unique_ids = parse_lookup_string(params.get('uniqueIDs') or params.get('url'))
+             enddir = not get_details(unique_ids, params['handle'], settings, fail_silently='uniqueIDs' in params)
+@@ -218,7 +221,7 @@ def run():
+     else:
+         log("No action in 'params' to act on", xbmc.LOGWARNING)
+     if enddir:
+-        xbmcplugin.endOfDirectory(params['handle'])
++        xbmcplugin.endOfDirectory(params['handle'], succeeded=succeeded)
+ 
+ if __name__ == '__main__':
+     run()
+diff --git a/addons/metadata.tvshows.themoviedb.org.python/lib/api/tmdb.py b/addons/metadata.tvshows.themoviedb.org.python/lib/api/tmdb.py
+index 65ccebc78687038d79834140ff8e3399fd1edf2f..50d6eebb48ca839a64dd4a66841cca17e271bdab 100644
+--- a/addons/metadata.tvshows.themoviedb.org.python/lib/api/tmdb.py
++++ b/addons/metadata.tvshows.themoviedb.org.python/lib/api/tmdb.py
+@@ -89,6 +89,8 @@ class TmdbApi:
+         self._img_lang = '{},null'.format(img_lang) if img_lang == 'en' \
+             else '{},en,null'.format(img_lang)
+         self._is_english = self._lang.startswith('en')
++        # Hades: a request failed, rather than being answered with nothing
++        self.failed = False
+ 
+     def search_shows(self, title, year=''):
+         """Search results for a title, narrowed by first-air year if given."""
+@@ -366,4 +368,5 @@ class TmdbApi:
+                 log.info('TMDB GET {}: not found'.format(path))
+             else:
+                 log.error('TMDB GET {} failed: {}'.format(path, exc))
++                self.failed = True
+             return None
+diff --git a/addons/metadata.tvshows.themoviedb.org.python/lib/scraper.py b/addons/metadata.tvshows.themoviedb.org.python/lib/scraper.py
+index ac81d130eed2f8e194e9bf16e89e280cf5a35d8e..47c6ad1c0b3cfb04e91a6141331b177ee72e0e24 100644
+--- a/addons/metadata.tvshows.themoviedb.org.python/lib/scraper.py
++++ b/addons/metadata.tvshows.themoviedb.org.python/lib/scraper.py
+@@ -186,7 +186,8 @@ def _find(handle, api, params, _settings):
+             handle=handle, url=str(show_id),
+             listitem=li, isFolder=True,
+         )
+-    xbmcplugin.endOfDirectory(handle)
++    # Hades: Kodi tells a search that failed from one that found nothing
++    xbmcplugin.endOfDirectory(handle, succeeded=bool(results) or not api.failed)
+ 
+ 
+ def _getdetails(handle, api, params, settings):
