@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:00:57 +0000
+Subject: [PATCH] [Hades][DV] Take the enhancement layer four samples to a
+ texel
+
+Where the pass that packs a native picture also makes its luma, it read
+the enhancement layer as the vertical pass of the composer left it, and
+filtered its columns itself: eight fetches for every odd pixel, and as
+long for the even one beside it, which a GPU draws with it.
+
+libplacebo-9995 makes the samples of the layer in a pass of their own, four
+to a texel (PL_DOVI_CCM_LAYER_TEXELS): the packing takes one texel and
+picks its component. It asks for that form of the composer
+(PL_DOVI_CCM_LUMA_READ 2): with an older libplacebo, or a layer of more
+bits than half floats hold, the luma is drawn in a pass of its own, as it
+was before the packing made it.
+
+The same integers: the pictures of the render tests keep every byte.
+---
+ tools/dvbridge/dvbridge_render.c | 20 +++++++++----------
+ tools/dvbridge/dvbridge_source.c | 33 +++++++++-----------------------
+ tools/dvbridge/dvbridge_source.h |  9 ++++-----
+ 3 files changed, 23 insertions(+), 39 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 96188af5eb628f9429ff79664fd18ddf815a4288..e20e26453d49a9b4462f21ed1752f62593b62adf 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -1723,13 +1723,13 @@ static void time_render(struct dvbridge_renderer *r, struct pl_render_params *pa
+ static bool render_image(struct dvbridge_renderer *r, const struct pl_frame *image, const struct pl_frame *target,
+                          struct pl_render_params *params)
+ {
+-#ifdef PL_DOVI_CCM_LUMA_READ
++#if defined(PL_DOVI_CCM_LUMA_READ) && PL_DOVI_CCM_LUMA_READ >= 2
+     params->dovi_ccm_luma_in_reader = !r->luma_apart && params->dovi_ccm;
+ #endif
+     time_render(r, params);
+     if (pl_render_image(r->renderer, image, target, params))
+         return true;
+-#ifdef PL_DOVI_CCM_LUMA_READ
++#if defined(PL_DOVI_CCM_LUMA_READ) && PL_DOVI_CCM_LUMA_READ >= 2
+     if (!params->dovi_ccm_luma_in_reader)
+         return false;
+     pl_renderer_reset_errors(r->renderer, NULL);
+@@ -2152,7 +2152,7 @@ static int own_luma(const struct dvbridge_renderer *r, const struct pl_frame *so
+         return LUMA_DRAWN;
+     if (scaled(g))
+         return LUMA_ROWS;
+-#ifdef PL_DOVI_CCM_LUMA_READ
++#if defined(PL_DOVI_CCM_LUMA_READ) && PL_DOVI_CCM_LUMA_READ >= 2
+     const pl_tex y = source->planes[0].texture;
+     const struct pl_frame *el = r->residual_drawn ? source->enhancement_layer : NULL;
+     const pl_tex e = el ? el->planes[0].texture : NULL;
+@@ -2166,11 +2166,14 @@ static int own_luma(const struct dvbridge_renderer *r, const struct pl_frame *so
+ #endif
+ }
+ 
+-#ifdef PL_DOVI_CCM_LUMA_READ
++#if defined(PL_DOVI_CCM_LUMA_READ) && PL_DOVI_CCM_LUMA_READ >= 2
+ /* ... from what libplacebo's composer says it makes it from; false where it drew it */
+ static bool own_codes_of(struct dvbridge_renderer *r, const struct pl_dovi_ccm_luma *from)
+ {
+-    if (!from->base || from->base_comp || from->depth != 12 || from->layer_read == PL_DOVI_CCM_LAYER_SAME)
++    /* (the enhancement layer as the composer holds it, four samples to a texel; a layer of the base layer's size, or
++     * one of more bits than half floats hold: the composer draws the luma) */
++    if (!from->base || from->base_comp || from->depth != 12 ||
++        (from->layer_read != PL_DOVI_CCM_LAYER_NONE && from->layer_read != PL_DOVI_CCM_LAYER_TEXELS))
+         return false;
+     r->own_codes = (struct dvbridge_source_codes){
+         .base = pl_opengl_unwrap(r->gpu, from->base, NULL, NULL, NULL),
+@@ -2178,9 +2181,6 @@ static bool own_codes_of(struct dvbridge_renderer *r, const struct pl_dovi_ccm_l
+         .layer = from->layer ? pl_opengl_unwrap(r->gpu, from->layer, NULL, NULL, NULL) : 0,
+         .base_scale = from->base_scale,
+         .base_max = from->base_max,
+-        .table_last = from->table_last,
+-        .layer_last = from->layer_last,
+-        .layer_linear = from->layer_read == PL_DOVI_CCM_LAYER_COLUMNS_LINEAR,
+     };
+     return r->own_codes.base && r->own_codes.table && (!from->layer || r->own_codes.layer);
+ }
+@@ -2261,7 +2261,7 @@ static bool render_source(struct dvbridge_renderer *r, const struct pl_frame *so
+     /* Hades: the direct way packs a picture that nothing else reads: its luma is made by that pass, not drawn for it
+      * in a pass over the whole picture (own_luma()) */
+     r->own_luma = target && !reuse ? own_luma(r, source, geometry) : LUMA_DRAWN;
+-#ifdef PL_DOVI_CCM_LUMA_READ
++#if defined(PL_DOVI_CCM_LUMA_READ) && PL_DOVI_CCM_LUMA_READ >= 2
+     struct pl_dovi_ccm_luma from = {0};
+     if (r->own_luma == LUMA_CODES)
+         params.dovi_ccm_luma = &from;
+@@ -2298,7 +2298,7 @@ static bool render_source(struct dvbridge_renderer *r, const struct pl_frame *so
+     own_size(geometry, at);
+     r->pack_x = at[0];
+     r->pack_y = at[1];
+-#ifdef PL_DOVI_CCM_LUMA_READ
++#if defined(PL_DOVI_CCM_LUMA_READ) && PL_DOVI_CCM_LUMA_READ >= 2
+     /* Hades: (the composer drew the luma itself where that is not a look-up of codes: a base layer in BT.1886) */
+     if (r->own_luma == LUMA_CODES && !(ok && own_codes_of(r, &from)))
+         r->own_luma = LUMA_DRAWN;
+diff --git a/tools/dvbridge/dvbridge_source.c b/tools/dvbridge/dvbridge_source.c
+index 0cd820a5e10d7b9388892eecaa16e14d0285c8aa..c020921f6c5160ca2530c8273a5e8bf96f7d814a 100644
+--- a/tools/dvbridge/dvbridge_source.c
++++ b/tools/dvbridge/dvbridge_source.c
+@@ -1165,8 +1165,8 @@ static const char PACK[] =
+     CCM_END
+ 
+ /* the composer's luma, ccm_luma() of libplacebo's renderer.c (libplacebo-9930): the code s of the base layer through
+- * its mapping, and with an enhancement layer (layer_plane: its luma at the rows of the base layer) the residual of
+- * its code between the columns, annex B.3; the sum v rounded to the 12 bits of the picture (5.4.3.3) */
++ * its mapping, and with an enhancement layer (layer_plane: its luma at the samples of the base layer, annex B.3, four
++ * to a texel) the residual of its code; the sum v rounded to the 12 bits of the picture (5.4.3.3) */
+ #define OWN_CODES                                                                                 \
+     "uniform highp sampler2D luma_table;\n"                                                       \
+     "uniform float base_scale;\n"                                                                 \
+@@ -1186,24 +1186,13 @@ static const char PACK_CODES[] = PACK_OWN(
+     "}\n");
+ static const char PACK_LAYER[] = PACK_OWN(
+     OWN_CODES
+-    "uniform highp sampler2D layer_plane;\n"
+-    "uniform int layer_last, layer_linear, table_last;\n"
+-    "int column(int n, int y)\n"
+-    "{\n"
+-    "    return int(texelFetch(layer_plane, ivec2(clamp(n, 0, layer_last), y), 0).r) & 0xFFFF;\n"
+-    "}\n"
++    "uniform highp sampler2D layer_plane;\n" /* PL_DOVI_CCM_LAYER_TEXELS */
+     "int own_luma(ivec2 q)\n"
+     "{\n"
+-    "    int n = q.x >> 1, e;\n"
+-    "    if ((q.x & 1) == 0)\n"
+-    "        e = column(n, q.y);\n"
+-    "    else if (layer_linear != 0)\n"
+-    "        e = (column(n, q.y) + column(n + 1, q.y) + 1) >> 1;\n"
+-    "    else\n"
+-    "        e = clamp((22 * column(n - 3, q.y) + 94 * column(n - 2, q.y) - 524 * column(n - 1, q.y) +\n"
+-    "                   2456 * column(n, q.y) + 2456 * column(n + 1, q.y) - 524 * column(n + 2, q.y) +\n"
+-    "                   94 * column(n + 3, q.y) + 22 * column(n + 4, q.y) + 2048) >> 12, 0, 65535);\n"
+-    "    int v = mapped(q) + int(texelFetch(luma_table, ivec2(min(e, table_last), 3), 0).r);\n"
++    "    vec4 t = texelFetch(layer_plane, q >> 1, 0);\n"
++    "    vec2 r = (q.x & 1) == 0 ? t.xy : t.zw;\n"
++    "    int e = int((q.y & 1) == 0 ? r.x : r.y);\n"
++    "    int v = mapped(q) + int(texelFetch(luma_table, ivec2(e, 3), 0).r);\n"
+     "    return " OWN_ROUND ";\n"
+     "}\n");
+ /* the luma of a picture that is scaled, from the columns of 1s (luma_plane): what 2s writes */
+@@ -2413,7 +2402,7 @@ struct dvbridge_source_packer {
+         GLint luma, chroma, picture, active, black, words, count, flip, lift, bright;
+     } ou[4]; /* (3: from the columns of a picture made larger, few_program[3]) */
+     struct {
+-        GLint table, base_scale, base_max, layer, layer_last, layer_linear, table_last;
++        GLint table, base_scale, base_max, layer;
+     } own_codes[2];
+     struct {
+         GLint table, last_row, code_max;
+@@ -2815,8 +2804,7 @@ static struct dvbridge_source_packer *create_packer(bool allow_quad)
+         static const char *const text[3] = {PACK_CODES, PACK_LAYER, PACK_ROWS};
+         static const char *const own[] = {"luma_plane", "chroma_rows", "picture_rect", "active_rect", "black",
+             "metadata_words", "packet_count", "flip_y", "black_lift", "brighter"};
+-        static const char *const codes[] = {"luma_table", "base_scale", "base_max", "layer_plane", "layer_last",
+-                                            "layer_linear", "table_last"};
++        static const char *const codes[] = {"luma_table", "base_scale", "base_max", "layer_plane"};
+         static const char *const left[] = {"table", "last_row", "code_max"};
+         _Static_assert(sizeof(p->ou[0]) == COUNT(own) * sizeof(GLint), "own luma uniforms");
+         _Static_assert(sizeof(p->own_codes[0]) == COUNT(codes) * sizeof(GLint), "own luma uniforms");
+@@ -4696,9 +4684,6 @@ bool dvbridge_source_pack_own(struct dvbridge_source_packer *p, const struct dvb
+         if (form == 1) {
+             bind(p, 3, codes->layer);
+             glUniform1i(p->own_codes[1].layer, 3);
+-            glUniform1i(p->own_codes[1].layer_last, codes->layer_last);
+-            glUniform1i(p->own_codes[1].layer_linear, codes->layer_linear);
+-            glUniform1i(p->own_codes[1].table_last, codes->table_last);
+         }
+     } else if (form == 3) {
+         bind(p, 2, p->few_table[1]);
+diff --git a/tools/dvbridge/dvbridge_source.h b/tools/dvbridge/dvbridge_source.h
+index 09ab324584d6c89de3cbd861a187b0472aa849f3..fcec953669fedd1a74c6a8c73b026f3a553a9c2b 100644
+--- a/tools/dvbridge/dvbridge_source.h
++++ b/tools/dvbridge/dvbridge_source.h
+@@ -293,17 +293,16 @@ bool dvbridge_source_pack(struct dvbridge_source_packer *packer,
+  * it, in place of reading a texture that a pass over the whole picture wrote for it (that pass, and its texture, are
+  * then not made). codes: the composer's luma from what libplacebo's composer makes it from
+  * (pl_render_params.dovi_ccm_luma, libplacebo-9989: base, the plane of the base layer; table, its mapping in row 0
+- * and the residual in row 3; layer, 0 or the luma of the enhancement layer at the rows of the base layer, between
+- * whose columns it is filtered), with the arithmetic of the composer (clause 5.4 and annex B.3 of ETSI GS CCM 001, in
+- * integers): the same codes. NULL: the luma of the last dvbridge_source_scale_from() that left it (its rows by their
++ * and the residual in row 3; layer, 0 or the luma of the enhancement layer at the samples of the base layer, four to a
++ * texel, PL_DOVI_CCM_LAYER_TEXELS), with the arithmetic of the composer (clause 5.4 of ETSI GS CCM 001, of whole
++ * numbers): the same codes. NULL: the luma of the last dvbridge_source_scale_from() that left it (its rows by their
+  * weights, as the pass it does not draw makes them). can: its programs were made and no pack so failed on this GPU;
+  * false: not packed (the caller has the luma drawn). */
+ #define DVBRIDGE_SOURCE_OWN_LUMA 1
+ struct dvbridge_source_codes {
+     unsigned base, table, layer; /* GL textures */
+     float base_scale;
+-    int base_max, table_last, layer_last;
+-    bool layer_linear; /* from the two nearest columns (PL_DOVI_CCM_LAYER_COLUMNS_LINEAR) */
++    int base_max;
+ };
+ bool dvbridge_source_can_own_luma(const struct dvbridge_source_packer *packer);
+ bool dvbridge_source_pack_own(struct dvbridge_source_packer *packer, const struct dvbridge_source_params *params,
