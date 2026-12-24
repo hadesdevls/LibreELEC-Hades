@@ -211,7 +211,7 @@ int main()
   out.m_outputHandover.lowLatency = true;
   Check(route() == Route::DV_LOW_LATENCY, "... and that Hades maps");
   out.m_outputHandover.tunnel = true;
-  Check(route() == Route::AS_IT_IS, "HDR over the tunnel is not mapped");
+  Check(route() == Route::HDR_TUNNEL, "HDR over the tunnel goes out bit for bit");
   out.m_outputHandover = {};
   out.m_dvMenus = true;
   Check(route() == Route::AS_IT_IS, "the menus in Dolby Vision are no video of it");

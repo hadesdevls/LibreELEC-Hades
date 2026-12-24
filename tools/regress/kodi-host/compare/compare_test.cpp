@@ -64,14 +64,29 @@ int main()
   {
     bool seen = false;
     for (const Route r : {Route::DV_STANDARD, Route::DV_LOW_LATENCY, Route::DV_AS_HDR10, Route::DV_AS_SDR,
-                          Route::HDR10_ADAPTED, Route::HDR_AS_SDR})
+                          Route::HDR10_ADAPTED, Route::HDR_AS_SDR, Route::AS_IT_IS})
       seen = seen || C::Reaches(r, id);
     somewhere = somewhere && seen;
-    nowhere = nowhere && !C::Reaches(Route::AS_IT_IS, id);
+    // (3.0: but how a 4:3 video fills the screen, which is where the picture goes and not what is in it)
+    nowhere = nowhere && C::Reaches(Route::HDR_TUNNEL, id) == (id == "videoplayer.stretch43");
     unknown = unknown && C::Reaches(Route::UNKNOWN, id);
   }
   Check(somewhere, "every setting that a profile can give reaches the picture in some output");
-  Check(nowhere, "none reaches a picture that goes out as it is");
+  Check(nowhere, "none reaches a picture that goes out bit for bit in the transport of Dolby Vision");
+  // (3.0) what a picture is given besides being drawn as it is (VideoRenderers/PictureExtras.h), by who draws it
+  const auto reached = [](Route r)
+  {
+    std::string text;
+    for (const char* id : {"hadeschromaedges", "hadesdeband", "hadessharpness"})
+      text += C::Reaches(r, std::string("videoscreen.") + id) ? '1' : '0';
+    return text;
+  };
+  Check(reached(Route::AS_IT_IS) == "111", "a picture drawn as it is: its edges, its bands and its sharpness");
+  Check(reached(Route::DV_STANDARD) == "000" && reached(Route::DV_LOW_LATENCY) == "000", "native Dolby Vision: none");
+  Check(reached(Route::DV_AS_HDR10) == "001" && reached(Route::DV_AS_SDR) == "001",
+        "Dolby Vision rebuilt: its sharpness (its chroma is as its specification says)");
+  Check(reached(Route::HDR10_ADAPTED) == "101" && reached(Route::HDR_AS_SDR) == "101",
+        "HDR mapped: its edges and its sharpness");
   Check(unknown, "any may, where the output is not known");
   Check(!C::Reaches(Route::UNKNOWN, "audiooutput.volumesteps"), "a setting that is not of the picture never does");
 

@@ -181,8 +181,8 @@ int main()
     for (size_t i = 0; i < P::Settings().size(); ++i)
       all += (i ? "+" : "") + P::Settings()[i] + "=1";
     Need(Reads(all), "a profile of every setting that a profile sets is read");
-    Need(P::Settings().size() == P::MAX_SETTINGS && P::Settings().size() == 15,
-         "a profile sets each of the 15 settings at most once (MAX_SETTINGS)");
+    Need(P::Settings().size() == P::MAX_SETTINGS && P::Settings().size() == 19,
+         "a profile sets each of the 19 settings at most once (MAX_SETTINGS)");
     Need(!Reads(std::string(P::MAX_TEXT + 1, 'v')), "a text longer than the limit is refused");
   }
 
@@ -212,7 +212,17 @@ int main()
     Need(Takes(list, unknown) == 4, "a display not known is no display of a profile");
     Need(Takes(list, Video(P::Kind::HDR10PLUS, 1000)) == 4, "HDR10+ is not HDR10");
     Need(Takes(list, Video(P::Kind::HLG, 0)) == 4, "HLG takes \"any HDR\"");
-    Need(Takes(list, Video(P::Kind::SDR, 1000)) == -1, "SDR takes none, not even \"any HDR\"");
+    Need(Takes(list, Video(P::Kind::SDR, 1000)) == -1, "SDR takes none of those, not even \"any HDR\"");
+    // (3.0) a profile for SDR videos
+    const std::vector<P::Profile> sdr = *P::Parse(
+        "v1;Old series,sdr,*,*,videoscreen.hadesdeband=0+videoscreen.hadessharpness=30+videoplayer.stretch43=7"
+        ";Any HDR,any,*,*,videoscreen.hadeschromaedges=0");
+    Need(Takes(sdr, Video(P::Kind::SDR, 0)) == 0 && Takes(sdr, Video(P::Kind::HDR10, 1000)) == 1 &&
+             Takes(sdr, Video(P::Kind::HLG, 0)) == 1 && Takes(sdr, Video(P::Kind::DV8, 1000)) == 1,
+         "\"SDR\" is every SDR video and no other");
+    Need(P::Serialize(sdr) == "v1;Old series,sdr,*,*,videoscreen.hadesdeband=0+videoscreen.hadessharpness=30"
+                              "+videoplayer.stretch43=7;Any HDR,any,*,*,videoscreen.hadeschromaedges=0",
+         "... and is written as it is read");
     const std::vector<P::Profile> p7 = *P::Parse("v1;P7,dv7,*,*,videoscreen.hadesdvexpand=1");
     Need(Takes(p7, Video(P::Kind::DV7, 1000)) == 0 && Takes(p7, Video(P::Kind::DV8, 1000)) == -1 &&
              Takes(p7, Video(P::Kind::DV5, 1000)) == -1,
