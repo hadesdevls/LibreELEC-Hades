@@ -127,8 +127,10 @@ namespace Hades.Installer
         public List<string> LeftOut = new List<string>(); // the oldest starts, for want of room
         public List<Patch> Patches = new List<Patch>();
         internal DiagItem Folder;
-        // (an update: what became of the choices of the old boot menus, which the same panel tells: BootMenus)
+        // (an update: what became of the choices of the old boot menus, which the same panel tells: BootMenus; and of the files
+        // beside them, whose patches are the first of Patches)
         public BootKept Boot;
+        public BootFiles Chosen;
 
         internal DiagKeep Fail(Outcome state, Cause why, string detail)
         {
@@ -351,6 +353,18 @@ namespace Hades.Installer
             return folder;
         }
 
+        // What a file holds, into item.Data. False: its chain is not whole, or not as long as its size says
+        internal static bool ReadFile(Fat16 fat, DiagItem item)
+        {
+            item.Data = new byte[0];
+            if (item.Size == 0) return true;
+            int needed = (int)((item.Size + fat.ClusterBytes - 1) / fat.ClusterBytes);
+            List<int> clusters = fat.Chain(item.First, needed);
+            if (clusters == null || clusters.Count != needed) return false;
+            item.Data = Gather(fat, clusters, item.Size);
+            return true;
+        }
+
         static byte[] Gather(Fat16 fat, List<int> chain, long length)
         {
             var data = new byte[length];
@@ -381,14 +395,7 @@ namespace Hades.Installer
                 }
                 long size = item.Size;
                 if (size > MostBytes - bytes) throw new TooLargeException();
-                if (size == 0) item.Data = new byte[0];
-                else
-                {
-                    int needed = (int)((size + fat.ClusterBytes - 1) / fat.ClusterBytes);
-                    List<int> clusters = fat.Chain(item.First, needed);
-                    if (clusters == null || clusters.Count != needed) { ++keep.Damaged; continue; }
-                    item.Data = Gather(fat, clusters, size);
-                }
+                if (!ReadFile(fat, item)) { ++keep.Damaged; continue; }
                 bytes += size;
                 folder.Items.Add(item);
             }
@@ -435,7 +442,7 @@ namespace Hades.Installer
             }
         }
 
-        static void Link(ushort[] table, List<int> chain)
+        internal static void Link(ushort[] table, List<int> chain)
         {
             for (int k = 0; k < chain.Count; ++k) table[chain[k]] = k + 1 < chain.Count ? (ushort)chain[k + 1] : (ushort)0xFFFF;
         }
@@ -449,7 +456,7 @@ namespace Hades.Installer
 
         // The entries of an item as they go into its new directory: the parts of its long name as they were, and its
         // own entry with its new first cluster.
-        static byte[] EntriesOf(DiagItem item)
+        internal static byte[] EntriesOf(DiagItem item)
         {
             var e = new byte[item.Names.Length + 32];
             Buffer.BlockCopy(item.Names, 0, e, 0, item.Names.Length);
@@ -510,7 +517,7 @@ namespace Hades.Installer
         }
 
         // Where in a directory "count" entries in a row are free (never used, or deleted); -1: nowhere.
-        static int FreeRun(byte[] dir, int count)
+        internal static int FreeRun(byte[] dir, int count)
         {
             int run = 0;
             for (int e = 0; e < dir.Length / 32; ++e)
@@ -538,15 +545,31 @@ namespace Hades.Installer
             return n;
         }
 
-        static Patch Make(long offset, byte[] bytes)
+        internal static Patch Make(long offset, byte[] bytes, bool layered = false)
         {
             var p = new Patch();
             p.Offset = offset;
             p.Bytes = bytes;
+            p.Layered = layered;
             return p;
         }
 
-        static void Apply(List<Patch> patches, byte[] buffer, long bufferOffset)
+        // The patches of the FATs: from the first entry that changes to the last, in both copies
+        internal static List<Patch> Tables(Fat16 image, ushort[] table, long systemStart, bool layered = false)
+        {
+            var patches = new List<Patch>();
+            int low = -1, high = -1;
+            for (int c = 0; c < table.Length; ++c)
+                if (table[c] != image.Table[c]) { if (low < 0) low = c; high = c; }
+            if (low < 0) return patches;
+            var span = new byte[2 * (high - low + 1)];
+            for (int c = low; c <= high; ++c) { span[2 * (c - low)] = (byte)table[c]; span[2 * (c - low) + 1] = (byte)(table[c] >> 8); }
+            for (int copy = 0; copy < image.Fats; ++copy)
+                patches.Add(Make(systemStart + image.FatAt + (long)copy * image.FatSectors * Fat16.Sector + 2L * low, (byte[])span.Clone(), layered));
+            return patches;
+        }
+
+        internal static void Apply(List<Patch> patches, byte[] buffer, long bufferOffset)
         {
             foreach (Patch p in patches)
             {
@@ -671,14 +694,7 @@ namespace Hades.Installer
                 Build(folder, 0, table, clusters, cb);
 
                 var mine = new List<Patch>();
-                // the FATs: from the first entry that changes to the last, in both copies
-                int low = -1, high = -1;
-                for (int c = 0; c < table.Length; ++c)
-                    if (table[c] != image.Table[c]) { if (low < 0) low = c; high = c; }
-                var span = new byte[2 * (high - low + 1)];
-                for (int c = low; c <= high; ++c) { span[2 * (c - low)] = (byte)table[c]; span[2 * (c - low) + 1] = (byte)(table[c] >> 8); }
-                for (int copy = 0; copy < image.Fats; ++copy)
-                    mine.Add(Make(systemStart + image.FatAt + (long)copy * image.FatSectors * Fat16.Sector + 2L * low, (byte[])span.Clone()));
+                mine.AddRange(Tables(image, table, systemStart));
                 // the entries of the folder in the root directory
                 mine.Add(Make(systemStart + image.RootAt + 32L * slot, EntriesOf(folder)));
                 // the clusters, a run of them in a row as one patch
@@ -824,23 +840,24 @@ namespace Hades.Installer
             return null;
         }
 
-        // What an update keeps of hades-diag, for a partition that is open (Operations.Update). Never throws.
+        // What an update keeps of hades-diag, and of what a person chose that is in files of its own (BootFiles), for a partition
+        // that is open (Operations.Update). Never throws.
         public static DiagKeep Prepare(ImagePlan plan, Stream partition, long length, List<Patch> others)
         {
-            try
+            Func<byte[]> imageStart = delegate
             {
-                return Keep(Reader(partition, length), length, delegate
-                {
-                    byte[] boot = Engine.SystemStart(plan, Fat16.Sector);
-                    long dataAt = ((long)Fat16.U16(boot, 14) + (long)boot[16] * Fat16.U16(boot, 22)) * Fat16.Sector + Fat16.U16(boot, 17) * 32L;
-                    if (dataAt < Fat16.Sector || dataAt > (16L << 20) || dataAt > plan.System.Size) return boot;
-                    return Engine.SystemStart(plan, (int)dataAt);
-                }, plan.System.Size, plan.System.Start, others, Reserve);
-            }
-            catch (Exception e)
-            {
-                return new DiagKeep().Fail(DiagKeep.Outcome.Unknown, DiagKeep.Cause.Failed, e.Message);
-            }
+                byte[] boot = Engine.SystemStart(plan, Fat16.Sector);
+                long dataAt = ((long)Fat16.U16(boot, 14) + (long)boot[16] * Fat16.U16(boot, 22)) * Fat16.Sector + Fat16.U16(boot, 17) * 32L;
+                if (dataAt < Fat16.Sector || dataAt > (16L << 20) || dataAt > plan.System.Size) return boot;
+                return Engine.SystemStart(plan, (int)dataAt);
+            };
+            BootFiles chosen = BootFiles.Keep(Reader(partition, length), length, imageStart, plan.System.Size, plan.System.Start, others);
+            var before = new List<Patch>(others);
+            before.AddRange(chosen.Patches);
+            DiagKeep keep = Keep(Reader(partition, length), length, imageStart, plan.System.Size, plan.System.Start, before, Reserve);
+            keep.Patches.InsertRange(0, chosen.Patches);
+            keep.Chosen = chosen;
+            return keep;
         }
 
         // After the partition has been written and read back: the folder, read from it, is what was kept. Never throws.

@@ -8074,7 +8074,8 @@ def command_diagnostics(args):
 # The system partition of a drive written again from an image, whole, as an update of the installer for Windows writes it
 # (Operations.Update): its storage is not touched. What the drive has of its own goes on: the serial number of the
 # partition, the storage that its menus name, how long they wait and the options of the display that are on in them
-# (BootMenus.cs), its key of Secure Boot, the switch of the diagnostics and what they saved.
+# (BootMenus.cs), the files of what a person chose of the other systems of the PC (CHOSEN), its key of Secure Boot, the
+# switch of the diagnostics and what they saved.
 
 BOOT_WAITS = ((b'\nTIMEOUT ', 3, b'\n'), (b'\nset timeout="', 2, b'"'),
               (b'\nSAY Wait for run mode to start automatically in ', 13, b'\n'))
@@ -8218,6 +8219,50 @@ def write_system(image, fd, start, size, patches, progress=None):
     return digest.hexdigest(), back.hexdigest()
 
 
+# What LibreELEC Hades keeps in files of that partition because a person chose it, as BootFiles of BootMenus.cs: the other
+# systems of the PC that they allowed and the menu of the systems of the PC, each in two copies of which one is enough
+# (hades-verity), and the boot menus as plain text. The system makes its menu from them again at its next start, and takes
+# one for a choice only where it is whole, and with Secure Boot signed, as at every start.
+CHOSEN = (('hades-boot-allowed', 'hades-boot-allowed.2'), ('hades-systems', 'hades-systems.2'), ('hades-text',))
+CHOSEN_MOST = 64 << 10  # (bytes of one)
+
+
+def chosen_files(files):
+    '''Those files of a system partition (SystemFiles): ({name: bytes}, whether there is one of which no copy can be read).'''
+    out, lost = {}, False
+    for copies in CHOSEN:
+        there = [e for e in map(files.find, copies) if e is not None and not e.folder]
+        got = {e.name: files.data(e.name, CHOSEN_MOST) if e.size else b'' for e in there}
+        got = {n: x for n, x in got.items() if x is not None}
+        out.update(got)
+        lost |= bool(there) and not got
+    return out, lost
+
+
+def put_back(folder, name, data):
+    '''A file that the system partition of before had, into the new one, and read back. Raises OSError.'''
+    path = os.path.join(folder, name)
+    with open(path, 'xb') as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+        os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    if _read_bytes(path, len(data) + 1) != data:
+        raise OSError(errno.EIO, F('What was read back of {0} is not what was written.', name))
+
+
+def chosen_back(chosen, point):
+    '''The files of chosen_files into the new system partition, mounted at point: whether a copy of each is there.'''
+    back = set()
+    for name, data in chosen.items():
+        try:
+            put_back(point, name, data)
+            back.add(name)
+        except OSError as e:
+            log(f'repair: {name}: {e}')
+    return all(back & set(copies) for copies in CHOSEN if set(chosen) & set(copies))
+
+
 def diagnostics_back(tree, point):
     '''What the diagnostics had saved (fat_folder), into the new system partition mounted at point, each file read back; the
     newest starts first, while there is room for them. (files written, starts for which there was none.)'''
@@ -8233,13 +8278,7 @@ def diagnostics_back(tree, point):
         if isinstance(x, dict):
             os.makedirs(path, exist_ok=True)
             return sum(put(path, n, y) for n, y in x.items())
-        with open(path, 'xb') as f:
-            f.write(x)
-            f.flush()
-            os.fsync(f.fileno())
-            os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-        if _read_bytes(path, len(x) + 1) != x:
-            raise OSError(errno.EIO, F('What was read back of {0} is not what was written.', name))
+        put_back(folder, name, x)
         return 1
 
     top = os.path.join(point, DIAG_FOLDER)
@@ -8277,11 +8316,12 @@ def command_repair(args):
     try:
         serial, fs, _ = hades_marks(read, found)
         cert = sb_disk_cert(lambda o, n: read(system[0] + o, n), system[1])
-        menus, switch, saved, unread, old = (None, None), None, None, 0, None
+        menus, switch, saved, unread, old, chosen, lost = (None, None), None, None, 0, None, {}, False
         try:
             files = SystemFiles(lambda o, n: read(system[0] + o, n), system[1])
             menus = tuple(files.data(n, 256 * 1024) for n in ('syslinux.cfg', 'EFI/BOOT/grub.cfg'))
             switch, old = read_switch(files.fat.root)[0], files.version()
+            chosen, lost = chosen_files(files)
             saved, unread = fat_folder(files, DIAG_FOLDER)
         except (OSError, ValueError, struct.error, IndexError) as e:
             log(f'repair: the partition of before: {e}')
@@ -8325,7 +8365,7 @@ def command_repair(args):
         say(F('{0} is not the newest release ({1}). Going back on a drive that has a newer one may lose settings that only the '
               'newer one knows.', facts.version[0] if facts.version else facts.name, old[0]))
     log(f'repair: with {facts.version}, {d.path} ({d.size} bytes, {d.model or "no model"}, serial {d.serial or "none"}), which has '
-        f'{old}: wait {choices.wait}, options {choices.options}, diagnostics {diagnostics}, Secure Boot '
+        f'{old}: wait {choices.wait}, options {choices.options}, files {sorted(chosen)}, diagnostics {diagnostics}, Secure Boot '
         f'{key.short() if key else "no"}; {len(patches)} patches')
     # Translators: what the person types to confirm: a word, or two, in capitals where the language has them; at most 20 characters
     word = T('UPDATE')
@@ -8354,18 +8394,27 @@ def command_repair(args):
         raise Stop(T('What was read back does NOT match the image: the drive may be failing. Do not use it; write it '
                      'again, or use another drive.'))
     said = ''
-    if saved:
+    if saved or chosen:
         try:
             with Mounted(sys_part.path, sys_part.dev, 'vfat', False) as new:
-                count, left = diagnostics_back(saved, new.point)
-            said = sentences(P(count, 'What its diagnostics had saved (the folder hades-diag, {0} file) is in the new system '
-                                      'partition, checked file by file.',
-                               'What its diagnostics had saved (the folder hades-diag, {0} files) is in the new system partition, '
-                               'checked file by file.'),
-                             F('There was no room for its oldest starts, which are lost: {0}.', left) if left else '')
+                if not chosen_back(chosen, new.point):
+                    lost = True
+                chosen = {}
+                if saved:
+                    count, left = diagnostics_back(saved, new.point)
+                    said = sentences(P(count, 'What its diagnostics had saved (the folder hades-diag, {0} file) is in the new system '
+                                              'partition, checked file by file.',
+                                       'What its diagnostics had saved (the folder hades-diag, {0} files) is in the new system partition, '
+                                       'checked file by file.'),
+                                     F('There was no room for its oldest starts, which are lost: {0}.', left) if left else '')
         except (OSError, Stop) as e:
-            log(f'repair: hades-diag: {e}')
-            said = T('What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.')
+            log(f'repair: what the partition of before had: {e}')
+            lost = lost or bool(chosen)
+            if saved:
+                said = T('What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost.')
+    if lost:
+        said = sentences(T('What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > '
+                           'LibreELEC > System. Everything else is as it was.'), said)
     if unread:
         said = sentences(said, P(unread, '{0} file or folder could not be read on the old partition, and is lost.',
                                  '{0} files or folders could not be read on the old partition, and are lost.'))
@@ -16048,6 +16097,11 @@ def _fat_pieces(tree, size, spc=1, same=True):
     return [(0, bytes(boot)), (SECTOR, fat), ((1 + fat_sectors) * SECTOR, fat if same else fat[:-2] + b'\0\0')] + out
 
 
+def _fat_places(raw, cluster):
+    '''Where the two FATs of a system partition of _fat_pieces say what follows a cluster.'''
+    return [(1 + copy * _u16(raw, 22)) * SECTOR + 2 * cluster for copy in (0, 1)]
+
+
 def _menus(fs, features=True, wait='05', options=(), hides=True, extra=''):
     '''(syslinux.cfg, grub.cfg) as those of an image (scripts/mkimage): their 8 entries, the 4 that name the storage fs.'''
     first = BOOT_FEATURE.decode() if features else '# hades-features: storage-anywhere other-disks-hidden\n'
@@ -16450,6 +16504,39 @@ def selftest_repair(t):
         f'{DIAG_FOLDER}/2026-12-20_a/.filtered': b'7\n', f'{DIAG_FOLDER}/2026-12-20_a/x': b'1' * 100,
         f'{DIAG_FOLDER}/2026-12-21_b/x': b'2',
         f'{DIAG_FOLDER}/README.txt': b'r'})
+
+    chosen = {'hades-boot-allowed': b'a' * 1300, 'hades-boot-allowed.2': b'b' * 1300, 'hades-systems': b'c' * 400,
+              'hades-systems.2': b'd' * 400, 'hades-text': b't'}
+    others = {'SYSTEM': b's' * 900, 'EFI': {'BOOT': {'hades-systems': {'menu.cfg': b'm'}}}}
+
+    def before(tree, spoil=()):
+        # (what is read of a partition with those files; spoil: those whose clusters go nowhere)
+        small = bytearray(4 << 20)
+        for at, data in _fat_pieces(tree, len(small)):
+            small[at:at + len(data)] = data
+        for name in spoil:
+            first = SystemFiles(lambda o, n: bytes(small[o:o + n]), len(small)).find(name).first
+            for at in _fat_places(small, first):
+                small[at:at + 2] = b'\0\0'
+        return chosen_files(SystemFiles(lambda o, n: bytes(small[o:o + n]), len(small)))
+
+    def after(files, there=()):
+        point = t.fresh('repair/chosen')
+        for name in there:
+            _write(os.path.join(point, name), b'of the image')
+        return chosen_back(files, point), {n: _read_bytes(os.path.join(point, n)) for n in os.listdir(point)}
+
+    got, lost = before({**others, **chosen})
+    t.check('what a person chose of the other systems is read, and put into the new partition as it was; nothing else is',
+            got == chosen and not lost and after(got) == (True, chosen) and before(others) == ({}, False) and after({}) == (True, {}))
+    one = {n: x for n, x in chosen.items() if n != 'hades-systems'}
+    t.check('... one copy of two is enough; where both cannot be read, or one is larger than any that the system writes, it is said',
+            before({**others, **chosen}, ['hades-systems']) == (one, False) and
+            before({**others, **chosen}, ['hades-systems', 'hades-systems.2'])[1] and
+            before({'hades-text': b'x' * (CHOSEN_MOST + 1)}) == ({}, True))
+    t.check('... and so it is where one cannot be put back: what the image has of that name stays',
+            after(chosen, ['hades-systems']) == (True, {**chosen, 'hades-systems': b'of the image'}) and
+            after(chosen, ['hades-systems', 'hades-systems.2'])[0] is False)
 
     class Little:
         f_bavail, f_frsize = 1, COPY_MARGIN + 200000
@@ -17797,6 +17884,7 @@ TEXTS = {
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': 'Lo que se leyó de vuelta NO coincide con la imagen: puede que la unidad esté fallando. No la uses; vuelve a escribirla o usa otra unidad.',
         'What was read back from the drive does NOT match the file: the drive may be failing. Nothing was left.': 'Lo que se leyó de vuelta de la unidad NO coincide con el archivo: puede que esté fallando. No se dejó nada.',
         'What was read back of {0} is not what was written.': 'Lo que se ha vuelto a leer de {0} no es lo que se escribió.',
+        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'Lo que habías elegido sobre los otros sistemas de este PC no se pudo conservar: vuelve a elegirlo en Ajustes > LibreELEC > Sistema. Todo lo demás está como estaba.',
         'What you will have on this PC': 'Qué tendrás en este PC',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Al arrancar con Secure Boot, el arranque de Hades (que viene de Debian 13) actualiza en el firmware una lista que bloquea cargadores de Linux antiguos con fallos conocidos (de antes de febrero de 2025). Si este PC tiene otro Linux con Secure Boot sin actualizar desde entonces, actualízalo antes. A Windows no le afecta.',
         'Where do you want it?': '¿Dónde lo quieres?',
@@ -18281,6 +18369,7 @@ TEXTS = {
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': 'Was zurückgelesen wurde, stimmt NICHT mit dem Abbild überein: Das Laufwerk könnte defekt sein. Verwenden Sie es nicht; schreiben Sie es erneut, oder verwenden Sie ein anderes Laufwerk.',
         'What was read back from the drive does NOT match the file: the drive may be failing. Nothing was left.': 'Was vom Laufwerk zurückgelesen wurde, stimmt NICHT mit der Datei überein: Das Laufwerk könnte defekt sein. Es wurde nichts zurückgelassen.',
         'What was read back of {0} is not what was written.': 'Was von {0} zurückgelesen wurde, ist nicht das, was geschrieben wurde.',
+        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'Was Sie zu den anderen Systemen dieses PCs ausgewählt hatten, konnte nicht behalten werden: Wählen Sie es unter Einstellungen > LibreELEC > System erneut aus. Alles andere ist wie zuvor.',
         'What you will have on this PC': 'Was Sie auf diesem PC haben werden',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Wenn es mit Secure Boot startet, aktualisiert das Boot-Programm von Hades (es stammt aus Debian 13) in der Firmware eine Liste, die alte Linux-Bootloader mit bekannten Fehlern sperrt (von vor Februar 2025). Wenn dieser PC ein anderes Linux mit Secure Boot hat, das seitdem nicht aktualisiert wurde, aktualisieren Sie es zuerst. Windows ist nicht betroffen.',
         'Where do you want it?': 'Wohin soll es?',
@@ -18765,6 +18854,7 @@ TEXTS = {
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': "Ce qui a été relu ne correspond PAS à l'image\xa0: le lecteur est peut-être défaillant. Ne l'utilisez pas\xa0; écrivez-le de nouveau, ou utilisez un autre lecteur.",
         'What was read back from the drive does NOT match the file: the drive may be failing. Nothing was left.': "Ce qui a été relu sur le lecteur ne correspond PAS au fichier\xa0: le lecteur est peut-être défaillant. Rien n'a été conservé.",
         'What was read back of {0} is not what was written.': "Ce qui a été relu de {0} n'est pas ce qui a été écrit.",
+        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': "Ce que vous aviez choisi pour les autres systèmes de ce PC n'a pas pu être conservé : choisissez-le de nouveau dans Paramètres > LibreELEC > Système. Tout le reste est comme avant.",
         'What you will have on this PC': 'Ce que vous aurez sur ce PC',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': "Quand il démarre avec Secure Boot, le programme de démarrage de Hades (il provient de Debian 13) met à jour, dans le microprogramme, une liste qui bloque d'anciens chargeurs de démarrage Linux présentant des failles connues (antérieurs à février 2025). Si ce PC a un autre Linux avec Secure Boot qui n'a pas été mis à jour depuis, mettez-le d'abord à jour. Windows n'est pas concerné.",
         'Where do you want it?': 'Où le voulez-vous\xa0?',
@@ -19249,6 +19339,7 @@ TEXTS = {
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': "Ciò che è stato riletto NON corrisponde all'immagine: l'unità potrebbe essere in avaria. Non usarla; scrivila di nuovo, oppure usa un'altra unità.",
         'What was read back from the drive does NOT match the file: the drive may be failing. Nothing was left.': "Ciò che è stato riletto dall'unità NON corrisponde al file: l'unità potrebbe essere in avaria. Non è stato conservato nulla.",
         'What was read back of {0} is not what was written.': 'Ciò che è stato riletto di {0} non è ciò che era stato scritto.',
+        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'Ciò che avevi scelto sugli altri sistemi di questo PC non ha potuto essere conservato: sceglilo di nuovo in Impostazioni > LibreELEC > Sistema. Tutto il resto è come prima.',
         'What you will have on this PC': 'Che cosa avrai su questo PC',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Quando parte con Secure Boot, il programma di avvio di Hades (proviene da Debian 13) aggiorna, nel firmware, un elenco che blocca i vecchi boot loader di Linux con difetti noti (precedenti a febbraio 2025). Se questo PC ha un altro Linux con Secure Boot che non è stato aggiornato da allora, aggiornalo prima. Windows non è interessato.',
         'Where do you want it?': 'Dove lo vuoi?',
@@ -19733,6 +19824,7 @@ TEXTS = {
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': 'O que foi relido NÃO confere com a imagem: a unidade pode estar falhando. Não a use; grave-a de novo ou use outra unidade.',
         'What was read back from the drive does NOT match the file: the drive may be failing. Nothing was left.': 'O que foi relido da unidade NÃO confere com o arquivo: a unidade pode estar falhando. Nada foi mantido.',
         'What was read back of {0} is not what was written.': 'O que foi lido de volta de {0} não é o que foi gravado.',
+        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'O que você tinha escolhido sobre os outros sistemas deste PC não pôde ser mantido: escolha de novo em Ajustes > LibreELEC > Sistema. Todo o resto está como estava.',
         'What you will have on this PC': 'O que você terá neste PC',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Quando inicia com o Secure Boot, o programa de inicialização do Hades (vem do Debian 13) atualiza, no firmware, uma lista que bloqueia gerenciadores de inicialização antigos do Linux com falhas conhecidas (anteriores a fevereiro de 2025). Se este PC tem outro Linux com Secure Boot que não é atualizado desde então, atualize-o antes. O Windows não é afetado.',
         'Where do you want it?': 'Onde você quer?',
@@ -20217,6 +20309,7 @@ TEXTS = {
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': 'O que foi relido NÃO corresponde à imagem: a unidade pode estar a falhar. Não a use; grave-a de novo ou use outra unidade.',
         'What was read back from the drive does NOT match the file: the drive may be failing. Nothing was left.': 'O que foi relido da unidade NÃO corresponde ao ficheiro: a unidade pode estar a falhar. Não ficou nada.',
         'What was read back of {0} is not what was written.': 'O que foi lido de volta de {0} não é o que foi escrito.',
+        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'O que tinha escolhido sobre os outros sistemas deste PC não pôde ser mantido: escolha de novo em Definições > LibreELEC > Sistema. Tudo o resto está como estava.',
         'What you will have on this PC': 'O que terá neste PC',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Quando arranca com o Secure Boot, o programa de arranque do Hades (vem do Debian 13) atualiza, no firmware, uma lista que bloqueia gestores de arranque antigos do Linux com falhas conhecidas (anteriores a fevereiro de 2025). Se este PC tem outro Linux com Secure Boot que não é atualizado desde então, atualize-o primeiro. O Windows não é afetado.',
         'Where do you want it?': 'Onde o quer?',
@@ -20701,6 +20794,7 @@ TEXTS = {
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': 'Wat is teruggelezen komt NIET overeen met het image: het station gaat misschien kapot. Gebruik het niet; schrijf het opnieuw, of gebruik een ander station.',
         'What was read back from the drive does NOT match the file: the drive may be failing. Nothing was left.': 'Wat van het station is teruggelezen komt NIET overeen met het bestand: het station gaat misschien kapot. Er is niets achtergebleven.',
         'What was read back of {0} is not what was written.': 'Wat van {0} is teruggelezen, is niet wat er is geschreven.',
+        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'Wat u over de andere systemen van deze pc had gekozen, kon niet worden bewaard: kies het opnieuw in Instellingen > LibreELEC > Systeem. Al het andere is zoals het was.',
         'What you will have on this PC': 'Wat u op deze pc krijgt',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Als het met Secure Boot start, werkt het opstartprogramma van Hades (het komt uit Debian 13) in de firmware een lijst bij die oude Linux-bootloaders met bekende fouten blokkeert (van vóór februari 2025). Als deze pc een ander Linux met Secure Boot heeft dat sindsdien niet is bijgewerkt, werk het dan eerst bij. Windows wordt er niet door beïnvloed.',
         'Where do you want it?': 'Waar wilt u het hebben?',
@@ -21185,6 +21279,7 @@ TEXTS = {
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': 'To, co odczytano z powrotem, NIE zgadza się z obrazem: napęd może się psuć. Nie używaj go; zapisz go ponownie albo użyj innego napędu.',
         'What was read back from the drive does NOT match the file: the drive may be failing. Nothing was left.': 'To, co odczytano z powrotem z napędu, NIE zgadza się z plikiem: napęd może się psuć. Nic nie zostało.',
         'What was read back of {0} is not what was written.': 'To, co odczytano z powrotem z {0}, nie jest tym, co zapisano.',
+        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'Nie udało się zachować tego, co wybrano dla innych systemów tego komputera: wybierz to ponownie w Ustawienia > LibreELEC > System. Wszystko inne jest takie, jak było.',
         'What you will have on this PC': 'Co będziesz mieć na tym komputerze',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Gdy startuje z Secure Boot, program rozruchowy Hades (pochodzi z Debiana 13) aktualizuje w oprogramowaniu układowym listę blokującą stare programy rozruchowe Linuksa ze znanymi błędami (sprzed lutego 2025). Jeśli ten komputer ma inny Linux z Secure Boot, który nie był od tego czasu aktualizowany, zaktualizuj go najpierw. Windows nie jest tym dotknięty.',
         'Where do you want it?': 'Gdzie to ma być?',
@@ -21669,6 +21764,7 @@ TEXTS = {
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': 'Прочитанное обратно НЕ совпадает с образом: накопитель может выходить из строя. Не используйте его; запишите снова или используйте другой накопитель.',
         'What was read back from the drive does NOT match the file: the drive may be failing. Nothing was left.': 'Прочитанное обратно с накопителя НЕ совпадает с файлом: накопитель может выходить из строя. Ничего не осталось.',
         'What was read back of {0} is not what was written.': 'Прочитанное обратно из {0} не совпадает с тем, что было записано.',
+        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'Не удалось сохранить то, что вы выбрали для других систем этого компьютера: выберите это снова в Настройки > LibreELEC > Система. Всё остальное осталось как было.',
         'What you will have on this PC': 'Что вы получите на этом компьютере',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'При запуске с Secure Boot загрузчик Hades (он из Debian 13) обновляет в микропрограмме список, блокирующий старые загрузчики Linux с известными ошибками (до февраля 2025). Если на этом компьютере есть другой Linux с Secure Boot, не обновлявшийся с тех пор, сначала обновите его. Windows это не затрагивает.',
         'Where do you want it?': 'Куда его установить?',
@@ -22153,6 +22249,7 @@ TEXTS = {
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': 'Geri okunan görüntüyle EŞLEŞMİYOR: sürücü bozuluyor olabilir. Kullanmayın; yeniden yazın veya başka bir sürücü kullanın.',
         'What was read back from the drive does NOT match the file: the drive may be failing. Nothing was left.': 'Sürücüden geri okunan dosyayla EŞLEŞMİYOR: sürücü bozuluyor olabilir. Hiçbir şey bırakılmadı.',
         'What was read back of {0} is not what was written.': '{0} için geri okunan, yazılanla aynı değil.',
+        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'Bu bilgisayarın diğer sistemleri için seçtikleriniz saklanamadı: Ayarlar > LibreELEC > Sistem bölümünden yeniden seçin. Diğer her şey olduğu gibi.',
         'What you will have on this PC': 'Bu bilgisayarda neler olacak',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': "Secure Boot ile başladığında Hades'in önyükleme programı (Debian 13'ten gelir), bellenimde bilinen hataları olan eski Linux önyükleyicilerini (Şubat 2025'ten öncekileri) engelleyen bir listeyi günceller. Bu bilgisayarda o zamandan beri güncellenmemiş Secure Boot'lu başka bir Linux varsa önce onu güncelleyin. Windows etkilenmez.",
         'Where do you want it?': 'Nerede olsun?',
@@ -22637,6 +22734,7 @@ TEXTS = {
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': '回读的内容与镜像不一致：驱动器可能正在损坏。请不要使用它；请重新写入，或使用另一个驱动器。',
         'What was read back from the drive does NOT match the file: the drive may be failing. Nothing was left.': '从驱动器回读的内容与文件不一致：驱动器可能正在损坏。未保留任何内容。',
         'What was read back of {0} is not what was written.': '从 {0} 读回的内容与写入的内容不同。',
+        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': '您为这台电脑的其他系统所做的选择无法保留：请在 设置 > LibreELEC > 系统 中重新选择。其他一切保持原样。',
         'What you will have on this PC': '你在这台电脑上将获得什么',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': '以 Secure Boot 启动时，Hades 的引导程序（来自 Debian 13）会更新固件中的一个列表，该列表会阻止已知有缺陷的旧 Linux 引导加载程序（2025 年 2 月之前的）。如果这台电脑上还有另一个使用 Secure Boot 且此后没有更新过的 Linux，请先更新它。Windows 不受影响。',
         'Where do you want it?': '你想把它放在哪里？',
@@ -23121,6 +23219,7 @@ TEXTS = {
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': '讀回的內容與映像檔不一致：磁碟機可能正在損壞。請不要使用它；請重新寫入，或使用另一個磁碟機。',
         'What was read back from the drive does NOT match the file: the drive may be failing. Nothing was left.': '從磁碟機讀回的內容與檔案不一致：磁碟機可能正在損壞。未保留任何內容。',
         'What was read back of {0} is not what was written.': '從 {0} 讀回的內容與寫入的內容不同。',
+        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': '您為這台電腦的其他系統所做的選擇無法保留：請在 設定 > LibreELEC > 系統 中重新選擇。其他一切維持原樣。',
         'What you will have on this PC': '您在這台電腦上會得到什麼',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': '以 Secure Boot 啟動時，Hades 的開機程式（來自 Debian 13）會更新韌體中的一份清單，該清單會封鎖已知有缺陷的舊 Linux 開機載入程式（2025 年 2 月以前的）。如果這台電腦上還有另一個使用 Secure Boot 且此後沒有更新過的 Linux，請先更新它。Windows 不受影響。',
         'Where do you want it?': '您想把它放在哪裡？',
@@ -23605,6 +23704,7 @@ TEXTS = {
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': '読み戻した内容がイメージと一致しません。ドライブが故障しかけている可能性があります。使用せず、もう一度書き込むか、別のドライブを使ってください。',
         'What was read back from the drive does NOT match the file: the drive may be failing. Nothing was left.': 'ドライブから読み戻した内容がファイルと一致しません。ドライブが故障しかけている可能性があります。何も残されていません。',
         'What was read back of {0} is not what was written.': '{0} の読み戻した内容が、書き込んだ内容と異なります。',
+        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': 'この PC のほかのシステムについて選んだ内容を保持できませんでした。設定 > LibreELEC > システム でもう一度選んでください。ほかはすべて元のままです。',
         'What you will have on this PC': 'この PC でできること',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Secure Boot で起動すると、Hades のブートプログラム（Debian 13 のもの）は、既知の欠陥がある古い Linux ブートローダー（2025 年 2 月より前のもの）をブロックする一覧を、ファームウェア内で更新します。この PC に、それ以降更新していない Secure Boot 対応の別の Linux がある場合は、先に更新してください。Windows には影響しません。',
         'Where do you want it?': 'どこに入れますか?',
@@ -24089,6 +24189,7 @@ TEXTS = {
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': '다시 읽은 내용이 이미지와 일치하지 않습니다. 드라이브가 고장 나는 중일 수 있습니다. 사용하지 말고 다시 쓰거나 다른 드라이브를 사용하세요.',
         'What was read back from the drive does NOT match the file: the drive may be failing. Nothing was left.': '드라이브에서 다시 읽은 내용이 파일과 일치하지 않습니다. 드라이브가 고장 나는 중일 수 있습니다. 아무것도 남기지 않았습니다.',
         'What was read back of {0} is not what was written.': '{0}에서 다시 읽은 내용이 기록한 내용과 다릅니다.',
+        'What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > LibreELEC > System. Everything else is as it was.': '이 PC의 다른 시스템에 대해 선택한 내용을 보존할 수 없었습니다. 설정 > LibreELEC > 시스템에서 다시 선택하십시오. 나머지는 모두 그대로입니다.',
         'What you will have on this PC': '이 PC에서 누릴 수 있는 것',
         'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Secure Boot로 시작하면 Hades의 부팅 프로그램(Debian 13에서 온 것)이 알려진 결함이 있는 오래된 Linux 부트 로더(2025년 2월 이전)를 차단하는 목록을 펌웨어에서 업데이트합니다. 이 PC에 그 이후 업데이트하지 않은 Secure Boot 사용 Linux가 따로 있다면 먼저 업데이트하세요. Windows는 영향을 받지 않습니다.',
         'Where do you want it?': '어디에 설치할까요?',

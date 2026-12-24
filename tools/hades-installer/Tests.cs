@@ -613,6 +613,7 @@ namespace Hades.Installer
                 }
 
                 Diag();
+                Chosen();
                 WindowsMount();
                 Classification(realImage);
                 DiskPins(directory);
@@ -1062,6 +1063,130 @@ namespace Hades.Installer
             return compare(p);
         }
 
+        // The files of what a person chose, made up: the two copies of two of them, one of several clusters, and one with nothing in it
+        static DiagItem[] ChosenItems()
+        {
+            return new[] { Item("hades-boot-allowed", "HADES-~2   ", 0, true, Noise(1300, 21)), Item("hades-boot-allowed.2", "HADES-~12  ", 0, true, Noise(1300, 22)),
+                           Item("hades-systems", "HADES-~3   ", 0, true, Noise(400, 23)), Item("hades-systems.2", "HADES-~22  ", 0, true, Noise(400, 24)),
+                           Item("hades-text", "HADES-~4   ", 0, true, new byte[0]) };
+        }
+
+        // A partition with those files in it
+        static byte[] WithChosen(byte[] partition, params DiagItem[] items)
+        {
+            string why;
+            Fat16 f = Fat16.Open(DiagFolder.Reader(partition), partition.Length, out why);
+            var files = new BootFiles();
+            files.Files.AddRange(items);
+            files.Place(Slice(partition, (int)f.DataAt), partition.Length, 0, new List<Patch>());
+            return Patched(partition, 0, files.Patches);
+        }
+
+        // What an update keeps of them
+        static BootFiles KeepChosen(byte[] old, byte[] image, long systemStart, List<Patch> others)
+        {
+            string why;
+            Fat16 f = Fat16.Open(DiagFolder.Reader(image), image.Length, out why);
+            return BootFiles.Keep(DiagFolder.Reader(old), old.Length, delegate { return Slice(image, (int)f.DataAt); }, image.Length, systemStart, others);
+        }
+
+        // Whether a partition has each of those files as it was made up, but for its short name, and its two FATs are the same
+        static bool HasChosen(byte[] partition, params DiagItem[] items)
+        {
+            string why, where;
+            Fat16 f = Fat16.Open(DiagFolder.Reader(partition), partition.Length, out why);
+            if (f == null || !f.SameFats) return false;
+            List<DiagItem> there = DiagFolder.Entries(f.Root);
+            foreach (DiagItem item in items)
+            {
+                DiagItem has = there.Find(delegate(DiagItem i) { return i.Name == item.Name; });
+                if (has == null || !DiagFolder.ReadFile(f, has) || has.Data.Length != item.Data.Length) return false;
+                Buffer.BlockCopy(has.Own, 0, item.Own, 0, 11);
+                item.Own[12] = has.Own[12];
+                item.Names = has.Names;
+                if (!DiagFolder.Same(item, has, out where)) return false;
+            }
+            return true;
+        }
+
+        static void Chosen()
+        {
+            const long At = 4L << 20;
+            const int Root = S * (1 + 2 * 17);
+            string why, where;
+            byte[] blank = Fat16Partition(4200, 30), image = Fat16Partition(4200, 700);
+            byte[] old = WithDiag(WithChosen(blank, ChosenItems()), DiagTree());
+            var others = new List<Patch>();
+            var renamed = new Patch();
+            renamed.Offset = At + Root + 32;
+            renamed.Bytes = Encoding.ASCII.GetBytes("KERNELX    ");
+            others.Add(renamed);
+            Fat16 geometry = Fat16.Open(DiagFolder.Reader(image), image.Length, out why);
+
+            BootFiles kept = KeepChosen(old, image, At, others);
+            Say("      " + kept.Summary());
+            byte[] updated = Patched(image, At, others), with = Patched(updated, At, kept.Patches);
+            Check("what was chosen of the other systems: its files are in the new partition as they were, and nothing is said of them",
+                  kept.Files.Count == 5 && !kept.Lost && kept.Text() == "" && HasChosen(with, ChosenItems()));
+            Fat16 after = Fat16.Open(DiagFolder.Reader(with), with.Length, out why);
+            bool untouched = after != null;
+            for (int c = 0; untouched && c < 2 + 700; ++c) untouched = after.Table[c] == geometry.Table[c];
+            for (long i = 0; untouched && i < geometry.ClusterAt(702); ++i)
+                untouched = (i >= geometry.FatAt && i < geometry.RootAt) || (i >= Root + 64 && i < geometry.DataAt) || with[i] == updated[i];
+            Check("... and what the new partition had stays as it was", untouched);
+
+            // hades-diag goes in after them, as DiagFolder.Prepare puts it
+            var both = new List<Patch>(others);
+            both.AddRange(kept.Patches);
+            DiagKeep keep = KeepFrom(old, image, At, both, 0);
+            byte[] all = Patched(with, At, keep.Patches);
+            Check("... with the folder hades-diag after them: both are there",
+                  keep.State == DiagKeep.Outcome.Kept && keep.Verified && HasChosen(all, ChosenItems()) &&
+                      DiagFolder.Same(DiagTree(), Reread(all) ?? new DiagItem(), out where));
+
+            // their short names are taken in the image, by files with other names
+            byte[] taken = WithChosen(image, Item("hades-one-more.txt", "HADES-~3   ", 0, true, Noise(10, 1)), Item("hades-two-more.txt", "HADES~1    ", 0, true, Noise(10, 2)));
+            kept = KeepChosen(old, taken, At, new List<Patch>());
+            with = Patched(taken, At, kept.Patches);
+            Fat16 f = Fat16.Open(DiagFolder.Reader(with), with.Length, out why);
+            var shorts = new HashSet<string>();
+            bool alone = true;
+            for (int e = 0; e < f.Root.Length && f.Root[e] != 0; e += 32)
+                if ((f.Root[e + 11] & 0x3F) != 0x0F) alone &= shorts.Add(Encoding.ASCII.GetString(f.Root, e, 11));
+            Check("... where the image has one of their short names for another file, that one is kept with another short name",
+                  kept.Files.Count == 5 && alone && HasChosen(with, ChosenItems()) && DiagFolder.Entries(f.Root).Count == 8);
+
+            // one copy is enough; without both, it is said
+            Fat16 was = Fat16.Open(DiagFolder.Reader(old), old.Length, out why);
+            List<DiagItem> there = DiagFolder.Entries(was.Root);
+            Func<string, int> first = delegate(string name) { return there.Find(delegate(DiagItem i) { return i.Name == name; }).First; };
+            byte[] broken = (byte[])old.Clone();
+            SetFat(broken, was, first("hades-boot-allowed"), 0);
+            kept = KeepChosen(broken, image, At, others);
+            Check("... a copy that cannot be read is left out, and the other one is kept: nothing is lost",
+                  kept.Files.Count == 4 && !kept.Lost && HasChosen(Patched(updated, At, kept.Patches), ChosenItems()[1], ChosenItems()[2], ChosenItems()[3]));
+            SetFat(broken, was, first("hades-boot-allowed.2"), 0);
+            kept = KeepChosen(broken, image, At, others);
+            Check("... neither of the two can be read: it is said, and the others are kept",
+                  kept.Files.Count == 3 && kept.Lost && kept.Text().Contains("choose it again") && HasChosen(Patched(updated, At, kept.Patches), ChosenItems()[2]));
+
+            // nothing to keep, and nowhere to keep it
+            kept = KeepChosen(blank, image, At, others);
+            Check("... none of them on the old partition: nothing changes and nothing is said", kept.Patches.Count == 0 && !kept.Lost && kept.Text() == "");
+            kept = KeepChosen(Noise(blank.Length, 9), image, At, others);
+            Check("... an old partition that cannot be read: nothing changes", kept.Patches.Count == 0 && !kept.Lost);
+            kept = KeepChosen(old, Fat16Partition(4200, 4199), At, others);
+            Check("... no room in the new partition: nothing changes, and it is said", kept.Patches.Count == 0 && kept.Lost && kept.Text().Length > 0);
+            byte[] differ = (byte[])image.Clone();
+            differ[geometry.FatAt + geometry.FatSectors * S + 3000] ^= 1;
+            kept = KeepChosen(old, differ, At, others);
+            Check("... a new partition whose two FATs differ: nothing changes, and it is said", kept.Patches.Count == 0 && kept.Lost);
+            kept = KeepChosen(WithChosen(blank, Item("hades-systems", "HADES-~3   ", 0, true, Noise(65537, 3))), image, At, others);
+            Check("... one that is larger than any that Hades writes is not kept, and it is said", kept.Patches.Count == 0 && kept.Lost);
+            kept = KeepChosen(old, WithChosen(image, Item("hades-systems", "HADES-~9   ", 0, true, Noise(5, 3))), At, others);
+            Check("... an image that has a file of the same name: nothing changes, and it is said", kept.Patches.Count == 0 && kept.Lost);
+        }
+
         // The folder hades-diag across an update of a real image: a made-up one, of the size of the real ones, put
         // into the system partition that was just written for that image (as if Hades had saved it there); an update
         // from that partition keeps it, and what it writes is, but for the folder, what it writes without it.
@@ -1076,6 +1201,13 @@ namespace Hades.Installer
                 Check("real image: its system partition is a FAT16 (" + (why ?? "") + ")", f != null);
                 if (f == null) return;
                 byte[] meta = new byte[f.DataAt];
+                o.Seek(0, SeekOrigin.Begin);
+                o.Read(meta, 0, meta.Length);
+                // (with the files of what a person chose, which go before it: BootFiles)
+                var chosen = new BootFiles();
+                chosen.Files.AddRange(ChosenItems());
+                chosen.Place((byte[])meta.Clone(), o.Length, 0, new List<Patch>());
+                foreach (Patch p in chosen.Patches) { o.Seek(p.Offset, SeekOrigin.Begin); o.Write(p.Bytes, 0, p.Bytes.Length); }
                 o.Seek(0, SeekOrigin.Begin);
                 o.Read(meta, 0, meta.Length);
                 DiagKeep put = DiagFolder.Place(new DiagKeep(), DiagTree(300), delegate { return (byte[])meta.Clone(); }, o.Length, 0,
@@ -1104,6 +1236,8 @@ namespace Hades.Installer
             Check("real image, update: the folder hades-diag of the old system partition is kept, every file of it (48 files in " +
                   "8 folders), and read back from what was written it is the same",
                   keep.State == DiagKeep.Outcome.Kept && keep.Files == 48 && keep.Folders == 8 && keep.Verified && verified);
+            Check("... and so are the files of what a person chose of the other systems", keep.Chosen.Files.Count == 5 && !keep.Chosen.Lost &&
+                  HasChosen(File.ReadAllBytes(with), ChosenItems()));
             // what is written with the folder is what is written without it, but where its patches are
             long differ = 0, inside = 0;
             var spans = new List<Patch>(keep.Patches);

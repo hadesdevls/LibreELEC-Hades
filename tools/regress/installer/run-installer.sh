@@ -42,7 +42,7 @@
 #            open-*: why a drive cannot be opened to be written; reason-*: a reason in English put back into what is
 #            said; image-*, update-by-name: the file that was checked; same-disk-*, update-again-*, mount-*,
 #            sb-update-device: the drive that was confirmed; sector-*: a disk of sectors of 4096 bytes; policy-half*:
-#            a policy published in part)
+#            a policy published in part; chosen-*: what a person chose of the other systems, which a repair keeps)
 #   raidinfo tools/hades-raid-info/hades-raid-info.py, which reads how the RAID of an AMD motherboard describes itself, on
 #            disks that are files (raid_info_test.py): it opens them to read only and reads the three areas that it says; the
 #            marks and numbers of a description come out, and no name, serial number or text of the disks; and it says which

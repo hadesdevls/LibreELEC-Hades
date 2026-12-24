@@ -440,6 +440,144 @@ namespace Hades.Installer
         }
     }
 
+    // What LibreELEC Hades keeps in files beside its boot menus because a person chose it: the other systems of the PC that they
+    // allowed (hades-boot-allowed) and the menu of the systems of the PC (hades-systems), each in two copies of which one is enough
+    // (packages/tools/hades-verity), and the boot menus as plain text (hades-text). An update writes the partition whole, so they go
+    // from the old one into the new one as hades-diag does, and Hades makes the menu from them again at its next start. What they say
+    // is not looked at here: Hades takes one for a choice only where it is whole, and with Secure Boot signed, as at every start.
+    sealed class BootFiles
+    {
+        static readonly string[][] Names = { new[] { "hades-boot-allowed", "hades-boot-allowed.2" }, new[] { "hades-systems", "hades-systems.2" },
+                                             new[] { "hades-text" } };
+        const long Most = 64L << 10; // bytes of one of them
+
+        public List<DiagItem> Files = new List<DiagItem>(); // those that are kept
+        public List<Patch> Patches = new List<Patch>();     // what puts them into the new partition
+        public bool Lost;                                   // there was one that could not be kept
+        public string Detail = "";                          // why, for the log
+
+        // The arguments are those of DiagFolder.Keep. Never throws: what goes wrong leaves the update as it would be without them.
+        public static BootFiles Keep(Func<long, int, byte[]> old, long oldLength, Func<byte[]> imageStart, long imageLength, long systemStart,
+                                     List<Patch> others)
+        {
+            var kept = new BootFiles();
+            bool any = false;
+            try
+            {
+                string why;
+                Fat16 was = Fat16.Open(old, oldLength, out why);
+                if (was == null) { kept.Detail = "the old partition: " + why; return kept; }
+                List<DiagItem> there = DiagFolder.Entries(was.Root);
+                foreach (string[] copies in Names)
+                {
+                    List<DiagItem> found = there.FindAll(delegate(DiagItem i)
+                    {
+                        return !i.Folder && Array.Exists(copies, delegate(string n) { return string.Equals(i.Name, n, StringComparison.OrdinalIgnoreCase); });
+                    });
+                    if (found.Count == 0) continue;
+                    any = true;
+                    found.RemoveAll(delegate(DiagItem i) { return i.Size > Most || !DiagFolder.ReadFile(was, i); });
+                    if (found.Count == 0) { kept.Lost = true; kept.Detail = copies[0] + " cannot be read"; }
+                    kept.Files.AddRange(found);
+                }
+                if (kept.Files.Count > 0) kept.Place(imageStart(), imageLength, systemStart, others);
+            }
+            catch (Exception e)
+            {
+                kept.Files.Clear();
+                kept.Patches.Clear();
+                kept.Lost = any;
+                kept.Detail = e.Message;
+            }
+            return kept;
+        }
+
+        // before: the new partition up to its first cluster, as the image has it. (For the tests as well.)
+        internal void Place(byte[] before, long imageLength, long systemStart, List<Patch> others)
+        {
+            string why;
+            DiagFolder.Apply(others, before, systemStart);
+            Fat16 image = Fat16.Open(DiagFolder.Reader(before), imageLength, out why);
+            if (image == null || !image.SameFats || before.Length < image.DataAt)
+                throw new InvalidDataException("the image: " + (why ?? "its two FATs differ, or its metadata is cut short"));
+            var table = (ushort[])image.Table.Clone();
+            var clusters = new Dictionary<long, byte[]>();
+            int next = 2, cb = image.ClusterBytes;
+            foreach (DiagItem item in Files)
+            {
+                Name(item, image.Root);
+                int slot = DiagFolder.FreeRun(image.Root, item.Entries);
+                if (slot < 0) throw new InvalidDataException("no room in the root directory of the image");
+                item.At = new List<int>();
+                for (; item.At.Count * (long)cb < item.Data.Length; ++next)
+                {
+                    if (next >= table.Length) throw new InvalidDataException("no room in the image");
+                    if (table[next] == 0) item.At.Add(next);
+                }
+                DiagFolder.Link(table, item.At);
+                for (int i = 0; i < item.At.Count; ++i)
+                {
+                    var c = new byte[cb];
+                    Buffer.BlockCopy(item.Data, i * cb, c, 0, Math.Min(cb, item.Data.Length - i * cb));
+                    clusters[image.ClusterAt(item.At[i])] = c;
+                }
+                // (the next one, and then hades-diag, find their entries with these in: that is what layered says)
+                byte[] entries = DiagFolder.EntriesOf(item);
+                Buffer.BlockCopy(entries, 0, image.Root, 32 * slot, entries.Length);
+                Patches.Add(DiagFolder.Make(systemStart + image.RootAt + 32L * slot, entries, true));
+            }
+            Patches.AddRange(DiagFolder.Tables(image, table, systemStart, true));
+            foreach (KeyValuePair<long, byte[]> c in clusters) Patches.Add(DiagFolder.Make(systemStart + c.Key, c.Value));
+
+            // what the patches make, read back as it would be read on the disk
+            DiagFolder.Apply(Patches, before, systemStart);
+            Fat16 made = Fat16.Open(delegate(long offset, int count)
+            {
+                byte[] c;
+                return clusters.TryGetValue(offset, out c) ? c : DiagFolder.Reader(before)(offset, count);
+            }, imageLength, out why);
+            List<DiagItem> now = made == null || !made.SameFats ? new List<DiagItem>() : DiagFolder.Entries(made.Root);
+            foreach (DiagItem item in Files)
+            {
+                DiagItem back = now.Find(delegate(DiagItem i) { return i.Name == item.Name; });
+                string where;
+                if (back == null || !DiagFolder.ReadFile(made, back) || !DiagFolder.Same(item, back, out where))
+                    throw new InvalidDataException(item.Name + " read back is not the one that was read");
+            }
+        }
+
+        // Its short name, where the image has that one for something else, becomes another, which the parts of its long name are then of
+        static void Name(DiagItem item, byte[] root)
+        {
+            for (int n = 1; ; ++n)
+            {
+                bool taken = false;
+                for (int e = 0; e < root.Length && root[e] != 0; e += 32)
+                    if (root[e] != 0xE5 && (root[e + 11] & 0x3F) != 0x0F) taken |= Engine.ShortName(root, e) == Engine.ShortName(item.Own, 0);
+                if (!taken) break;
+                if (n > 99 || item.Names.Length == 0) throw new InvalidDataException("the name of " + item.Name + " is taken in the image");
+                Buffer.BlockCopy(Encoding.ASCII.GetBytes(("HADES~" + n).PadRight(11)), 0, item.Own, 0, 11);
+                item.Own[12] = 0;
+            }
+            if (DiagFolder.Entries(root).Exists(delegate(DiagItem i) { return string.Equals(i.Name, item.Name, StringComparison.OrdinalIgnoreCase); }))
+                throw new InvalidDataException("the image has a " + item.Name);
+            for (int e = 0; e < item.Names.Length; e += 32) item.Names[e + 13] = Engine.ShortSum(item.Own, 0);
+        }
+
+        public string Summary()
+        {
+            return (Files.Count == 0 ? "none" : string.Join(", ", Files.ConvertAll(delegate(DiagItem i) { return i.Name; }).ToArray())) +
+                   (Lost ? "; not all of what there was" : "") + (Detail.Length > 0 ? " (" + Detail + ")" : "");
+        }
+
+        // A sentence for the last panel, only where something that a person chose is lost
+        public string Text()
+        {
+            return Lost ? L.T("What you had chosen about the other systems of this PC could not be kept: choose it again in Settings > " +
+                              "LibreELEC > System. Everything else is as it was.") : "";
+        }
+    }
+
     // What an update did with the choices of the old boot menus (Operations.Update), for the log and for the last panel
     // of the window
     sealed class BootKept

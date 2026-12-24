@@ -36,6 +36,7 @@ namespace Hades.Installer
                                                 : L.T("All that was written was read back, and it is the same")));
             // (what became of the folder of the diagnostics, and of the choices of the old boot menus: BootMenus)
             if (updated && doneDiag != null && doneDiag.Boot != null && doneDiag.Boot.Text().Length > 0) said.Add(new HeroLine("note", doneDiag.Boot.Text()));
+            if (updated && doneDiag != null && doneDiag.Chosen != null && doneDiag.Chosen.Text().Length > 0) said.Add(new HeroLine("note", doneDiag.Chosen.Text()));
             if (updated && doneDiag != null && doneDiag.Text().Length > 0) said.Add(new HeroLine("file", doneDiag.Text()));
             if (donePace != null && donePace.Said(disk.Stick, false).Length > 0) said.Add(new HeroLine("speed", donePace.Said(disk.Stick, false)));
             const int left = 380;

@@ -59,7 +59,9 @@ Starting Hades
      the old way, by BIOS, choose it again in the menu).
   Hades shows its own boot menu, which starts the entry Run by itself after 5 seconds (a key stops it, to
   choose another entry); how long it waits is changed in the LibreELEC settings (System, Boot menu: 10, 5,
-  3 or 1 second), and updating with this installer keeps it.
+  3 or 1 second), and updating with this installer keeps it. If you turned on "Choose the system at
+  startup" there, updating keeps that too: the first start after it goes to Hades, and from the
+  next one on the menu with the systems of your PC is back.
   To go back to Windows: shut Hades down and turn the PC on without pressing anything, or choose "Restart
   into Windows" in the power menu of Hades (it appears when the PC has Windows; the next start is
   Windows, whatever comes first in the PC).

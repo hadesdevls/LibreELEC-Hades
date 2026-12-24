@@ -620,6 +620,7 @@ namespace Hades.Installer
                 kept = DiagFolder.Prepare(plan, stream, system.Size, patches);
                 kept.Boot = bootKept;
                 Log.Line("update: hades-diag before writing: " + kept.Summary());
+                Log.Line("update: files of the choices of the start: " + kept.Chosen.Summary());
                 var all = new List<Patch>(patches);
                 all.AddRange(kept.Patches);
                 part.Stream = pace == null ? stream : pace.Around(stream);
