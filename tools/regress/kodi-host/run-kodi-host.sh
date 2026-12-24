@@ -704,6 +704,9 @@ build() {
             -I "$X/cores/VideoPlayer/VideoRenderers" "$S/scopes/${t}_test.cpp" -o "$D/t" ;;
       profilesio) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/scopes/profilesio_test.cpp -o $D/t ;;
       chosen) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/profiles/chosen_test.cpp -o $D/t ;;
+      filmfiles)
+        $RG_PY "$S/profiles/filmfiles_gen.py" "$K" "$D/filmfiles.cpp" &&
+          $CXX ${WERR:-} -Wshadow $SAN -fno-omit-frame-pointer -no-pie -I"$X" "$D/filmfiles.cpp" -o "$D/t" ;;
       chosen_src) cp $S/profiles/chosen_src.py $D/t ;;
       summary) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/summary/summary_test.cpp -o $D/t ;;
       summary_src) cp $S/summary/summary_src.py $D/t ;;
@@ -1317,7 +1320,7 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
 run() {
   local t=$1 K=$2 D=$3 e
   case $t in
-    skinchoice|libraryselection|picturelayers|steporder) timeout 12 "$D/t" ;;
+    skinchoice|libraryselection|picturelayers|steporder|filmfiles) timeout 12 "$D/t" ;;
     alsawrites) ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=1:quarantine_size_mb=24" timeout 60 "$D/t" ;;
     eac3packets|dtspackets|matpackets|musicpackets|flacseek) ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=1" timeout 35 "$D/t" ;;
     display) $RG_PY "$H/output/display_test.py" "$K" "$(cat "$D/ffmpeg")" "$D" ;;
@@ -1792,6 +1795,8 @@ check_built() {
     v=$(rg_exact_checks "$L" 20 0 "SCOPEDRAWER PASSED (0 failed)")
   elif [ "$t" = scopesdr ]; then
     v=$(rg_exact_checks "$L" 36 0 "SCOPESDR PASSED (0 failed)")
+  elif [ "$t" = filmfiles ]; then
+    v=$(rg_exact_checks "$L" 53 0 "FILM CHOICES PASSED (0 failed)")
   elif [ "$t" = libraryselection ]; then
     v=$(rg_exact_checks "$L" 52 0 "LIBRARY SELECTION PASSED (0 failed)")
   elif [ "$t" = picturelayers ]; then
@@ -1963,6 +1968,9 @@ mutant_item() { # <mutant> <test> <expected>
       elif [ "$t" = scopesdr ]; then
         v=$(rg_exact_checks "$D/run.log" 36 "$want" "SCOPESDR FAILED ($want failed)" \
               "$H/scopes/scopesdr.tsv" "$name")
+      elif [ "$t" = filmfiles ]; then
+        v=$(rg_exact_checks "$D/run.log" 53 "$want" "FILM CHOICES FAILED ($want failed)" \
+              "$H/profiles/filmfiles.tsv" "$name")
       elif [ "$t" = libraryselection ]; then
         v=$(rg_exact_checks "$D/run.log" 52 "$want" "LIBRARY SELECTION FAILED ($want failed)" \
               "$H/window/selection/expected.tsv" "$name")
@@ -3226,10 +3234,11 @@ stage_deeprgb() {
 STAGES="$STAGES deeprgb"
 
 # (2.0) the picture profiles: their rules (profiles/profiles_test.cpp), the source (profiles/profiles_src.py), the
-# profile chosen by hand for a film (profiles/chosen_test.cpp, profiles/chosen_src.py), and their mutants
+# manual selection (profiles/chosen_test.cpp, profiles/chosen_src.py), both lists across account switches
+# (profiles/filmfiles_test.cpp), and their mutants
 stage_profiles() {
-  check profiles profiles_src chosen chosen_src
-  mutants profiles profiles_src chosen chosen_src
+  check profiles profiles_src chosen chosen_src filmfiles
+  mutants profiles profiles_src chosen chosen_src filmfiles
   mutants_clean
 }
 STAGES="$STAGES profiles"

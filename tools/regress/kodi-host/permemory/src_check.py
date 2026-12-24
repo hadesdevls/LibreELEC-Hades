@@ -65,7 +65,8 @@ prepare = body(VP, r'^void CVideoPlayer::Prepare\(\)')
 check('named-before-the-dv-memory',
       order(prepare, 'm_film.identity = KODI::FILMMEMORY::IdentityOfItem(m_item, why);',
             'const std::string keptBy = m_film.identity ? KODI::FILMMEMORY::OutputMemoryKey(*m_film.identity)',
-            'DVBRIDGE::FileOpened(keptBy);'),
+            'const auto directory = CSpecialProtocol::ProfileDirectory();',
+            'DVBRIDGE::FileOpened(keptBy, directory);'),
       'the output of Dolby Vision chosen for the film is not looked for by its ids (or before they are known)')
 check('path-settings-signalled',
       prepare is not None and re.search(r'cb->RequestVideoSettings\(fileItem\);\s*settingsLoaded->Set\(\);', prepare) is not None,

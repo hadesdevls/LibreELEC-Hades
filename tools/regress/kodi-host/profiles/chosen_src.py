@@ -69,28 +69,34 @@ need(re.search(r'else if \(settingId == SETTING_VIDEO_HADES_PICTURE_PROFILE\)\n\
 vp = read('xbmc/cores/VideoPlayer/VideoPlayer.cpp')
 need(re.search(r'const std::string keptBy = m_film\.identity \? KODI::FILMMEMORY::OutputMemoryKey\(\*m_film\.identity\)\n'
                r'\s*: m_item\.GetPath\(\)\.empty\(\) \? m_item\.GetDynPath\(\)\n\s*: m_item\.GetPath\(\);\n'
-               r'  DVBRIDGE::FileOpened\(keptBy\);\n(?:  //.*\n)*  KODI::SETTINGS::PROFILES::FileOpened\(keptBy\);\n', vp)
+               r'  const auto directory = CSpecialProtocol::ProfileDirectory\(\);\n'
+               r'  DVBRIDGE::FileOpened\(keptBy, directory\);\n(?:  //.*\n)*'
+               r'  KODI::SETTINGS::PROFILES::FileOpened\(keptBy, directory\);\n', vp)
      is not None,
      'a film is kept by the same key as the output chosen for it (its path, or what it is)')
 
 # ---- the memory, the decision again
 pk = read('xbmc/settings/HadesProfilesKodi.cpp')
-opened = body(pk, 'void FileOpened(const std::string& path)')
-need('KODI::UTILITY::CDigest::Calculate(KODI::UTILITY::CDigest::Type::SHA256, path)' in opened and
-     'constexpr const char* CHOSEN_MEMORY = "special://profile/hades-picture-profile.txt";' in pk and
-     re.search(r'std::unique_lock lock\(g_memoryLock\);\n\s*ReadChosen\(\);\n\s*chosen = g_chosenMemory\.Find\(key\);', opened)
+opened = body(pk, 'void FileOpened(')
+need(re.search(r'KODI::UTILITY::CDigest::Calculate\(\s*KODI::UTILITY::CDigest::Type::SHA256, path\)', opened)
+     is not None and 'g_chosenMemory{"hades-picture-profile.txt"};' in pk and
+     re.search(r'std::unique_lock memoryLock\(g_memoryLock\);\n\s*g_chosenMemory\.Open\(directory\);\n'
+               r'\s*if \(!key.empty\(\) && g_chosenMemory\.Current\(\)\)\n'
+               r'\s*chosen = g_chosenMemory\.Find\(key\);', opened)
      is not None and 'g_fileDecided = false;' in opened,
-     'the film is named by the SHA-256 of its key, in a file of its own; what was chosen for it is read again')
-write = body(pk, 'void WriteChosen(')
-need('const std::string temporary = std::string(CHOSEN_MEMORY) + ".new";' in write and
-     write.find('file.OpenForWrite(temporary, true)') < write.find('XFILE::CFile::Rename(temporary, CHOSEN_MEMORY)'),
-     'the memory is written aside and put in place whole')
+     'the choice is read under its own lock using the film key and the directory selected at open')
+storage = read('xbmc/cores/VideoPlayer/FilmChoiceFile.h')
+write = storage.partition('  bool Keep(')[2].partition('\n  }\n')[0]
+need('const std::string temporary = m_path + ".new";' in write and
+     0 <= write.find('file.OpenForWrite(temporary, true)') < write.find('file.Close();')
+     < write.find('XFILE::CFile::Rename(temporary, m_path)'),
+     'both names stay in the selected folder and the temporary file is closed before replacing the list')
 ch = body(pk, 'void ChooseForFile(const std::optional<Chosen>& chosen)')
-need(re.search(r'std::unique_lock lock\(g_memoryLock\);\n\s*ReadChosen\(\);\n\s*if \(g_chosenMemory\.Keep\(key, chosen\)\)\n'
-               r'\s*WriteChosen\(\);', ch) is not None and
-     'if (g_fileDecided && g_kept[0].decision)' in ch and ch.rstrip().endswith('if (again)\n    DecideFor(video, facts);'),
-     'the choice is written under the lock of the memory, not the one of each picture, and the video of the film that '
-     'plays is decided again with it')
+need('std::unique_lock memoryLock(g_memoryLock);\n    if (!g_chosenMemory.Current())' in ch and
+     'if (g_fileDecided && g_kept[0].decision)' in ch and
+     re.search(r'    }\n    g_chosenMemory\.Keep\(key, chosen\);\n  }', ch) is not None and
+     ch.rstrip().endswith('if (again)\n    DecideFor(video, facts);'),
+     'save under the storage lock after releasing the picture lock and reconsider the active video')
 dec = body(pk, 'void DecideFor(unsigned int video, const Facts& facts)')
 need('const int forced = on ? ForcedOf(chosen, profiles, &gone) : -1;' in dec and
      re.search(r'if \(generation != g_chosenGeneration\)\n\s*continue;', dec) is not None and
