@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 10:08:50 +0000
+Subject: [PATCH] [VideoPlayer] Forget delivery delays when discarding a video
+ queue
+
+A seek can leave enough lateness to skip a picture in the next
+queue, even if the new decoder is on time. Restore the initial
+grace period on discard and flush. Do not measure a forced first
+picture against a clock that has yet to synchronize. Keep counting
+delays normally once presentation starts.
+---
+ .../VideoPlayer/VideoRenderers/RenderManager.cpp   | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 677de05e2240968cca16a6073f25566e7dc9bc42..3da7be5f3bd230dfad9dba75538c87d9b69cbdcf 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -726,6 +726,7 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
+         m_presentsource = 0;
+         m_presentsourcePast = -1;
+         m_presentstep = PRESENT_IDLE;
++        m_lateframes = -1;
+         for (int i = 1; i < m_QueueSize; i++)
+           m_free.push_back(i);
+       }
+@@ -2086,7 +2087,8 @@ void CRenderManager::PrepareNextRender()
+     return;
+   }
+ 
+-  if (!m_showVideo && !m_forceNext)
++  const bool beforeSync = !m_showVideo;
++  if (beforeSync && !m_forceNext)
+     return;
+ 
+   const double frameOnScreen = m_dvdClock.GetClock();
+@@ -2263,8 +2265,11 @@ void CRenderManager::PrepareNextRender()
+       m_queued.pop_front();
+     }
+ 
+-    const int lateframes = static_cast<int>((renderPts - m_Queue[idx].pts) *
+-                                            static_cast<double>(m_fps / DVD_TIME_BASE));
++    // The first picture can be forced out before the player aligns the clock with it.
++    // Its distance from the old clock says nothing about delivery in the new queue.
++    const int lateframes = beforeSync ? 0
++                                      : static_cast<int>((renderPts - m_Queue[idx].pts) *
++                                                         static_cast<double>(m_fps / DVD_TIME_BASE));
+     if (lateframes)
+       m_lateframes += lateframes;
+     else
+@@ -2329,6 +2334,9 @@ void CRenderManager::DiscardBuffer()
+     m_queued.pop_front();
+   }
+   m_discardedThrough.store(m_addSerial, std::memory_order_relaxed);
++  // A seek or decoder restart discards the old queue. As on configuration, give the
++  // new pictures their normal grace interval and stop asking the decoder for drops.
++  m_lateframes = -1;
+   // Hades: the player's flush (a seek, a decoder reset or reopened): the first picture after it is
+   // zoomed to its own area, without waiting for the pictures before it (ActiveAreaZoom.h)
+   m_activeArea.Reset();
