@@ -176,7 +176,8 @@ class Server:
                     % self.socket.fileno())
             # (it ends without a look at what it did not free: what it has says so, with little of what it freed kept aside)
             env = {**os.environ, 'ASAN_OPTIONS': 'quarantine_size_mb=4:thread_local_quarantine_size_kb=64'}
-            self.p = subprocess.Popen([sys.executable, '-c', code, program, path, page], pass_fds=[self.socket.fileno()], stderr=subprocess.PIPE, env=env)
+            self.p = subprocess.Popen([sys.executable, '-c', code, program, path, page, os.path.join(work, 'nobody.sock')],
+                                      pass_fds=[self.socket.fileno()], stderr=subprocess.PIPE, env=env)
         else:
             self.p = subprocess.Popen([args[0], '9090', '8080', '8081'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             self.p.stdout.readline()

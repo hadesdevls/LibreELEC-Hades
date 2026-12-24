@@ -479,8 +479,10 @@ alone.listen(1)
 p = Porter(os.path.join(work, 'alone.sock'))
 end, _ = alone.accept()
 end.settimeout(3)
-end.send(b'\x02' + struct.pack('<I', 7777) + b'x')
 try:
+    said = end.recv(100)
+    check(said[:1] == b'\x01' and len(said) == 5, 'phone: what a player is asked first: %s' % said)
+    end.send(b'\x02' + struct.pack('<I', 7777) + b'x')
     said = end.recv(100)
 except socket.timeout:
     said = None
