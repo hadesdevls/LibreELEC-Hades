@@ -234,6 +234,19 @@ int main(int argc, char** argv)
             c.Flush(now);
           });
     }
+    else if (what == "tellmore") // <section> <least> <JSON without spaces> <from which level> <JSON>
+    {
+      int least = 1, from = 1;
+      std::string more;
+      in >> a >> least >> b >> from >> std::ws;
+      std::getline(in, more);
+      service.Run(
+          [a, least, b, from, more](CChannel& c, int64_t now)
+          {
+            c.Tell(a, *AsLevel(least), b, std::pair(*AsLevel(from), more));
+            c.Flush(now);
+          });
+    }
     else if (what == "front")
     {
       const std::lock_guard lock(app.mutex);

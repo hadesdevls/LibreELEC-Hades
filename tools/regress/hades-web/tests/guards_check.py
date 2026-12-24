@@ -9,6 +9,9 @@ import os
 import re
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from orders_table import ORDERS
+
 ROOT = sys.argv[1]
 FILES = ('xbmc/addons/ContextMenus.cpp', 'xbmc/addons/AddonInstaller.cpp', 'xbmc/interfaces/builtins/AddonBuiltins.cpp',
          'xbmc/interfaces/legacy/Dialog.cpp', 'xbmc/interfaces/legacy/Keyboard.cpp', 'xbmc/interfaces/legacy/Window.cpp',
@@ -104,6 +107,50 @@ perform = functions('xbmc/network/hadesweb/HadesWeb.cpp')['CHadesWeb::Perform'][
 check(re.search(r'if \(May\(level, order\.op\) && !OnlyLooks\(order\.op\)\)\s*PutAwayNotice\(\);\s*'
                 r'const std::vector<InFront> front = InFrontNow\(\);', perform),
       'notice: the first order of a phone puts it away, before what is in front is looked at')
+
+# Every order there is, as it was decided (orders_table.py): with its number, its permission and what has to be in front
+source = re.sub(r'//[^\n]*', '', open(f'{ROOT}/xbmc/network/hadesweb/Orders.h', encoding='utf-8').read())
+numbers = {name: int(n) for name, n in re.findall(r'^\s*(\w+) = (\d+),', source[source.index('enum class Op'):source.index('enum class Arg')], re.M)}
+rules = {name: tuple(rest) for name, *rest in re.findall(r'Rule\{Op::(\w+), Level::(\w+), Arg::(\w+), Needs::(\w+)[,}]', source)}
+check(source.count('Rule{') == len(rules), f'orders: {source.count("Rule{")} rules, {len(rules)} of them whole')
+for name in sorted(ORDERS.keys() | numbers.keys() | rules.keys()):
+    want, got = ORDERS.get(name, ())[:4], (numbers.get(name), *rules.get(name, ()))
+    check(want == got, f'orders: {name} is {got}, and was decided as {want}: orders_table.py')
+
+# ... and what more of some of them asks, where it is carried out
+pc = {name: ' '.join(all_[0][1].split()) for name, all_ in functions('xbmc/network/hadesweb/WebPc.cpp').items()}
+for what, name, does, times in (('makes an administrator', 'ChangeLevel', 'CHadesWeb::Get().SetLevel(', 2),
+                                ('gives a key', 'AddKey', 'CHadesWeb::Get().AddKey(', 1),
+                                ('installs a version', 'Update', 'TellSettingsOfSystem(', 2)):
+    body = pc.get(name, '')
+    check(body.count(does) == times and re.search(r'if \(AskTheTv\([^;]*\)\) ' + re.escape(does), body),
+          f'orders: who is at the TV says yes to what {what}')
+check('if (*level != Level::ADMINISTER) { CHadesWeb::Get().SetLevel(' in pc.get('ChangeLevel', '') and
+      'if (order.number == 0) return answer(TellSettingsOfSystem(' in pc.get('Update', ''), 'orders: what is done without asking is the rest')
+shelf = {name: ' '.join(all_[0][1].split()) for name, all_ in functions('xbmc/network/hadesweb/WebLibrary.cpp').items()}
+check('order.level < Level::REMOTE ? Propose(order, item) : Next(item)' in shelf.get('Library', ''), 'orders: a guest only proposes what comes next')
+check(re.search(r'const Result allowed = Check\(level, order\.op, [^;]*;\s*if \(allowed != Result::DONE\)\s*return Done\(ticket, allowed\);', perform),
+      'orders: what is in front is looked at before anything is done')
+
+# (3.0) what a phone may ask for again and again takes no more than the first time
+film = {name: ' '.join(all_[0][1].split()) for name, all_ in functions('xbmc/network/hadesweb/WebFilm.cpp').items()}
+check(re.search(r'if \(g_search\.waiting > 0 && [^;]*\) return answer\(Result::BUSY\); g_search = ', film.get('SearchSubtitles', '')),
+      'again: the add-ons for subtitles are asked once at a time')
+check('sent.Add(path);' in film.get('AddSubtitle', ''), 'again: only the last files of subtitles are kept')
+check('rules[""] = MOST_IN_A_ROW;' in shelf.get('Rules', ''), 'again: the library is asked for no more than is shown')
+
+# What plays is of the application thread, and changes there: no other thread looks at what it is
+jobs = []
+for name in sorted(os.listdir(f'{ROOT}/xbmc/network/hadesweb')):
+    if name.endswith('.cpp'):
+        for f, all_ in functions(f'xbmc/network/hadesweb/{name}').items():
+            for _, body in all_:
+                for job in body.split('->Submit(')[1:]:
+                    # (what a job is given is looked at before, by who gives it)
+                    job = job[job.find(']') + 1:].partition('OnApplication(')[0]
+                    if 'g_application' in job or re.search(r'Subtitles::Keep\((?:[^,()]|\([^()]*\))*,(?:[^,()]|\([^()]*\))*\)', job):
+                        jobs.append((name, f))
+check(not jobs, f'threads: a job looks at what plays ({jobs})')
 
 # What comes next, once the film was stopped: the player forgets its place in the list, and it is not to begin again
 places = functions('xbmc/network/hadesweb/WebLibrary.cpp')['NextAt'][0][1]

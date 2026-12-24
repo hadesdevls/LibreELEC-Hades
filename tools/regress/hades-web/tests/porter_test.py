@@ -40,11 +40,20 @@ def ip(*args):
 
 
 ip('link', 'set', 'lo', 'up')
+
+
+def most_at_once(size):
+    """What the kernel takes for a browser that does not read yet"""
+    with open('/proc/sys/net/ipv4/tcp_wmem', 'w') as f:
+        f.write('4096 16384 %d' % size)
+
+
+most_at_once(16384) # (or it takes a whole file, and the porter does not wait for who reads it)
 for name, address in (('web0', '192.168.77.1/24'), ('box0', '10.55.0.1/24')):
     ip('link', 'add', name, 'type', 'dummy')
     ip('addr', 'add', address, 'dev', name)
     ip('link', 'set', name, 'up')
-for last in range(10, 20):
+for last in range(10, 23):
     ip('addr', 'add', '192.168.77.%d/32' % last, 'dev', 'lo')
 ip('addr', 'add', '10.55.0.9/32', 'dev', 'lo')
 ip('addr', 'add', '203.0.113.9/32', 'dev', 'lo')
@@ -109,6 +118,49 @@ kodi = Kodi(stand_in, os.path.join(work, 'kodi.sock'))
 p = Porter()
 time.sleep(0.3)
 check(p.p.poll() is None, 'it runs')
+
+# (from now on, while the rest goes on: those that send or take a letter now and then, for as long as they are let)
+drips = {}
+
+
+def held(address, port):
+    """Whether the porter still has the connection of this one: once it closes it, the kernel's has no owner."""
+    away = '%s:%04X' % (socket.inet_aton(address)[::-1].hex().upper(), port)
+    with open('/proc/net/tcp') as f:
+        lines = [line.split() for line in f][1:]
+    return any(line[2] == away and line[9] != '0' for line in lines)
+
+
+def dribble(what, last, first, more, least, most):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
+    s.bind(('192.168.77.%d' % last, 0))
+    s.connect((HOME, PORT))
+    start = time.monotonic()
+    try:
+        s.sendall(first)
+        while time.monotonic() - start < most + 15:
+            time.sleep(1)
+            if not held(*s.getsockname()):
+                break
+            if more:
+                s.sendall(more)
+            else:
+                s.recv(1024)
+    except OSError:
+        pass
+    drips[what] = (time.monotonic() - start, least, most)
+    s.close()
+
+
+to_us = b'Host: %s:%d\r\n' % (HOME.encode(), PORT)
+dribbles = [threading.Thread(target=dribble, args=a) for a in (
+    ('the headers', 20, b'GET / HTTP/1.1\r\n' + to_us + b'X: ', b'x', 30, 30),
+    ('the body', 21, b'POST /k HTTP/1.1\r\n' + to_us + b'Origin: http://%s:%d\r\nContent-Type: %s\r\nContent-Length: 4000\r\n\r\n' % (
+        HOME.encode(), PORT, Http.KIND.encode()), b'x', 30, 30),
+    ('a file', 22, b'GET /jost.ttf HTTP/1.1\r\n' + to_us + b'\r\n', None, 60, 60))]
+for t in dribbles:
+    t.start()
 
 # ------------------------------------------------------------------------------- what is served
 FILES = {'/' + ('' if name == 'index.html' else name): name for name in os.listdir(page) if name != 'lang' and not name.endswith('.gz')}
@@ -324,6 +376,14 @@ for s in left:
     s.c.close()  # (the porter closed its end long ago: there is nothing left to shut down)
 older.close()
 # a browser that does not read what it is told
+for t in dribbles:
+    t.join()
+for what, (took, least, most) in drips.items():
+    check(took < most + 5, 'slow: one that sends or takes %s letter by letter is let for %.0f s' % (what, took))
+    check(took > least - 3, 'slow: %s has only %.0f s' % (what, took))
+kodi.do('tell now 1 {"title":"y"}')
+check(len(drips) == 3 and eva.order('up') == 'done', 'slow: who listens, after a minute')
+most_at_once(4 << 20)
 slow = Phone(Way('192.168.77.12'))
 slow.own, slow.kodi = eva.own, eva.kodi
 slow.hello()
@@ -333,6 +393,7 @@ eva.stream.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
 for i in range(400):
     kodi.do('tell now 1 "%s"' % (str(i) * 20000)[:20000])
 check(status() == 200, 'slow: a browser that does not read')
+
 
 # ------------------------------------------------------------------------------- how it ends
 with open('/proc/%d/status' % p.pid()) as f:
@@ -410,6 +471,22 @@ except (Refused, AssertionError, OSError, http.client.HTTPException) as e:
 kodi.quit()
 check(p.ended() == 0, 'end: when the player ends')
 rescue.quit()
+
+# a player that was not told that who listened went away: it is told when it says more to that one
+alone = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+alone.bind(os.path.join(work, 'alone.sock'))
+alone.listen(1)
+p = Porter(os.path.join(work, 'alone.sock'))
+end, _ = alone.accept()
+end.settimeout(3)
+end.send(b'\x02' + struct.pack('<I', 7777) + b'x')
+try:
+    said = end.recv(100)
+except socket.timeout:
+    said = None
+check(said == b'\x03' + struct.pack('<I', 7777), 'phone: what is said to who went away long ago: %s' % said)
+end.close()
+check(p.ended() == 0, 'end: when that player goes away')
 said = open(os.path.join(work, 'porter.log'), errors='replace').read()
 check('Sanitizer' not in said and 'runtime error' not in said, 'a sanitizer: ' + said[-600:])
 print(('PASSED' if not failed else 'FAILED') + ': %d failed of %d checks' % (failed, checks))

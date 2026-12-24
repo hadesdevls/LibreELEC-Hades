@@ -14,6 +14,7 @@
 #include "network/hadesweb/History.h"
 #include "network/hadesweb/InputLevel.h"
 #include "network/hadesweb/Moments.h"
+#include "network/hadesweb/SentFiles.h"
 #include "network/hadesweb/SettingsList.h"
 #include "network/hadesweb/SoundCurve.h"
 #include "network/hadesweb/Windows.h"
@@ -517,6 +518,32 @@ static void Hours()
   Check(!DueNow(at, day + 21 * 3600, day + 30 * 3600), "hours: a PC that was asleep then does nothing hours later");
   Check(DueNow(at, day + 31 * 3600, day + 32 * 3600 + 14 * 60) == 3u && !DueNow(at, day + 31 * 3600, day + 32 * 3600 + 16 * 60),
         "hours: a little late, not much");
+  Check(NewNumber({}, 0) == 1 && NewNumber({1, 5, 2}, 0) == 6 && NewNumber({1}, 6) == 7 && NewNumber({}, 7) == 8,
+        "hours: a new moment takes the number of one that is gone, and the keys for it");
+}
+
+//! The files of subtitles that came from the phones, in memory
+static void Sent()
+{
+  char folder[] = "/tmp/hades-web-sent-XXXXXX";
+  Check(mkdtemp(folder), "sent: no folder");
+  const auto name = [&folder](int i) { return std::string(folder) + "/" + std::to_string(i); };
+  CSentFiles sent;
+  for (int i = 0; i < 100; ++i)
+  {
+    std::ofstream(name(i)) << "1";
+    sent.Add(name(i));
+  }
+  int there = 0;
+  for (int i = 0; i < 100; ++i)
+  {
+    const bool is = std::ifstream(name(i)).good();
+    there += is;
+    Check(is == (i >= 84), "sent: the file " + std::to_string(i) + (is ? " is still there" : " is gone"));
+    unlink(name(i).c_str());
+  }
+  Check(there == 16, "sent: " + std::to_string(there) + " files are there");
+  rmdir(folder);
 }
 
 static void Undo()
@@ -714,6 +741,7 @@ int main(int argc, char** argv)
   Hands();
   Lines();
   Hours();
+  Sent();
   Undo();
   Curve();
   Safe();

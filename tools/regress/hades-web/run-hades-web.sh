@@ -9,6 +9,8 @@
 #             for home automation, the hours of the moments, what is undone, and the settings that a phone may change
 #             (every one of Hades in system/settings/settings.xml has to be in it, or said why not:
 #             tests/core_test.cpp); and the places of Kodi where what has no window is refused (tests/guards_check.py)
+#   json      what comes in as JSON, and what the phones are told, with Kodi's own reader and writer: how deep, how long,
+#             names that are not text (tests/json_test.cpp)
 #   trial     the values that are only tried in the film that plays, and how they are kept: Kodi's own functions, with
 #             the files and the player of ../kodi-host/profiles/filmfiles_test.cpp (tests/trial_test.inc)
 #   numbers   what the video analyser gives a phone: its graphs as numbers and the picture, small (tests/numbers_test.cpp)
@@ -62,8 +64,9 @@ prepare() {
     xbmc/settings/Hades{Room,Speakers}.h \
     system/hades/HadesIncludes.xml addons/skin.estuary/language addons/resource.language.en_gb system/language-overlay \
     xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes{,Numbers}.h xbmc/utils/LimitedRange.h \
+    xbmc/utils/{Variant,JSONVariantParser,JSONVariantWriter}.{cpp,h} xbmc/interfaces/json-rpc xbmc/interfaces/IAnnouncer.h \
     $($RG_PY "$HERE/tests/guards_check.py" - files) $($RG_PY "$HERE/tests/trial_gen.py" files) | tar -x -C "$K" &&
-    cp -r "$S/include/openssl" "$RG_W/ssl/" && cp "$S/lib/libcrypto.a" "$RG_W/ssl/"
+    cp -r "$S/include/openssl" "$S/include/nlohmann" "$RG_W/ssl/" && cp "$S/lib/libcrypto.a" "$RG_W/ssl/"
 }
 
 # build <tree> <out> <test>...: the objects of a tree and the programs of the tests
@@ -74,9 +77,15 @@ build() {
   local F="-std=c++20 -g -O1 -Wall -Wextra -Wshadow -Wno-maybe-uninitialized -DHAS_OPTICAL_DRIVE=1 -I$T/xbmc -I$RG_W/ssl
            -I$T/xbmc/cores/VideoPlayer/VideoRenderers
            -fsanitize=address,undefined -fno-sanitize-recover=undefined"
-  local alone=
-  # (these two are not of the channel: they need nothing of it)
-  [[ "$*" = trial_test || "$*" = numbers_test ]] && alone=1
+  local alone= more=
+  # (these are not of the channel: they need nothing of it)
+  [[ "$*" = trial_test || "$*" = numbers_test || "$*" = json_test ]] && alone=1
+  if [ "$*" = json_test ]; then
+    more="$O/Variant.o $O/JSONVariantParser.o $O/JSONVariantWriter.o"
+    # shellcheck disable=SC2086
+    printf '%s\n' Variant JSONVariantParser JSONVariantWriter |
+      xargs -P "$RG_JOBS" -I{} g++ $F -w -c "$T/xbmc/utils/{}.cpp" -o "$O/{}.o" || return 1
+  fi
   [ "$*" = trial_test ] && { $RG_PY "$HERE/tests/trial_gen.py" "$T" "$O/trial_test.cpp" || return 1; }
   [ "$*" = sound_test ] && { build_sound "$T" "$O"; return; }
   # shellcheck disable=SC2086
@@ -86,7 +95,7 @@ build() {
   } | xargs -P "$RG_JOBS" -n 2 sh -c 'g++ '"$(echo $F)"' -c "$0" -o "$1"' || return 1
   for t in "$@"; do
     # shellcheck disable=SC2086
-    if [ $alone ]; then g++ $F "$O/$t.o" -o "$O/$t"; else
+    if [ $alone ]; then g++ $F "$O/$t.o" $more -o "$O/$t"; else
       g++ $F "$O/$t.o" "$O"/{Noise,Phones,Channel,Service}.o "$RG_W/ssl/libcrypto.a" -o "$O/$t"; fi || return 1
   done
 }
@@ -122,6 +131,7 @@ one() {
       "$2/core_test" "$3/xbmc/guilib/WindowIDs.h" "$2/settings" ;;
     channel) rg_fresh "$2/run" && unshare -rn python3 -B "$HERE/tests/channel_test.py" "$2/phone_stand_in" "$2/run" ;;
     fuzz) "$2/fuzz_test" "$ROUNDS" ;;
+    json) "$2/json_test" $((ROUNDS / 5)) 1 "$3"/xbmc/interfaces/json-rpc/schema/*.json ;;
     trial | numbers | sound) "$2/$1_test" ;;
   esac
 }
@@ -417,9 +427,10 @@ stage_core() {
   rg_rm "$RG_W/guards-mutant"
 }
 stage_channel() { check channel; }
+stage_json() { check json; }
 stage_trial() { check trial; }
 stage_numbers() { check numbers; }
 stage_sound() { check sound; }
 stage_fuzz() { check fuzz; }
 
-rg_main "core trial numbers sound channel fuzz porter confine rescue page units" "$@"
+rg_main "core json trial numbers sound channel fuzz porter confine rescue page units" "$@"

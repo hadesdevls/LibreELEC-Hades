@@ -265,6 +265,8 @@ class HttpStream:
                 more = self.r.read1(1 << 16)
             except (socket.timeout, TimeoutError):
                 return None
+            except http.client.IncompleteRead: # (it was cut, and not ended: the end is the same for who listens)
+                more = b''
             if not more:
                 self.ended = True
                 return b''

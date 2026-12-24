@@ -340,6 +340,27 @@ got = [line.call(b'\x01' + os.urandom(16) + os.urandom(48)) for i in range(60)]
 check(all(g == bytes([31, 1]) for g in got), 'again: phones that do not exist')
 got = [line.call(hello)[0] for i in range(60)]
 check(got.count(17) in range(5, 25), 'again: %d of 60 hellos at once are worked on' % got.count(17))
+other = Phone(line)
+other.own, other.kodi = bea.own, bea.kodi
+try:
+    other.hello()
+    good = other.order('playpause') == 'done'
+except Refused:
+    good = False
+check(good, 'again: the hellos of a phone played back keep another one out')
+secret = kodi.window()
+junk = [line.call(b'\x03' + os.urandom(32)) for i in range(60)]
+wrong = [line.call(b'\x02' + os.urandom(48)) for i in range(60)]
+check(sum(j[0] == 18 for j in junk) in range(5, 25) and all(w == bytes([31, 2]) for w in wrong),
+      'again: those who write the address: %s' % junk[-1])
+try:
+    Phone(line).meet(secret)
+    good = True
+except Refused:
+    good = False
+check(good, 'again: those who write the address, or have another code, keep out who has the code')
+kodi.do('nowindow')
+kodi.lines[:] = []
 rest()
 
 # ------------------------------------------------------------------------------- what it is told
@@ -364,9 +385,50 @@ check(ana.told() == {'me': {'level': 1, 'name': 'Ana B.', 'until': ends}} and '|
 kodi.do('level %s 4' % ana.id.hex())
 told = ana.told()
 check(told and told['me']['level'] == 4 and told['focus'] == {'text': 'Películas'}, 'told: with more')
+kodi.do('tellmore focus 2 {"needs":3} 3 {"needs":3,"text":"A name"}')
+check(ana.told() == {'focus': {'needs': 3, 'text': 'A name'}}, 'told: what is in a window that it may use')
+kodi.do('level %s 2' % ana.id.hex())
+told = ana.told()
+check(told and told.get('me', {}).get('level') == 2 and told.get('focus') == {'needs': 3}, 'told: what is in a window that it may not use: %s' % told)
+kodi.do('level %s 4' % ana.id.hex())
+told = ana.told()
+check(told and told.get('me', {}).get('level') == 4 and told.get('focus') == {'needs': 3, 'text': 'A name'}, 'told: what is in it, with more permission: %s' % told)
+# more than goes in a packet of the porter: in several, and one that does not go in any is not told
+names = ['next', 'now', 'pic', 'set', 'tracks']
+for name in names:
+    kodi.do('tell %s 1 {"n":"%s"}' % (name, name + 'x' * 40000))
+    check(ana.told() == {name: {'n': name + 'x' * 40000}}, 'told: a long part: ' + name)
+ana.stream, sizes, told = ana.listen(), [], {}
+take = line.take
+line.take = lambda *a: (lambda got: (sizes.append(len(got[1]) if got else 0), got)[1])(take(*a))
+while not set(names) <= set(told):
+    try:
+        more = ana.told(1)
+    except (AssertionError, ValueError):  # (cut)
+        more = None
+    if not more:
+        break
+    told.update(more)
+line.take = take
+check(sorted(told) == sorted([*names, 'focus', 'me']) and all(told[n] == {'n': n + 'x' * 40000} for n in names), 'told: long parts, all of them')
+check(len(sizes) > 1 and max(sizes) <= 65536, 'told: in packets of %s bytes' % sizes)
+kodi.do('tell tracks 1 {"n":"%s"}' % ('x' * 70000))
+check(ana.told() == {'tracks': None} and ana.order('up') == 'done', 'told: a part that does not go in a packet')
+kodi.do('tell pic 1 ')
+check(ana.told() == {'pic': None}, 'told: a part of nothing')
+for name in names[:1] + names[2:]:
+    kodi.do('tell %s 1 null' % name)
+    news(ana)
+kodi.do('tell now 1 {"title":"Primera luz","t":5}')
+kodi.do('tell focus 2 {"text":"Películas"}')
+news(ana), news(ana)
+while bea.told(0.5):  # (all of that too)
+    pass
+bea.stream = bea.listen()
+bea.told()
 ana.stream = ana.listen()
 told = ana.told()
-check(sorted(told) == ['focus', 'me', 'now'], 'told: all of it, to one that listens again')
+check(sorted(told) == sorted(['focus', 'me', *names]), 'told: all of it, to one that listens again')
 t0 = time.monotonic()
 pulse = ana.told(12)
 check(pulse == {} and 9 < time.monotonic() - t0 < 11.5, 'told: a pulse each 10 s')
