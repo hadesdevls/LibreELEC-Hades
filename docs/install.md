@@ -103,7 +103,20 @@ The menu is in English until you choose another language in LibreELEC Hades; fro
 
 ## A PC for LibreELEC Hades alone
 
-Without Windows: write the image to a USB drive, start the PC from it and choose *Install on a disk* in the boot menu. It installs LibreELEC Hades on the internal disk that you choose, erasing it, and from then on the PC starts from that disk, without the USB drive. From Linux, the installer for Linux can write a whole disk inside the PC that Linux does not use ([above](#with-linux)).
+Without Windows: write the image to a USB drive, start the PC from it and choose *Install on a disk* in the boot menu. It installs LibreELEC Hades on the internal disk that you choose, erasing it, and from then on the PC starts from that disk, without the USB drive. [What it shows and asks](#the-installer-of-the-usb-drive) is below. From Linux, the installer for Linux can write a whole disk inside the PC that Linux does not use ([above](#with-linux)).
+
+### The installer of the USB drive
+
+Since 3.0 its screens look like the rest of LibreELEC Hades and are in the language that you chose on that drive, or in English if you have not chosen one. Move with the arrows of a keyboard, choose with Enter, go back with Esc. A mouse or a phone does nothing here, and a remote only if it works as a keyboard.
+
+- **Each disk says which one it is:** its model, size and serial number, how it is connected, and what it holds. The serial number is on the label of the disk, which helps when two are alike.
+- **If a disk has Windows or another system, the question says it:** *This disk has Windows. Erase all of it?* If its contents cannot be read, as with BitLocker or an encrypted Linux, it says that it cannot tell what is there. Do not take that for an empty disk.
+- **A disk that it does not offer is listed with the reason,** such as the USB drive that you started from, a disk of a RAID or one that cannot be written.
+- **It asks twice before it erases,** and the answer that is chosen both times is to go back. Nothing is done because time passes: it waits for you.
+- **Right before it writes** it looks at the disk again. If it is no longer the one that you chose, because somebody unplugged it or changed it, it stops and writes nothing.
+- **At the end** it says to take the USB drive out and restart. If something fails, it says what, whether anything was written, and what to do. *See the log* has the details, and saves them on the drive.
+
+If your screen cannot show drawings, the same questions come in windows of text.
 
 ## Windows and LibreELEC Hades on one PC
 

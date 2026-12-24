@@ -6,6 +6,7 @@ You are probably here because a screen of LibreELEC Hades showed a code for your
 - [LibreELEC Hades stopped before it started](#libreelec-hades-stopped-before-it-started)
 - [The drive needs a repair](#the-drive-needs-a-repair)
 - [The drive could not be repaired](#the-drive-could-not-be-repaired)
+- [The installation did not finish](#the-installation-did-not-finish)
 - [Other screens](#other-screens)
 
 **To answer a question at the PC,** press its power button once, briefly, for yes. Or type on the keyboard or the remote the arrows that the screen shows, then OK or Enter. For no, do nothing.
@@ -51,6 +52,23 @@ The repair ran and the drive still has errors. That is often a drive at the end 
 2. If it says the same, put the drive in a Windows PC and open the installer of LibreELEC Hades. *Tools > Copy the settings* saves your add-ons, accounts and settings if they can still be read.
 3. Write the drive again with the installer. **This erases the drive.** You can bring the copy of your settings back at the end.
 4. If it happens again soon, use another drive: this one is failing.
+
+## The installation did not finish
+
+The installer of the USB drive could not go on. The lines under the title say why, and whether something was written to the disk.
+
+- **"Nothing was written":** the disk is as it was. If you moved or unplugged a disk in the meantime, go back and choose it again.
+- **"What was on the disk was erased, and it does not start yet":** the installer had already begun. Nothing else in the PC was touched. Install again, on this disk or on another one.
+- **"Your other system is not affected"** (when you install beside another system): it starts as always. Choose the same disk again to finish what was begun, or to remove it.
+
+What usually helps:
+
+1. **The disk could not be written.** Turn the PC off, check how the disk is connected, or try another one. A disk that fails again is often at the end of its life.
+2. **This PC does not see the new partitions yet.** Restart the PC and install again.
+3. **The system could not be copied whole.** Try another USB port, without a hub. If it happens again, write the USB drive again with the installer for Windows or Linux.
+4. **The backup could not be restored.** Install again and answer *No* to the backup. Check that the file opens on another computer.
+
+*See the log* shows the details. To keep them, let it save a copy on the USB drive, in the folder `logs`, and [report it](#reporting-it).
 
 ## Other screens
 
