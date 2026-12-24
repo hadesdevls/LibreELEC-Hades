@@ -153,12 +153,19 @@ def when_of(c):
     return tuple(sorted((v.text or '').strip() for v in c.findall('visible')))
 
 
-def box(c):
+def boxes_of(c):
+    """Where a label or a group is in its parent: a group that only has a condition, where each thing that it holds is."""
     try:
         x, y, w, h = (float(c.findtext(k)) for k in ('left', 'top', 'width', 'height'))
+        return [(x, y, x + w, y + h)]
     except (TypeError, ValueError):
-        return None
-    return x, y, x + w, y + h
+        if c.get('type') != 'group' or c.find('left') is not None or c.find('top') is not None:
+            return []
+        return [b for d in c.findall('control') if d.get('type') in ('label', 'group') for b in boxes_of(d)]
+
+
+def meet(bs, es):
+    return any(b[0] < e[2] and e[0] < b[2] and b[1] < e[3] and e[1] < b[3] for b in bs for e in es)
 
 
 def over_another(xml):
@@ -176,11 +183,10 @@ def over_another(xml):
                 yield places[at, when], c.findtext('label')
             places[at, when] = c.findtext('label')
         # and a text on a group of figures that is shown when it is: "not known" on the figures that are known
-        boxes = [(c, box(c), when_of(c)) for c in q.findall('control') if c.get('type') in ('label', 'group')]
-        for i, (c, b, when) in enumerate(boxes):
-            for d, e, other in boxes[i + 1:]:
-                if (b and e and when and when == other and c.get('type') != d.get('type') and
-                        b[0] < e[2] and e[0] < b[2] and b[1] < e[3] and e[1] < b[3]):
+        boxes = [(c, boxes_of(c), when_of(c)) for c in q.findall('control') if c.get('type') in ('label', 'group')]
+        for i, (c, bs, when) in enumerate(boxes):
+            for d, es, other in boxes[i + 1:]:
+                if when and when == other and c.get('type') != d.get('type') and meet(bs, es):
                     yield tuple(next((x.text for x in y.iter('label') if (x.text or '').strip()), '') for y in (c, d))
 
 
