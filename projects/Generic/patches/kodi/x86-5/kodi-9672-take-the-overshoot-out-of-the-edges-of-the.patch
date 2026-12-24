@@ -1,0 +1,420 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:51:39 +0000
+Subject: [PATCH] [Hades][GLES] Take the overshoot out of the edges of the
+ chroma
+
+Lanczos 3 draws the chroma of a 4:2:0 picture closest to the original,
+and leaves a faint line of another colour along the edge of a saturated
+object. Clamping the result to the two samples around it takes the line
+out, and cuts the crests of a fine pattern too, by an amount that
+changes as it moves: a sine of 5 samples goes from an error of 17 to one
+of 51 of 4096, and it flickers.
+
+Clamp only where the ground is flat on one side of the two samples,
+which is where an edge rings and a crest is not. In Kodi's own shaders
+(KODI_CHROMA_EDGES) and, for the plain pictures of the bridge, with
+pl_filter_config.antiring_edges of Hades' libplacebo. Never for Dolby
+Vision, whose specification says how its chroma is scaled up.
+
+It is a level above Lanczos 3 of the step-down: the first thing that a
+GPU which does not keep up loses. Nothing asks for it yet; without it,
+the text of the shaders and the parameters of the bridge are the same.
+---
+ .../shaders/GLES/2.0/gles_yuv2rgb_chroma.frag | 39 ++++++++++++++++++
+ tools/dvbridge/dvbridge_render.c              | 25 ++++++++++++
+ tools/dvbridge/dvbridge_render.h              |  6 +++
+ .../VideoRenderers/ChromaStepDown.h           | 40 ++++++++++++++++++-
+ .../VideoShaders/YUV2RGBShaderGLES.cpp        | 24 +++++++----
+ .../VideoShaders/YUV2RGBShaderGLES.h          | 15 ++++---
+ 6 files changed, 135 insertions(+), 14 deletions(-)
+
+diff --git a/system/shaders/GLES/2.0/gles_yuv2rgb_chroma.frag b/system/shaders/GLES/2.0/gles_yuv2rgb_chroma.frag
+index ef62de0407959e5697e3a6d2868ffbcbfd1d45eb..89aa8463ac0215347160c652bbaeb8ef9749940a 100644
+--- a/system/shaders/GLES/2.0/gles_yuv2rgb_chroma.frag
++++ b/system/shaders/GLES/2.0/gles_yuv2rgb_chroma.frag
+@@ -88,6 +88,26 @@ void KodiChromaWeights(KODI_CHROMA_P float f, out KODI_CHROMA_P float w[4])
+ }
+ #endif
+ 
++#if defined(KODI_CHROMA_EDGES)
++// Lanczos 3 overshoots beside an edge: a faint line of another colour along it. Clamping the result to the two samples
++// around it, as anti-ringing does, takes the line out, and cuts the crests of a fine pattern with it, whose true value is
++// beyond both samples, by an amount that changes as the pattern moves. An edge has flat ground on one side of those two
++// samples; a crest has the pattern on both: the clamp is made as far as the steps between the samples of the calmer side
++// are small beside those of the other, from whole where it is flat to none at 1/8 of them. What is less than a code of 8
++// bits beyond is left, up to two codes in part. As pl_filter_config.antiring_edges of Hades' libplacebo, which draws the
++// chroma of the pictures of the bridge.
++uniform KODI_CHROMA_P float m_chromaCodes; // the codes of 8 bits that 1.0 of the chroma textures is
++
++KODI_CHROMA_P vec2 KodiChromaEdges(KODI_CHROMA_P vec2 v, KODI_CHROMA_P vec2 t[6])
++{
++  KODI_CHROMA_P vec2 l = max(abs(t[1] - t[0]), abs(t[2] - t[1]));
++  KODI_CHROMA_P vec2 r = max(abs(t[4] - t[3]), abs(t[5] - t[4]));
++  KODI_CHROMA_P vec2 keep = 8.0 * min(l, r) / max(max(l, r), 1e-9);
++  KODI_CHROMA_P vec2 d = clamp(v, min(t[2], t[3]), max(t[2], t[3])) - v;
++  return v + d * clamp(1.0 - keep, 0.0, 1.0) * clamp(abs(d) * m_chromaCodes - 1.0, 0.0, 1.0);
++}
++#endif
++
+ #if defined(KODI_CHROMA_TAPS)
+ // the chroma at the place of a texture coordinate, from KODI_CHROMA_TAPS x KODI_CHROMA_TAPS samples
+ // around it, each read at the centre of its texel (the renderer gives the chroma textures the
+@@ -106,6 +126,24 @@ KODI_CHROMA_P vec2 KodiChroma(KODI_CHROMA_P vec2 coord)
+   // the centre of the first texel of the window
+   KODI_CHROMA_P vec2 first = (base - float(KODI_CHROMA_TAPS / 2 - 1) + 0.5) * m_chromaSize.zw;
+   KODI_CHROMA_P vec2 sum = vec2(0.0);
++#if defined(KODI_CHROMA_EDGES)
++  // (each row, and then the column of their results, as a scaler of two passes would)
++  KODI_CHROMA_P vec2 rows[6];
++  for (int j = 0; j < 6; ++j)
++  {
++    KODI_CHROMA_P vec2 taps[6];
++    KODI_CHROMA_P vec2 row = vec2(0.0);
++    KODI_CHROMA_P float y = first.y + float(j) * m_chromaSize.w;
++    for (int i = 0; i < 6; ++i)
++    {
++      taps[i] = KODI_CHROMA_FETCH(vec2(first.x + float(i) * m_chromaSize.z, y));
++      row += wx[i] * taps[i];
++    }
++    rows[j] = KodiChromaEdges(row, taps);
++    sum += wy[j] * rows[j];
++  }
++  return KodiChromaEdges(sum, rows);
++#else
+   for (int j = 0; j < KODI_CHROMA_TAPS; ++j)
+   {
+     KODI_CHROMA_P vec2 row = vec2(0.0);
+@@ -115,6 +153,7 @@ KODI_CHROMA_P vec2 KodiChroma(KODI_CHROMA_P vec2 coord)
+     sum += wy[j] * row;
+   }
+   return sum;
++#endif
+ }
+ #else
+ // the chroma at the place of a texture coordinate, the texture's filter (bilinear) between its samples
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 1c7414b6b102aba7683cdc299bae6301dc275bb1..88a3c0ce8ded1a9667c16bddc05531ceffdbbe64 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -132,6 +132,8 @@ struct reuse_key {
+      * (dvbridge_render_set_brighter(), dvbridge_render_set_brighter_shape()) */
+     int brighter, brighter_start, brighter_held;
+     unsigned display_peak;
++    /* Hades: the edges of the chroma cleaned (dvbridge_render_set_chroma_edges()) */
++    bool chroma_edges;
+ };
+ 
+ /* Hades: what a picture of dvbridge_render_hdr10() or dvbridge_render_plain() was drawn from, as a texture of hdr10
+@@ -394,6 +396,9 @@ struct dvbridge_renderer {
+     const struct dvbridge_lut *lut;
+     struct dvbridge_lut_state lut_state;
+     bool lut_tried, lut_applied, lut_failed;
++    /* Hades: the edges of the chroma cleaned (dvbridge_render_set_chroma_edges()), and the filter that does it */
++    bool chroma_edges;
++    struct pl_filter_config chroma_filter;
+     /* Hades: a render that draws the picture of the render before it again, the same way (a pause
+      * with the OSD or a menu over it, a picture shown for more than one refresh with subtitles),
+      * takes what that render made instead of making it again: the same inputs give the same bytes.
+@@ -1841,6 +1846,7 @@ static bool reuse_key_of(const struct dvbridge_renderer *r, const struct pl_fram
+     k->brighter_start = r->brighter_start;
+     k->brighter_held = r->brighter_held;
+     k->display_peak = r->display_peak;
++    k->chroma_edges = r->chroma_edges;
+     k->base_transfer = r->base_transfer;
+     k->gui_level = r->gui_level;
+     k->gamut_asked = r->gamut_asked;
+@@ -3878,6 +3884,21 @@ void dvbridge_render_set_lut(struct dvbridge_renderer *r, const struct dvbridge_
+         r->lut_applied = false;
+ }
+ 
++/* Hades: what Lanczos 3 leaves beside an edge of the chroma of a plain picture is taken out, there alone
++ * (pl_filter_config.antiring_edges of Hades' libplacebo). The value: a pattern with steps on its calmer side of 1/8 of
++ * those of the other or more is left as it is. Kodi's own shaders do the same (gles_yuv2rgb_chroma.frag). */
++void dvbridge_render_set_chroma_edges(struct dvbridge_renderer *r, bool on)
++{
++    if (!r)
++        return;
++    r->chroma_edges = on;
++    if (on) {
++        r->chroma_filter = pl_filter_lanczos;
++        r->chroma_filter.antiring = 1.0f;
++        r->chroma_filter.antiring_edges = 8.0f;
++    }
++}
++
+ bool dvbridge_render_lut_applied(const struct dvbridge_renderer *r)
+ {
+     return r && r->lut_applied;
+@@ -4259,6 +4280,10 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+     /* (a plain picture is no Dolby Vision one: libplacebo looks at this only for one) */
+     if (plain)
+         params.dovi_ccm_bl_transfer = PL_COLOR_TRC_UNKNOWN;
++    /* Hades: the edges of its chroma cleaned (dvbridge_render_set_chroma_edges()). Never those of a picture of Dolby
++     * Vision, whose chroma ETSI GS CCM 001 says how to scale up before it is composed */
++    if (plain && r->chroma_edges)
++        params.plane_upscaler = &r->chroma_filter;
+     if (sdr)
+         params.color_map_params = &sdr_map;
+     /* Hades: the 3D LUT of the display (dvbridge_render_set_lut()), the last step of the colour of what is mapped to
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 4fa454a90e012d6296bd9d2d2ad393a512618797..430c7d3033aac85ab0b159529c066b9f5af6f355 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -265,6 +265,12 @@ bool dvbridge_render_upscaler_failed(const struct dvbridge_renderer *renderer);
+  * render was not shown, the picture was drawn again without them, and the pictures are drawn without them until
+  * another upscaler is set (dvbridge_render_upscaler_failed() says so as well) */
+ bool dvbridge_render_upscaler_uncomposed(const struct dvbridge_renderer *renderer);
++/* Hades: the chroma of the pictures of dvbridge_render_plain(), which is scaled up with Lanczos, without the overshoot
++ * that the filter leaves beside an edge (a faint line of another colour), and with everything else as the filter gives
++ * it. Never that of a picture of Dolby Vision, however it goes out. false (the default): every picture as before, bit
++ * for bit. */
++#define DVBRIDGE_RENDER_CHROMA_EDGES 1
++void dvbridge_render_set_chroma_edges(struct dvbridge_renderer *renderer, bool on);
+ /* Hades: the 3D LUT of the display (dvbridge_lut.h), the last step of the colour of the pictures that this renderer
+  * maps to a display or draws as they are: those of dvbridge_render_hdr10() and dvbridge_render_plain() (not into the
+  * tunnel) and those of Dolby Vision Low-Latency (dvbridge_render_set_low_latency()); never a frame of native Dolby
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h b/xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h
+index 1aacf6c3d9967a13cc218d24cb7031d3420bf2df..5882dbc8ce206e2bf75b9114a4c8b7f9ffd35300 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h
+@@ -49,6 +49,17 @@ enum class Filter
+ 
+ constexpr int FILTERS = 4;
+ 
++//! Hades: a filter, and with LANCZOS3 whether the overshoot that it leaves beside an edge is taken out
++//! (gles_yuv2rgb_chroma.frag, KODI_CHROMA_EDGES): there alone, not in the crests of a fine pattern
++struct Drawn
++{
++  constexpr Drawn(Filter f, bool e = false) : filter(f), edges(e && f == Filter::LANCZOS3) {}
++  bool operator==(const Drawn&) const = default;
++
++  Filter filter;
++  bool edges;
++};
++
+ inline const char* Name(Filter filter)
+ {
+   switch (filter)
+@@ -65,6 +76,11 @@ inline const char* Name(Filter filter)
+   return "?";
+ }
+ 
++inline const char* Name(Drawn drawn)
++{
++  return drawn.edges ? "Lanczos 3 with clean edges" : Name(drawn.filter);
++}
++
+ //! Where the chroma samples are from the centres of their texels, in texels of the chroma plane, as
+ //! the shaders take it (m_chromaShift): 0.25 on an axis where the samples are co-sited with the first
+ //! luma sample of their pair, 0 where they are centred, -0.25 at the bottom.
+@@ -142,6 +158,9 @@ inline const char* LocationName(int location)
+  * one: its size, its rate and the refresh rate are its own). A forced level (advancedsettings.xml)
+  * never changes.
+  *
++ * Hades: LANCZOS3 has a level above it, the same with its edges cleaned (Drawn::edges), where that is asked for
++ * (WantEdges()): the first that a GPU which does not keep up loses.
++ *
+  * Hades: a GPU without a usable timer (no GL_EXT_disjoint_timer_query, or one whose timestamps have no bits:
+  * GL_QUERY_COUNTER_BITS_EXT 0) cannot say how long its pictures take. Its pictures are then measured by the refreshes
+  * that they miss (MISSED_REFRESHES), as Dolby Vision rebuilt is (CDVConvertStep: the flip of each commit that carries
+@@ -188,12 +207,19 @@ public:
+     m_measure = measure;
+     m_forced = forced >= 0 && forced < FILTERS;
+     m_filter = m_forced ? static_cast<Filter>(forced) : Filter::LANCZOS3;
++    m_edgesOut = false;
+     m_windows = 0;
+     m_last = {};
+     Restart();
+   }
+ 
+   Filter Current() const { return m_filter; }
++  //! Whether the edges are to be cleaned where the filter is LANCZOS3 (kept from one video to the next)
++  void WantEdges(bool wanted) { m_edgesWanted = wanted; }
++  bool Edges() const { return m_edgesWanted && !m_edgesOut && m_filter == Filter::LANCZOS3; }
++  Drawn Level() const { return {m_filter, Edges()}; }
++  //! The level as a number, for what comes back after it may have changed (CFlipChain)
++  int Tag() const { return static_cast<int>(m_filter) + (Edges() ? FILTERS : 0); }
+   bool Forced() const { return m_forced; }
+   Measure HowMeasured() const { return m_measure; }
+   //! Whether the pictures are measured at this level, one way or the other: it can still go down
+@@ -275,7 +301,7 @@ public:
+     m_behindBefore = w.behind;
+     if (!down)
+       return false;
+-    m_filter = m_filter == Filter::LANCZOS3 ? Filter::SPLINE16 : Filter::SITED;
++    Down();
+     Restart();
+     // Finish the original window before counting the next level's warm-up.
+     // A long burst at startup must not be charged to both levels.
+@@ -329,12 +355,20 @@ public:
+     m_behindBefore = w.behind;
+     if (!down)
+       return false;
+-    m_filter = m_filter == Filter::LANCZOS3 ? Filter::SPLINE16 : Filter::SITED;
++    Down();
+     Restart();
+     return true;
+   }
+ 
+ private:
++  void Down()
++  {
++    if (Edges())
++      m_edgesOut = true;
++    else
++      m_filter = m_filter == Filter::LANCZOS3 ? Filter::SPLINE16 : Filter::SITED;
++  }
++
+   void Restart()
+   {
+     m_skip = SKIP;
+@@ -346,6 +380,8 @@ private:
+   Filter m_filter = Filter::LANCZOS3;
+   Measure m_measure = Measure::GPU_TIME;
+   bool m_forced = false;
++  bool m_edgesWanted = false;
++  bool m_edgesOut = false;
+   unsigned int m_lost = 0;
+   unsigned int m_skip = SKIP;
+   unsigned int m_frames = 0;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp
+index d2c9913368284b6407a03a214a5765f61ac58dbd..1aab5fefa57bea91e454493e8ff6a7aa14f95e27 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp
+@@ -157,6 +157,7 @@ void BaseYUV2RGBGLSLShader::OnCompiledAndLinked()
+   m_hRangeAfter = glGetUniformLocation(ProgramHandle(), "m_rangeAfter");
+   m_hChromaSize = glGetUniformLocation(ProgramHandle(), "m_chromaSize");
+   m_hChromaShift = glGetUniformLocation(ProgramHandle(), "m_chromaShift");
++  m_hChromaCodes = glGetUniformLocation(ProgramHandle(), "m_chromaCodes");
+ 
+   if (m_dither)
+   {
+@@ -194,6 +195,8 @@ bool BaseYUV2RGBGLSLShader::OnEnabled()
+                 static_cast<float>(m_chromaHeight), 1.0f / m_chromaWidth, 1.0f / m_chromaHeight);
+   if (m_hChromaShift >= 0)
+     glUniform2f(m_hChromaShift, m_chromaShift.x, m_chromaShift.y);
++  if (m_hChromaCodes >= 0)
++    glUniform1f(m_hChromaCodes, m_chromaCodes);
+ 
+   // Hades: the conversion alone takes the signal in full range, and the limited range of the output
+   // is applied after it (m_rangeAfter): applied before, as for the rest, its black of 16 went
+@@ -336,22 +339,25 @@ void BaseYUV2RGBGLSLShader::InsertLut3d(const std::string& marker)
+     m_lut3d = nullptr;
+ }
+ 
+-bool BaseYUV2RGBGLSLShader::AddChromaDefines(KODI::CHROMA::Filter filter)
++bool BaseYUV2RGBGLSLShader::AddChromaDefines(KODI::CHROMA::Drawn drawn)
+ {
++  using KODI::CHROMA::Drawn;
+   using KODI::CHROMA::Filter;
+   // (the formats whose chroma planes are 4:2:0: in one texture, NV12 and NV12_RRG, or two)
+   const bool planar420 = m_format == SHADER_YV12 || m_format == SHADER_NV12 ||
+                          m_format == SHADER_NV12_RRG || m_format == SHADER_YV12_9 ||
+                          m_format == SHADER_YV12_10 || m_format == SHADER_YV12_12 ||
+                          m_format == SHADER_YV12_14 || m_format == SHADER_YV12_16;
+-  m_chromaFilter = planar420 ? filter : Filter::KODI;
+-  if (m_chromaFilter == Filter::KODI)
++  m_chroma = planar420 ? drawn : Drawn(Filter::KODI);
++  if (m_chroma.filter == Filter::KODI)
+     return false;
+   m_defines += "#define KODI_CHROMA\n";
+-  if (m_chromaFilter == Filter::LANCZOS3)
++  if (m_chroma.filter == Filter::LANCZOS3)
+     m_defines += "#define KODI_CHROMA_LANCZOS3\n";
+-  else if (m_chromaFilter == Filter::SPLINE16)
++  else if (m_chroma.filter == Filter::SPLINE16)
+     m_defines += "#define KODI_CHROMA_SPLINE16\n";
++  if (m_chroma.edges)
++    m_defines += "#define KODI_CHROMA_EDGES\n";
+   return true;
+ }
+ 
+@@ -375,6 +381,10 @@ void BaseYUV2RGBGLSLShader::SetColParams(AVColorSpace colSpace, int bits, bool l
+       .SetSourceBitDepth(bits)
+       .SetSourceLimitedRange(limited)
+       .SetSourceTextureBitDepth(textureBits, high ? Packing::HIGH_BITS : Packing::NORMALIZED);
++  // Hades: (samples in the low bits of their texture fill a part of its range)
++  m_chromaCodes = textureBits > bits && !high
++                      ? 256.0f * static_cast<float>((1 << textureBits) - 1) / static_cast<float>((1 << bits) - 1)
++                      : 256.0f;
+ }
+ 
+ void BaseYUV2RGBGLSLShader::SetDisplayMetadata(bool hasDisplayMetadata,
+@@ -399,7 +409,7 @@ YUV2RGBProgressiveShader::YUV2RGBProgressiveShader(EShaderFormat format,
+                                                    bool toneMap,
+                                                    ETONEMAPMETHOD toneMapMethod,
+                                                    bool dither,
+-                                                   KODI::CHROMA::Filter chroma,
++                                                   KODI::CHROMA::Drawn chroma,
+                                                    const CLut3dGLES* lut3d)
+   : BaseYUV2RGBGLSLShader(format, dstPrimaries, srcPrimaries, toneMap, toneMapMethod, dither, lut3d)
+ {
+@@ -470,7 +480,7 @@ YUV2RGBFilterShader::YUV2RGBFilterShader(EShaderFormat format,
+                                          ETONEMAPMETHOD toneMapMethod,
+                                          ESCALINGMETHOD method,
+                                          bool dither,
+-                                         KODI::CHROMA::Filter chroma,
++                                         KODI::CHROMA::Drawn chroma,
+                                          const CLut3dGLES* lut3d)
+   : BaseYUV2RGBGLSLShader(format, dstPrimaries, srcPrimaries, toneMap, toneMapMethod, dither, lut3d)
+ {
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.h
+index 47ef5abcd5b502eee7367332abb3c058bff367ea..7eabcd562e1dd3b0e8bf5a3323bc2add20c78777 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.h
+@@ -69,7 +69,9 @@ class BaseYUV2RGBGLSLShader : public CGLSLShaderProgram
+     }
+     //! Hades: how this shader takes the chroma (KODI: Kodi's own way, for any format other than
+     //! the 4:2:0 ones, or where it was asked for)
+-    KODI::CHROMA::Filter ChromaFilter() const { return m_chromaFilter; }
++    KODI::CHROMA::Filter ChromaFilter() const { return m_chroma.filter; }
++    //! Hades: ... and whether it takes out what Lanczos 3 leaves beside an edge
++    KODI::CHROMA::Drawn Chroma() const { return m_chroma; }
+     //! Hades: this shader applies the 3D LUT of the display it was made with (Lut3dGLES.h): the shader that
+     //! writes the picture to the window
+     bool HasLut3d() const { return m_lut3d != nullptr; }
+@@ -89,7 +91,7 @@ class BaseYUV2RGBGLSLShader : public CGLSLShaderProgram
+     void Free();
+     //! Hades: the defines of a chroma filter for a 4:2:0 format (none for any other, or for KODI);
+     //! true where the shader then takes gles_yuv2rgb_chroma.frag, before main()
+-    bool AddChromaDefines(KODI::CHROMA::Filter filter);
++    bool AddChromaDefines(KODI::CHROMA::Drawn drawn);
+     //! Hades: the files of the 3D LUT put into the pixel shader (before main(), and its call before marker),
+     //! where the shader is made with one; before the dither is put in, so that the dither comes after it
+     void InsertLut3d(const std::string& marker);
+@@ -116,12 +118,15 @@ class BaseYUV2RGBGLSLShader : public CGLSLShaderProgram
+     GLint m_hRangeAfter{-1};
+ 
+     //! Hades: the chroma (AddChromaDefines(), SetChroma())
+-    KODI::CHROMA::Filter m_chromaFilter{KODI::CHROMA::Filter::KODI};
++    KODI::CHROMA::Drawn m_chroma{KODI::CHROMA::Filter::KODI};
+     int m_chromaWidth{1};
+     int m_chromaHeight{1};
+     KODI::CHROMA::Shift m_chromaShift;
+     GLint m_hChromaSize{-1};
+     GLint m_hChromaShift{-1};
++    //! Hades: the codes of 8 bits that 1.0 of a chroma texture is (KODI_CHROMA_EDGES)
++    GLint m_hChromaCodes{-1};
++    float m_chromaCodes{256.0f};
+ 
+     //! Hades: the 3D LUT of the display (the renderer's, kept while this shader is), nullptr: none
+     const CLut3dGLES* m_lut3d{nullptr};
+@@ -183,7 +188,7 @@ class BaseYUV2RGBGLSLShader : public CGLSLShaderProgram
+                              bool toneMap,
+                              ETONEMAPMETHOD toneMapMethod,
+                              bool dither = false,
+-                             KODI::CHROMA::Filter chroma = KODI::CHROMA::Filter::KODI,
++                             KODI::CHROMA::Drawn chroma = KODI::CHROMA::Filter::KODI,
+                              const CLut3dGLES* lut3d = nullptr);
+   };
+ 
+@@ -215,7 +220,7 @@ class BaseYUV2RGBGLSLShader : public CGLSLShaderProgram
+                         ETONEMAPMETHOD toneMapMethod,
+                         ESCALINGMETHOD method,
+                         bool dither = false,
+-                        KODI::CHROMA::Filter chroma = KODI::CHROMA::Filter::KODI,
++                        KODI::CHROMA::Drawn chroma = KODI::CHROMA::Filter::KODI,
+                         const CLut3dGLES* lut3d = nullptr);
+     ~YUV2RGBFilterShader() override;
+ 
