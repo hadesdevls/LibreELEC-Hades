@@ -63,7 +63,7 @@ ids = lambda text, form: sorted(re.findall(form, text))
 known = ids(read(package + '/sources/meters.c'), r'\{0x([0-9a-f]{4}), 0x([0-9a-f]{4}), METER_')
 rule = read(package + '/udev.d/70-hades-meter.rules')
 allowed = ids(rule, r'ATTR\{idVendor\}=="([0-9a-f]{4})", ATTR\{idProduct\}=="([0-9a-f]{4})", GROUP="hadesmeter", MODE="0660"')
-check('its user may open the meters that it knows, and no other device', known == allowed and len(known) == 8 and rule.count('GROUP') == 8,
+check('its user may open the meters that it knows, and no other device', known == allowed and len(known) == 9 and rule.count('GROUP') == 9,
       (known, allowed))
 if os.path.isdir(kodi):
     seen = ids(read(kodi + '/measure/Plugged.cpp'), r'\{"([0-9a-f]{4}):([0-9a-f]{4})", "')

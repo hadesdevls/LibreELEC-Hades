@@ -126,6 +126,7 @@ int main(int argc, char** argv)
   Wanted wanted;
   wanted.transfer = Transfer::GAMMA_22;
   wanted.colours = std::atoi(argv[4]);
+  wanted.ownWhite = link.What().alike;
   CCalibration calibration(bench);
   const Result result = calibration.Calibrate(wanted);
 
@@ -135,6 +136,14 @@ int main(int argc, char** argv)
   const Vec black = display.Show({});
   const CTarget without(wanted.transfer, wanted.gamut, display.Show({1, 1, 1})[1], black), with(wanted.transfer, wanted.gamut, display.Show(result.correction({1, 1, 1}))[1], black);
   double before = 0.0, after = 0.0, greys = 0.0;
+  // (and of greys, how far they are from the white that is there, whichever it is)
+  double tint = 0.0, tintLeft = 0.0;
+  const auto from = [&](const Vec& xyz, const CTarget& target, const Vec& white, const Vec& signal)
+  {
+    const double light = target.Xyz(signal)[1] / white[1];
+    return DeltaItp(xyz, {white[0] * light, white[1] * light, white[2] * light});
+  };
+  const Vec whiteWas = display.Show({1, 1, 1}), whiteIs = display.Show(result.correction({1, 1, 1}));
   constexpr int MANY = 120;
   for (int i = 0; i < MANY; ++i)
   {
@@ -144,9 +153,13 @@ int main(int argc, char** argv)
     before += DeltaItp(display.Show(signal), without.Xyz(signal)) / MANY;
     const double now = DeltaItp(display.Show(result.correction(signal)), with.Xyz(signal));
     after += now / MANY;
-    greys += i % 3 == 0 ? now / (MANY / 3) : 0.0;
+    if (i % 3)
+      continue;
+    greys += now / (MANY / 3);
+    tint += from(display.Show(signal), without, whiteWas, signal) / (MANY / 3);
+    tintLeft += from(display.Show(result.correction(signal)), with, whiteIs, signal) / (MANY / 3);
   }
-  printf("result %s %s kind %s kept %d%d readings %zu recovered %d before %.3f after %.3f greys %.3f\n", WhyId(result.why), result.error.empty() ? "-" : result.error.c_str(), link.Chosen().c_str(),
-         result.greys, result.cube, result.lines.size(), bench.recovered, before, after, greys);
+  printf("result %s %s kind %s kept %d%d readings %zu recovered %d before %.3f after %.3f greys %.3f own %.3f %.3f\n", WhyId(result.why), result.error.empty() ? "-" : result.error.c_str(), link.Chosen().c_str(),
+         result.greys, result.cube, result.lines.size(), bench.recovered, before, after, greys, tint, tintLeft);
   return result.why == Why::DONE ? 0 : 1;
 }

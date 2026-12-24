@@ -1,22 +1,23 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 03:20:00 +0000
-Subject: [PATCH] spyd2: leave the Spyder 4 and 5 alone
+Subject: [PATCH] spyd2: leave the Spyder 3, 4 and 5 alone
 
 This driver is for five meters. The first two do not work without the
-firmware of their maker, and the third says no more than one matrix, for
-the displays of its time. What is only for them goes: the firmware and the
+firmware of their maker. What is only for them goes: the firmware and the
 file that it is looked for in, their commands, their numbers and their
 kinds of display. So does the file of the maker's calibrations for the 4
 and the 5: what is left is the flat spectrum, and the spectra that it is
-given.
+given. Of the memory of a 3, what is left is the two matrices that its
+readings are worked out with.
 
 A memory that says that it is of another model is refused, where it was
-read as if it had nothing in it.
+read as if it had nothing in it. So is that of the one model for which
+the driver says that what it does has not been tried.
 ---
- spectro/spyd2.c | 1238 ++++------------------------------------------
+ spectro/spyd2.c | 1172 ++++------------------------------------------
  spectro/spyd2.h |   17 -
- 2 files changed, 104 insertions(+), 1151 deletions(-)
+ 2 files changed, 95 insertions(+), 1094 deletions(-)
 
 diff --git a/spectro/spyd2.c b/spectro/spyd2.c
 --- a/spectro/spyd2.c
@@ -26,7 +27,7 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
   * Argyll Color Management System
   *
 - * Datacolor/ColorVision Spyder 2/3/4/5 related software.
-+ * Datacolor/ColorVision Spyder 4/5 related software.
++ * Datacolor/ColorVision Spyder 3/4/5 related software.
   *
   * Author: Graeme W. Gill
   * Date:   17/9/2007
@@ -35,7 +36,7 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
   * This material is licenced under the GNU GENERAL PUBLIC LICENSE Version 2 or later :-
   * see the License2.txt file for licencing details.
 + *
-+ * Changed for Hades, 2026: what was for the Spyder 1, 2 and 3 is not here.
++ * Changed for Hades, 2026: what was for the Spyder 1 and 2 is not here.
   */
  
  /*
@@ -200,7 +201,7 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
 -	if (addr < 0
 -	 || (p->hwver < 7 && (addr + size) > 512)
 -	 || (p->hwver >= 7 && (addr + size) > 1024))
-+	if (addr < 0 || (addr + size) > 1024)
++	if (addr < 0 || (addr + size) > (p->hwver < 7 ? 512 : 1024))
  		return spyd2_interp_code((inst *)p, SPYD2_BAD_EE_ADDRESS);
  
  	if (size >= 256)
@@ -211,7 +212,7 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
 -	if (addr < 0
 -	 || (p->hwver < 7 && (addr + size) > 512)
 -	 || (p->hwver >= 7 && (addr + size) > 1024))
-+	if (addr < 0 || (addr + size) > 1024)
++	if (addr < 0 || (addr + size) > (p->hwver < 7 ? 512 : 1024))
  		return spyd2_interp_code((inst *)p, SPYD2_BAD_EE_ADDRESS);
  	
  	while (size > 255) {		/* Single read is too big */
@@ -497,7 +498,8 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
  		int *map;
  //		int nat[8]  = { 0,1,2,3,4,5,6,7 };	/* Natural order */
 -		int map3[8] = { 0,0,1,2,5,6,7,4 };	/* Map Sp3 sensors into Spyder 2 order */
- 		int map4[8] = { 0,0,1,2,5,6,7,4 };	/* Map Sp4 sensors into Spyder 2 order */
+-		int map4[8] = { 0,0,1,2,5,6,7,4 };	/* Map Sp4 sensors into Spyder 2 order */
++		int map4[8] = { 0,0,1,2,5,6,7,4 };	/* Map Sp3/4 sensors into Spyder 2 order */
  		int map5[8] = { 1,1,0,5,2,7,6,4 };	/* Map Sp5 sensors into Spyder 2 order */
  
 -		map = map3;
@@ -659,14 +661,17 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
  xspect *spyd4_cals = NULL;			/* [nocals] Device spectrum */
  
  /* ------------------------------------------------------------ */
-@@ -2387,25 +1993,20 @@ spyd2_set_cal(spyd2 *p) {
+@@ -2385,27 +1991,22 @@ spyd2_set_cal(spyd2 *p) {
+ 		p->icx = (99 << 1) | 1;			/* Out of range index */
+ 		icmSetUnity3x3(p->ccmat);		/* to be sure to be sure... */
  
- 	} else {
- 
+-	} else {
+-
 -		if (p->hwver >= 7) {
 -			if ((p->icx >> 1) > spyd4_nocals)
 -				return inst_unsupported; 
--
++	} else if (p->hwver >= 7) {
+ 
 -			/* Create the calibration matrix from internal spectral data */
 -			if ((ev = spyd4_set_cal_ix(p, p->icx >> 1)) != inst_ok)
 -				return ev;
@@ -715,37 +720,27 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
  	/* HW version */
  	if ((ev = spyd2_rd_ee_uchar(p, &p->hwver, 5)) != inst_ok)
  		return ev;
-@@ -2456,15 +2043,17 @@ spyd2_read_all_regs(
+@@ -2456,9 +2043,13 @@ spyd2_read_all_regs(
  
  	a1logd(p->log, 3, "spyd2_read_all_regs: hwver+fbits = 0x%02x%02x\n",p->hwver,p->fbits);
  
-+	/* 7 is a Spyder 4 and 10 a Spyder 5. Their memories are laid out differently, */
-+	/* and that of any other is not known. */
-+	if (p->hwver != 7 && p->hwver != 10)
-+		return spyd2_interp_code((inst *)p, SPYD2_UNKNOWN_MODEL);
-+
- 	/* Check the EEProm checksum */
+-	/* Check the EEProm checksum */
 -	if (p->hwver == 7
 -	 || p->hwver == 10) {
--		if ((ev = spyd2_checkEECRC(p)) != inst_ok) {
--			a1logd(p->log, 3, "spyd2_read_all_regs: checksum failed\n");
--			return ev;
--		}
--		a1logd(p->log, 6, "spyd2_read_all_regs: checksum OK\n");
-+	if ((ev = spyd2_checkEECRC(p)) != inst_ok) {
-+		a1logd(p->log, 3, "spyd2_read_all_regs: checksum failed\n");
-+		return ev;
- 	}
-+	a1logd(p->log, 6, "spyd2_read_all_regs: checksum OK\n");
++	/* 4 is a Spyder 3, 7 a Spyder 4 and 10 a Spyder 5. Their memories are laid out */
++	/* differently, and that of any other is not known. */
++	if (p->dtype == instSpyder3 ? p->hwver != 4 : p->hwver != 7 && p->hwver != 10)
++		return spyd2_interp_code((inst *)p, SPYD2_UNKNOWN_MODEL);
++
++	/* Check the EEProm checksum (a Spyder 3 has none) */
++	if (p->hwver >= 7) {
+ 		if ((ev = spyd2_checkEECRC(p)) != inst_ok) {
+ 			a1logd(p->log, 3, "spyd2_read_all_regs: checksum failed\n");
+ 			return ev;
+@@ -2474,48 +2065,6 @@ spyd2_read_all_regs(
  
- 	/* Serial number */
- 	if ((ev = spyd2_readEEProm(p, (unsigned char *)p->serno, 8, 8)) != inst_ok)
-@@ -2472,105 +2061,7 @@ spyd2_read_all_regs(
- 	p->serno[8] = '\000';
- 	a1logd(p->log, 3, "spyd2_read_all_regs: serno = '%s'\n",p->serno);
+ 	if (p->hwver < 7) {
  
--	if (p->hwver < 7) {
--
 -		/* Hmm. We deliberately ignore the fbits 0, 1 & 2 here, in case they are faulty */
 -		/* (Not sure if we should look at fbits 1 or not) */
 -
@@ -788,14 +783,13 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
 -		}
 -
 -		/* Spyder2: LCD calibration values */
--		/* Spyder3: Normal CRT/LCD calibration values */
--		if ((ev = spyd2_rdreg_3x9xfloat(p, p->cal_A[1][0], p->cal_A[1][1], p->cal_A[1][2], 256))
--		                                                                            != inst_ok)
--			return ev;
--		if ((ev = spyd2_rdreg_3x9xfloat(p, p->cal_B[1][0], p->cal_B[1][1], p->cal_B[1][2], 384))
--		                                                                            != inst_ok)
--			return ev;
--
+ 		/* Spyder3: Normal CRT/LCD calibration values */
+ 		if ((ev = spyd2_rdreg_3x9xfloat(p, p->cal_A[1][0], p->cal_A[1][1], p->cal_A[1][2], 256))
+ 		                                                                            != inst_ok)
+@@ -2524,53 +2073,7 @@ spyd2_read_all_regs(
+ 		                                                                            != inst_ok)
+ 			return ev;
+ 
 -		/* The monochrome "TOKIOBLUE" calibration */
 -		/* (Not sure if this is fbits 2 and 4 or not) */
 -
@@ -843,11 +837,11 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
 -
 -	} else if (p->hwver == 7
 -		    || p->hwver == 10) {
-+	{
++	} else {
  		int i, j;
  		unsigned int sscal;
  		double tsens[7][41];
-@@ -2663,193 +2154,31 @@ spyd2_read_all_regs(
+@@ -2663,193 +2166,31 @@ spyd2_read_all_regs(
  
  /* ------------------------------------------------------------ */
  
@@ -855,9 +849,7 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
 -unsigned int spyder_pld_xsize[2] = { 6817, 6817 };  	/* Expected size */
 -unsigned int spyder_pld_size[2] = { 0, 0 };  			/* Number of bytes to download */
 -unsigned char *spyder_pld_bytes[2] = { NULL, NULL };	/* Bytes to download */
-+/* ------------------------------------------------------------ */
-+/* Setup Spyder4 native calibrations                            */
- 
+-
 -/* Spyder 2: Download the PLD if it is available, and check status */
 -static inst_code
 -spyd2_download_pld(
@@ -918,9 +910,9 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
 -}
 -
 -
--/* ------------------------------------------------------------ */
--/* Setup Spyder4 native calibrations                            */
--
+ /* ------------------------------------------------------------ */
+ /* Setup Spyder4 native calibrations                            */
+ 
 -/* Load the manufacturers Spyder4 calibration data */
 +/* The only one that there is here: a flat spectrum. */
 +/* (The manufacturers are in a file of theirs, which isn't looked for.) */
@@ -1011,7 +1003,7 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
 -	/* If we have calibrations */
 -	if (buf != NULL) {
 -		unsigned char *bp;
- 
+-
 -		for (i = 0; i < nocals; i++) {
 -			bp = buf + 41 * 8 * i;
 -
@@ -1037,7 +1029,7 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
 -			spyd4_cals[0].spec_wl_short = 380;
 -			spyd4_cals[0].spec_wl_long = 780;
 -			spyd4_cals[0].norm = 1.0;
--
+ 
 -			for (j = 0; j < 41; j++) {
 -				spyd4_cals[0].spec[j] = 1.0;
 -			}
@@ -1054,7 +1046,7 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
  
  	return SPYD2_OK;
  }
-@@ -2875,39 +2204,6 @@ spyd2_init_coms(inst *pp, baud_rate br, flow_control fc, double tout) {
+@@ -2875,39 +2216,6 @@ spyd2_init_coms(inst *pp, baud_rate br, flow_control fc, double tout) {
  
  	a1logd(p->log, 2, "spyd2_init_coms: about to init USB\n");
  
@@ -1094,7 +1086,7 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
  	/* Set config, interface, write end point, read end point */
  	/* ("serial" end points aren't used - the spyd2lay uses USB control messages) */
  	if ((se = p->icom->set_usb_port(p->icom, 1, 0x00, 0x00, usbflags, 0, NULL)) != ICOM_OK) { 
-@@ -2929,7 +2225,6 @@ static inst_code
+@@ -2929,7 +2237,6 @@ static inst_code
  spyd2_init_inst(inst *pp) {
  	spyd2 *p = (spyd2 *)pp;
  	inst_code ev = inst_ok;
@@ -1102,15 +1094,15 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
  	int i;
  
  	a1logd(p->log, 2, "spyd2_init_inst: called\n");
-@@ -2937,40 +2232,14 @@ spyd2_init_inst(inst *pp) {
+@@ -2937,39 +2244,14 @@ spyd2_init_inst(inst *pp) {
  	if (p->gotcoms == 0) /* Must establish coms before calling init */
  		return spyd2_interp_code((inst *)p, SPYD2_NO_COMS);
  
 -	if (p->dtype != instSpyder1
 -	 && p->dtype != instSpyder2
 -	 && p->dtype != instSpyder3
--	 && p->dtype != instSpyder4
-+	if (p->dtype != instSpyder4
++	if (p->dtype != instSpyder3
+ 	 && p->dtype != instSpyder4
  	 && p->dtype != instSpyder5)
  		return spyd2_interp_code((inst *)p, SPYD2_UNKNOWN_MODEL);
  
@@ -1140,22 +1132,11 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
 -			return spyd2_interp_code((inst *)p, SPYD2_BADSTATUS);
  
 -	} else {
--		/* Because the Spyder 3/4/5 doesn't have a reset command, */
 +	{
-+		/* Because the Spyder 4/5 doesn't have a reset command, */
+ 		/* Because the Spyder 3/4/5 doesn't have a reset command, */
  		/* it may be left in a borked state if the driver is aborted. */
  		/* Make sure there's no old read data hanging around. */
- 		/* Sometimes it takes a little while for the old data to */
-@@ -2982,7 +2251,7 @@ spyd2_init_inst(inst *pp) {
- 		int rwbytes;			/* Data bytes read or written */
- 
- 		
--		a1logd(p->log, 3, "spyd3/4/5 flush any stale data:\n");
-+		a1logd(p->log, 3, "spyd4/5 flush any stale data:\n");
- 		for (i = 0; i < 10; i++) {
- 			if ((p->icom->usb_read(p->icom, NULL, 0x81, buf, 8, &rwbytes, 0.1) & ICOM_TO)
- 			 && i > 9)
-@@ -2994,25 +2263,12 @@ spyd2_init_inst(inst *pp) {
+@@ -2994,25 +2276,12 @@ spyd2_init_inst(inst *pp) {
  	if ((ev = spyd2_read_all_regs(p)) != inst_ok)
  		return ev;
  
@@ -1182,7 +1163,7 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
  	{
  		int clocks = 500;
  		int minfclks = 0;
-@@ -3027,14 +2283,12 @@ spyd2_init_inst(inst *pp) {
+@@ -3027,14 +2296,12 @@ spyd2_init_inst(inst *pp) {
  	p->inited = 1;
  	a1logd(p->log, 2, "spyd2_init_inst: inited OK\n");
  
@@ -1203,25 +1184,16 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
  
  	a1logv(p->log, 1, "Instrument Type:   %s\n"
  		              "Serial Number:     %s\n"
-@@ -3217,8 +2471,6 @@ int no_sets
- 		return inst_no_coms;
- 	if (!p->inited)
- 		return inst_no_init;
--	if (p->hwver < 7)
--		return inst_unsupported;
- 
- 	p->dtech = dtech;
- 
-@@ -3370,7 +2622,7 @@ spyd2_interp_error(inst *pp, int ec) {
+@@ -3370,7 +2637,7 @@ spyd2_interp_error(inst *pp, int ec) {
  		case SPYD2_COMS_FAIL:
  			return "Communications failure";
  		case SPYD2_UNKNOWN_MODEL:
 -			return "Not a Spyder 2, 3, 4 or 5";
-+			return "Not a Spyder 4 or 5";
++			return "Not a Spyder 3, 4 or 5";
  		case SPYD2_DATA_PARSE_ERROR:
  			return "Data from i1 Display didn't parse as expected";
  
-@@ -3380,8 +2632,6 @@ spyd2_interp_error(inst *pp, int ec) {
+@@ -3380,8 +2647,6 @@ spyd2_interp_error(inst *pp, int ec) {
  		/* device specific errors */
  		case SPYD2_BADSTATUS:
  			return "Too many retries waiting for status to come good";
@@ -1230,7 +1202,7 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
  		case SPYD2_BADREADSIZE:
  			return "Didn't read expected amount of data";
  		case SPYD2_TRIGTIMEOUT:
-@@ -3396,16 +2646,10 @@ spyd2_interp_error(inst *pp, int ec) {
+@@ -3396,16 +2661,10 @@ spyd2_interp_error(inst *pp, int ec) {
  			return "Serial EEProm read is out of range";
  		case SPYD2_BAD_EE_SIZE:
  			return "Serial EEProm read size > 256";
@@ -1247,7 +1219,7 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
  		case SPYD2_MALLOC:
  			return "Memory allocation failure";
  		case SPYD2_OBS_SELECT:
-@@ -3449,7 +2693,6 @@ spyd2_interp_code(inst *pp, int ec) {
+@@ -3449,7 +2708,6 @@ spyd2_interp_code(inst *pp, int ec) {
  		case SPYD2_NOT_INITED:
  		case SPYD2_BAD_EE_ADDRESS:
  		case SPYD2_BAD_EE_SIZE:
@@ -1255,7 +1227,7 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
  		case SPYD2_MALLOC:
  		case SPYD2_OBS_SELECT:
  		case SPYD2_CAL_FAIL:
-@@ -3470,9 +2713,6 @@ spyd2_interp_code(inst *pp, int ec) {
+@@ -3470,9 +2728,6 @@ spyd2_interp_code(inst *pp, int ec) {
  
  //			return inst_protocol_error | ec;
  
@@ -1265,7 +1237,7 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
  		case SPYD2_BAD_EE_CRC:
  			return inst_hardware_fail | ec;
  
-@@ -3518,11 +2758,7 @@ inst3_capability *pcap3) {
+@@ -3518,11 +2773,7 @@ inst3_capability *pcap3) {
  	/* We don't seem to have a way of detecting the lack */
  	/* of ambinent capability, short of doing a read */
  	/* and noticing the result is zero. */
@@ -1278,7 +1250,7 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
  
  	cap2 |= inst2_prog_trig
  	     |  inst2_user_trig
-@@ -3532,19 +2768,10 @@ inst3_capability *pcap3) {
+@@ -3532,15 +2783,9 @@ inst3_capability *pcap3) {
  	     |  inst2_emis_refr_meas
  	        ;
  
@@ -1291,18 +1263,13 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
 -	} else {
 -		cap2 |= inst2_disptype;
 -	}
--
--	if (p->dtype == instSpyder4
--	 || p->dtype == instSpyder5)
--		cap2 |= inst2_ccss;		/* Spyder4 & 5 has spectral sensivities */
 +	cap2 |= inst2_disptype;
 +	cap2 |= inst2_has_leds;
 +	cap2 |= inst2_ambient_mono;
-+	cap2 |= inst2_ccss;		/* Spyder4 & 5 has spectral sensivities */
  
- 	if (pcap1 != NULL)
- 		*pcap1 = cap1;
-@@ -3594,66 +2821,6 @@ static inst_code spyd2_set_mode(inst *pp, inst_mode m) {
+ 	if (p->dtype == instSpyder4
+ 	 || p->dtype == instSpyder5)
+@@ -3594,36 +2839,6 @@ static inst_code spyd2_set_mode(inst *pp, inst_mode m) {
  	return inst_ok;
  }
  
@@ -1336,40 +1303,10 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
 -	}
 -};
 -
--static inst_disptypesel spyd3_disptypesel[3] = {
--	{
--		inst_dtflags_default,
--		1,
--		"nl",
--		"Non-Refresh display",
--		0,
--		disptech_lcd,
--		1
--	},
--	{
--		inst_dtflags_none,			/* flags */
--		2,							/* cbid */
--		"rc",						/* sel */
--		"Refresh display",			/* desc */
--		1,							/* refr */
--		disptech_crt,				/* disptype */
--		1							/* ix */
--	},
--	{
--		inst_dtflags_end,
--		0,
--		"",
--		"",
--		0,
--		disptech_unknown,
--		0
--	}
--};
--
- static inst_disptypesel spyd4_disptypesel_1[8] = {
+ static inst_disptypesel spyd3_disptypesel[3] = {
  	{
  		inst_dtflags_default,
-@@ -3684,100 +2851,6 @@ static inst_disptypesel spyd4_disptypesel_1[8] = {
+@@ -3684,100 +2899,6 @@ static inst_disptypesel spyd4_disptypesel_1[8] = {
  	}
  };
  
@@ -1470,43 +1407,7 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
  /* Get mode and option details */
  static inst_code spyd2_get_disptypesel(
  inst *pp,
-@@ -3792,7 +2865,7 @@ int recreate				/* nz to re-check for new ccmx & ccss files */
- 	/* Create/Re-create a current list of available display types */
- 	if (p->dtlist == NULL || recreate) {
- 		if ((rv = inst_creat_disptype_list(pp, &p->ndtlist, &p->dtlist,
--		    p->_dtlist, p->hwver >= 7 ? 1 : 0 /* doccss*/, 1 /* doccmx */)) != inst_ok)
-+		    p->_dtlist, 1 /* doccss*/, 1 /* doccmx */)) != inst_ok)
- 			return rv;
- 	}
- 
-@@ -3853,7 +2926,7 @@ static inst_code spyd2_set_disptype(inst *pp, int ix) {
- 
- 	if (p->dtlist == NULL) {
- 		if ((ev = inst_creat_disptype_list(pp, &p->ndtlist, &p->dtlist,
--		    p->_dtlist, p->hwver >= 7 ? 1 : 0 /* doccss*/, 1 /* doccmx */)) != inst_ok)
-+		    p->_dtlist, 1 /* doccss*/, 1 /* doccmx */)) != inst_ok)
- 			return ev;
- 	}
- 
-@@ -3876,7 +2949,7 @@ static inst_code set_default_disp_type(spyd2 *p) {
- 
- 	if (p->dtlist == NULL) {
- 		if ((ev = inst_creat_disptype_list((inst *)p, &p->ndtlist, &p->dtlist,
--		    p->_dtlist, p->hwver >= 7 ? 1 : 0 /* doccss*/, 1 /* doccmx */)) != inst_ok)
-+		    p->_dtlist, 1 /* doccss*/, 1 /* doccmx */)) != inst_ok)
- 			return ev;
- 	}
- 
-@@ -3906,7 +2979,7 @@ static inst_code set_base_disp_type(spyd2 *p, int cbid) {
- 	}
- 	if (p->dtlist == NULL) {
- 		if ((ev = inst_creat_disptype_list((inst *)p, &p->ndtlist, &p->dtlist,
--		    p->_dtlist, p->hwver >= 7 ? 1 : 0 /* doccss*/, 1 /* doccmx */)) != inst_ok)
-+		    p->_dtlist, 1 /* doccss*/, 1 /* doccmx */)) != inst_ok)
- 			return ev;
- 	}
- 
-@@ -3995,37 +3068,35 @@ spyd2_get_set_opt(inst *pp, inst_opt_type m, ...) {
+@@ -3995,37 +3116,35 @@ spyd2_get_set_opt(inst *pp, inst_opt_type m, ...) {
  	}
  
  	/* Operate the LED */
@@ -1572,7 +1473,7 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
  	}
  
  	if (m == inst_opt_get_pulse_ledmask) {
-@@ -4126,118 +3197,17 @@ extern spyd2 *new_spyd2(icoms *icom, instType dtype) {
+@@ -4126,118 +3245,17 @@ extern spyd2 *new_spyd2(icoms *icom, instType dtype) {
  	p->icom = icom;
  	p->dtype = dtype;
  
@@ -1592,7 +1493,7 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
 -	if (dtype == instSpyder1		// ????
 -	 || dtype == instSpyder2) {
 -		p->hwver = 3;		/* Set preliminary version */
-+	p->hwver = 7;		/* Set preliminary version */
++	p->hwver = dtype == instSpyder3 ? 4 : 7;		/* Set preliminary version */
 +	if (spyd4_load_cal(p) != SPYD2_OK) {
 +		a1loge(icom->log, 1, "new_spyd2: malloc failed!\n");
 +		free(p);
@@ -1601,7 +1502,7 @@ diff --git a/spectro/spyd2.c b/spectro/spyd2.c
  
  	icmSetUnity3x3(p->ccmat);	/* Set the colorimeter correction matrix to do nothing */
 -	set_base_disptype_list(p);
-+	p->_dtlist = spyd4_disptypesel_1;
++	p->_dtlist = dtype == instSpyder3 ? spyd3_disptypesel : spyd4_disptypesel_1;
  	p->dtech = disptech_unknown;
  
  	return p;

@@ -18,7 +18,7 @@ PKG_DEPENDS_UNPACK="argyll"
 # libseccomp is not installed to the sysroot (its recipe): its library and headers are found here
 PKG_DEPENDS_CONFIG="libseccomp"
 PKG_SECTION="mediacenter"
-PKG_LONGDESC="The isolated program that reads a USB colour meter (i1Display Pro and ColorMunki Display, Spyder4, Spyder5, SpyderX, SpyderX2, Spyder 2024, ColorHug) for the player's calibration."
+PKG_LONGDESC="The isolated program that reads a USB colour meter (i1Display Pro and ColorMunki Display, Spyder3, Spyder4, Spyder5, SpyderX, SpyderX2, Spyder 2024, ColorHug) for the player's calibration."
 PKG_TOOLCHAIN="manual"
 
 # the five drivers, as they are (argyll's patches apart)

@@ -243,8 +243,9 @@ try:
     check('and it ends', nobody())
 
     # ---- each meter, with the image's own controller, kernel and drivers of USB
-    for name in ('i1d3-b',) if short else ('i1d3', 'i1d3-b', 'spyder4', 'spyder5', 'spyderx', 'spyderx2', 'spyder2024', 'colorhug', 'colorhug2'):
-        screen = Screen(physics.Display('oled', peak=100.0))
+    for name in ('i1d3-b',) if short else ('i1d3', 'i1d3-b', 'spyder3', 'spyder4', 'spyder5', 'spyderx', 'spyderx2', 'spyder2024', 'colorhug', 'colorhug2'):
+        # (a Spyder 3 reads as they are the displays that its maker had)
+        screen = Screen(physics.Display('lcd' if name == 'spyder3' else 'oled', peak=100.0))
         plug.plug(METERS[name](screen))
         node = there()
         check('%s: is given to its user, and to nobody else' % name, re.match(r'crw-rw---- +1 root +hadesmeter ', node), node)

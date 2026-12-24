@@ -178,7 +178,8 @@ p.close()
 
 # ---- a matrix, for each meter: from what it says to what is right
 NAMES = {'i1d3-b': ('X-Rite i1 DisplayPro, ColorMunki Display', 1), 'spyderx': ('Datacolor SpyderX', None),
-         'spyder4': ('Datacolor Spyder4', 1), 'spyder5': ('Datacolor Spyder5', 1), 'spyderx2': ('Datacolor SpyderX2', None), 'spyder2024': ('Datacolor Spyder 2024', None),
+         'spyder3': ('Datacolor Spyder3', 1), 'spyder4': ('Datacolor Spyder4', 1), 'spyder5': ('Datacolor Spyder5', 1),
+         'spyderx2': ('Datacolor SpyderX2', None), 'spyder2024': ('Datacolor Spyder 2024', None),
          'colorhug': ('Hughski ColorHug', None), 'colorhug2': ('Hughski ColorHug2', None)}
 for name, (instrument, base) in NAMES.items():
     screen = Screen(physics.Display('laser', peak=100.0))
@@ -222,10 +223,10 @@ for name, (instrument, base) in NAMES.items():
 
 # ---- some of them, for files_fuzz to change
 if len(sys.argv) > 3:
-    from fake_meters import ColorHug, I1d3, Spyder5, SpyderX
+    from fake_meters import ColorHug, I1d3, Spyder3, Spyder5, SpyderX
     samples = {'a.ccss': ccss(laser, first=380, last=730, step=10.0 / 3.0), 'b.ccmx': ccmx(m), 'c.edr': edr(laser, step=5.0),
                'd.edr': edr(laser, step=4.0, factors=factors)}
-    for name, kind in (('e.usb', I1d3), ('f.usb', SpyderX), ('g.usb', ColorHug), ('h.usb', Spyder5)):
+    for name, kind in (('e.usb', I1d3), ('f.usb', SpyderX), ('g.usb', ColorHug), ('h.usb', Spyder5), ('i.usb', Spyder3)):
         samples[name] = kind(screen).device() + kind(screen).config()
     os.makedirs(sys.argv[3], exist_ok=True)
     for name, data in samples.items():

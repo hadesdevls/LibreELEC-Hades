@@ -694,6 +694,8 @@ inst* driver_new(const struct meter_id* id)
   {
     case METER_I1D3:
       return (inst*)new_i1d3(&port, instI1Disp3);
+    case METER_SPYD3:
+      return (inst*)new_spyd2(&port, instSpyder3);
     case METER_SPYD4:
       return (inst*)new_spyd2(&port, instSpyder4);
     case METER_SPYD5:

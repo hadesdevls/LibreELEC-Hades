@@ -94,18 +94,22 @@ class Bench:
             text = 'it did not end'
         for s in self.sockets:
             s.close()
-        found = re.search(r'result (\S+) (\S+) kind (\S+) kept (\d+) readings (\d+) recovered (\d+) before (\S+) after (\S+) greys (\S+)', text)
+        found = re.search(r'result (\S+) (\S+) kind (\S+) kept (\d+) readings (\d+) recovered (\d+) before (\S+) after (\S+) greys (\S+) own (\S+) (\S+)', text)
         return (found.groups() if found else None), text[-800:] + str(self.wrong)
 
 
-def calibrated(name, model, kind, told, taken, most, colours=60, gone_at=0):
+def calibrated(name, model, kind, told, taken, most, colours=60, gone_at=0, greys=False):
+    """greys: what it does is only for them, and `most` is of them"""
     bench = Bench(name, model, kind, gone_at)
     found, text = bench.run(told, colours)
-    good = found and found[0] == 'done' and found[2] == taken and found[3] == '11' and int(found[5]) == (1 if gone_at else 0) and \
-        float(found[7]) < most < float(found[6]) and not bench.wrong
+    good = found and found[0] == 'done' and found[2] == taken and found[3] == ('10' if greys else '11') and \
+        int(found[5]) == (1 if gone_at else 0) and float(found[8 if greys else 7]) < most < float(found[6]) and \
+        float(found[7]) < float(found[6]) and not bench.wrong
     check('%s on a display of %s, told that it is %s%s: %s' % (
         model, kind, told, ', and pulled out in the middle' if gone_at else '',
         'from %s to %s of the truth, its greys %s, with %s readings' % (found[6], found[7], found[8], found[4]) if found else 'nothing'), good, text)
+    if found and greys:
+        check('... and nothing but its greys: from %s to %s of its own white' % found[9:11], float(found[10]) < 1.5 and float(found[9]) > 3.0)
     return float(found[7]) if found else 99.0
 
 
@@ -117,6 +121,7 @@ with ThreadPoolExecutor(6) as pool:
         **({} if short else {
             'pro-b': ('i1d3-b', 'oled', 'oled', 'oled', 1.0),
             'qd': ('i1d3', 'qd-oled', 'qd-oled', 'qd-oled', 4.0),
+            '3': ('spyder3', 'qd-oled', 'any', 'any', 5.0, 60, 0, True),
             '5': ('spyder5', 'oled', 'oled', 'oled', 2.0),
             '4': ('spyder4', 'laser', 'laser', 'laser', 6.0),
             'x': ('spyderx', 'lcd', 'lcd', 'lcd', 3.0),

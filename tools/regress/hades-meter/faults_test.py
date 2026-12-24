@@ -18,7 +18,7 @@ path = sys.argv[1]
 many = int(sys.argv[2]) if len(sys.argv) > 2 else 300
 check = Checks()
 WORDS = 'none busy wrong codes locked gone silent black light position bright misread impossible unsupported file internal'.split()
-READ = {'i1d3': (0x01, 0x02), 'i1d3-b': (0x04,), 'spyder4': (0xc1,), 'spyder5': (0xc1,), 'spyderx': (0xd2,), 'spyderx2': (0xf2,), 'spyder2024': (0xfa,),
+READ = {'i1d3': (0x01, 0x02), 'i1d3-b': (0x04,), 'spyder3': (0xc1,), 'spyder4': (0xc1,), 'spyder5': (0xc1,), 'spyderx': (0xd2,), 'spyderx2': (0xf2,), 'spyder2024': (0xfa,),
         'colorhug': (0x23,), 'colorhug2': (0x23,)}
 
 
@@ -74,7 +74,7 @@ with ThreadPoolExecutor(12) as pool:
         pool.submit(named, name, 'error', 'wrong')
     for name in ('i1d3', 'spyderx', 'spyderx2', 'colorhug2'):
         pool.submit(named, name, 'garbage', 'silent' if name.startswith('spyder') else 'wrong', reading=False)
-    for name in ('spyder4', 'spyder5'):  # (it is asked again, five times, for what is not of the size that it has)
+    for name in ('spyder3', 'spyder4', 'spyder5'):  # (it is asked again, five times, for what is not of the size that it has)
         pool.submit(named, name, 'stall', 'silent')
         pool.submit(named, name, 'short', 'silent')
         pool.submit(named, name, 'garbage', 'wrong', reading=False)
@@ -214,9 +214,9 @@ memory('a sensor with half the others\' scale', lambda m: scale(m, 1, 0.5), word
 memory('a sum that is wrong, and nothing else', lambda m: m.external.__setitem__(2, m.external[2] ^ 1), sign=False, word=None)
 
 
-# ---- a Spyder 4 or 5 whose memory is wrong
-def spyder(what, change, sign=True, word='wrong'):
-    for name in ('spyder4', 'spyder5'):
+# ---- a Spyder 3, 4 or 5 whose memory is wrong
+def spyder(what, change, sign=True, word='wrong', names=('spyder4', 'spyder5')):
+    for name in names:
         meter, _ = make(name)
         change(meter)
         if sign:
@@ -239,8 +239,11 @@ def any_of_it(meter):
     meter.memory[21:1020] = bytes(r.randrange(256) for _ in range(999))
 
 
-spyder('the version of a Spyder 3', lambda m: m.memory.__setitem__(5, 5))
-spyder('a version that there is not', lambda m: m.memory.__setitem__(5, 11))
+ALL_OF_THEM = ('spyder3', 'spyder4', 'spyder5')
+spyder('the version of a Spyder 3', lambda m: m.memory.__setitem__(5, 4))
+spyder('the version of a Spyder 4', lambda m: m.memory.__setitem__(5, 7), names=('spyder3',))
+spyder('a version that nobody has tried', lambda m: m.memory.__setitem__(5, 5), names=ALL_OF_THEM)
+spyder('a version that there is not', lambda m: m.memory.__setitem__(5, 11), names=ALL_OF_THEM)
 spyder('a sum that is wrong', lambda m: m.memory.__setitem__(700, m.memory[700] ^ 1), sign=False)
 spyder('nothing of its sensors (zeros)', lambda m: seven(m, 0))
 spyder('the same of its seven sensors', lambda m: seven(m, 65535))
@@ -252,8 +255,36 @@ spyder('X, Y and Z ten times as much as they are', lambda m: straight(m, 10.0, 0
 spyder('anything', any_of_it)
 spyder('what a real one may be bent', lambda m: straight(m, 1.0, 0, 0, 1e-5, 0, 0, 1e-4, 0, 0, 0, 1.01), word=None)
 
+
+def spyder3(what, change, word='wrong'):
+    spyder(what, change, word=word, names=('spyder3',))
+
+
+def at(place, *values):
+    return lambda m: struct.pack_into('>%df' % len(values), m.memory, place, *values)
+
+
+def rest(meter):
+    r = random.Random(9)
+    meter.memory[16:256] = bytes(r.randrange(256) for _ in range(240))
+
+
+spyder3('nothing (zeros)', lambda m: m.memory.__setitem__(slice(16, 512), bytes(496)))
+spyder3('nothing (ones)', lambda m: m.memory.__setitem__(slice(16, 512), b'\xff' * 496))
+spyder3('nothing for Z', at(328, *([0.0] * 9)))
+spyder3('less than nothing for X', at(256, *([-0.1] * 9)))
+spyder3('a number that is none', at(300, float('nan')))
+spyder3('one that is infinite', at(420, float('inf')))
+spyder3('light where there is none', at(292, 500.0))
+spyder3('nothing of what is not straight', at(384, *([0.0] * 27)))
+spyder3('X ten times as much as it is', at(384, 10.0))
+spyder3('squares larger than what they are of', at(384 + 24, 0.1))
+spyder3('anything', lambda m: m.memory.__setitem__(slice(256, 512), random.Random(8).randbytes(256)))
+spyder3('what a real one may be bent', at(384, 1.0, 0, 0, 1e-5, 0, 0, 1e-4, 0, 0, 0, 1.01), word=None)
+spyder3('anything in what it is not read with', rest, word=None)
+
 # ---- light that it cannot read
-for name in ('i1d3', 'i1d3-b', 'spyder4', 'spyder5', 'colorhug2'):
+for name in ('i1d3', 'i1d3-b', 'spyder3', 'spyder4', 'spyder5', 'colorhug2'):
     meter, screen = make(name, Screen(physics.Display('oled', peak=60000.0)))
     result = session(meter, screen)
     check('%s: more light than it can read' % name, well(result) and result[0][-1] in ('error bright', 'error impossible'), result)
@@ -337,7 +368,7 @@ for name in ('i1d3-b', 'spyderx2', 'colorhug2'):
     code, text = p.close()
     check('%s: ends when the player goes away while it reads' % name,
           code == 0 and text == '' and time.monotonic() - start < 1.5, (code, text, time.monotonic() - start))
-for name in ('spyder4', 'spyder5'):
+for name in ('spyder3', 'spyder4', 'spyder5'):
     meter, screen = make(name)
     screen.display.rgb = (0.0, 0.0, 0.0)  # it reads for the longest
     p = Program(path, meter)
@@ -363,7 +394,7 @@ def at_random(seed):
         meter.sign(meter.external)
     if r.random() < 0.5 and isinstance(meter, Spyder5):
         for _ in range(r.randrange(1, 60)):
-            meter.memory[r.randrange(6, 1020)] = r.randrange(256)
+            meter.memory[r.randrange(6, len(meter.memory) - 4)] = r.randrange(256)
         meter.sign(meter.memory)
     faulty = Faulty(meter, what, at=r.choice((0, 1, 2, 5, 9, 15, 40, 160, 170, 180)), seed=seed, once=r.random() < 0.5)
     then = [r.choice(('read', 'read', 'ambient', 'black', 'type %d' % r.randrange(9))) for _ in range(6)]

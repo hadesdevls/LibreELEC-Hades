@@ -58,7 +58,7 @@
 #ifndef SECONDS_FOR_AN_ANSWER /* (a test does not wait for so long) */
 #define SECONDS_FOR_AN_ANSWER 60
 #endif
-/* The longest that a Spyder 4 or 5 reads for is 19 seconds, in the dark */
+/* The longest that a Spyder 3, 4 or 5 reads for is 19 seconds, in the dark */
 #define SECONDS_TO_END 30
 
 static const struct
@@ -176,8 +176,8 @@ static bool line_of(char out[MOST_LINE])
   _exit(1);
 }
 
-/* Whether it is one that has to end what it is reading: a Spyder 4 or 5 cannot be told to stop, and what it answers to a
-   reading that nobody waited for would be taken for the next one, some twenty seconds later in the dark. */
+/* Whether it is one that has to end what it is reading: a Spyder 3, 4 or 5 cannot be told to stop, and what it answers to
+   a reading that nobody waited for would be taken for the next one, some twenty seconds later in the dark. */
 static bool has_to_end(void)
 {
   const struct meter_id* id = __atomic_load_n(&g_meter.id, __ATOMIC_ACQUIRE);
@@ -365,10 +365,11 @@ static void who(void)
       snprintf(text, sizeof text, "%.12s", p->firm_ver);
       break;
     }
+    case METER_SPYD3:
     case METER_SPYD4:
     case METER_SPYD5:
-      g_meter.model = g_meter.id->driver == METER_SPYD4 ? "spyder4" : "spyder5";
-      g_meter.name = g_meter.id->driver == METER_SPYD4 ? "Spyder4" : "Spyder5";
+      g_meter.model = g_meter.id->driver == METER_SPYD3 ? "spyder3" : g_meter.id->driver == METER_SPYD4 ? "spyder4" : "spyder5";
+      g_meter.name = g_meter.id->driver == METER_SPYD3 ? "Spyder3" : g_meter.id->driver == METER_SPYD4 ? "Spyder4" : "Spyder5";
       snprintf(text, sizeof text, "%u.%u", ((const spyd2*)g_meter.it)->hwver, ((const spyd2*)g_meter.it)->fbits);
       break;
     case METER_SPYDX:
@@ -399,7 +400,7 @@ static void who(void)
 static const char* kind(const char* description)
 {
   static const char* const WORDS[][2] = {
-      {"Non-Refresh display", "any"}, /* i1Display Pro: for any, by its filters alone */
+      {"Non-Refresh display", "any"}, /* i1Display Pro: for any, by its filters alone. Spyder 3: the one that it has */
       {"Generic Non-Refresh Display", "any"}, /* Spyder 4 and 5 */
       {"General", "lcd-ccfl"},
       {"LCD, CCFL Backlight", "lcd-ccfl"},
@@ -451,8 +452,49 @@ static bool list_types(void)
   return true;
 }
 
-/* The same of a Spyder 4 or 5, whose seven sensors are read from its memory too: the matrix that they make, and the
-   second one that its maker measured, for how far it is from a straight line. */
+/* What a Spyder 3, 4 or 5 makes of the X, Y and Z that it saw first, by a matrix that its maker measured for how far it is
+   from a straight line: whether that is near what it should be. (cd/m2: what is not straight depends on how much there is) */
+static bool stays(const double first[3], const double true_one[3])
+{
+  const spyd2* p = (const spyd2*)g_meter.it;
+  const double x = first[0], y = first[1], z = first[2];
+  const double powers[9] = {x, y, z, x * y, x * z, y * z, x * x, y * y, z * z};
+  for (int i = 0; i < 3; ++i)
+  {
+    double said = 0.0;
+    for (int j = 0; j < 9; ++j)
+      said += p->cal_B[1][i][j] * powers[j];
+    if (!(fabs(said - true_one[i]) < 60.0))
+      return false;
+  }
+  return true;
+}
+
+/* The same of a Spyder 3, whose memory has no sum and does not say how its sensors see, only what to make of them: that
+   something comes out of them for each of X, Y and Z, that nothing is near nothing, and that a white stays where it is. */
+static bool spyder3_sees(void)
+{
+  static const double NOTHING[3] = {0.0, 0.0, 0.0}, WHITE[3] = {95.0, 100.0, 109.0};
+  const spyd2* p = (const spyd2*)g_meter.it;
+  double dark[3];
+  for (int i = 0; i < 3; ++i)
+  {
+    double most = 0.0;
+    for (int j = 0; j < 9; ++j)
+    {
+      if (!isfinite(p->cal_A[1][i][j]) || fabs(p->cal_A[1][i][j]) > 1e3)
+        return false;
+      if (j > 1) /* (the first one is what there is without light, and there is no second sensor) */
+        most = fmax(most, p->cal_A[1][i][j]);
+    }
+    if (!(most > 0.0))
+      return false;
+    dark[i] = p->cal_A[1][i][0];
+  }
+  return stays(dark, NOTHING) && stays(WHITE, WHITE);
+}
+
+/* The same of a Spyder 4 or 5, whose seven sensors are read from its memory too, and the matrix that they make. */
 static bool spyder_sees(void)
 {
   const spyd2* p = (const spyd2*)g_meter.it;
@@ -466,23 +508,17 @@ static bool spyder_sees(void)
     known_light_spectra(k, 0, light);
     double white[3], first[3] = {0.0};
     spectrum_to_xyz(&light[3], NULL, white);
-    const double scale = 100.0 / white[1]; /* (cd/m2: what is not straight depends on how much there is) */
+    const double scale = 100.0 / white[1];
     for (int j = 0; j < 7; ++j)
     {
       const double seen = scale * spectrum_through(&light[3], &p->sens[j]);
       for (int i = 0; i < 3; ++i)
         first[i] += p->cal_A[1][i][j + 2] * seen;
     }
-    const double x = first[0], y = first[1], z = first[2];
-    const double powers[9] = {x, y, z, x * y, x * z, y * z, x * x, y * y, z * z};
     for (int i = 0; i < 3; ++i)
-    {
-      double said = 0.0;
-      for (int j = 0; j < 9; ++j)
-        said += p->cal_B[1][i][j] * powers[j];
-      if (!(fabs(said - white[i] * scale) < 60.0))
-        return false;
-    }
+      white[i] *= scale;
+    if (!stays(first, white))
+      return false;
   }
   return true;
 }
@@ -492,6 +528,8 @@ static bool spyder_sees(void)
    of display must come out of them near what it is. */
 static bool sees(void)
 {
+  if (g_meter.id->driver == METER_SPYD3)
+    return spyder3_sees();
   if (has_to_end())
     return spyder_sees();
   if (g_meter.id->driver != METER_I1D3)
@@ -741,7 +779,7 @@ static const char* spyder_choose(int light, const xspect* file, int count)
 static const char* choose(int which)
 {
   const char* wrong = word_of(g_meter.it->set_disptype(g_meter.it, g_types[which].index));
-  if (!wrong && has_to_end())
+  if (!wrong && has_to_end() && (g_meter.can & inst2_ccss))
     wrong = spyder_choose(g_types[which].light, NULL, 0);
   else if (!wrong && g_types[which].light >= 0)
   {
@@ -772,6 +810,8 @@ static bool of_this_meter(const char* instrument)
     case METER_I1D3:
       return strstr(instrument, "i1 DisplayPro") || strstr(instrument, "i1 Display Pro") || strstr(instrument, "ColorMunki Display") ||
              strstr(instrument, "i1Display3") || strstr(instrument, "i1d3");
+    case METER_SPYD3:
+      return strstr(instrument, "Spyder3") != NULL;
     case METER_SPYD4:
       return strstr(instrument, "Spyder4") != NULL;
     case METER_SPYD5:

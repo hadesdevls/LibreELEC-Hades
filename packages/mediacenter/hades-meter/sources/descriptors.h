@@ -21,8 +21,8 @@ struct usb_layout
 /*
  * Reads the device descriptor and the first configuration, as the kernel gives them (/dev/bus/usb): whether there is an
  * interface with a bulk or interrupt endpoint 1 in each direction, which is how most of the meters here talk, or else one
- * that only answers through it (a Spyder 4 or 5, which are asked by control requests). Its other interfaces and settings
- * are passed over.
+ * that only answers through it (a Spyder 3, 4 or 5, which are asked by control requests). Its other interfaces and
+ * settings are passed over.
  */
 bool descriptors_read(const unsigned char* data, size_t size, struct usb_layout* out);
 

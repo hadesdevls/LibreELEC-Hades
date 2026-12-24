@@ -10,7 +10,7 @@
 # them what ArgyllCMS does, not that a real one answers this way.
 #
 # A meter is asked with out(bytes) and answers with (seconds that it took, bytes) for its endpoint 0x81, or None for
-# nothing at all. The Spyder 4 and 5 are asked by control requests: what they have to say after one is in `later`.
+# nothing at all. The Spyder 3, 4 and 5 are asked by control requests: what they have to say after one is in `later`.
 import math
 import random
 import struct
@@ -347,6 +347,7 @@ class Spyder5(Meter):
     where, order = 0x12c, '<'  # of its memory: the sensors
     places = (1, 0, 5, 2, 7, 6, 4)  # what each of them has among the eight numbers of an answer
     SCALE = 1000
+    SIZE = 1024
 
     def __init__(self, screen, seed=1):
         super().__init__(screen, seed)
@@ -367,13 +368,17 @@ class Spyder5(Meter):
         out[5], out[6] = self.version, self.bits
         out[8:16] = b'87654321'
         struct.pack_into('>H', out, 21, self.SCALE)
-        straight = [[1.0 if i == k else 0.0 for k in range(9)] for i in range(3)]
-        for i in range(3):
-            straight[i][6 + i] = self.bent / 100.0  # (of its own square)
-        struct.pack_into('>27f', out, 60, *(v for row in straight for v in row))
+        struct.pack_into('>27f', out, 60, *self.straight())
         for j, sensor in enumerate(self.sensors):
             struct.pack_into(self.order + '41H', out, self.where + 82 * j, *(int(sensor[10 * i] * self.SCALE + 0.5) for i in range(41)))
         return self.sign(out)
+
+    def straight(self):
+        """its second matrix: of X, Y, Z, their products and their squares"""
+        rows = [[1.0 if i == k else 0.0 for k in range(9)] for i in range(3)]
+        for i in range(3):
+            rows[i][6 + i] = self.bent / 100.0  # (of its own square)
+        return [v for row in rows for v in row]
 
     @staticmethod
     def sign(memory):
@@ -402,7 +407,7 @@ class Spyder5(Meter):
         self.asked.append(request)
         clocks = (value & 0xff) << 16 | value & 0xff00 | index & 0xff
         if kind == 0xc0 and request == 0xc4:
-            return bytes(self.memory[value:value + index]) if index == length and value + index <= 1024 else None
+            return bytes(self.memory[value:value + index]) if index == length and value + index <= self.SIZE else None
         if kind == 0x40 and request in (0xc1, 0xc2) and self.later:
             self.wrong.append('asked again before it had answered')
         if kind == 0x40 and request == 0xc2 and not length:
@@ -425,6 +430,46 @@ class Spyder4(Spyder5):
     version, bits = 7, 6
     where, order = 0xaa, '>'
     places = (0, 1, 2, 5, 6, 7, 4)
+
+
+def nearest(sensors, lights, weights, least=1e-4):
+    """the matrix of a maker for more sensors than lights: the one that is wrong by the least, with the smallest numbers"""
+    see = [[w * physics.through(s, light) for s in sensors] for light, w in zip(lights, weights)]
+    right = [[w * v for v in physics.xyz(light)] for light, w in zip(lights, weights)]
+    n, scale = len(sensors), max(v for row in see for v in row) ** 2
+    rows = [[sum(a[i] * a[j] for a in see) + (least * scale if i == j else 0.0) for j in range(n)] +
+            [sum(a[i] * b[k] for a, b in zip(see, right)) for k in range(3)] for i in range(n)]
+    for i in range(n):  # (what is on its diagonal is never nothing: least)
+        rows[i] = [v / rows[i][i] for v in rows[i]]
+        for j in range(n):
+            if j != i:
+                rows[j] = [v - rows[j][i] * w for v, w in zip(rows[j], rows[i])]
+    return [[rows[j][n + k] for j in range(n)] for k in range(3)]
+
+
+class Spyder3(Spyder4):
+    """the same sensors, and of what each of them sees its memory says nothing: it has a matrix, for the displays that there
+    were, and no sum"""
+    product = 0x0300
+    version, bits = 4, 15
+    SIZE = 512
+
+    def made(self):
+        out = bytearray(self.SIZE)
+        out[5], out[6] = self.version, self.bits
+        out[8:16] = b'87654321'
+        lights = [physics.scaled(p, 100.0) for kind in ('lcd', 'lcd-wide') for p in physics.DISPLAYS[kind]]
+        matrix = nearest(self.sensors, lights, (1.0, 1.0, 1.0, 0.1, 0.1, 0.1), 1e-7)
+        for i, row in enumerate(matrix):
+            struct.pack_into('>9f', out, 256 + 36 * i, 0.0, 0.0, *row)
+            struct.pack_into('>9f', out, 16 + 36 * i, 0.0, 0.0, *(v / 16.0 for v in row))  # (one that nobody uses)
+        struct.pack_into('>27f', out, 384, *self.straight())
+        struct.pack_into('>27f', out, 128, *self.straight())
+        return out
+
+    @staticmethod
+    def sign(memory):
+        return memory
 
 
 class ColorHug2(Meter):
@@ -608,6 +653,7 @@ METERS = {
     'i1d3-b': lambda screen, seed=1: I1d3(screen, seed, aio=True),
     'i1d3-oem': lambda screen, seed=1: I1d3(screen, seed, aio=True, key=5),
     'colormunki': lambda screen, seed=1: I1d3(screen, seed, kind=2),
+    'spyder3': Spyder3,
     'spyder4': Spyder4,
     'spyder5': Spyder5,
     'spyderx': SpyderX,

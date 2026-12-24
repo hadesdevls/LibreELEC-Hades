@@ -146,7 +146,7 @@ int main(int argc, char** argv)
   if (argc < 3)
     return 2;
   g_folder = argv[1];
-  for (const auto& [name, types, lights, alike] : {std::tuple{"spyder3", "type 0 any Generic Non-Refresh Display\nok 0\n", 0, true}, {"spyder4", "type 0 any Generic Non-Refresh Display\nok 0\n", 1, false},
+  for (const auto& [name, types, lights, alike] : {std::tuple{"spyder3", "type 0 any Non-Refresh display\nok 0\n", 0, true}, {"spyder4", "type 0 any Generic Non-Refresh Display\nok 0\n", 1, false},
                                                    {"spyderx", "type 0 lcd Standard LED\nok 0\n", 0, false}, {"another", "type 0 any Any\ntype 1 oled OLED\nok 0\n", 0, false}})
   {
     Server server({GOOD[0], std::string("ok model=") + name + " black=no ambient=0 lights=" + std::to_string(lights) + " version=4.15 name=" + name + "\n", types});

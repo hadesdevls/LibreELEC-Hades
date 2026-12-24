@@ -10,7 +10,17 @@
 #include <stdint.h>
 
 /* the meters that there are drivers for here, by what USB says of them */
-enum meter_driver { METER_I1D3, METER_SPYD4, METER_SPYD5, METER_SPYDX, METER_SPYDX2, METER_SPYD2024, METER_COLORHUG, METER_COLORHUG2 };
+enum meter_driver {
+  METER_I1D3,
+  METER_SPYD3,
+  METER_SPYD4,
+  METER_SPYD5,
+  METER_SPYDX,
+  METER_SPYDX2,
+  METER_SPYD2024,
+  METER_COLORHUG,
+  METER_COLORHUG2
+};
 struct meter_id
 {
   uint16_t vendor, product;

@@ -21,6 +21,7 @@ OPEN = {
     'i1d3': 'ok model=i1d3 black=no ambient=1 lights=1 version=v1.03 name=i1Display Pro, ColorChecker Display',
     'i1d3-b': 'ok model=i1d3 black=no ambient=1 lights=1 version=v2.28 name=i1Display Pro, ColorChecker Display',
     'colormunki': 'ok model=colormunki black=no ambient=1 lights=1 version=v1.03 name=ColorMunki Display',
+    'spyder3': 'ok model=spyder3 black=no ambient=0 lights=0 version=4.15 name=Spyder3',
     'spyder4': 'ok model=spyder4 black=no ambient=0 lights=1 version=7.6 name=Spyder4',
     'spyder5': 'ok model=spyder5 black=no ambient=0 lights=1 version=10.1 name=Spyder5',
     'spyderx': 'ok model=spyderx black=must ambient=1 lights=0 version=1.00 name=SpyderX',
@@ -31,6 +32,7 @@ OPEN = {
 }
 WORDS = {
     'i1d3': 'any lcd lcd-wide lcd-qd oled qd-oled laser laser-phosphor lamp',
+    'spyder3': 'any',
     'spyderx': 'lcd-ccfl lcd lcd-wide lcd-gb',
     'spyderx2': 'lcd-ccfl lcd lcd-wide lcd-gb lcd-bright',
     'spyder2024': 'lcd-ccfl lcd lcd-wide lcd-gb lcd-bright oled mini-led',
@@ -39,7 +41,8 @@ WORDS = {
 }
 
 for name, make in METERS.items():
-    screen = Screen(physics.Display('oled', peak=120.0))
+    # (a Spyder 3 reads as they are the displays that its maker had, and cannot be told of any other)
+    screen = Screen(physics.Display('lcd' if name == 'spyder3' else 'oled', peak=120.0))
     meter = make(screen)
     p = Program(path, meter)
     if name not in OPEN:
