@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:17:09 +0000
+Subject: [PATCH] [Hades][AudioEngine] Count the routes of a text before making
+ them
+
+A text of Convolver for a room names inputs and outputs in two lines,
+and each pair is a route. 64 of them is the most that is taken, and that
+was looked at once all were made: with 12000 names in each line, a text
+of 48 KB, they took several GB.
+
+Fixes: 5b98f6ffa68f ("[Hades][AudioEngine] Read and work out room corrections")
+---
+ xbmc/cores/AudioEngine/Utils/AERoomFile.cpp   |  5 +++--
+ .../AudioEngine/Utils/test/TestAERoomFile.cpp | 21 +++++++++++++++++++
+ 2 files changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Utils/AERoomFile.cpp b/xbmc/cores/AudioEngine/Utils/AERoomFile.cpp
+index 6ffab10a0b5e20d16177d4cd2f001f537ee76c04..24fd8f2c5f09c0757fc1857830604c25fa998bd5 100644
+--- a/xbmc/cores/AudioEngine/Utils/AERoomFile.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AERoomFile.cpp
+@@ -300,13 +300,14 @@ std::variant<Problem, Recipe> ReadRecipe(std::string_view text)
+       if (shares[side].empty())
+         return wrong();
+     }
++    // (counted before they are made: two long lines are thousands of millions of them)
++    if (shares[0].size() * shares[1].size() > MAX_ROUTES - routes)
++      return wrong();
+     for (const auto& [in, taken] : shares[0])
+       for (const auto& [out, given] : shares[1])
+         part.routes.push_back(
+             {from[in], to[out], 0, taken * given, delays[0][in] + delays[1][out]});
+     routes += part.routes.size();
+-    if (routes > MAX_ROUTES)
+-      return wrong();
+     recipe.parts.push_back(std::move(part));
+   }
+   if (recipe.parts.empty())
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAERoomFile.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAERoomFile.cpp
+index 6d2759c08dd8cb64f8db925eb22bb3de32044df0..e8569128f2df4b26d1827d147d0a2c93833d58b9 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAERoomFile.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAERoomFile.cpp
+@@ -19,6 +19,9 @@
+ #include <utility>
+ 
+ #include <gtest/gtest.h>
++#if defined(TARGET_LINUX)
++#include <sys/resource.h>
++#endif
+ 
+ namespace
+ {
+@@ -231,6 +234,24 @@ TEST(TestAERoomFile, TheSpeakersOfATextInHexadecimal)
+   EXPECT_EQ(Speakers{}, outputs(8, "1599"));
+ }
+ 
++#if defined(TARGET_LINUX)
++TEST(TestAERoomFile, LongLinesOfATextAreRefusedBeforeTheyTakeMemory)
++{
++  std::string line;
++  for (int i = 0; i < 5000; ++i)
++    line += "0 ";
++  const auto most = []
++  {
++    rusage used{};
++    getrusage(RUSAGE_SELF, &used);
++    return used.ru_maxrss / 1024;
++  };
++  const auto before = most();
++  EXPECT_EQ(Code::LINE, CodeOf(ReadRecipe("48000 2 2 0\n0 0\n0 0\na.wav\n0\n" + line + "\n" + line + "\n")));
++  EXPECT_LT(most() - before, 100) << "MB";
++}
++#endif
++
+ TEST(TestAERoomFile, LinesOfATextThatCannotBeUsed)
+ {
+   struct Case
