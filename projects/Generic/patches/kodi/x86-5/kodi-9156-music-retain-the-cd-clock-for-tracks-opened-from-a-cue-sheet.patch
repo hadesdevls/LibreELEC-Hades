@@ -1,0 +1,927 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 02:29:13 +0000
+Subject: [PATCH] [Music] Retain the CD clock for tracks opened from a cue
+ sheet
+
+Rounding an index to milliseconds before trimming can move a cut
+by dozens of samples. Keep the original frame indices while the
+file and track are known. Use the packet timestamps to confirm the
+first sample before trimming FLAC or WavPack PCM. Share the cut
+between adjacent tracks without a second seek.
+
+Leave chapters, database entries and ambiguous sheets on the
+millisecond timeline. The stored music library format is unchanged.
+---
+ xbmc/CueDocument.cpp                     |  75 ++++++++++--
+ xbmc/CueDocument.h                       |  11 +-
+ xbmc/cores/paplayer/AudioDecoder.cpp     |  21 ++++
+ xbmc/cores/paplayer/AudioDecoder.h       |   9 ++
+ xbmc/cores/paplayer/PAPlayer.cpp         |  12 +-
+ xbmc/cores/paplayer/VideoPlayerCodec.cpp |  36 +++++-
+ xbmc/cores/paplayer/VideoPlayerCodec.h   |  10 +-
+ xbmc/music/tags/MusicInfoTag.cpp         |   9 ++
+ xbmc/music/tags/MusicInfoTag.h           |   6 +
+ xbmc/test/TestCueDocument.cpp            |  74 ++++++++++++
+ xbmc/utils/AudioCueCut.h                 | 146 +++++++++++++++++++++++
+ xbmc/utils/CMakeLists.txt                |   2 +
+ xbmc/utils/CueIndices.h                  |  35 ++++++
+ 13 files changed, 425 insertions(+), 21 deletions(-)
+ create mode 100644 xbmc/utils/AudioCueCut.h
+ create mode 100644 xbmc/utils/CueIndices.h
+
+diff --git a/xbmc/CueDocument.cpp b/xbmc/CueDocument.cpp
+index b252bfc90a7c34cd36efb44d313ab38094635ec0..d9305981d3c8ece025672c3078e986a0a466958a 100644
+--- a/xbmc/CueDocument.cpp
++++ b/xbmc/CueDocument.cpp
+@@ -60,9 +60,11 @@
+ #include <charconv>
+ #include <cstdint>
+ #include <cstdlib>
++#include <functional>
+ #include <limits>
+ #include <ranges>
+ #include <set>
++#include <utility>
+ 
+ using namespace XFILE;
+ 
+@@ -176,21 +178,32 @@ void CCueDocument::GetSongs(std::vector<CSong>& songs)
+   AppendSongs(songs, nullptr);
+ }
+ 
+-void CCueDocument::AppendSongs(std::vector<CSong>& songs, const std::string* media) const
++void CCueDocument::AppendSongs(std::vector<CSong>& songs,
++                               const std::string* media,
++                               std::vector<int>* ticks) const
+ {
++  int source = -1;
+   const auto separator =
+       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_musicItemSeparator;
+ 
+   // Select by the resolved path before copying album data and building each song.
+   auto selected = m_tracks | std::views::filter([media](const CCueTrack& track)
+                                                { return !media || track.strFile == *media; });
+-  std::ranges::transform(
+-      selected, std::back_inserter(songs),
+-      [&artist = m_strArtist, &album = m_strAlbum, &replayGain = m_albumReplayGain,
++  std::ranges::for_each(
++      selected,
++      [&songs, ticks, &source, &artist = m_strArtist, &album = m_strAlbum,
++       &replayGain = m_albumReplayGain,
+        disc = m_iDiscNumber, year = StringUtils::Format("{:04}", m_iYear),
+        artists = StringUtils::Split(m_strArtist, separator),
+        genres = StringUtils::Split(m_strGenre, separator)](const auto& track)
+       {
++        if (ticks)
++        {
++          // Resolving embedded sheets can map unrelated FILE entries to one recording.
++          if (ticks->empty())
++            source = track.file;
++          ticks->emplace_back(source == track.file ? track.index : -1);
++        }
+         CSong aSong;
+         //Pass artist to MusicInfoTag object by setting artist description string only.
+         //Artist credits not used during loading from cue sheet.
+@@ -226,7 +239,7 @@ void CCueDocument::AppendSongs(std::vector<CSong>& songs, const std::string* med
+         if (track.replayGain.Valid())
+           aSong.replayGain.Set(ReplayGain::TRACK, track.replayGain);
+ 
+-        return aSong;
++        songs.emplace_back(std::move(aSong));
+       });
+ }
+ 
+@@ -307,7 +320,8 @@ bool CCueDocument::Parse(CueReader& reader, const std::string& strFile)
+         return false;
+       }
+ 
+-      const int time = ExtractTimeFromIndex(std::string_view{strLine}.substr(number + 2));
++      int tick;
++      const int time = ExtractTimeFromIndex(std::string_view{strLine}.substr(number + 2), tick);
+       if (time < 0)
+       {
+         CLog::Log(LOGERROR, "Invalid INDEX 01 time in CUE file.");
+@@ -318,7 +332,12 @@ bool CCueDocument::Parse(CueReader& reader, const std::string& strFile)
+         m_tracks[totalTracks - 1].iEndTime = time;
+ 
+       if (totalTracks >= 0) // start time of the next track
+-        m_tracks[totalTracks].iStartTime = time;
++      {
++        auto& track = m_tracks[totalTracks];
++        track.iStartTime = time;
++        // A repeated INDEX 01 leaves the existing millisecond interpretation intact.
++        track.index = track.index == -1 ? tick : -2;
++      }
+     }
+     else if (StringUtils::StartsWithNoCase(strLine, "TITLE"))
+     {
+@@ -341,6 +360,7 @@ bool CCueDocument::Parse(CueReader& reader, const std::string& strFile)
+       totalTracks++;
+ 
+       CCueTrack track;
++      track.file = numberFiles;
+       m_tracks.push_back(track);
+       m_tracks[totalTracks].strFile = strCurrentFile;
+       if (iTrackNumber > 0)
+@@ -424,7 +444,7 @@ std::string CCueDocument::ExtractInfo(const std::string &line)
+   return text;
+ }
+ 
+-int CCueDocument::ExtractTimeFromIndex(std::string_view index)
++int CCueDocument::ExtractTimeFromIndex(std::string_view index, int& tick)
+ {
+   // INDEX 01 must be separated from its MM:SS:FF time.
+   const size_t start = index.find_first_not_of(" \t");
+@@ -458,6 +478,7 @@ int CCueDocument::ExtractTimeFromIndex(std::string_view index)
+   if (milliseconds > std::numeric_limits<int>::max())
+     return -1;
+ 
++  tick = static_cast<int>(totalFrames);
+   return static_cast<int>(milliseconds);
+ }
+ 
+@@ -501,10 +522,25 @@ bool CCueDocument::ResolvePath(std::string &strPath, const std::string &strBase)
+   return true;
+ }
+ 
++KODI::UTILS::AUDIO_TIME::CueIndices CCueDocument::GetTrackIndices(const CFileItem& file)
++{
++  const auto* tag = file.GetMusicInfoTag();
++  if (!tag || tag->m_cueIndices.start < 0 || tag->GetDatabaseId() >= 0 ||
++      !tag->GetChapterMarks().empty() || tag->GetURL().empty() ||
++      tag->GetURL() != file.GetPath() || tag->GetURL() != file.GetDynPath() ||
++      !file.HasProperty("item_start") ||
++      file.GetProperty("item_start").asInteger() != file.GetStartOffset() ||
++      !tag->m_cueIndices.Matches(file.GetStartOffset(), file.GetEndOffset()))
++    return {};
++
++  return tag->m_cueIndices;
++}
++
+ bool CCueDocument::LoadTracks(CFileItemList& scannedItems, const CFileItem& item)
+ {
+   std::vector<CSong> tracks;
+-  AppendSongs(tracks, &item.GetPath());
++  std::vector<int> ticks;
++  AppendSongs(tracks, &item.GetPath(), &ticks);
+   if (tracks.empty())
+     return false;
+ 
+@@ -515,6 +551,10 @@ bool CCueDocument::LoadTracks(CFileItemList& scannedItems, const CFileItem& item
+   const bool preferFileTags = loaded && IsOneFilePerTrack() && tracks.size() == 1 &&
+                               !tag->GetAlbum().empty() && !tag->GetArtist().empty() &&
+                               !tag->GetTitle().empty();
++  const bool indexed = ticks.size() == tracks.size() && ticks.front() >= 0 &&
++                       std::ranges::adjacent_find(ticks, std::greater_equal{}) == ticks.end() &&
++                       (!tag || tag->GetChapterMarks().empty());
++  size_t i = 0;
+   for (auto& song : tracks)
+   {
+     if (loaded)
+@@ -544,10 +584,19 @@ bool CCueDocument::LoadTracks(CFileItemList& scannedItems, const CFileItem& item
+       song.iDuration = CUtil::ConvertMilliSecsToSecsIntRounded(
+           CUtil::ConvertSecsToMilliSecs(tag->GetDuration()) - song.iStartOffset);
+     }
+-    if (preferFileTags)
+-      scannedItems.Add(std::make_shared<CFileItem>(song, *tag));
+-    else
+-      scannedItems.Add(std::make_shared<CFileItem>(song));
++    auto track = preferFileTags ? std::make_shared<CFileItem>(song, *tag)
++                                : std::make_shared<CFileItem>(song);
++    auto& indices = track->GetMusicInfoTag()->m_cueIndices;
++    indices = {};
++    if (indexed)
++    {
++      const KODI::UTILS::AUDIO_TIME::CueIndices cue{ticks[i],
++                                                   i + 1 < ticks.size() ? ticks[i + 1] : 0};
++      if (cue.Matches(song.iStartOffset, song.iEndOffset))
++        indices = cue;
++    }
++    scannedItems.Add(track);
++    ++i;
+   }
+   return true;
+ }
+diff --git a/xbmc/CueDocument.h b/xbmc/CueDocument.h
+index 9f2e5dee29ddc782c60ae889cd44ca31d2058a2e..e668b8d1daff943ee630465564d705a8bc07f492 100644
+--- a/xbmc/CueDocument.h
++++ b/xbmc/CueDocument.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "music/tags/ReplayGain.h"
++#include "utils/CueIndices.h"
+ 
+ #include <string>
+ #include <string_view>
+@@ -30,6 +31,8 @@ class CCueDocument
+     int iTrackNumber = 0;
+     int iStartTime = 0;
+     int iEndTime = 0;
++    int index = -1;
++    int file = -1;
+     ReplayGain::Info replayGain;
+   };
+ 
+@@ -47,9 +50,13 @@ public:
+   bool IsLoaded() const;
+ 
+   bool LoadTracks(CFileItemList& scannedItems, const CFileItem& item);
++  //! Return the original CUE clock only for the recording and interval it described.
++  static KODI::UTILS::AUDIO_TIME::CueIndices GetTrackIndices(const CFileItem& file);
+ 
+ private:
+-  void AppendSongs(std::vector<CSong>& songs, const std::string* media) const;
++  void AppendSongs(std::vector<CSong>& songs,
++                   const std::string* media,
++                   std::vector<int>* ticks = nullptr) const;
+   void Clear();
+   bool Parse(CueReader& reader, const std::string& strFile = std::string());
+ 
+@@ -69,7 +76,7 @@ private:
+   Tracks m_tracks;
+ 
+   std::string ExtractInfo(const std::string &line);
+-  static int ExtractTimeFromIndex(std::string_view index);
++  static int ExtractTimeFromIndex(std::string_view index, int& tick);
+   int ExtractNumericInfo(const std::string &info);
+   bool ResolvePath(std::string &strPath, const std::string &strBase);
+ };
+diff --git a/xbmc/cores/paplayer/AudioDecoder.cpp b/xbmc/cores/paplayer/AudioDecoder.cpp
+index 7cacb7018666fbd416ed6fc0b6312c41f642a6c3..a16b3f76213f5c660019036602baf7878d937a81 100644
+--- a/xbmc/cores/paplayer/AudioDecoder.cpp
++++ b/xbmc/cores/paplayer/AudioDecoder.cpp
+@@ -9,9 +9,11 @@
+ #include "AudioDecoder.h"
+ 
+ #include "CodecFactory.h"
++#include "CueDocument.h"
+ #include "FileItem.h"
+ #include "ICodec.h"
+ #include "ServiceBroker.h"
++#include "VideoPlayerCodec.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationVolumeHandling.h"
+ #include "music/tags/MusicInfoTag.h"
+@@ -51,6 +53,7 @@ void CAudioDecoder::Destroy()
+   std::unique_lock lock(m_critSection);
+   m_status = STATUS_NO_FILE;
+ 
++  m_cue.Cancel();
+   m_pcmBuffer.Destroy();
+ 
+   if ( m_codec )
+@@ -188,8 +191,25 @@ unsigned int CAudioDecoder::GetChannels()
+   return GetFormat().m_channelLayout.Count();
+ }
+ 
++void CAudioDecoder::PrepareCue(const CFileItem& file, int64_t position)
++{
++  const auto cue = CCueDocument::GetTrackIndices(file);
++  if (cue.start < 0 || m_streamIndex || !m_codec || m_codec->m_format.m_dataFormat == AE_FMT_RAW)
++    return;
++
++  auto* codec = dynamic_cast<VideoPlayerCodec*>(m_codec);
++  if (codec)
++    codec->PrepareCue(m_cue, cue, position, m_pcmBuffer.getSize());
++}
++
++void CAudioDecoder::ContinueCue(const CFileItem& file, int64_t& remaining)
++{
++  m_cue.Continue(CCueDocument::GetTrackIndices(file), file.GetEndOffset(), remaining);
++}
++
+ int64_t CAudioDecoder::Seek(int64_t time)
+ {
++  m_cue.Cancel();
+   m_pcmBuffer.Clear();
+   m_rawBufferSize = 0;
+   if (!m_codec)
+@@ -502,6 +522,7 @@ bool CAudioDecoder::SetStream(int index)
+ 
+   m_codec->m_TotalTime = totalTime;
+ 
++  m_cue.Cancel();
+   m_streamIndex = index;
+ 
+   // Reset for new stream
+diff --git a/xbmc/cores/paplayer/AudioDecoder.h b/xbmc/cores/paplayer/AudioDecoder.h
+index 8530f5c3536226739af1abe84a93631aec7dab54..92d2fed2bd5d6408cea706c16fc8fc5ac1c24a15 100644
+--- a/xbmc/cores/paplayer/AudioDecoder.h
++++ b/xbmc/cores/paplayer/AudioDecoder.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "threads/CriticalSection.h"
++#include "utils/AudioCueCut.h"
+ #include "utils/RingBuffer.h"
+ 
+ #include <atomic>
+@@ -56,6 +57,13 @@ public:
+ 
+   int ReadSamples(int numsamples);
+ 
++  void PrepareCue(const CFileItem& file, int64_t position);
++  void ContinueCue(const CFileItem& file, int64_t& remaining);
++  bool ApplyCue(int64_t& remaining)
++  {
++    return !m_cue.Pending() || m_cue.Apply(m_pcmBuffer, remaining, m_status >= STATUS_ENDING);
++  }
++
+   bool CanSeek();
+   int64_t Seek(int64_t time);
+   int64_t TotalTime();
+@@ -84,6 +92,7 @@ public:
+ private:
+   // pcm buffer
+   CRingBuffer m_pcmBuffer;
++  KODI::UTILS::AUDIO_TIME::CueCut m_cue;
+ 
+   // A codec read and a wrapped read from the ring are never live at
+   // the same time. PAPlayer can receive packed samples up to 64 bits.
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index 0f129d24a4ed100d72493869cf62ef10a8ae4688..d39603d9681ce1e1b94d142daa84dfd8055faa82 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -440,6 +440,8 @@ bool PAPlayer::QueueNextFileEx(const CFileItem& file, bool fadeIn, bool reopenCu
+     }
+   }
+ 
++  si->m_decoder.PrepareCue(*si->m_fileItem, initialTime);
++
+   /* decode until there is data-available */
+   si->m_decoder.Start();
+   while (si->m_decoder.GetDataSize() == 0)
+@@ -986,7 +988,8 @@ inline bool PAPlayer::ProcessStream(StreamInfo *si, double &freeBufferTime)
+       SetSpeed(1);
+     }
+ 
+-    si->m_decoder.Seek(time);
++    if (si->m_decoder.Seek(time))
++      si->m_decoder.PrepareCue(*si->m_fileItem, time);
+     si->SetPcmInterval(time);
+     if (si->m_pausedSeek >= 0)
+     {
+@@ -1029,6 +1032,7 @@ inline bool PAPlayer::ProcessStream(StreamInfo *si, double &freeBufferTime)
+         si->m_endOffset = 0;
+       si->m_framesSent = 0;
+       si->SetPcmInterval(si->m_startOffset);
++      si->m_decoder.ContinueCue(*si->m_nextFileItem, si->m_pcmFramesLeft);
+ 
+       *si->m_fileItem = *si->m_nextFileItem;
+       si->m_nextFileItem.reset();
+@@ -1103,6 +1107,9 @@ bool PAPlayer::QueueData(StreamInfo *si)
+     if (!channels || !si->m_bytesPerSample)
+       return false;
+ 
++    if (!si->m_decoder.ApplyCue(si->m_pcmFramesLeft))
++      return true;
++
+     const unsigned int samples =
+         std::min(si->m_decoder.GetDataSize(), space / si->m_bytesPerSample);
+     unsigned int frames = samples / channels;
+@@ -1898,7 +1905,8 @@ void PAPlayer::ProcessAudioStreamChange(std::unique_lock<CCriticalSection>& lock
+   si->m_bytesPerFrame = si->m_bytesPerSample * newFormat.m_channelLayout.Count();
+ 
+   // Seek using the captured pre-switch playback time.
+-  si->m_decoder.Seek(currentTime);
++  if (si->m_decoder.Seek(currentTime))
++    si->m_decoder.PrepareCue(*si->m_fileItem, currentTime);
+ 
+   // Rebase the frame counter onto the new sample rate before priming the new sink. It counts
+   // from the start of the track, not the start of the file.
+diff --git a/xbmc/cores/paplayer/VideoPlayerCodec.cpp b/xbmc/cores/paplayer/VideoPlayerCodec.cpp
+index 8d5b8027660dd5d4c61effee8454aedf139b5d88..44c2c52771d948dd5e762b5385b4f063faac4d9c 100644
+--- a/xbmc/cores/paplayer/VideoPlayerCodec.cpp
++++ b/xbmc/cores/paplayer/VideoPlayerCodec.cpp
+@@ -209,6 +209,9 @@ bool VideoPlayerCodec::Init(const CFileItem &file, unsigned int filecache)
+     }
+   }
+ 
++  // Without a usable test seek, the demuxer may still be at the start
++  // after resetting. Let the first packet prove it, without another read.
++  m_checkCueOrigin = !m_bCanSeek;
+   m_strFileName = file.GetDynPath();
+   m_bInited = true;
+ 
+@@ -238,6 +241,8 @@ bool VideoPlayerCodec::InitFormatFromStream(CDemuxStreamAudio* stream, bool allo
+   // eat those packets. The caller seeks after us, which sets it again.
+   m_skipToPts = DVD_NOPTS_VALUE;
+   m_skipDecodedOutput = false;
++  m_checkCueOrigin = false;
++  m_seekCue = nullptr;
+ 
+   // Decode up to 10 packets to let the codec describe its output.
+   // The first frame decoded may not reflect true format (eg. a partial DTS frame decodes as the 48kHz
+@@ -387,6 +392,8 @@ bool VideoPlayerCodec::Seek(int64_t iSeekTime)
+   // skip mpeg audio frames at playback start
+   bool seekback = true;
+ 
++  m_checkCueOrigin = false;
++  m_seekCue = nullptr;
+   bool ret = m_pDemuxer->SeekTime((int)iSeekTime, seekback);
+   m_pAudioCodec->Reset();
+   m_rawEnded = false;
+@@ -405,6 +412,24 @@ bool VideoPlayerCodec::Seek(int64_t iSeekTime)
+   return ret;
+ }
+ 
++void VideoPlayerCodec::PrepareCue(KODI::UTILS::AUDIO_TIME::CueCut& cut,
++                                  KODI::UTILS::AUDIO_TIME::CueIndices indices,
++                                  int64_t position,
++                                  unsigned int capacity)
++{
++  const bool opening = m_checkCueOrigin && position == 0 && m_skipToPts == DVD_NOPTS_VALUE;
++  m_checkCueOrigin = false;
++  m_seekCue = nullptr;
++  cut.Cancel();
++  if ((!opening && m_skipToPts != DVD_MSEC_TO_TIME(position)) ||
++      (m_seekCodec != AV_CODEC_ID_FLAC && m_seekCodec != AV_CODEC_ID_WAVPACK))
++    return;
++
++  if (cut.Begin(indices, position, m_format.m_sampleRate, (m_bitsPerSample / 8) * m_channels,
++                capacity))
++    m_seekCue = &cut;
++}
++
+ bool VideoPlayerCodec::PacketIsBeforeSeek(const DemuxPacket& packet)
+ {
+   if (m_skipToPts == DVD_NOPTS_VALUE)
+@@ -479,6 +504,8 @@ int VideoPlayerCodec::ReadPCM(uint8_t* pBuffer, size_t size, size_t* actualsize)
+   if (m_nDecodedLen == 0)
+   {
+     size_t prefix = 0;
++    double start = DVD_NOPTS_VALUE;
++    double duration = 0;
+     m_pAudioCodec->GetData(m_audioFrame);
+ 
+     if (!m_audioFrame.nb_frames)
+@@ -498,9 +525,8 @@ int VideoPlayerCodec::ReadPCM(uint8_t* pBuffer, size_t size, size_t* actualsize)
+ 
+       const double target = m_skipToPts;
+       m_skipDecodedOutput = PacketIsBeforeSeek(*pPacket);
+-      double start = DVD_NOPTS_VALUE;
+-      double duration = 0;
+-      if (target != DVD_NOPTS_VALUE && !m_skipDecodedOutput && !pPacket->iSideDataElems)
++      const bool checkPacket = target != DVD_NOPTS_VALUE || m_seekCue;
++      if (checkPacket && !m_skipDecodedOutput && !pPacket->iSideDataElems)
+       {
+         const double pts = pPacket->pts != DVD_NOPTS_VALUE ? pPacket->pts : pPacket->dts;
+         if (m_seekCodec == AV_CODEC_ID_FLAC ||
+@@ -570,6 +596,10 @@ int VideoPlayerCodec::ReadPCM(uint8_t* pBuffer, size_t size, size_t* actualsize)
+     }
+     // Hades: the whole frame, by its own format, as samples of m_format
+     m_converter.Convert(m_audioFrame, m_decoded, m_nDecodedLen);
++    if (m_seekCue && !m_seekCue->Inspect(start, duration, m_audioFrame.format.m_sampleRate,
++                                         m_audioFrame.nb_frames, m_decoded ? m_nDecodedLen : 0,
++                                         prefix))
++      m_seekCue = nullptr;
+     if (prefix && m_decoded && m_nDecodedLen)
+     {
+       const size_t stride = static_cast<size_t>(m_bitsPerSample / 8) * m_channels;
+diff --git a/xbmc/cores/paplayer/VideoPlayerCodec.h b/xbmc/cores/paplayer/VideoPlayerCodec.h
+index bda5695265b8cb768f093410f164107b1c2c8d9d..4340cad2f58164ef16a4791a17644fb0494bde70 100644
+--- a/xbmc/cores/paplayer/VideoPlayerCodec.h
++++ b/xbmc/cores/paplayer/VideoPlayerCodec.h
+@@ -13,6 +13,7 @@
+ #include "cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h"
+ #include "cores/VideoPlayer/DVDDemuxers/DVDDemux.h"
+ #include "cores/VideoPlayer/DVDInputStreams/DVDInputStream.h"
++#include "utils/AudioCueCut.h"
+ 
+ namespace ActiveAE
+ {
+@@ -29,6 +30,10 @@ public:
+   //! Hades: given to the file stream Init() opens (CDVDInputStreamFile::SetReadAbort())
+   void SetReadAbort(const std::atomic<bool>* abort) override { m_readAbort = abort; }
+   bool Seek(int64_t iSeekTime) override;
++  void PrepareCue(KODI::UTILS::AUDIO_TIME::CueCut& cut,
++                  KODI::UTILS::AUDIO_TIME::CueIndices indices,
++                  int64_t position,
++                  unsigned int capacity);
+   int ReadPCM(uint8_t* pBuffer, size_t size, size_t* actualsize) override;
+   int ReadRaw(uint8_t **pBuffer, int *bufferSize) override;
+   bool CanInit() override;
+@@ -89,6 +94,9 @@ private:
+   int m_nAudioStream{-1};
+   size_t m_nDecodedLen{0};
+   AVCodecID m_seekCodec{AV_CODEC_ID_NONE};
++  // The owning audio decoder outlives this codec. Only used until the
++  // first converted packet covering the requested sample, or a mismatch.
++  KODI::UTILS::AUDIO_TIME::CueCut* m_seekCue{nullptr};
+ 
+   //! \brief Time the last Seek() was asked for, until a packet covering it has been read
+   double m_skipToPts{DVD_NOPTS_VALUE};
+@@ -98,6 +106,7 @@ private:
+ 
+   bool m_bInited{false};
+   bool m_bCanSeek{false};
++  bool m_checkCueOrigin{false};
+ 
+   //! An end of input was passed to the codec. Read any remaining bursts once.
+   bool m_rawEnded{false};
+@@ -118,4 +127,3 @@ private:
+ 
+   std::unique_ptr<CProcessInfo> m_processInfo;
+ };
+-
+diff --git a/xbmc/music/tags/MusicInfoTag.cpp b/xbmc/music/tags/MusicInfoTag.cpp
+index 798c72b8a5409b85ef4e66d21560d9139eb9fb2a..ad6bb9423481a16209de1e041af78fa9e413eaab 100644
+--- a/xbmc/music/tags/MusicInfoTag.cpp
++++ b/xbmc/music/tags/MusicInfoTag.cpp
+@@ -334,6 +334,8 @@ const std::vector<ChapterDetails>& CMusicInfoTag::GetChapterMarks() const
+ 
+ void CMusicInfoTag::SetURL(std::string_view strURL)
+ {
++  if (m_strURL != strURL)
++    m_cueIndices = {};
+   m_strURL = strURL;
+ }
+ 
+@@ -453,17 +455,20 @@ void CMusicInfoTag::SetYear(int year)
+ 
+ void CMusicInfoTag::SetDatabaseId(int id, std::string_view type)
+ {
++  m_cueIndices = {};
+   m_iDbId = id;
+   m_type = type;
+ }
+ 
+ void CMusicInfoTag::SetTrackNumber(int iTrack)
+ {
++  m_cueIndices = {};
+   m_iTrack = (m_iTrack & 0xffff0000) | (iTrack & 0xffff);
+ }
+ 
+ void CMusicInfoTag::SetDiscNumber(int iDiscNumber)
+ {
++  m_cueIndices = {};
+   m_iTrack = (m_iTrack & 0xffff) | (iDiscNumber << 16);
+ }
+ 
+@@ -520,6 +525,7 @@ void CMusicInfoTag::AddReleaseDate(const std::string& strDateYear, bool isMonth
+ 
+ void CMusicInfoTag::SetTrackAndDiscNumber(int iTrackAndDisc)
+ {
++  m_cueIndices = {};
+   m_iTrack = iTrackAndDisc;
+ }
+ 
+@@ -790,6 +796,7 @@ void CMusicInfoTag::SetSongVideoURL(std::string_view songVideoURL)
+ 
+ void CMusicInfoTag::SetChapterMarks(const std::vector<ChapterDetails>& chapters)
+ {
++  m_cueIndices = {};
+   m_chapters = chapters;
+ }
+ 
+@@ -1138,6 +1145,7 @@ void CMusicInfoTag::Archive(CArchive& ar)
+   }
+   else
+   {
++    m_cueIndices = {};
+     ar >> m_strURL;
+     ar >> m_strTitle;
+     ar >> m_artist;
+@@ -1208,6 +1216,7 @@ void CMusicInfoTag::Archive(CArchive& ar)
+ 
+ void CMusicInfoTag::Clear()
+ {
++  m_cueIndices = {};
+   m_strURL.clear();
+   m_artist.clear();
+   m_strArtistSort.clear();
+diff --git a/xbmc/music/tags/MusicInfoTag.h b/xbmc/music/tags/MusicInfoTag.h
+index 27b56f95fd049de6de79ee14d1e42fd650931811..61a14e2b3577f9203af8b36ebe481743cc4178da 100644
+--- a/xbmc/music/tags/MusicInfoTag.h
++++ b/xbmc/music/tags/MusicInfoTag.h
+@@ -13,6 +13,7 @@
+ #include "music/Album.h"
+ #include "music/AudioType.h"
+ #include "music/Song.h"
++#include "utils/CueIndices.h"
+ #include "utils/IArchivable.h"
+ #include "utils/ISerializable.h"
+ #include "utils/ISortable.h"
+@@ -22,6 +23,7 @@
+ #include <vector>
+ 
+ class CArtist;
++class CCueDocument;
+ class CVariant;
+ 
+ namespace MUSIC_INFO
+@@ -207,6 +209,10 @@ private:
+    */
+   std::string Trim(const std::string &value) const;
+ 
++  // In-memory copies keep the original INDEX 01 values. Database and
++  // archive offsets alone cannot distinguish a CUE track from a chapter.
++  friend class ::CCueDocument;
++  KODI::UTILS::AUDIO_TIME::CueIndices m_cueIndices;
+   std::string m_strURL;
+   std::string m_strTitle;
+   std::vector<std::string> m_artist;
+diff --git a/xbmc/test/TestCueDocument.cpp b/xbmc/test/TestCueDocument.cpp
+index 960156cbc2f7cf5deefd208deb3b5e03f23f8a2c..b5ae2e91fc7b6d0c699a31b2fe2b9756896f690c 100644
+--- a/xbmc/test/TestCueDocument.cpp
++++ b/xbmc/test/TestCueDocument.cpp
+@@ -128,6 +128,8 @@ TEST(TestCueDocument, KeepTrackTitlesInAnEmbeddedCue)
+   EXPECT_EQ(tracks[1]->GetPath(), item.GetPath());
+   EXPECT_EQ(tracks[1]->GetStartOffset(), 10000);
+   EXPECT_EQ(tracks[1]->GetMusicInfoTag()->GetAlbum(), "Live");
++  EXPECT_EQ(CCueDocument::GetTrackIndices(*tracks[0]).start, -1);
++  EXPECT_EQ(CCueDocument::GetTrackIndices(*tracks[1]).start, -1);
+ }
+ 
+ TEST(TestCueDocument, PreferFileTagsForASeparateTrack)
+@@ -334,3 +336,75 @@ TEST(TestCueDocument, LoadingACachedItemClearsItsPendingCue)
+   EXPECT_EQ(item.GetStartOffset(), 26);
+   EXPECT_FALSE(item.HasCueDocument());
+ }
++
++TEST(TestCueDocument, KeepNativeIndicesOnDirectTracksOnly)
++{
++  CCueDocument doc;
++  ASSERT_TRUE(doc.ParseTag(R"(FILE "disc.flac" WAVE
++  TRACK 01 AUDIO
++    INDEX 01 00:00:01
++  TRACK 02 AUDIO
++    INDEX 00 00:00:01
++    INDEX 01 00:00:02
++  TRACK 03 AUDIO
++    INDEX 01 00:00:04)"));
++
++  CFileItemList tracks;
++  ASSERT_TRUE(doc.LoadTracks(tracks, CFileItem("disc.flac", false)));
++  ASSERT_EQ(tracks.Size(), 3U);
++  using Cue = CCueDocument;
++  CFileItem copy(*tracks[1]);
++  EXPECT_EQ(Cue::GetTrackIndices(copy).start, 2);
++  EXPECT_EQ(Cue::GetTrackIndices(copy).end, 4);
++  EXPECT_EQ(Cue::GetTrackIndices(*tracks[2]).end, 0);
++  copy = *tracks[0];
++  EXPECT_EQ(Cue::GetTrackIndices(copy).start, 1);
++  EXPECT_EQ(Cue::GetTrackIndices(copy).end, 2);
++  EXPECT_EQ(copy.GetStartOffset(), 13);
++  EXPECT_EQ(copy.GetEndOffset(), 26);
++
++  copy.SetDynPath("other.flac");
++  EXPECT_EQ(Cue::GetTrackIndices(copy).start, -1);
++  copy = *tracks[0];
++  copy.SetEndOffset(27);
++  EXPECT_EQ(Cue::GetTrackIndices(copy).start, -1);
++  copy = *tracks[0];
++  copy.GetMusicInfoTag()->SetChapterMarks({ChapterDetails{}});
++  EXPECT_EQ(Cue::GetTrackIndices(copy).start, -1);
++  copy = *tracks[0];
++  copy.GetMusicInfoTag()->SetURL("other.flac");
++  copy.GetMusicInfoTag()->SetURL("disc.flac");
++  EXPECT_EQ(Cue::GetTrackIndices(copy).start, -1);
++
++  CSong chapter;
++  chapter.strFileName = "disc.flac";
++  chapter.iStartOffset = 13;
++  chapter.iEndOffset = 26;
++  copy = *tracks[0];
++  copy.SetFromSong(chapter);
++  EXPECT_EQ(Cue::GetTrackIndices(copy).start, -1);
++  chapter.idSong = 17;
++  CFileItem library(chapter);
++  library.SetDynPath("disc.flac");
++  EXPECT_EQ(Cue::GetTrackIndices(library).start, -1);
++  EXPECT_EQ(Cue::GetTrackIndices(*tracks[0]).start, 1);
++}
++
++TEST(TestCueDocument, RejectAmbiguousClocksWithoutDroppingTracks)
++{
++  const std::string first = "FILE \"a.flac\" WAVE\n TRACK 01 AUDIO\n INDEX 01 00:00:02\n";
++  for (const auto* extra : {" INDEX 01 00:00:03\n TRACK 02 AUDIO\n INDEX 01 00:00:05",
++                            " TRACK 02 AUDIO\n INDEX 01 00:00:02",
++                            " TRACK 02 AUDIO\n INDEX 01 00:00:01",
++                            " TRACK 02 AUDIO",
++                            " FILE \"a.flac\" WAVE\n TRACK 02 AUDIO\n INDEX 01 00:00:05"})
++  {
++    CCueDocument doc;
++    ASSERT_TRUE(doc.ParseTag(first + extra));
++    CFileItemList tracks;
++    ASSERT_TRUE(doc.LoadTracks(tracks, CFileItem("a.flac", false)));
++    ASSERT_EQ(tracks.Size(), 2U);
++    EXPECT_EQ(CCueDocument::GetTrackIndices(*tracks[0]).start, -1);
++    EXPECT_EQ(CCueDocument::GetTrackIndices(*tracks[1]).start, -1);
++  }
++}
+diff --git a/xbmc/utils/AudioCueCut.h b/xbmc/utils/AudioCueCut.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..db679ef5767bd99eacbba2e4a5ce3176398e0a34
+--- /dev/null
++++ b/xbmc/utils/AudioCueCut.h
+@@ -0,0 +1,146 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include "cores/VideoPlayer/Interface/TimingConstants.h"
++#include "utils/AudioPlaybackTime.h"
++#include "utils/CueIndices.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++
++namespace KODI::UTILS::AUDIO_TIME
++{
++// First seek exactly as for a chapter. Retain the sub-millisecond tail in
++// the PCM ring until every packet up to the first wanted sample checks out.
++class CueCut
++{
++public:
++  bool Begin(CueIndices cue,
++             int64_t position,
++             unsigned int rate,
++             unsigned int stride,
++             unsigned int capacity)
++  {
++    Cancel();
++    if (!rate || !stride || cue.start < 0 || position < cue.Milliseconds(cue.start) ||
++        position > std::numeric_limits<int>::max() ||
++        (cue.end && position >= cue.Milliseconds(cue.end)))
++      return false;
++
++    const int64_t coarse = WholeFrames(position, rate);
++    const int64_t target =
++        position == cue.Milliseconds(cue.start) ? cue.Frame(cue.start, rate) : coarse;
++    const int64_t last = cue.end ? cue.Frame(cue.end, rate) : -1;
++    const int64_t delta = target - coarse;
++    if (delta < 0 || delta >= capacity / stride ||
++        delta > std::numeric_limits<int>::max() / stride || (last >= 0 && last <= target))
++      return false;
++
++    m_state = State::PACKET;
++    m_rate = rate;
++    m_stride = stride;
++    m_expected = coarse;
++    m_target = target;
++    m_end = last;
++    m_skip = static_cast<int>(delta * stride);
++    return true;
++  }
++
++  // Continue only while the next converted frame maps to a known packet.
++  // In particular, a decoder draining delayed output cannot prove this.
++  bool Inspect(double pts,
++               double duration,
++               unsigned int rate,
++               unsigned int samples,
++               uint64_t bytes,
++               std::size_t prefix)
++  {
++    if (m_state != State::PACKET)
++      return false;
++
++    constexpr double tolerance = 0.0001; // Fraction of one sample.
++    const double first = pts / DVD_TIME_BASE * rate;
++    const double count = duration / DVD_TIME_BASE * rate;
++    if (!samples || rate != m_rate || bytes != uint64_t{samples} * m_stride ||
++        prefix > samples || !(pts >= 0 && std::abs(first + prefix - m_expected) <= tolerance &&
++                              std::abs(count - samples) <= tolerance))
++    {
++      Cancel();
++      return false;
++    }
++    m_expected += samples - static_cast<unsigned int>(prefix);
++    if (m_expected <= m_target)
++      return true;
++
++    m_state = State::READY;
++    return false;
++  }
++
++  // A decoded frame can arrive in several writes. Discard the leading
++  // samples once, and only if the queue contains the target as well.
++  template<class Buffer>
++  bool Apply(Buffer& buffer, int64_t& remaining, bool ending)
++  {
++    if (m_state == State::READY &&
++        buffer.getMaxReadSize() >= static_cast<unsigned int>(m_skip) + m_stride)
++    {
++      if (!m_skip || buffer.SkipBytes(m_skip))
++      {
++        remaining = m_end < 0 ? -1 : m_end - m_target;
++        m_state = State::PLAYING;
++      }
++      else
++        Cancel();
++    }
++    else if (ending)
++      Cancel();
++    return !Pending();
++  }
++
++  // On a shared decoder the first sample is already at the preceding
++  // boundary. Never trim again, even when the next item is a chapter.
++  void Continue(CueIndices cue, int64_t endMs, int64_t& remaining)
++  {
++    const bool playing = m_state == State::PLAYING;
++    Cancel();
++    if (!playing || m_end < 0 || endMs <= 0)
++      return;
++
++    if (cue.start >= 0 && cue.end && cue.Frame(cue.start, m_rate) == m_end)
++    {
++      const auto end = cue.Frame(cue.end, m_rate);
++      remaining = end - m_end;
++      m_end = end;
++      m_state = State::PLAYING;
++    }
++    else
++      remaining = std::max<int64_t>(0, WholeFrames(endMs, m_rate) - m_end);
++  }
++
++  void Cancel() { m_state = State::NONE; }
++  bool Pending() const { return m_state == State::PACKET || m_state == State::READY; }
++
++private:
++  enum class State : uint8_t
++  {
++    NONE,
++    PACKET,
++    READY,
++    PLAYING,
++  };
++  State m_state{State::NONE};
++  unsigned int m_rate{0};
++  unsigned int m_stride{0};
++  int m_skip{0};
++  int64_t m_expected{0};
++  int64_t m_target{0};
++  int64_t m_end{-1};
++};
++} // namespace KODI::UTILS::AUDIO_TIME
+diff --git a/xbmc/utils/CMakeLists.txt b/xbmc/utils/CMakeLists.txt
+index dacb020cb3a92ea5682d6772aacc77d4da06f50c..2f943872dcf0fd052f32da4e3cedede8adb10945 100644
+--- a/xbmc/utils/CMakeLists.txt
++++ b/xbmc/utils/CMakeLists.txt
+@@ -91,6 +91,7 @@ set(HEADERS ActorProtocol.h
+             Archive.h
+             ArtUtils.h
+             Artwork.h
++            AudioCueCut.h
+             AudioPlaybackTime.h
+             BackgroundReading.h
+             Base64.h
+@@ -107,6 +108,7 @@ set(HEADERS ActorProtocol.h
+             ContentUtils.h
+             Crc32.h
+             CSSUtils.h
++            CueIndices.h
+             DatabaseUtils.h
+             Digest.h
+             DiscsUtils.h
+diff --git a/xbmc/utils/CueIndices.h b/xbmc/utils/CueIndices.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..64276ec07ad99d81adbc9d8edcd2c89fedbf40df
+--- /dev/null
++++ b/xbmc/utils/CueIndices.h
+@@ -0,0 +1,35 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <limits>
++
++namespace KODI::UTILS::AUDIO_TIME
++{
++// Only the CUE reader can establish these indices. A chapter in a container
++// can have the same millisecond offsets as a track in a sheet.
++struct CueIndices
++{
++  int start{-1};
++  int end{0}; // Zero means the last track in the recording.
++
++  static constexpr int64_t Milliseconds(int index) { return int64_t{index} * 1000 / 75; }
++
++  constexpr bool Matches(int64_t startMs, int64_t endMs) const
++  {
++    constexpr auto max = std::numeric_limits<int>::max();
++    return start >= 0 && startMs <= max && Milliseconds(start) == startMs &&
++           (end ? end > start && endMs <= max && Milliseconds(end) == endMs : endMs == 0);
++  }
++
++  // Matches bounds each index to 161,061,273 before the multiplication.
++  static constexpr int64_t Frame(int index, unsigned int rate)
++  {
++    return int64_t{index} * rate / 75;
++  }
++};
++} // namespace KODI::UTILS::AUDIO_TIME
