@@ -18,8 +18,8 @@ const SCREEN = ['display', 'unread', 'nodv', 'edid', 'edidpart', 'invalid', 'leg
 const OUTPUT = ['output', 'lldriver', 'hdmi14bdriver', 'signalconverter', 'converter', 'converterunlisted', 'sink', 'frl', 'link', 'driveredid',
   'refused', 'nomode', 'noratemode', 'capture', 'noprop', 'noblob', 'notqueued', 'driver', 'displayport', 'layout'];
 const SETTING = ['settings', 'choice', 'dualhdr', 'lloff', 'converteroff', 'mode', 'refresh', 'view', 'split', 'stereo', 'vaapioff', 'vaapicodec',
-  'setting', 'syncdisplay', 'passthroughoff', 'codecoff'];
-const FILM = ['failed', 'sdrbase', 'hlgbase', 'software'];
+  'setting', 'syncdisplay', 'passthroughoff', 'codecoff', 'profile20'];
+const FILM = ['failed', 'sdrbase', 'hlgbase', 'software', 'rpu'];
 const whose = why => SCREEN.includes(why) ? t('signal.screen') : OUTPUT.includes(why) ? t('signal.output')
   : SETTING.includes(why) ? t('signal.setting') : FILM.includes(why) ? t('signal.player') : '';
 
