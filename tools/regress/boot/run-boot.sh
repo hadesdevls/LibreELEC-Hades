@@ -114,6 +114,9 @@
 #   firstsetup   (3.0) what was answered in the installer (language, time zone, name, Wi-Fi, file sharing), put in place
 #                before the wizard of the first start, which asks the rest (hades_setup.py of LibreELEC-settings-9945, with
 #                stand-ins for Kodi and ConnMan: first_setup_test.py), without 9945 and with 12 copies that do it wrong
+#   settingscopy (3.0) a copy of the settings with a password, as the installers make it, opened by System > Backup >
+#                Restore (hades_copy.py of LibreELEC-settings-9946: settings_copy_test.py), and the commands of
+#                docs/settings-copy.md, without 9946 and with 7 copies that do it wrong
 #   wifips       (2.0) Wi-Fi power saving, off unless the user turns it on (issue 51): wifi-power-save of
 #                packages/network/iwd/scripts with the busybox of the image, what iwd makes of the configuration that it
 #                writes (iwd_quirk_check.c, built with the ell of the iwd of the build folder: as iwd reads its
@@ -351,7 +354,7 @@
 # usage: run-boot.sh all | verdict [<log>] | <stage>...       stages: menus today olderlook oldertext notice themeupdate installer picture
 #                                                              scripts netwait notreturned codecs afternvidia nvidiasleep
 #                                                              sleepreport wake wakesettings logfilter netaccess
-#                                                              servicessettings flash clockzone twolooks firstsetup wifips wakeonlan internalwrite
+#                                                              servicessettings flash clockzone twolooks firstsetup settingscopy wifips wakeonlan internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
 #                                                              fsresize sbrenew sbkeysettings flashclear sbroll sbclosed
@@ -1204,6 +1207,21 @@ clean-start~service.py~        elif not is_clean():~        else:
 file-stays~resources/lib/oeWindows.py~                    self.setup.end()~                    pass
 page-asked-again~resources/lib/oeWindows.py~if self.setup is not None and strModule in self.setup.skip:~if False:
 back-on-the-first-page~resources/lib/oeWindows.py~strModule == "system" or self.wizards == []~strModule == "system"
+EOF
+}
+
+# (3.0) a copy of the settings with a password, opened by System > Backup > Restore (settings_copy_test.py), and the
+# commands of its page
+stage_settingscopy() {
+  rg_le_tree "$RG_W/settingscopy/doc" docs/settings-copy.md
+  addon_part settingscopy settings_copy_test.py 9946 "$RG_W/settingscopy/work" "$RG_W/settingscopy/doc/docs/settings-copy.md" <<'EOF'
+no-mac~resources/lib/hades_copy.py~if not hmac.compare_digest(said.digest(), mac):~if not good:
+any-iterations~resources/lib/hades_copy.py~not LEAST <= int(iterations) <= MOST or ~
+password-in-the-command~resources/lib/hades_copy.py~f'fd:{r}'~f'pass:{password}'
+letters-as-typed~resources/lib/hades_copy.py~unicodedata.normalize('NFC', password)~password
+part-stays~resources/lib/hades_copy.py~                os.remove(part)~                pass
+what-did-not-open-stays~resources/lib/modules/system.py~                    if copy_success != 1:~                    if False:
+password-in-the-log~resources/lib/modules/system.py~log.log(f'Copy with a password: {came}', log.INFO)~log.log(f'Copy with a password: {password}', log.INFO)
 EOF
 }
 
@@ -2127,4 +2145,4 @@ stage_owncut() {
 }
 
 . "$RG_LIB/run_parts.sh"
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned codecs afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup settingscopy wifips wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile" "$@"
