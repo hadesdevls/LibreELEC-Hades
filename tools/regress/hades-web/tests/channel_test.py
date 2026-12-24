@@ -449,22 +449,27 @@ check(picture.order('upload', (0, b'new')) == 'done' and picture.order(139) == '
       'file: from its beginning again')
 reached(kodi)
 for bad in (b'\x42' + struct.pack('<i', 0), b'\x42' + struct.pack('<i', 0) + bytes(P.PIECE + 1), b'\x42' + struct.pack('<i', -1) + b'x',
-            b'\x42' + struct.pack('<i', 2 << 20) + b'x', b'\x51', b'\x51\x00x', b'\x51\x05a.b', b'\x51\x03a/bx', b'\x51\x03A.Bx',
+            b'\x42' + struct.pack('<i', 16 << 20) + b'x', b'\x51', b'\x51\x00x', b'\x51\x05a.b', b'\x51\x03a/bx', b'\x51\x03A.Bx',
             b'\x51\x51' + b'a' * 81 + b'x', b'\x51\x03a.b\xff', b'\x51\x03a.b\n'):
     refused('form', 'file: %r' % bad[:12], lambda: picture.result(line.call(picture.seal(5, bad)), 0))
 check(not reached(kodi), 'file: something that is not an order reaches Kodi')
 most = bytes(2 << 20)
 check(picture.upload(most) == 'done' and picture.order(139) == 'done' and os.path.getsize(left) == 2 << 20, 'file: of 2 MB')
-said = picture.order('upload', (0, most[:P.PIECE]))
-for at in range(P.PIECE, 2 << 20, P.PIECE - 1):
-    said = picture.order('upload', (at, most[:min(P.PIECE - 1, (2 << 20) - at)])) if at + P.PIECE - 1 < 2 << 20 else \
-        picture.order('upload', (at, most[:P.PIECE]))
-    if said != 'done':
-        break
-check(said == 'not', 'file: longer than 2 MB')
+reached(kodi)
+check(picture.upload(most + b'x') == 'done' and picture.order(139) == 'not' and picture.order(139) == 'done' and
+      [x.split()[-1] for x in reached(kodi)] == ['0'], 'file: longer than 2 MB, for an order that takes no more')
+# (a calibration is longer: of 16 MB at most, and no more than 24 of all the pages together)
+most = os.urandom(16 << 20)
+check(picture.upload(most) == 'done', 'file: of 16 MB')
 other = Phone(line)
 other.own, other.kodi = picture.own, picture.kodi
 other.hello()
+check(other.upload(most[:8 << 20]) == 'done' and other.order('upload', (8 << 20, b'x')) == 'busy', 'file: more than 24 MB of two pages')
+check(picture.order(173, ('file', 'My TV.cube')) == 'done' and open(left, 'rb').read() == most, 'file: a calibration of 16 MB')
+check(other.order('upload', (8 << 20, b'x')) == 'done' and other.order(173, ('file', 'x')) == 'done' and
+      os.path.getsize(left) == (8 << 20) + 1, 'file: and then there is room')
+picture.upload(most[:P.PIECE * 511 + 1])
+check(picture.order('upload', (P.PIECE * 511 + 1, most[:P.PIECE])) == 'not', 'file: longer than 16 MB')
 picture.upload(b'of the other page')
 check(other.order(139) == 'done' and open(left, 'rb').read() == b'', 'file: of another page of the same phone')
 picture.order(139)

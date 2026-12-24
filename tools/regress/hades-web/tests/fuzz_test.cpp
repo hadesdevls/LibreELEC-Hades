@@ -402,8 +402,7 @@ private:
       m_line = 0;
       return;
     }
-    Check(order.file.size() <= MOST_UPLOAD && (order.file.empty() || FindRule(static_cast<uint8_t>(order.op))->takes),
-          "a file with an order that takes none");
+    Check(order.file.size() <= FindRule(static_cast<uint8_t>(order.op))->takes, "a file with an order that takes none, or not that much");
     int& given = m_given[{static_cast<int>(order.op), order.number, order.name + "/" + order.text}];
     Check(given > 0, "an order that nobody gave, or twice");
     --given;

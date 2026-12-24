@@ -110,5 +110,20 @@ places = functions('xbmc/network/hadesweb/WebLibrary.cpp')['NextAt'][0][1]
 check('g_played = {at,' in places and re.search(r'return there \? g_played\.at \+ 1 : 0;', places),
       'queue: a film that was stopped is not what comes next')
 
+# What is told of each calibration file depends on the range that the setting says its values have
+through = functions('xbmc/network/hadesweb/WebCalibration.cpp').get('LookThrough', [('', '')])[0][1]
+check(' '.join(through.split()).startswith('if (std::exchange(g_foundRange, range) != range) g_found.clear();'),
+      'calibration: the files are looked at again with another range')
+
+# The Dolby Vision bridge is of C, and most of its headers do not say so to C++: with its functions taken for C++ ones, each
+# file compiles and only the link of the whole of Kodi fails
+mangled = []
+for name in sorted(os.listdir(f'{ROOT}/xbmc/network/hadesweb')):
+    if name.endswith(('.cpp', '.h')):
+        text = open(f'{ROOT}/xbmc/network/hadesweb/{name}', encoding='utf-8').read()
+        if re.search(r'#include\s*[<"]dvbridge_', re.sub(r'extern "C"\s*\{.*?^\}', '', text, flags=re.S | re.M)):
+            mangled.append(name)
+check(not mangled, f'bridge: its headers are of C ({mangled})')
+
 print(f'{"FAILED" if failed else "PASSED"}: {failed} failed of {total} checks')
 sys.exit(failed != 0)

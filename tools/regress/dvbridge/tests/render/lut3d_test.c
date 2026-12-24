@@ -385,6 +385,18 @@ int main(int argc, char** argv)
         "a .cube with CRLF, comments, blank lines and indented values: the same table as the plain one");
   Check(L.video->in.lo == 16.0f && L.video->out.hi == 235.0f && !L.video->range_declared,
         "a .cube read in the video levels that the caller says");
+  // (one that Hades makes of a matrix says its own; the same words in another comment say nothing)
+  {
+    static const char own[] = "TITLE \"a\"\r\n# LibreELEC Hades: full range\r\nLUT_1D_SIZE 2\n0 0 0\n1 1 1\n",
+                      other[] = "# Not LibreELEC Hades: full range\n# LibreELEC Hades: full ranges\nLUT_1D_SIZE 2\n0 0 0\n1 1 1\n";
+    char why[256];
+    struct dvbridge_lut* a = dvbridge_lut_parse(own, sizeof own - 1, "a.cube", VIDEO, why, sizeof why);
+    struct dvbridge_lut* b = dvbridge_lut_parse(other, sizeof other - 1, "b.cube", VIDEO, why, sizeof why);
+    Check(a && a->range_declared && a->in.lo == 0.0f && a->out.hi == 255.0f && b && !b->range_declared && b->in.lo == 16.0f,
+          "a .cube that says that it is in full range is read so, whatever the caller says");
+    dvbridge_lut_free(&a);
+    dvbridge_lut_free(&b);
+  }
   Check(L.madvr->range_declared && L.madvr->in.lo == 16.0f && L.madvr->gamut == DVBRIDGE_LUT_GAMUT_BT709 &&
             L.madvr->signal == DVBRIDGE_LUT_SIGNAL_SDR,
         "madVR: the range, the primaries and the transfer of its parameters (BT.709, video levels, SDR)");

@@ -7,6 +7,7 @@
 // of the moments; what is undone; and which settings a phone may see and change, against those that Kodi has.
 // Usage: core_test <WindowIDs.h> <table of settings_table.py>. Prints "FAIL: ..." for each check that fails, and "PASSED: 0 failed" at the end.
 #include "network/hadesweb/Actions.h"
+#include "network/hadesweb/CalibrationFiles.h"
 #include "network/hadesweb/Channel.h"
 #include "network/hadesweb/History.h"
 #include "network/hadesweb/InputLevel.h"
@@ -397,6 +398,36 @@ static void File()
   Check(JsonString("a\"\\\n\x01") == "\"a\\\"\\\\\\u000a\\u0001\"", "json: " + JsonString("a\"\\\n\x01"));
 }
 
+//! The names of the files of calibration that come from a phone
+static void Calibrations()
+{
+  const std::map<std::string, std::string> names{
+      {"LG C5 2026-12-22 2.4.cube", "LG C5 2026-12-22 2.4.cube"}, {"/home/ana/luts/a.CUBE", "a.cube"}, {"C:\\luts\\b.3dl", "b.cube"},
+      {"../../../etc/passwd", "passwd.cube"}, {"..", "Calibration.cube"}, {"", "Calibration.cube"}, {".hidden.cube", "hidden.cube"},
+      {"  a   b .cube", "a b.cube"}, {"a:b*c?d\"e<f>g|h.cube", "a b c d e f g h.cube"}, {"CON.", "CON.cube"}, {"x\n\ty.cal", "x y.cube"},
+      {"\xC3\xA1.cube", "\xC3\xA1.cube"}, {"\xFF\xFE.cube", "Calibration.cube"}, {".cube", "cube.cube"}};
+  for (const auto& [from, to] : names)
+  {
+    const std::string got = CleanFileName(from, ".cube");
+    Check(got == to && IsFileName(got), "calibration: \"" + from + "\" is \"" + got + "\"");
+  }
+  for (size_t n = 60; n < 90; ++n)
+  {
+    std::string longer(n, 'a');
+    for (int i = 0; i < 20; ++i)
+      longer += "\xE2\x82\xAC";
+    const std::string got = CleanFileName(longer, ".3dlut");
+    Check(got.size() <= MOST_FILE_NAME && IsUtf8(got) && IsFileName(got), "calibration: a long name is \"" + got + "\"");
+  }
+  for (const char* bad : {"", ".cube", "a/b.cube", "a\\b.cube", "../b.cube", ".b.cube", "b.txt", "b", "b.cube\n", "b.cube/", "\xFF.cube"})
+    Check(!IsFileName(bad), std::string("calibration: \"") + bad + "\" is the name of a file of the folder");
+  Check(IsFileName("a.CUBE") && IsFileName("a b.3dl") && IsFileName("\xC3\xA1.3dlut") && IsFileName("a.cal"), "calibration: a good name");
+  std::set<std::string> there{"a.cube", "a 2.cube"};
+  const auto taken = [&there](const std::string& name) { return there.contains(name); };
+  Check(FreeName("a.cube", taken) == "a 3.cube" && FreeName("b.cube", taken) == "b.cube", "calibration: a name that another one has");
+  Check(EndOf(1) == ".cube" && EndOf(2) == ".3dl" && EndOf(3) == ".3dlut" && EndOf(4) == ".cal", "calibration: what a name ends in");
+}
+
 //! Who used the remote control last
 void Hands()
 {
@@ -634,6 +665,7 @@ int main(int argc, char** argv)
   Windows(argv[1]);
   Lasts();
   File();
+  Calibrations();
   Hands();
   Lines();
   Hours();

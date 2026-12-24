@@ -3416,6 +3416,10 @@ MUTANTS = [
       {'display_lut': 2}),
     m('displaylut-matrix-blue-first', G + 'DisplayLutMatrix.h',
       [('{r / last, g / last, b / last}', '{b / last, g / last, r / last}')], {'display_lut': 13}),
+    m('displaylut-matrix-of-any-range', G + 'DisplayLutMatrix.h', [('.append(MATRIX_RANGE).append("\\n#', '.append("#')],
+      {'display_lut': 7}),
+    m('displaylut-deleted-stays', G + 'DisplayLut.h',
+      [('std::erase_if(m_luts, [&path](const auto& e) { return std::get<2>(e) == path; }) > 0', 'false')], {'display_lut': 2}),
     # ---- the change of mode from TMDS to HDMI FRL on nvidia-drm, and the way back from its hang (FrlModeChange.h)
     m('frl-offfirst-from-any-link', G + 'FrlModeChange.h',
       [('(link == Link::TMDS || link == Link::TMDS_SCRAMBLED)', 'link != Link::DP')], {'frl_mode_change_test': 3}),

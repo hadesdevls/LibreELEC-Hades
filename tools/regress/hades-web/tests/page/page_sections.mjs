@@ -829,6 +829,10 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
       });
       // (as the player says it, not as it was asked for)
       check(await chosen(1) === 'C5 Cinema 2.4.cube', 'calibration: what is in use is what the player says');
+      change({sdr: {f: 'Gone.cube'}});
+      is({n: 7});
+      check(await page.until(`document.querySelector('.cards section:nth-of-type(1) [role=radio][aria-checked=true]')?.textContent.includes(${
+        JSON.stringify(T['lut.now.unreadable'].replace('{name}', 'Gone.cube'))})`), 'calibration: one in use that is not there any more is said');
       change({sdr: {f: ''}, hdr: {f: 'C5 HDR.cube'}});
       is({n: 2, now: {k: 'hdr', s: 'applied', f: 'C5 HDR.cube', d: ''}});
       check(await page.until(`document.querySelector('.cards section:nth-of-type(2) [role=radio][aria-checked=true] b').textContent === 'C5 HDR.cube'`) &&
@@ -869,11 +873,15 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
         await press(page, 'lut.matrix.make');
       }, 700);
       // its files
+      change({files: kept.files.map(f => f.f === 'Night.cal' ? {...f, used: true} : f)});
+      is({n: 8});
+      await sleep(300);
       await does(far, 'calibration: a file is deleted, asked twice', [['calibrationout', 'Night.cal']], async () => {
         await page.run(`[...document.querySelectorAll('.sheet .opener > .row')].find(r => r.textContent.startsWith('Night.cal')).click()`);
         check(await page.until(`!!document.querySelector('.opens canvas')`), 'calibration: what a file does, drawn');
         await press(page, 'lut.out');
         check((await later(far, 200)).every(o => o[0] !== 'calibrationout'), 'calibration: not with one press');
+        check(await reads(page, '.opens .note', T['lut.out.used']), 'calibration: one that another screen uses is said to be in use');
         await press(page, 'lut.out');
       });
       // (closed with the two halves on: it ends by itself)
@@ -960,6 +968,8 @@ export function sections({LAYOUT, longer, tree, pictures, check, same, enters, p
     'lut-large-sent': ['calibration', 'calibration.js', `const MOST = 16 << 20;`, `const MOST = 64 << 20;`, /and what can be done/],
     'lut-out-at-once': ['calibration', 'calibration.js', `fill(ask, 'sure', () => note(`, `order('calibrationout', f.f);\n      fill(ask, 'sure', () => note(`,
       /not with one press/],
+    'lut-gone-unsaid': ['calibration', 'calibration.js', `const gone = f && !away && `, `const gone = false && `, /is not there any more is said/],
+    'lut-used-elsewhere': ['calibration', 'calibration.js', `f.used || `, ``, /that another screen uses/],
     'lut-any-signal': ['calibration', 'calibration.js', `!['sdr', 'hlg'].includes(f.signal)`, `true`, /and for HDR/],
     'lut-clips-unsaid': ['calibration', 'calibration.js', `> 1.0005)`, `> 9)`, /goes over white says so/],
     'missing-unsaid': ['missing', 'start.js', `if (say) {`, `if (false) {`, /twice, and it says what it is/],
