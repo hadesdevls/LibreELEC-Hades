@@ -1,0 +1,237 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:39:52 +0000
+Subject: [PATCH] [Hades][Profiles] Let a picture profile hold the film by hand
+
+A picture profile can now set the curve, the times, the peak and the
+colour of the film, with the rules that it has for the rest. What
+corrects the display is no part of it: it is the same for every film.
+Profiles that were saved before are read as they were.
+---
+ xbmc/network/hadesweb/WebPicture.cpp |  6 ++++
+ xbmc/settings/HadesProfileCompare.h  |  9 ++++++
+ xbmc/settings/HadesProfiles.h        | 31 ++++++++++++++++--
+ xbmc/settings/HadesProfilesKodi.cpp  | 47 +++++++++++++++++++++++++++-
+ xbmc/settings/PictureDefaults.h      | 24 ++++++++++++++
+ 5 files changed, 113 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/network/hadesweb/WebPicture.cpp b/xbmc/network/hadesweb/WebPicture.cpp
+index 5efd4298a8cbb70719a3af4b24efa4f66c524707..6e96d7c1c1181ab45259cc77e2274ee895d48fa1 100644
+--- a/xbmc/network/hadesweb/WebPicture.cpp
++++ b/xbmc/network/hadesweb/WebPicture.cpp
+@@ -109,6 +109,12 @@ bool ReachesFilm(COMPARE::Route route, const std::string& id, Kind kind)
+     return true;
+   if (id == CSettings::SETTING_VIDEOSCREEN_HADESDEBAND)
+     return kind == Kind::SDR;
++  // (3.0: what Hades draws as it is and is not SDR goes out as it is; and HDR10+ and HLG say the light of each scene, or
++  // have none of the film)
++  if (id.starts_with("videoscreen.hadessat") || id.starts_with("videoscreen.hadeshue"))
++    return kind == Kind::SDR || route != COMPARE::Route::AS_IT_IS;
++  if (id.starts_with("videoscreen.hadesscene") || id == CSettings::SETTING_VIDEOSCREEN_HADESFILMPEAK)
++    return kind == Kind::HDR10;
+   const CVideoSettings own = Player()->GetVideoSettings();
+   if (id == CSettings::SETTING_VIDEOSCREEN_HADESSHARPNESS)
+     return !(own.m_Sharpness > 0.0f);
+diff --git a/xbmc/settings/HadesProfileCompare.h b/xbmc/settings/HadesProfileCompare.h
+index 1bd9586719008c8cd132aefcad6bf7cbc7c8aca3..43b433097e72543ebd7dd2f59a00b1837fd6d6d0 100644
+--- a/xbmc/settings/HadesProfileCompare.h
++++ b/xbmc/settings/HadesProfileCompare.h
+@@ -67,6 +67,15 @@ inline bool Reaches(Route route, std::string_view setting)
+         return true;
+     return false;
+   };
++  // (3.0) the picture by hand: the film's own colour wherever Hades has the picture in its hands (of what it draws as it
++  // is, SDR alone: whoever asks for a film knows which); the shape of the curve wherever it maps; the times of the scenes
++  // and the peak of the film where it maps HDR10
++  if (setting.starts_with("hadessat") || setting.starts_with("hadeshue"))
++    return route != Route::HDR_TUNNEL && route != Route::DV_STANDARD;
++  if (setting.starts_with("hadesmap") || setting == "hadescurve")
++    return route != Route::HDR_TUNNEL && route != Route::DV_STANDARD && route != Route::AS_IT_IS;
++  if (setting.starts_with("hadesscene") || setting == "hadesfilmpeak")
++    return route == Route::UNKNOWN || route == Route::HDR10_ADAPTED || route == Route::HDR_AS_SDR;
+   switch (route)
+   {
+     case Route::UNKNOWN:
+diff --git a/xbmc/settings/HadesProfiles.h b/xbmc/settings/HadesProfiles.h
+index 439e7bce7469feba5493770ef6c4852a57893333..a811e7e9e37284c24ab0479ace33d56dab6197a7 100644
+--- a/xbmc/settings/HadesProfiles.h
++++ b/xbmc/settings/HadesProfiles.h
+@@ -45,9 +45,9 @@ constexpr std::string_view VERSION = "v1";
+ constexpr std::string_view PICTURE_VERSION = "v2";
+ //! At most this many profiles, settings in a profile, bytes of a name and bytes of the text
+ constexpr size_t MAX_PROFILES = 16;
+-constexpr size_t MAX_SETTINGS = 24; // (every one of Settings(), once)
++constexpr size_t MAX_SETTINGS = 47; // (every one of Settings(), once)
+ constexpr size_t MAX_NAME = 40;
+-constexpr size_t MAX_TEXT = 16384;
++constexpr size_t MAX_TEXT = 49152; // (3.0: 16384 before it; sixteen profiles with every setting are some 40000)
+ //! Decide(): no profile for the video, chosen for it by hand ("None" in the video settings of the
+ //! player)
+ constexpr int NO_PROFILE = -2;
+@@ -67,7 +67,9 @@ constexpr int NO_PROFILE = -2;
+  * only here), and how a 4:3 one fills the screen, more stretched at its sides among others. And how it is made
+  * larger: the upscaler of each kind of video (VideoRenderers/UpscalerChoice.h), and from how much larger on Kodi's
+  * own good scalers take it. What carries the picture is not of a profile (the transport of HDR, its depth, the menus
+- * and SDR videos in Dolby Vision): it changes how a video goes out, not how it looks. The list only grows, at its
++ * and SDR videos in Dolby Vision): it changes how a video goes out, not how it looks. (3.0) And the picture by hand
++ * (windowing/gbm/PictureByHand.h): the shape of the curve, the times of the scenes, the peak of the film, a curve that the
++ * user drew (by its number) and the colour. The list only grows, at its
+  * end: every profile that was kept is still read.
+  */
+ inline const std::vector<std::string>& Settings()
+@@ -85,6 +87,29 @@ inline const std::vector<std::string>& Settings()
+       "videoplayer.stretch43",             "videoplayer.hadesupscalerhd",
+       "videoplayer.hadesupscalersd",       "videoplayer.hadesupscalerfast",
+       "videoplayer.hadesupscaleranime",    "videoplayer.hqscalers",
++      "videoscreen.hadesmapstart",
++      "videoscreen.hadesmapshoulder",
++      "videoscreen.hadesmapmidtones",
++      "videoscreen.hadesmapshadows",
++      "videoscreen.hadesmapcolour",
++      "videoscreen.hadesscenerise",
++      "videoscreen.hadesscenefall",
++      "videoscreen.hadesfilmpeak",
++      "videoscreen.hadescurve",
++      "videoscreen.hadessaturation",
++      "videoscreen.hadeshue",
++      "videoscreen.hadessatred",
++      "videoscreen.hadessatyellow",
++      "videoscreen.hadessatgreen",
++      "videoscreen.hadessatcyan",
++      "videoscreen.hadessatblue",
++      "videoscreen.hadessatmagenta",
++      "videoscreen.hadeshuered",
++      "videoscreen.hadeshueyellow",
++      "videoscreen.hadeshuegreen",
++      "videoscreen.hadeshuecyan",
++      "videoscreen.hadeshueblue",
++      "videoscreen.hadeshuemagenta",
+   };
+   return settings;
+ }
+diff --git a/xbmc/settings/HadesProfilesKodi.cpp b/xbmc/settings/HadesProfilesKodi.cpp
+index 63fdbaeebee4573977d059fe7e896b83f0818a9a..e6d142d7a887365c9762e4ff4de37724c7771fea 100644
+--- a/xbmc/settings/HadesProfilesKodi.cpp
++++ b/xbmc/settings/HadesProfilesKodi.cpp
+@@ -37,6 +37,8 @@
+ #include "settings/SettingsComponent.h"
+ #include "settings/dialogs/GUIDialogSettingsBase.h"
+ #include "settings/lib/Setting.h"
++#include "settings/lib/SettingDefinitions.h"
++#include "settings/windows/GUIControlSettings.h"
+ #include "storage/MediaManager.h"
+ #include "utils/Digest.h"
+ #include "utils/DisplayIdentity.h"
+@@ -168,6 +170,20 @@ std::optional<int> CurrentOf(const CSettings& settings, const std::string& id)
+   return std::nullopt;
+ }
+ 
++//! (3.0) The values of a setting whose options are made as they are asked for (the curves that the user drew, times); empty:
++//! not one of those. Of a copy: asking for them can change the one that is asked
++std::vector<std::pair<std::string, int>> DynamicOptions(const CSettingInt& setting)
++{
++  std::vector<std::pair<std::string, int>> out;
++  if (setting.GetOptionsType() != SettingOptionsType::Dynamic)
++    return out;
++  const auto copy = std::static_pointer_cast<CSettingInt>(setting.Clone(setting.GetId()));
++  copy->SetCallback(nullptr);
++  for (const auto& option : copy->UpdateDynamicOptions())
++    out.emplace_back(option.label, option.value);
++  return out;
++}
++
+ //! Whether a value is one that the setting offers: its options, or its minimum and maximum on its step
+ //! (as the settings window steps through them); a boolean takes 0 and 1
+ bool ValidFor(const CSettings& settings, const std::string& id, int value)
+@@ -182,6 +198,12 @@ bool ValidFor(const CSettings& settings, const std::string& id, int value)
+   const auto si = std::static_pointer_cast<CSettingInt>(s);
+   if (!si->CheckValidity(value))
+     return false;
++  // (3.0: one whose values are made as they are asked for: within what it can be, also where it is not offered now, such
++  // as a curve that was deleted, which the picture goes without)
++  if (si->GetOptionsType() == SettingOptionsType::Dynamic)
++    return id == CSettings::SETTING_VIDEOSCREEN_HADESCURVE      ? value >= 0 && value <= 999
++           : id == CSettings::SETTING_VIDEOSCREEN_HADESFILMPEAK ? value == 0 || (value >= 100 && value <= 10000)
++                                                                : value >= 0 && value <= 100;
+   return !si->GetTranslatableOptions().empty() || si->GetStep() <= 1 ||
+          (value - si->GetMinimum()) % si->GetStep() == 0;
+ }
+@@ -693,6 +715,15 @@ std::string ValueName(const CSettings& settings, const std::string& id, int valu
+          std::static_pointer_cast<CSettingInt>(s)->GetTranslatableOptions())
+       if (o.value == value)
+         return Label(o.label);
++    for (const auto& [name, offered] : DynamicOptions(*std::static_pointer_cast<const CSettingInt>(s)))
++      if (offered == value)
++        return name;
++    // (3.0: a slider, as the settings window writes it)
++    if (std::dynamic_pointer_cast<const CSettingControlSlider>(s->GetControl()))
++    {
++      const auto si = std::static_pointer_cast<const CSettingInt>(s);
++      return CGUIControlSliderSetting::GetText(s, value, si->GetMinimum(), si->GetStep(), si->GetMaximum(), nullptr);
++    }
+     const auto spinner = std::dynamic_pointer_cast<const CSettingControlSpinner>(s->GetControl());
+     if (spinner && spinner->GetFormatLabel() > -1)
+       return StringUtils::Format(Label(spinner->GetFormatLabel()), value);
+@@ -1000,12 +1031,26 @@ std::optional<int> ChooseValue(const CSettings& settings, const std::string& id,
+     const int chosen = Choose(SettingName(settings, id), items, selected);
+     return chosen < 0 ? std::nullopt : std::optional<int>(options[static_cast<size_t>(chosen)].value);
+   }
++  if (const auto offered = DynamicOptions(*si); !offered.empty())
++  {
++    std::vector<std::string> items;
++    int selected = 0;
++    for (const auto& [name, v] : offered)
++    {
++      if (v == now)
++        selected = static_cast<int>(items.size());
++      items.push_back(name);
++    }
++    const int chosen = Choose(SettingName(settings, id), items, selected);
++    return chosen < 0 ? std::nullopt : std::optional<int>(offered[static_cast<size_t>(chosen)].second);
++  }
+   // (a number from its minimum to its maximum, on its step: a list where it has a few of them, as the
+   // settings window steps through them, such as where brighter than mastered starts and how much of
+   // its rise it gives; else typed, such as the black lifted)
+   const int step = std::max(si->GetStep(), 1);
+   const int count = (si->GetMaximum() - si->GetMinimum()) / step + 1;
+-  if (step > 1 && count >= 2 && count <= STEPPED_LIST)
++  // (3.0: and always where it can be under zero, which cannot be typed on a remote)
++  if ((step > 1 && count >= 2 && count <= STEPPED_LIST) || si->GetMinimum() < 0)
+   {
+     std::vector<std::string> items;
+     int selected = 0;
+diff --git a/xbmc/settings/PictureDefaults.h b/xbmc/settings/PictureDefaults.h
+index 6bdc1b84f9eb75939c6f5f3d26e600f3d46d5cf9..e3ae35614bfa7ae15097c4caa486f263d33ddf74 100644
+--- a/xbmc/settings/PictureDefaults.h
++++ b/xbmc/settings/PictureDefaults.h
+@@ -119,6 +119,30 @@ inline const std::vector<Entry>& Entries()
+       {"videoscreen.hadeshdr10highlights", HDR10, ANY_VALUE, 56881, "highlight detail added"},
+       {"videoscreen.hadeshdr10specks", HDR10, 1, 56882, "specks left out"},
+       {"videoscreen.hadeshdr10limiton", HDR10, 1, 54442, "peak told limited"},
++      // (3.0) the picture by hand
++      {"videoscreen.hadesmapmidtones", DV_HDR10 | HDR10 | HLG, ANY_VALUE, 66839, "curve by hand"},
++      {"videoscreen.hadesmapshadows", DV_HDR10 | HDR10 | HLG, ANY_VALUE, 66839, "curve by hand"},
++      {"videoscreen.hadesmapshoulder", DV_HDR10 | HDR10 | HLG, ANY_VALUE, 66839, "curve by hand"},
++      {"videoscreen.hadesmapstart", DV_HDR10 | HDR10 | HLG, ANY_VALUE, 66839, "curve by hand"},
++      {"videoscreen.hadesmapcolour", DV_HDR10 | HDR10 | HLG, ANY_VALUE, 66839, "curve by hand"},
++      {"videoscreen.hadescurve", DV_HDR10 | HDR10 | HLG, ANY_VALUE, 66839, "curve by hand"},
++      {"videoscreen.hadesscenerise", HDR10, ANY_VALUE, 66841, "scenes slowed by hand"},
++      {"videoscreen.hadesscenefall", HDR10, ANY_VALUE, 66841, "scenes slowed by hand"},
++      {"videoscreen.hadesfilmpeak", HDR10, ANY_VALUE, 66842, "film light typed"},
++      {"videoscreen.hadessaturation", DV_HDR10 | HDR10 | HLG, ANY_VALUE, 66840, "colour by hand"},
++      {"videoscreen.hadeshue", DV_HDR10 | HDR10 | HLG, ANY_VALUE, 66840, "colour by hand"},
++      {"videoscreen.hadessatred", DV_HDR10 | HDR10 | HLG, ANY_VALUE, 66840, "colour by hand"},
++      {"videoscreen.hadessatyellow", DV_HDR10 | HDR10 | HLG, ANY_VALUE, 66840, "colour by hand"},
++      {"videoscreen.hadessatgreen", DV_HDR10 | HDR10 | HLG, ANY_VALUE, 66840, "colour by hand"},
++      {"videoscreen.hadessatcyan", DV_HDR10 | HDR10 | HLG, ANY_VALUE, 66840, "colour by hand"},
++      {"videoscreen.hadessatblue", DV_HDR10 | HDR10 | HLG, ANY_VALUE, 66840, "colour by hand"},
++      {"videoscreen.hadessatmagenta", DV_HDR10 | HDR10 | HLG, ANY_VALUE, 66840, "colour by hand"},
++      {"videoscreen.hadeshuered", DV_HDR10 | HDR10 | HLG, ANY_VALUE, 66840, "colour by hand"},
++      {"videoscreen.hadeshueyellow", DV_HDR10 | HDR10 | HLG, ANY_VALUE, 66840, "colour by hand"},
++      {"videoscreen.hadeshuegreen", DV_HDR10 | HDR10 | HLG, ANY_VALUE, 66840, "colour by hand"},
++      {"videoscreen.hadeshuecyan", DV_HDR10 | HDR10 | HLG, ANY_VALUE, 66840, "colour by hand"},
++      {"videoscreen.hadeshueblue", DV_HDR10 | HDR10 | HLG, ANY_VALUE, 66840, "colour by hand"},
++      {"videoscreen.hadeshuemagenta", DV_HDR10 | HDR10 | HLG, ANY_VALUE, 66840, "colour by hand"},
+       {"videoscreen.hadesdvfromhdr10", MADE_DV_HDR10, 1, 54443, "made Dolby Vision"},
+       {"videoscreen.hadesdvfromhdr10plusmode", MADE_DV_HDR10PLUS, ANY_VALUE, 54443, "made Dolby Vision"},
+       {"videoscreen.hadeshlgasdv", MADE_DV_HLG, 1, 54443, "made Dolby Vision"},
