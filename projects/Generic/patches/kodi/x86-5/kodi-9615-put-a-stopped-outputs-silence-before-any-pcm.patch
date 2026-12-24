@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 02:44:08 +0000
+Subject: [PATCH] [Hades][ActiveAE] Put a stopped output's silence before any
+ PCM
+
+An output that nothing keeps alive stops between two sounds, and a
+period of its own silence (50 ms) goes before the next one: CountPriming()
+counts it in the delay as the output stops, and the player starts its
+clock by that delay. The sink wrote that period when it was told that a
+stream streams and found no packet. A packet that was already in its
+queue by then went out first, with nothing before it: the sound started
+up to 50 ms ahead of the picture. That is under what the player and the
+engine correct, so it stayed for the whole film, or until the next seek.
+It took a sink that heard of the stream a few milliseconds late, after a
+seek with "Keep audio device alive" off.
+
+The period now goes out as the sink is told of the stream, before it
+reads any packet, as passthrough after a seek already had it. The gap of
+a resume is left as it was: the sink measures that one as it writes it.
+
+Fixes: 2819077bdf21 ("ActiveAE: a stopped output streaming silence adds no lead-in period")
+---
+ .../Engines/ActiveAE/ActiveAESink.cpp         | 27 ++++++++++++-------
+ 1 file changed, 18 insertions(+), 9 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index c2b2f9721b541414fc0a8a9c7b9aabc179d19484..c40cac00b914db2091eabacb0ec1c0bf3f842f27 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -612,8 +612,16 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+           // streaming message overtakes the first packet. Otherwise
+           // the clock can add a pause for that period and the sink can
+           // still send a second one before the packet reaches it.
+-          const bool prime = m_extPlaceWait && m_state == S_TOP_CONFIGURED_IDLE && m_needIecPack &&
+-                             m_requestedFormat.m_dataFormat == AE_FMT_RAW;
++          // The same with PCM, wherever it starts on a stopped output: the
++          // player starts its clock by that delay, and a packet that was
++          // here by now went out without the period (CountPriming()), up
++          // to 50 ms ahead of the picture, which is under Kodi's threshold.
++          // (The gap of a resume is measured as it goes out.)
++          const bool primePcm = m_state == S_TOP_CONFIGURED_IDLE && !m_resumeGap &&
++                                m_requestedFormat.m_dataFormat != AE_FMT_RAW;
++          const bool prime = primePcm || (m_extPlaceWait && m_state == S_TOP_CONFIGURED_IDLE &&
++                                          m_needIecPack &&
++                                          m_requestedFormat.m_dataFormat == AE_FMT_RAW);
+           const bool wasPaused = m_extPaused; // (Hades)
+           SetStreaming(signal == CSinkControlProtocol::STREAMING && *reinterpret_cast<bool*>(msg->data),
+                        signal == CSinkControlProtocol::STREAMPAUSED); // (Hades)
+@@ -637,8 +645,11 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+             else
+             {
+               m_state = S_TOP_CONFIGURED_PLAY;
+-              m_extTimeout = std::chrono::milliseconds(delay / 2);
++              // (a stream that did not wait paused has more silence until its first packet, as
++              // S_TOP_CONFIGURED_SILENCE has it)
++              m_extTimeout = std::chrono::milliseconds(primePcm && !firstPacketDue ? 0 : delay / 2);
+             }
++            m_firstPacketDue = false;
+             return;
+           }
+           if (firstPacketDue && !m_firstPacketDue)
+@@ -1017,12 +1028,10 @@ void CActiveAESink::CountPriming()
+     }
+     m_stats->SinkStops(seconds);
+   }
+-  // A stopped output told that a stream streams (STREAMING in S_TOP_CONFIGURED_IDLE) streams its
+-  // silence instead: it writes a period of it when no packet comes first, counted as it writes,
+-  // and a packet that comes first goes out with nothing before it. The period counted as it
+-  // stopped was then in the delay of every reading until the output started, and none went out:
+-  // under load, the readings of a PCM start on a reopened output were short by 50 ms, and its
+-  // average by 5 to 20 ms, a start that stayed that far ahead for the whole film.
++  // A stopped output told that a stream streams (STREAMING in S_TOP_CONFIGURED_IDLE) puts that
++  // period out there and then for PCM. Where it does not (passthrough, the gap of a resume), it
++  // streams its silence instead: it writes a period of it when no packet comes first, counted as it
++  // writes, and a packet that comes first goes out with nothing before it.
+   else if (m_state == S_TOP_CONFIGURED_SILENCE)
+     m_stats->SinkPrimes(0.0);
+ }
