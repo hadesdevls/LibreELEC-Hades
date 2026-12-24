@@ -1621,6 +1621,10 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
   } > "$D/build.log" 2>&1 < /dev/null
 }
 # run <test> <tree> <dir>: the test's run, its whole output on stdout
+# the tests of the audio engine run in real time: on the processors of REGRESS_AUDIO_CPUS, where it names some
+on_audio_cpus() {
+  if [ -n "${REGRESS_AUDIO_CPUS:-}" ]; then taskset -c "$REGRESS_AUDIO_CPUS" "$@"; else "$@"; fi
+}
 run() {
   local t=$1 K=$2 D=$3 e
   case $t in
@@ -1669,12 +1673,12 @@ run() {
       e=$?
       sed 's/^/audio lifetime: /' "$D/lifetime.log" || return 1
       [ "$e" = 0 ] && grep -Fxq '[  PASSED  ] 2 tests.' "$D/lifetime.log" || return 1
-      timeout 3600 "$D/t" --gtest_filter="-$lifetime" ;;
+      on_audio_cpus timeout 3600 "$D/t" --gtest_filter="-$lifetime" ;;
     # (a mutant of the speed is caught by the first test that fails)
-    audio-speed) timeout 3600 $D/t --gtest_fail_fast ;;
-    audio-delayed) PP_TOLD=1 HADES_ROOM_MS=170 timeout 3600 $D/t --gtest_filter="$AUDIO_DELAYED" ;;
+    audio-speed) on_audio_cpus timeout 3600 $D/t --gtest_fail_fast ;;
+    audio-delayed) PP_TOLD=1 HADES_ROOM_MS=170 on_audio_cpus timeout 3600 $D/t --gtest_filter="$AUDIO_DELAYED" ;;
     # (1.3: the audio engine runs in real time; a report of ThreadSanitizer stops it)
-    audio-*) TSAN_OPTIONS="halt_on_error=1 report_signal_unsafe=0" timeout 3600 $D/t ;;
+    audio-*) TSAN_OPTIONS="halt_on_error=1 report_signal_unsafe=0" on_audio_cpus timeout 3600 $D/t ;;
     swig) $RG_PY $D/t $K "$REGRESS_LE_BUILD" $D/out > $D/out.txt 2>&1; e=$?; cat $D/out.txt
       local n; n=$(sed -n 's/^lines with Hades text: //p' $D/out.txt)
       [ "$n" = "$SWIG_HADES_LINES" ] || echo "FAIL: lines with Hades text ${n:-none}, $SWIG_HADES_LINES expected"

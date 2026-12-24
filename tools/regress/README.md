@@ -90,6 +90,7 @@ The runners of `dvbridge`, `playerinfo`, `kodi-host`, `fel`, `ffmpeg`, `boot`, `
 | `REGRESS_LANES`, `REGRESS_MEM` | for `run-regress.sh`: groups at once (default 3) and the memory scope of each (default 5G) |
 | `REGRESS_AUDIO_CCACHE` | Set to 1 to reuse identical audio engine objects within this run (default off). Requires ccache from the build folder. |
 | `REGRESS_AUDIO_PIPELINE` | Set to 1 to prepare the next audio tests during playback. Only one test plays at a time. |
+| `REGRESS_AUDIO_CPUS` | The processors, as `taskset -c` takes them, for the tests of the audio engine, which run in real time and fail where another program takes their processor. Whoever sets it keeps the rest of the run off them. |
 | `REGRESS_MODE48_CCACHE` | Set to 1 to reuse display test objects, schedule longer sweeps first and compile the reference separately. |
 | `REGRESS_JOBS_CCACHE`, `REGRESS_FILE_CCACHE` | Set to 1 for the job manager and large texture tests, or the file cache and read turn tests, respectively. |
 | `REGRESS_DCE_CCACHE` | Set to 1 to cache individual display engine objects for the Linux controls. |
