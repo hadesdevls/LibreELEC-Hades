@@ -1,0 +1,321 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:36:45 +0000
+Subject: [PATCH] [Hades][Scopes] Give another window over the video its place
+
+The video analyser stayed where it was when another window opened over
+the video. With the player information (the key O) both had their titles
+and tabs on the same rows, one over the other, and the settings of the
+picture covered half of its plate.
+
+It now gives them their place. Beside a window that leaves a corner free
+(the video and audio settings, the picture by hand) it goes on as its
+small plate in that corner, the one that was chosen first, so what a
+setting changes is seen while it is changed. Under the player
+information, which takes the screen, and under a window that leaves no
+corner, it is not drawn, and it paints nothing over the picture. It goes
+on measuring, and it is back as it was once that window closes: the
+view, the size and the corner that are remembered do not change.
+
+What a window takes is read from its controls that are seen. Those that
+cover the whole screen do not count: a skin darkens the video behind a
+window with one, and has a button there that closes it.
+---
+ xbmc/dialogs/GUIDialogHadesScopes.cpp | 140 +++++++++++++++++++++-----
+ xbmc/dialogs/GUIDialogHadesScopes.h   |  20 ++++
+ 2 files changed, 136 insertions(+), 24 deletions(-)
+
+diff --git a/xbmc/dialogs/GUIDialogHadesScopes.cpp b/xbmc/dialogs/GUIDialogHadesScopes.cpp
+index c3dfac51ede9e04521c72deeae6fbe40e6bd6b3c..e56c22dd9237b77dbadb5eaebdf4428a039a135c 100644
+--- a/xbmc/dialogs/GUIDialogHadesScopes.cpp
++++ b/xbmc/dialogs/GUIDialogHadesScopes.cpp
+@@ -423,6 +423,7 @@ bool CGUIDialogHadesScopes::LoadXML(const std::string& strPath, const std::strin
+ void CGUIDialogHadesScopes::OnWindowLoaded()
+ {
+   CGUIDialog::OnWindowLoaded();
++  m_aside = Aside::NO; // (its groups are new, and seen)
+   m_places.clear();
+   for (const auto& [graph, controls] : PLACES)
+     for (const int id : controls)
+@@ -487,6 +488,7 @@ void CGUIDialogHadesScopes::OnInitWindow()
+   m_arranged = false;
+   m_wordsAt = 0;
+   m_hintUntil = Now() + HINT_MS;
++  MakeWay();
+   // the words that do not change
+   for (int i = 0; i < 5; ++i)
+     Set(StringUtils::Format("hades.scopes.tab{}", i + 1).c_str(), Text(67200 + i));
+@@ -527,7 +529,7 @@ void CGUIDialogHadesScopes::Changed()
+ {
+   static constexpr std::array<const char*, 5> VIEWS{"light", "wave", "colours", "film", "all"};
+   Set("hades.scopes.view", VIEWS[static_cast<size_t>(TabOf(m_view))]);
+-  Set("hades.scopes.size", SIZE_NAMES[static_cast<size_t>(m_size)]);
++  Set("hades.scopes.size", SIZE_NAMES[static_cast<size_t>(Shape())]);
+   Set("hades.scopes.mode", m_view == View::WAVE_LUMA ? "luma" : m_view == View::WAVE_APART ? "apart" : "rgb");
+   Words();
+   m_arranged = false;
+@@ -655,6 +657,7 @@ void CGUIDialogHadesScopes::FrameMove()
+     CGUIDialog::FrameMove();
+     return;
+   }
++  MakeWay();
+   const unsigned int now = Now();
+   Shown shown;
+   if (HADES_SCOPES::Take(shown, m_generation))
+@@ -841,14 +844,14 @@ void CGUIDialogHadesScopes::Words()
+   Set("hades.scopes.lost", lost);
+   Set("hades.scopes.painted", m_paint && measured && !limit.empty() ? "yes" : "");
+   // (the views that have no room for the sentence: why nothing is measured, here)
+-  const bool untold = (m_view == View::ALL || m_size == Size::SMALL) && (!measured || s.late);
++  const bool untold = (m_view == View::ALL || Shape() == Size::SMALL) && (!measured || s.late);
+   Set("hades.scopes.pill", m_paint && measured
+                                ? (limit.empty()  ? Text(60780)
+                                   : lost.empty() ? limit
+                                                  : limit + "   [COLOR FFFFDEB3]·[/COLOR]   " + lost)
+-                           : untold                               ? Sentence()
+-                           : m_hintUntil && m_size != Size::SMALL ? Text(67233)
+-                                                                  : std::string());
++                           : untold                                ? Sentence()
++                           : m_hintUntil && Shape() != Size::SMALL ? Text(67233)
++                                                                   : std::string());
+   std::string shares, cuts;
+   if (measured && s.shares.valid)
+   {
+@@ -930,9 +933,10 @@ bool CGUIDialogHadesScopes::MakesRoom() const
+          bar->GetRenderRegion().y2 > 0.6f * static_cast<float>(CServiceBroker::GetWinSystem()->GetGfxContext().GetHeight());
+ }
+ 
+-void CGUIDialogHadesScopes::Arrange()
++//! What the place of the plate depends on: whether it goes at the top, how far inside the picture, and the rows of the
++//! screen that the picture is between
++std::array<float, 4> CGUIDialogHadesScopes::Around() const
+ {
+-  const bool top = MakesRoom();
+   // (inside the picture of a scope film on a screen of its shape: hades.osd.insetsteps, docs/skins.md)
+   float inset = 0.0f;
+   if (const auto* home = CServiceBroker::GetGUI()->GetWindowManager().GetWindow(WINDOW_HOME))
+@@ -940,28 +944,115 @@ void CGUIDialogHadesScopes::Arrange()
+       inset += static_cast<float>(std::atoi(step.c_str()));
+   const float unit = 1080.0f / std::max(1.0f, static_cast<float>(CServiceBroker::GetWinSystem()->GetGfxContext().GetHeight()));
+   const float first = m_video.IsEmpty() ? 0.0f : m_video.y1 * unit, last = m_video.IsEmpty() ? 1080.0f : m_video.y2 * unit;
+-  const std::array<float, 4> by{top ? 1.0f : 0.0f, inset, first, last};
++  return {MakesRoom() ? 1.0f : 0.0f, inset, first, last};
++}
++
++CRect CGUIDialogHadesScopes::PlateAt(const std::array<float, 4>& by) const
++{
++  const float tall = m_size == Size::LARGE || TabOf(m_view) == 4 ? PLATE_LARGE
++                     : TabOf(m_view) == 2                         ? PLATE_COLOURS
++                                                                  : PLATE_TALL;
++  const float top = by[0] > 0.0f ? MARGIN + by[1] : 1080.0f - MARGIN - by[1] - tall;
++  return {PLATE_LEFT, top, PLATE_LEFT + PLATE_WIDE, top + tall};
++}
++
++//! In a corner: inside the picture, and out of the way of what is at its bottom
++CRect CGUIDialogHadesScopes::CornerAt(int corner, const std::array<float, 4>& by)
++{
++  const bool right = corner == 2 || corner == 4, foot = corner >= 3 && by[0] == 0.0f;
++  const float in = std::max(by[1], 0.0f), left = right ? 1920.0f - MARGIN - CORNER_WIDE : MARGIN;
++  const float top = foot ? std::min(by[3], 1080.0f - in) - 32.0f - CORNER_TALL : std::max(by[2], in) + 32.0f;
++  return {left, top, left + CORNER_WIDE, top + CORNER_TALL};
++}
++
++//! What is seen of a window, of those of its controls that are of a part of the screen: a skin may darken all of it behind
++//! one, with a button there that closes it
++CRect CGUIDialogHadesScopes::SeenOf(const CGUIControlGroup& group, const CRect& screen)
++{
++  CRect seen;
++  for (const CGUIControl* child : group.Children())
++  {
++    if (!child->IsVisible())
++      continue;
++    const CRect region =
++        child->IsGroup() ? SeenOf(static_cast<const CGUIControlGroup&>(*child), screen) : child->GetRenderRegion();
++    if (!region.IsEmpty() && (region.Width() < screen.Width() || region.Height() < screen.Height()))
++      seen.Union(region);
++  }
++  return seen;
++}
++
++//! Another window is open over the video: its settings, the picture by hand, a list. The plate gives it its place and goes
++//! on in a corner that is free, where what is changed there is seen; where none is, and under the player information, which
++//! takes the screen, it is not drawn until that window closes. What the user chose stays as it is
++void CGUIDialogHadesScopes::MakeWay()
++{
++  const auto& windows = CServiceBroker::GetGUI()->GetWindowManager();
++  const auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
++  const CRect screen(0.0f, 0.0f, std::max(1.0f, static_cast<float>(gfx.GetWidth())),
++                     std::max(1.0f, static_cast<float>(gfx.GetHeight())));
++  const float across = 1920.0f / screen.Width(), down = 1080.0f / screen.Height();
++  bool everything = false;
++  std::vector<CRect> taken;
++  for (const int id : windows.GetActiveDialogs())
++  {
++    // (the bar of the video has MakesRoom(), and what turns while something is waited for is no window to read)
++    if (id == WINDOW_DIALOG_HADES_SCOPES || id == WINDOW_DIALOG_VIDEO_OSD || id == WINDOW_DIALOG_BUSY ||
++        id == WINDOW_DIALOG_BUSY_NOCANCEL)
++      continue;
++    everything |= id == WINDOW_DIALOG_PLAYER_PROCESS_INFO || id == WINDOW_DIALOG_HADES_PLAYER_INFO;
++    const auto* other = windows.GetWindow(id);
++    if (!other || !other->IsModalDialog())
++      continue;
++    if (const CRect region = SeenOf(*other, screen); !region.IsEmpty())
++      taken.emplace_back(region.x1 * across, region.y1 * down, region.x2 * across, region.y2 * down);
++  }
++  Aside aside = everything ? Aside::HIDDEN : Aside::NO;
++  int corner = m_corner;
++  if (!everything && !taken.empty())
++  {
++    const std::array<float, 4> by = Around();
++    const auto free = [&taken](const CRect& place)
++    {
++      return std::ranges::none_of(taken, [&place](const CRect& other)
++                                  { return place.x1 < other.x2 && other.x1 < place.x2 && place.y1 < other.y2 && other.y1 < place.y2; });
++    };
++    if (!free(m_size == Size::SMALL ? CornerAt(m_corner, by) : PlateAt(by)))
++    {
++      const std::array<int, 5> corners{m_corner, 1, 3, 2, 4};
++      const auto* place = std::ranges::find_if(corners, [&](int at) { return free(CornerAt(at, by)); });
++      aside = place == corners.end() ? Aside::HIDDEN : Aside::SMALL;
++      if (aside == Aside::SMALL)
++        corner = *place;
++    }
++  }
++  if (aside == m_aside && corner == m_asideCorner)
++    return;
++  m_aside = aside;
++  m_asideCorner = corner;
++  for (const int control : {PLATE, CORNER, PILL})
++    if (CGUIControl* c = GetControl(control))
++      c->SetVisible(m_aside != Aside::HIDDEN);
++  Changed();
++}
++
++void CGUIDialogHadesScopes::Arrange()
++{
++  const std::array<float, 4> by = Around();
+   if (m_arranged && by == m_placed)
+     return;
+   m_arranged = true;
+   m_placed = by;
+   m_changed = true;
+-  const float tall = m_size == Size::LARGE || TabOf(m_view) == 4 ? PLATE_LARGE
+-                     : TabOf(m_view) == 2                         ? PLATE_COLOURS
+-                                                                  : PLATE_TALL;
+-  const float plate = top ? MARGIN + inset : 1080.0f - MARGIN - inset - tall;
+-  Move(PLATE, PLATE_LEFT, plate);
++  const CRect plate = PlateAt(by), small = CornerAt(Corner(), by);
++  Move(PLATE, plate.x1, plate.y1);
+   if (CGUIControl* back = GetControl(PLATE_BACK))
+-    back->SetHeight(tall);
++    back->SetHeight(plate.Height());
+   if (TabOf(m_view) == 4)
+     Move(NUMBERS, 1384.0f, 88.0f);
+   else
+     Move(NUMBERS, 36.0f, 154.0f);
+-  // in a corner: inside the picture, and out of the way of what is at its bottom
+-  const bool right = m_corner == 2 || m_corner == 4, foot = m_corner >= 3 && !top;
+-  const float in = std::max(inset, 0.0f);
+-  Move(CORNER, right ? 1920.0f - MARGIN - CORNER_WIDE : MARGIN,
+-       foot ? std::min(last, 1080.0f - in) - 32.0f - CORNER_TALL : std::max(first, in) + 32.0f);
++  Move(CORNER, small.x1, small.y1);
+   ArrangeTabs();
+   ArrangeNames();
+   ArrangeWords();
+@@ -1072,12 +1163,12 @@ void CGUIDialogHadesScopes::ArrangePill()
+   const float wide = std::min(first + WideOf(words->GetLabelInfo().font, plain) + PILL_EDGE, PLATE_WIDE);
+   words->SetPosition(first, words->GetYPosition());
+   back->SetWidth(wide);
+-  if (m_size == Size::SMALL)
++  if (Shape() == Size::SMALL)
+   {
+     const auto* corner = GetControl(CORNER);
+     if (!corner)
+       return;
+-    const bool right = m_corner == 2 || m_corner == 4, above = corner->GetYPosition() > 540.0f;
++    const bool right = Corner() == 2 || Corner() == 4, above = corner->GetYPosition() > 540.0f;
+     Move(PILL, right ? 1920.0f - MARGIN - wide : MARGIN,
+          above ? corner->GetYPosition() - PILL_GAP - PILL_TALL : corner->GetYPosition() + CORNER_TALL + PILL_GAP);
+     return;
+@@ -1253,7 +1344,7 @@ void CGUIDialogHadesScopes::AskFor()
+       const CRect region = RegionOf(place->control);
+       want.Of(graph) = {static_cast<int>(std::lround(region.Width())), static_cast<int>(std::lround(region.Height()))};
+     }
+-  if (m_paint && !m_video.IsEmpty())
++  if (Paints())
+     want.Of(Graph::MARKS) = {std::clamp(static_cast<int>(m_video.Width() / 2.0f), 1, 960),
+                              std::clamp(static_cast<int>(m_video.Height() / 2.0f), 1, 540)};
+   want.mode = m_view == View::WAVE_LUMA ? WaveMode::LUMA : m_view == View::WAVE_APART ? WaveMode::PARADE : WaveMode::RGB;
+@@ -1279,9 +1370,10 @@ void CGUIDialogHadesScopes::DoProcess(unsigned int currentTime, CDirtyRegionList
+   for (const int control : {PLATE_BACK, CORNER, PILL_BACK})
+     if (const CRect region = RegionOf(control); !region.IsEmpty())
+       dirtyregions.emplace_back(region);
+-  if (m_size == Size::SMALL)
++  if (Shape() == Size::SMALL)
+     if (const Place* place = Shows(Graph::LIGHT))
+       dirtyregions.emplace_back(RegionOf(place->control));
++  // (also as it goes under another window: what it painted goes with it)
+   if (m_paint && !m_video.IsEmpty())
+     dirtyregions.emplace_back(m_video);
+ }
+@@ -1425,7 +1517,7 @@ void CGUIDialogHadesScopes::Render()
+   // (faded with the window as it opens and closes)
+   const uint32_t alpha = gfx.MergeAlpha(0xFFFFFFFF) >> 24;
+   // where the picture is at a limit: on it, in the pixels of the output (as the interface's), and under the window
+-  if (blends && m_paint && m_marks.texture && !m_video.IsEmpty() && m_shown.state == State::MEASURED && m_shown.outStats.valid)
++  if (blends && Paints() && m_marks.texture && m_shown.state == State::MEASURED && m_shown.outStats.valid)
+   {
+     whole();
+     // (each stroke with its shade beside it: seen on the brightest of a picture too, which is where most of them are)
+diff --git a/xbmc/dialogs/GUIDialogHadesScopes.h b/xbmc/dialogs/GUIDialogHadesScopes.h
+index 5f6745e311d1543c6ec892548bc98343c3310884..11c47c7f523567a0f3923aae20444d1b5e26b4cf 100644
+--- a/xbmc/dialogs/GUIDialogHadesScopes.h
++++ b/xbmc/dialogs/GUIDialogHadesScopes.h
+@@ -31,6 +31,9 @@ class CTexture;
+  * over the picture where it is at a limit, and Back closes. As a plate in a corner it takes only up, down (the next corner)
+  * and Back: the rest stays with the player. The view, the size and the corner are remembered.
+  *
++ * Another window over the video has its place: beside the settings of the picture it goes on as a plate in a corner that is
++ * free, so that what they change is seen, and under the player information it is not drawn. It is back as it was with them.
++ *
+  * An expert setting allows it, off by default (videoplayer.hadesscopes, Player > Videos); with it off nothing of this is
+  * seen and nothing of it runs. On, PlayerControl(HadesScopes) (Shift+V on a keyboard, a button of the video OSD of
+  * Estuary) opens it and closes it; the player information (the key O) has a button that opens it for one time with the
+@@ -135,6 +138,11 @@ private:
+ 
+   void Arrange();
+   bool MakesRoom() const;
++  void MakeWay();
++  std::array<float, 4> Around() const;
++  CRect PlateAt(const std::array<float, 4>& by) const;
++  static CRect CornerAt(int corner, const std::array<float, 4>& by);
++  static CRect SeenOf(const CGUIControlGroup& group, const CRect& screen);
+   void ArrangeTabs();
+   void ArrangeLegend(float end);
+   std::array<bool, 3> NamedIn(int chart);
+@@ -143,6 +151,7 @@ private:
+   void ArrangeWords();
+   const Place* Shows(HADES_SCOPES::Graph graph);
+   CRect RegionOf(int control);
++  bool Paints() const { return m_paint && m_aside != Aside::HIDDEN && !m_video.IsEmpty(); }
+   void AskFor();
+   void Move(int control, float x, float y);
+ 
+@@ -163,6 +172,17 @@ private:
+   Size m_size = Size::NORMAL;
+   int m_corner = 2;
+   bool m_paint = false; //!< where the picture is at a limit is painted over it
++  //! While another window is over the video (MakeWay()): as the user has it, small in a corner that is free, or not drawn
++  enum class Aside
++  {
++    NO,
++    SMALL,
++    HIDDEN
++  };
++  Aside m_aside = Aside::NO;
++  int m_asideCorner = 2;
++  Size Shape() const { return m_aside == Aside::SMALL ? Size::SMALL : m_size; }
++  int Corner() const { return m_aside == Aside::SMALL ? m_asideCorner : m_corner; }
+   std::string m_measurement;
+ 
+   std::vector<Place> m_places;
