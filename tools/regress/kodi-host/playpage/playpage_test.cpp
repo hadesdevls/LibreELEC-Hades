@@ -224,6 +224,7 @@ void LedgerTests()
     f.s.dropped = 9;
     f.Run(3600);
     Check(Clean(f) && f.ledger.Entries().empty(), "what a start loses is not an event");
+    Check(f.ledger.Early() == 6 && f.ledger.LostInAll() == 6, "but it is counted, apart");
     Check(std::fabs(f.ledger.Played() - 3600) < 5, "the time played");
     f.s.dropped += 2;
     f.Step();
@@ -233,6 +234,7 @@ void LedgerTests()
     Check(f.ledger.Lost() == 3 && f.ledger.Entries().size() == 1 && f.ledger.Entries()[0].count == 3 &&
               f.ledger.Entries()[0].film >= 3600'000,
           "pictures lost close together are one event, at its time");
+    Check(f.ledger.Early() == 6 && f.ledger.LostInAll() == 9, "those of the video under way are not of its start");
     f.Run(20);
     f.s.skipped += 1;
     f.Step();
@@ -240,7 +242,30 @@ void LedgerTests()
     f.s.video = 2;
     f.s.dropped = f.s.skipped = 0;
     f.Step();
-    Check(Clean(f) && f.ledger.Entries().empty() && f.ledger.Played() == 0, "another video begins again");
+    Check(Clean(f) && f.ledger.Entries().empty() && f.ledger.Played() == 0 && f.ledger.LostInAll() == 0,
+          "another video begins again");
+  }
+  {
+    Film f;
+    f.Run(1);
+    f.s.outOfData++;
+    f.s.resyncs++;
+    f.s.layerMissing = true;
+    f.Step();
+    f.Run(60);
+    Check(Clean(f) && f.ledger.Entries().empty(), "what the player catches up with at a start is not an event");
+  }
+  {
+    // the display changes its mode after the first pictures, and the queues fill
+    Film f;
+    f.Run(9);
+    f.s.dropped += 2;
+    f.Step();
+    Check(Clean(f) && f.ledger.Entries().empty() && f.ledger.Early() == 2, "the start is more than what settles");
+    f.Run(9);
+    f.s.dropped += 1;
+    f.Step();
+    Check(f.ledger.Lost() == 1 && f.ledger.Entries().size() == 1 && f.ledger.Early() == 2, "and it ends");
   }
   {
     Film f;
@@ -254,6 +279,7 @@ void LedgerTests()
     f.s.skipped += 5;
     f.Run(60);
     Check(Clean(f) && f.ledger.Lost() == 0, "a seek is no fault, nor what it loses");
+    Check(f.ledger.Early() == 5, "what the video loses after it is told apart, and what the seek left out is not lost");
     f.s.steady = false;
     f.Run(30);
     f.s.dropped += 4;
