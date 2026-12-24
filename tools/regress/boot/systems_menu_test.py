@@ -9,8 +9,9 @@ byte for byte the one of before once it is turned off, and never different by an
 no name of the firmware can be more than a name; which entry starts in each case (the script of the menus, run by bash
 with the commands of GRUB as functions that say what they were asked); that a system that cannot start is not asked for
 without end, whatever the clock says; the pictures; a failure at every single write;
-and the other readers of grub.cfg: internal-disks and installer-bootmenus, run by the busybox of the image. The menus
-are given to grub-script-check too, where there is one. No disk, no firmware: only the work folder.
+and the other readers of grub.cfg: internal-disks, installer-bootmenus and an update in place (usr/share/bootloader/
+update.sh and hades-menu-once, beside the script in its tree), run by the busybox of the image. The menus are given to
+grub-script-check too, where there is one. No disk, no firmware: only the work folder.
 
 usage: systems_menu_test.py <hades-systems-menu> <internal-disks> <installer-bootmenus> <busybox> <folder of the menus of
        today> <theme folder> <Jost.ttf> <work folder> [<grub-script-check>]
@@ -107,7 +108,8 @@ function unixtime { [[ -n $NOW ]] && eval "$1=$((NOW + ${2:-0}))"; }
 # (an environment block, read and written as GRUB does: whole, in place, 1024 bytes)
 function load_env { local f=${2/#$prefix/$HERE} l k; shift 2; [[ -f $f ]] || return 1
   while IFS= read -r l || [[ -n $l ]]; do for k; do [[ $l == "$k="* ]] && eval "$k=\${l#*=}"; done; done <"$f"; return 0; }
-function save_env { local f=${2/#$prefix/$HERE} k o=$'# GRUB Environment Block\n'; shift 2; [[ -f $f && -z $READONLY ]] || return 1
+function save_env { local f=${2/#$prefix/$HERE} k l o=$'# GRUB Environment Block\n'; shift 2; [[ -f $f && -z $READONLY ]] || return 1
+  while IFS= read -r l || [[ -n $l ]]; do [[ $l == '#'* || " $* " == *" ${l%%=*} "* ]] || o+="$l"$'\n'; done <"$f"
   for k; do o+="$k=${!k}"$'\n'; done; while (( ${#o} < 1024 )); do o+='#'; done; printf '%s' "$o" >"$f"; }
 function reboot { say reboot; exit 0; }
 function terminal_output { say "terminal $1"; }
@@ -370,6 +372,11 @@ def everything(script, quiet=False):
     ok([grub(text, f, 'say "default=$default timeout=$timeout"', **G, CLEAN='/' + n) for n in ('clean-start', 'clean-start.txt', 'clean-start.txt.txt', 'clean')] ==
        [['default=hades timeout=05']] * 3 + [['default=boot0001 timeout=05']], 'a clean start was asked for from another computer: LibreELEC Hades is the default')
     ok(grub(text, f, end, **G, BACK='y') == ['timeout=0 default=hades ' + drawn], 'a restart that LibreELEC Hades asked for comes back to it at once')
+    ok([grub(text, f, end, **G, BACK=b) for b in ('y', 'y', '', 'y')] ==
+       [['timeout=05 default=hades ' + drawn]] * 2 + [['timeout=05 default=boot0001 ' + drawn], ['timeout=0 default=hades ' + drawn]],
+       'the file is still there, as it did not start: the menu waits, and another restart of LibreELEC Hades is one again')
+    run(script, f, 'forget')
+    ok(grub(text, f, end, **G, BACK='y', READONLY='y') == ['timeout=05 default=hades ' + drawn], 'where that cannot be noted, the menu waits')
     ok(grub(text, f, end, **G, BACK='y', STORAGE_THERE='') == ['timeout=05 default=boot0001 ' + drawn], 'without its storage there is no such restart')
     ok(grub(text, f, end, **{**G, 'gfxterm_mode': '640x480'}) ==
        ['timeout=05 default=boot0001 theme=(hd1,gpt1)/EFI/BOOT/hades/640x480/systems-text.txt icondir=none'], 'a screen without pictures: the names written by GRUB')
@@ -420,7 +427,7 @@ def everything(script, quiet=False):
     f = flash('text')
     was = all_of(f)
     r = run(script, f, 'text', 'on')
-    there = os.path.exists(f'{f}/EFI/BOOT/hades-text') and run(script, f, 'status')[1][0] == 'text=on'
+    there = os.path.exists(f'{f}/hades-text') and run(script, f, 'status')[1][0] == 'text=on'
     r2 = run(script, f, 'text', 'off')
     ok(r[:2] == (0, ['text=on']) and there and r2[:2] == (0, ['text=off']) and all_of(f) == was, 'text only: one file, and off takes it away')
 
@@ -528,9 +535,50 @@ def readers(menu, ok):
     return good
 
 
+def updated(ok, wrong=()):
+    """an update in place with the menu on: what it writes, the start that follows it, and what is left after that one;
+    wrong: a line of one of its two scripts, and what is in its place"""
+    f = flash('update')
+    open(f'{f}/EFI/BOOT/hades/theme.cfg', 'w').close()
+    run(SCRIPT, f, *ON, *WINDOWS)
+    before, menu = all_of(f), f'{f}/EFI/BOOT/grub.cfg'
+    old = open(menu, encoding='latin-1').read()
+    beside = os.path.dirname(SCRIPT)
+    work = os.path.join(WORK, 'update-work')
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(f'{work}/system/etc')
+    open(f'{work}/none', 'w').close()
+
+    def sh(path, *constants):
+        text = open(path, encoding='utf-8').read()
+        for name, value in constants:
+            text, n = re.subn(r'(?m)^%s=.*$' % name, lambda _: f'{name}={value}', text)
+            assert n == 1, name
+        text = text.replace(*wrong) if wrong and wrong[0] in text else text
+        p = subprocess.run([BUSYBOX, 'sh', '-c', text], capture_output=True, text=True,
+                           env={'PATH': f'{work}/bin', 'BOOT_ROOT': f, 'SYSTEM_ROOT': f'{work}/system', 'HADES_MENU_TMP': work})
+        return p.returncode == 0 and not p.stderr
+
+    os.makedirs(f'{work}/bin')
+    for applet in subprocess.run([BUSYBOX, '--list'], capture_output=True, text=True).stdout.split():
+        os.symlink(BUSYBOX, f'{work}/bin/{applet}')
+    none = f'{work}/none'
+    went = sh(os.path.join(beside, '../../share/bootloader/update.sh'), ('MOUNTS', none), ('CMDLINE', none), ('KMSG', none), ('WORK', f'{work}/u'))
+    now, after = open(menu, encoding='latin-1').read(), all_of(f)
+    rest = re.sub('# hades-once-begin\n.*?# hades-once-end\n', '', now, flags=re.S)
+    good = ok(went and now != old == rest and {**after, 'EFI/BOOT/grub.cfg': ''} == {**before, 'EFI/BOOT/grub.cfg': ''},
+              'an update in place leaves the menu of the systems as it is, and grub.cfg but for the lines of the start that follows')
+    good &= ok(grub(now, f, 'say "timeout=$timeout default=$default"', THEME='x/theme.txt', MODE='1280x800') == ['theme.cfg', 'timeout=1 default=Run'],
+               'which starts LibreELEC Hades at once, without the menu')
+    went = sh(os.path.join(beside, 'hades-menu-once'), ('BOOT', f), ('KMSG', none), ('MOUNTS', none))
+    good &= ok(went and all_of(f) == before, 'and after that start everything is as it was')
+    return good
+
+
 shutil.rmtree(WORK, ignore_errors=True)
 os.makedirs(WORK)
 everything(SCRIPT)
+updated(say)
 # the script with one thing wrong: a check above must fail
 SOURCE = open(SCRIPT, encoding='utf-8').read()
 MUTATIONS = (
@@ -545,7 +593,7 @@ MUTATIONS = (
      "        swap(MENU, after)\n        if os.path.lexists(FOLDER):\n            os.rename(FOLDER, FOLDER + '.old')"),
     ('the chosen name in the light of the others', "'-on': ((11, 11, 13), (85, 87, 93))", "'-on': ((245, 247, 255), (158, 166, 181))"),
     ('a block of other lines taken as its own', 'or lines[marks[0]:marks[1] + 1] != BLOCK', ''),
-    ('restarts of LibreELEC Hades stop at the menu', "'\\t\\tset default=\"hades\"',\n        '\\t\\tset timeout=0',", ''),
+    ('restarts of LibreELEC Hades stop at the menu', "'\\t\\t\\t\\tset timeout=0',", "'\\t\\t\\t\\tset hades_x=0',"),
     ('it starts the loader of the other system', '\t\tif bootnext "$1"; then\n\t\t\treboot\n\t\tfi\n', '\t\tchainloader "/EFI/x/$1"\n'),
     ('an endless round: it is asked for whatever the note says', '\t\t\tset hades_gave="back"\n', '\t\t\tset hades_times="xx"\n'),
     ('three times in place of two', '\t\telif [ "${hades_times}" = "x" ]; then\n\t\t\tset hades_times="xx"\n',
@@ -563,6 +611,7 @@ MUTATIONS = (
     ('an entry is asked for by its number alone', "'if bootentry hades_boot%d %s %s; then' % (n, s, i[4:]),", "'set hades_boot%d=\"%s\"' % (n, i[4:]), 'if [ -n \"%s\" ]; then' % s,"),
     ('a system that is gone stays the default', "'set default=\"hades\"',\n        'set hades_there=\"\"',", "'set default=\"%s\"' % default,\n        'set hades_there=\"\"',"),
     ('the menu also where there is no other system', "'if [ -n \"${hades_there}\" ]; then',", "'if [ -n \"yes\" ]; then',"),
+    ('a restart that did not get there leaves no menu, for ever', "'\\t\\tif [ \"${hades_came}\" != \"x\" ]; then',", "'\\t\\tif [ \"${hades_came}\" != \"y\" ]; then',"),
     ('a clean start that was asked for goes to the other system', "'\\tif [ -e \"/${hades_file}\" ]; then',", "'\\tif [ -e \"/x${hades_file}\" ]; then',"),
 )
 
@@ -589,5 +638,16 @@ sys.stdout.flush()
 with multiprocessing.get_context('fork').Pool(6, maxtasksperchild=1) as pool:
     for right, said in pool.imap(mutation, range(1, len(MUTATIONS) + 1)):
         say(right, said)
+UPDATES = (
+    ('the start that follows shows the menu', 'set timeout_style="hidden"|', ''),
+    ('the lines of that start stay', '\nrestore "$BOOT/EFI/BOOT/grub.cfg"', ''),
+)
+for i, (what, a, b) in enumerate(UPDATES, 1):
+    here = os.path.dirname(SCRIPT)
+    there = sum(open(os.path.join(here, p), encoding='utf-8').read().count(a) for p in ('../../share/bootloader/update.sh', 'hades-menu-once'))
+    fails = []
+    if there == 1:
+        updated(lambda good, said: good or fails.append(said) or False, (a, b))
+    say(bool(fails), f'mutation U{i} ' + (f'caught: {what} -> {fails[0][:90]}' if fails else f'NOT CAUGHT or not applied ({there}): {what}'))
 print('ALL PASSED' if not failed else f'{failed} FAILED')
 sys.exit(1 if failed else 0)

@@ -84,13 +84,13 @@ DEV = {
 # the rest, only in those of the screen)
 NAMES = [31600, 34639, 34641, 34643, 34691]
 IDS = (list(range(31660, 31675)) + list(range(31770, 31780)) + [31840, 31914, 34600] + NAMES +
-       [34633, 34634, 34662, 34664, 34672, 34677, 34678, 34679, 34680, 34681])
+       [34633, 34634, 34662, 34664, 34672, 34677, 34678, 34679, 34680, 34681, 34700, 34701, 34702])
 # (the texts of the settings that send a person to that screen)
 ASKED_IN_SETTINGS = (31611, 31623, 31625, 31627, 31631)
 # (what the init does not let start at a "no", and what each question says it is about)
 TURNS_OFF = {'installer', 'line', 'nokey', 'sealfail', 'rescue', 'internal'}
-DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot', 'script', 'autorun',
-            'clean', 'othersb'}
+DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot', 'systems', 'script',
+            'autorun', 'clean', 'othersb'}
 SPANISH = ('es_es', 'es_ar', 'es_mx')
 
 
@@ -424,8 +424,9 @@ def font_checks(mod, say):
                 detail = ('L' * 89 + '.img.gz (8589934592 bytes) SHA-256 ' + 'abcd' * 16
                           if what == 'other' else 'W' * 40 + ' (' + 'W' * 58 + ') Boot0001' if what == 'boot' else
                           'LibreELEC-Hades-2.0')
-                facts = {'protect': [31600, 34639, 34641, 34643], 'other': [34677], 'othersb': [34679, 34681]}.get(what, [])
-                if what in ('autorun', 'line'):
+                facts = {'protect': [31600, 34639, 34641, 34643], 'other': [34677], 'othersb': [34679, 34681],
+                         'systems': [34701]}.get(what, [])
+                if what in ('autorun', 'line', 'systems'):
                     detail = 'w ' * 150
                 s = mod.Screen(io.StringIO(), t, what, detail, locked, facts)
                 tall = 0
@@ -434,8 +435,8 @@ def font_checks(mod, say):
                     s.show(mod.Question(tries), first, 60)
                     tall = max(tall, s.console.getvalue().count('\n') + 1)
                 worst[(lang, what, locked)] = (s.rows(60), tall)
-                # (Secure Boot, and with it othersb, needs UEFI, whose screens have 37 rows or more)
-                if what != 'othersb' and tall - 25 > 1 + s.para(t(31660)).count('\n'):
+                # (Secure Boot, and with it othersb, needs UEFI, and so does the menu of the systems: screens of 37 rows or more)
+                if what not in ('othersb', 'systems') and tall - 25 > 1 + s.para(t(31660)).count('\n'):
                     low.append((lang, what, locked, tall))
     bad = [(k, v) for k, v in worst.items() if v[0] != v[1]]
     say(not bad, f'the rows of the tallest screen, as the program counts them, in each of {len(worst)} languages, '
@@ -577,7 +578,7 @@ def checks(mod, say):
     # (the questions of the seal: what each is about, and what a "no" does)
     for what, n in (('installer', 31770), ('line', 31771), ('nokey', 31772), ('sealfail', 31773), ('writable', 31774),
                     ('shell', 31775), ('rescue', 31776), ('internal', 31777), ('other', 31914),
-                    ('boot', 31840), ('script', 34600), ('autorun', 34664), ('protect', 34633), ('none', 34634),
+                    ('boot', 31840), ('systems', 34700), ('script', 34600), ('autorun', 34664), ('protect', 34633), ('none', 34634),
                     ('clean', 34672), ('othersb', 34678)):
         detail = 'DETAIL-%s' % what
         for tries in (3, 0):
@@ -599,11 +600,12 @@ def checks(mod, say):
     lines = r.console.split('\n')
     say(all(f'    - {tx(n)}' in lines for n in facts[:3]) and tx(34643) not in r.console,
         'the protection: each part that is turned off on a line of its own, and none that is not')
-    for what, some in (('other', [34677]), ('othersb', [34679, 34681]), ('othersb', [34680])):
+    for what, some in (('other', [34677]), ('othersb', [34679, 34681]), ('othersb', [34680]),
+                       ('systems', [34701]), ('systems', [34702])):
         r = Run(mod, ['button'], lambda c: iter(idle(8)), what=what, detail='A-1.0.img.gz', facts=','.join(map(str, some)))
         f = flat(r.console)
         say(all(tx(n) in f for n in some) and f.index(tx(some[0])) < f.index('press the power button'),
-            f'another build, {what}: what it does with Secure Boot is said before how to allow it: {some}')
+            f'{what}: what another build does with Secure Boot, and what starts by itself, is said before how to allow it: {some}')
     r = Run(mod, ['button'], lambda c: iter(idle(8)), what='protect', facts='34639', lang='es_es')
     sp = po(os.path.join(LANGUAGES, 'resource.language.es_es', 'strings.po'))
     say(sp.get(34639, [('', '')])[0][1] in flat(r.console), 'the protection in Spanish: its parts too')
@@ -828,8 +830,8 @@ MUTANTS = {
     'P19 every question says that the computer turns off': (
         'ENDS = {False: (31668, 31673), True: (31778, 31779)}', 'ENDS = {False: (31778, 31779), True: (31778, 31779)}'),
     'P20 the kernel line and the step not shown': (
-        "DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot', 'script', 'autorun',\n"
-        "            'clean', 'othersb'}", "DETAILED = {'approved', 'older'}"),
+        "DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot', 'systems', 'script',\n"
+        "            'autorun', 'clean', 'othersb'}", "DETAILED = {'approved', 'older'}"),
     'P23 the parts of the protection not said': (
         "args['locked'], args['facts'])\n    font = ", "args['locked'])\n    font = "),
     'P24 any text of the screen as a fact': (

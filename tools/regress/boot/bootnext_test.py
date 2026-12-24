@@ -3,8 +3,8 @@
 
 The script of the tree is run by the shell and the applets of the busybox of the image on a folder of variables made
 here, as efivarfs shows them: "Restart into Windows", "Restart into another system", the request for a system that the
-seal does not let BootNext name yet, and the restart that comes back to this system. What it says is compared line by
-line, and every variable of the folder byte by byte: nothing but BootNext may ever change. The firmware of this PC, its
+seal does not let BootNext name yet, and the restart that comes back to this system, also past the menu of the systems
+that GRUB may have (.hades-back in the storage). What it says is compared line by line, and every variable of the folder byte by byte: nothing but BootNext may ever change. The firmware of this PC, its
 kernel log and its mounts are not touched: the only two paths that the script does not take from the environment are
 given files of the test.
 
@@ -101,12 +101,14 @@ class Case:
 
     def __init__(self, name, command, says, code=0, options=BASE, order=None, current=3, pending=None, after="same",
                  seal=None, mount="rw", own=ESP_HADES, exact=False, never=(), log=None, frozen=False, storage="ext4",
-                 requests=None, left=None):
+                 requests=None, left=None, menu=False, mark=None, marked=False):
         self.name, self.command, self.says, self.code = name, command.split(), says, code
         self.options, self.current, self.pending, self.after = options, current, pending, after
         self.order = sorted(options) if order is None else order
         self.seal, self.mount, self.own, self.exact, self.never, self.log = seal, mount, own, exact, never, log
         self.frozen, self.storage, self.requests, self.left = frozen, storage, requests, left
+        # the menu of the systems is on; .hades-back before ("link": a link to another file), and whether it is there after
+        self.menu, self.mark, self.marked = menu, mark, marked
 
 
 def with_entry(n, blob):
@@ -259,6 +261,18 @@ CASES = [
     Case("an update takes the place of a choice", "again", ["bootnext=0003"], pending=1, after=3),
     Case("no entry of this start", "again", ["error=no-current-entry"], 1, current=None),
     Case("back, read-only", "again", ["error=not-written"], 1, mount="ro"),
+    # and the menu of the systems, where it is on
+    Case("the menu is on: back to this system, past it", "again", ["bootnext=0003"], after=3, menu=True, marked=True),
+    Case("the menu is on, this system first: past it too", "again --keep-chosen", ["bootnext=none"], order=[3, 0], exact=True,
+         menu=True, marked=True),
+    Case("the menu is on, another system chosen: not past it", "again --keep-chosen", ["bootnext=none", "kept=0001"], pending=1,
+         menu=True, mark="old"),
+    Case("the menu is on, Windows chosen", "windows", ["bootnext=0000"], after=0, menu=True, mark="old"),
+    Case("the menu is on, another system asked for", "other 0001 " + STEAM_SUM, ["bootnext=0001"], after=1, menu=True, mark="old"),
+    Case("the menu is on, the firmware does not take it: no file is left", "again", ["error=not-written"], 1, mount="ro", menu=True),
+    Case("the menu is on, the storage in memory", "again", ["bootnext=0003"], after=3, menu=True, storage="tmpfs"),
+    Case("the menu is on, a link in the place of the file", "again", ["bootnext=0003"], after=3, menu=True, mark="link", marked=True),
+    Case("the menu is off: a file of before goes", "again", ["bootnext=0003"], after=3, mark="old"),
     Case("no such command", "steam", ["usage: hades-bootnext status [--save] | windows | other NNNN SUM | "
                                       "allow NNNN SUM | again [--keep-chosen]"], 1, exact=True),
 ]
@@ -296,7 +310,8 @@ MUTATIONS = [
      {"the partition of this system, where the entry of this start has none"}),
     ("B12", "the boot order is written", 'f="$EFIVARS/BootNext-$GLOBAL"', 'f="$EFIVARS/BootOrder-$GLOBAL"', None),
     ("B13", "a choice made is not kept", '[ "$2" = "--keep-chosen" ]', "false",
-     {"the restart of the menu, another system chosen", "the restart of the menu, Windows chosen"}),
+     {"the restart of the menu, another system chosen", "the restart of the menu, Windows chosen",
+      "the menu is on, another system chosen: not past it"}),
     ("B14", "what the firmware kept is not read back", '  got=$(numbers BootNext) || return 1\n  [ "$got" = "$n" ]',
      "  return 0", {"the firmware does not take it", "Windows, not taken"}),
     ("B15", "an MBR disk is no partition", "b[i + 40] == 1 && b[i + 41] == 1", "0",
@@ -319,6 +334,15 @@ MUTATIONS = [
      {"asked for", "asked for in place of an earlier request", "asked for, a link in the place of the request"}),
     ("B24", "a request where none is needed", 'if [ "$STATE_OF" != ask ]; then', "if false; then",
      {"asked for, allowed already", "asked for, not sealed", "asked for, the storage in memory"}),
+    ("B26", "a restart of this system stops at the menu", '    come_back\n    echo "bootnext=$CURRENT"\n', '    echo "bootnext=$CURRENT"\n',
+     {"the menu is on: back to this system, past it", "the menu is on, a link in the place of the file",
+      "the menu is off: a file of before goes"}),
+    ("B27", "a chosen system is passed by", '      come_back no\n      echo "bootnext=none"', '      come_back\n      echo "bootnext=none"',
+     {"the menu is on, another system chosen: not past it"}),
+    ("B28", "Windows chosen, and the mark stays", '    come_back no\n    echo "bootnext=$WIN"\n', '    echo "bootnext=$WIN"\n',
+     {"the menu is on, Windows chosen"}),
+    ("B29", "the mark of a menu that is off", '[ "$1" != no ] && [ -f "$SYSTEMS" ] && storage_stays', '[ "$1" != no ] && storage_stays', None),
+    ("B30", "the mark is written through a link", '  rm -f "$BACK" 2>/dev/null\n', "", None),
     ("B25", "the firmware updater of a Linux is offered", "|*'\\fwup'*)", ")",
      {"the firmware updater of a Linux, listed", "the firmware updater of a Linux, asked for"}),
 ]
@@ -374,10 +398,18 @@ def run(case, text):
     (folder / "script").write_text(text)
     if case.frozen:
         variables.chmod(0o555)
+    back, victim = folder / ".hades-back", folder / "victim-of-back"
+    victim.write_text("as it was")
+    if case.mark == "link":
+        back.symlink_to(victim)
+    elif case.mark:
+        back.write_text(case.mark)
+    if case.menu:
+        (folder / "menu.cfg").write_text("")
     environment = {
         "PATH": str(WORK / "bin"), "LC_ALL": "C", "TMPDIR": str(folder / "tmp"), "HADES_EFIVARS": str(variables),
         "HADES_BOOTNEXT_STATE": str(folder / "state"), "HADES_SEAL": str(folder / "seal"),
-        "HADES_REQUESTS": str(requests),
+        "HADES_REQUESTS": str(requests), "HADES_BACK": str(back), "HADES_SYSTEMS_MENU": str(folder / "menu.cfg"),
         "HADES_TEST_KMSG": str(folder / "kmsg"), "HADES_TEST_MOUNTS": str(folder / "mounts"),
         "OWN_PARTITION": case.own or "",
     }
@@ -411,6 +443,8 @@ def run(case, text):
         wrong.append("it leaves a request for the init")
     if {p.name: p.read_text() for p in elsewhere.iterdir()} != was_elsewhere:
         wrong.append("it writes through a link")
+    if back.is_symlink() or back.exists() != case.marked or victim.read_text() != "as it was":
+        wrong.append("the mark of a restart of this system is not as it should be")
     log = (folder / "kmsg").read_text() if (folder / "kmsg").exists() else ""
     if case.log and "hades-bootnext: " + case.log not in log.splitlines():
         wrong.append("the kernel log does not say it: %r" % log)

@@ -265,15 +265,18 @@
 #                line, and every variable byte by byte, as nothing but BootNext may change; the entries that are not of
 #                another system never listed, and refused when asked for all the same; the name that people read of
 #                each; while the system is sealed, only those that the seal names can be set, and for the others a
-#                request is left for the init (root's only, through no link, not where the storage is in memory); each
-#                of its 25 mutations must fail the checks that it is about, and no other
+#                request is left for the init (root's only, through no link, not where the storage is in memory); where the
+#                menu of the systems is on, the mark in the storage that has GRUB go past it for one start; each of its
+#                30 mutations must fail the checks that it is about, and no other
 #   bootallow    (2.1) another system of the PC allowed at the computer, once (the init: boot_allow_test.py, with the
 #                busybox of the initramfs, and hades-bootnext with the one of the image): one start for each case, from
 #                the requests to the seal or the restart: who is asked about what, the name coming from the firmware
 #                and never run by a shell; what is kept on the boot partition, and what the settings are told; only an
 #                entry that is still the one that was allowed goes to the seal, 10 at most; the restart goes where the
-#                person chose, and every other variable stays as it was; taking a system away; each of its 15 mutations
-#                must fail
+#                person chose, and every other variable stays as it was; taking a system away. (3.0) The menu of the systems of the
+#                computer: turned on and off with a request, who is asked, made anew only when something changed, what
+#                is told when a system does not start by itself, nothing changed in another computer; each of its 30
+#                mutations must fail
 #   systemsmenu  the menu of the systems of this computer (hades-systems-menu of projects/Generic/filesystem), on a boot
 #                partition that is a folder, with the menus of today and the theme of the tree (systems_menu_test.py):
 #                grub.cfg differs only by the lines of the menu, and is the one of before once it is off; names of the
@@ -1728,7 +1731,7 @@ stage_bootnext() {
   rg_log "$L" python3 -I "$HERE/bootnext_test.py" "$bb" "$T/$S" "$RG_W/bootnext"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item bootnext "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
-  for m in $(seq 1 25); do
+  for m in $(seq 1 30); do
     if grep -a -q "^ok: mutation B$m caught" "$L"; then rg_item bootnext.mut.B$m PASSED "$(grep -a -m1 "^ok: mutation B$m caught" "$L" | cut -c5-150)"
     else rg_item bootnext.mut.B$m FAILED "$(grep -a -m1 "mutation B$m " "$L" || echo 'no line of it')"; fi
   done
@@ -1738,20 +1741,22 @@ stage_bootnext() {
 # (2.1) another system of the PC allowed at the computer (boot_allow_test.py), and its mutations
 stage_bootallow() {
   local bb rb L v m T=$RG_W/le-bootallow S=projects/Generic/filesystem/usr/lib/libreelec/hades-bootnext
-  local I=packages/sysutils/busybox/scripts/init
+  local I=packages/sysutils/busybox/scripts/init P=projects/Generic/filesystem/usr/lib/libreelec/hades-systems-menu
   # (the busybox of the initramfs runs the init, and the one of the image hades-bootnext, as in a start)
   bb=${REGRESS_LE_BUILD:-}/initramfs/usr/bin/busybox rb=$(busybox_of_image)
-  rg_le_tree "$T" $S $I $HADES_VERITY
-  if [ ! -x "$bb" ] || [ -z "$rb" ] || [ ! -f "$T/$S" ] || [ ! -f "$T/$I" ]; then
-    rg_item boot-allow FAILED "no busybox of the initramfs or of the image, or no hades-bootnext or init at $REGRESS_LE_REF"
+  rg_le_tree "$T" $S $I $P $HADES_VERITY
+  if [ ! -x "$bb" ] || [ -z "$rb" ] || [ ! -f "$T/$S" ] || [ ! -f "$T/$I" ] || [ ! -f "$T/$P" ] ||
+     [ ! -f "$MN/today/EFI_BOOT_grub.cfg" ]; then
+    rg_item boot-allow FAILED "no busybox of the initramfs or of the image, no menus of today (stage menus), or no hades-bootnext, hades-systems-menu or init at $REGRESS_LE_REF"
     return 1
   fi
   L=$RG_W/logs/boot-allow.log
   verity_here "$T" "$T/hades-verity" || { rg_item boot-allow FAILED "hades-verity does not compile"; return 1; }
-  rg_log "$L" python3 -I "$HERE/boot_allow_test.py" "$bb" "$rb" "$T/$I" "$T/$S" "$T/hades-verity" "$RG_W/boot-allow"
+  rg_log "$L" python3 -I "$HERE/boot_allow_test.py" "$bb" "$rb" "$T/$I" "$T/$S" "$T/hades-verity" \
+    "$T/$P" "$MN/today" "$RG_W/boot-allow"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item boot-allow "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
-  for m in $(seq 1 15); do
+  for m in $(seq 1 30); do
     if grep -a -q "^ok: mutation A$m caught" "$L"; then rg_item boot-allow.mut.A$m PASSED "$(grep -a -m1 "^ok: mutation A$m caught" "$L" | cut -c5-150)"
     else rg_item boot-allow.mut.A$m FAILED "$(grep -a -m1 "mutation A$m " "$L" || echo 'no line of it')"; fi
   done
@@ -1765,7 +1770,7 @@ stage_systemsmenu() {
   local TH=packages/tools/grub/theme/hades J=packages/mediacenter/kodi/brand/src/Jost-VariableFont_wght.ttf
   local C=${REGRESS_LE_BUILD:-}/toolchain/bin/grub-script-check
   bb=$(busybox_of_image)
-  rg_le_tree "$T" $S $D $I $TH $J
+  rg_le_tree "$T" $S $D $I $TH $J ${S%/*}/hades-menu-once ${S%/lib/*}/share/bootloader/update.sh
   if [ -z "$bb" ] || [ ! -f "$T/$S" ] || [ ! -f "$MN/today/EFI_BOOT_grub.cfg" ] || [ ! -x "$C" ]; then
     rg_item systems-menu FAILED "no busybox of the image, no grub-script-check, no menus of today (stage menus) or no hades-systems-menu at $REGRESS_LE_REF"
     return 1
@@ -1774,9 +1779,9 @@ stage_systemsmenu() {
   rg_log "$L" $RG_PY "$HERE/systems_menu_test.py" "$T/$S" "$T/$D" "$T/$I" "$bb" "$MN/today" "$T/$TH" "$T/$J" "$RG_W/systems-menu" "$C"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item systems-menu "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
-  for m in $(seq 1 26); do
-    if grep -a -q "^ok: mutation S$m caught" "$L"; then rg_item systems-menu.mut.S$m PASSED "$(grep -a -m1 "^ok: mutation S$m caught" "$L" | cut -c5-150)"
-    else rg_item systems-menu.mut.S$m FAILED "$(grep -a -m1 "mutation S$m " "$L" || echo 'no line of it')"; fi
+  for m in $(seq -f S%g 1 27) U1 U2; do
+    if grep -a -q "^ok: mutation $m caught" "$L"; then rg_item systems-menu.mut.$m PASSED "$(grep -a -m1 "^ok: mutation $m caught" "$L" | cut -c5-150)"
+    else rg_item systems-menu.mut.$m FAILED "$(grep -a -m1 "mutation $m " "$L" || echo 'no line of it')"; fi
   done
   rg_rm "$RG_W/systems-menu" "$T"
 }

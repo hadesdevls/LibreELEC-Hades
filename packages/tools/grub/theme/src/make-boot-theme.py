@@ -810,7 +810,7 @@ def write_cfg(made):
     that packages/tools/grub puts into bootx64.efi, the same files; otherwise from the boot partition, as
     before. A GRUB without that memdisk, locked down, loads none: the text menu, as before.
 
-    Nothing of this is done where the boot partition has the file EFI/BOOT/hades-text, which the setting of the
+    Nothing of this is done where the boot partition has the file hades-text, which the setting of the
     text-only menu puts there: the menu is then written by the console of the firmware, which writes on every screen
     of the computer, for one where the drawn menu is not seen."""
     lines = [
@@ -860,7 +860,7 @@ def write_cfg(made):
     lines += pick("      ", [m for m in made if (m[1], m[2]) in FALLBACK])
     lines += ["      else", "        terminal_output console", "      fi", "    fi", "  fi", "fi"]
     lines[start:] = ["# (not where the text-only menu was asked for: hades-text, see make-boot-theme.py)",
-                     'if [ ! -f "${prefix}/hades-text" ]; then'] + ["  " + l for l in lines[start:]] + ["fi"]
+                     'if [ ! -f "/hades-text" ]; then'] + ["  " + l for l in lines[start:]] + ["fi"]
     # (GRUB's script has no && in a condition: the ifs are nested. A test of a file without a device is a
     # test of the boot partition, the root that GRUB was started from.)
     lines += [

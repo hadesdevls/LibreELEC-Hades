@@ -53,8 +53,14 @@
 #         where a request does not reach the next start.
 # and NAME is what people read, here, in Kodi, in the question of the init and in the settings: the name that the entry
 # has in the firmware, with its file where two have the same name, and the file alone where it has none.
-# HADES_EFIVARS, HADES_BOOTNEXT_STATE, HADES_SEAL and HADES_REQUESTS are for the tests: another folder of variables,
-# another file, another file of the seal, another folder of requests.
+#
+# Where the menu of the systems of this computer is on (hades-systems-menu), a restart that comes back to this system
+# ("again") also leaves the file .hades-back in the storage of the drive: with it GRUB goes on to this system without the
+# menu, for one start. The init takes it away as soon as it has the storage, and so does a choice of another system here.
+#
+# HADES_EFIVARS, HADES_BOOTNEXT_STATE, HADES_SEAL, HADES_REQUESTS, HADES_SYSTEMS_MENU and HADES_BACK are for the tests:
+# another folder of variables, another file, another file of the seal, another folder of requests, another menu, another
+# file in place of .hades-back.
 
 EFIVARS=${HADES_EFIVARS:-/sys/firmware/efi/efivars}
 STATE=${HADES_BOOTNEXT_STATE:-/run/hades-bootnext}
@@ -62,6 +68,11 @@ GLOBAL=8be4df61-93ca-11d2-aa0d-00e098032b8c
 WINDOWS='\efi\microsoft\boot\bootmgfw.efi'
 SEAL=${HADES_SEAL:-/sys/kernel/security/hades/seal}
 REQUESTS=${HADES_REQUESTS:-/storage/.hades-requests}
+SYSTEMS=${HADES_SYSTEMS_MENU:-/flash/EFI/BOOT/hades-systems/menu.cfg}
+# (in a clean start the storage of the drive is in the one of the system, which is in memory)
+KEEPS=/storage
+[ ! -e /dev/.hades_clean ] || KEEPS=/storage/your-storage
+BACK=${HADES_BACK:-$KEEPS/.hades-back}
 KMSG=/dev/kmsg
 
 kmsg() {
@@ -165,9 +176,17 @@ seal_names() {
   sed -n 's/^bootnext=\([0-9A-F,]*\)$/\1/p' "$SEAL" 2>/dev/null
 }
 
-# what is left in the storage is there at the next start: it is not in memory (Live)
+# what is left in the storage ($1: that folder in place of it) is there at the next start: it is not in memory (Live)
 storage_stays() {
-  awk '$2 == "/storage" { t = $3 } END { exit !(t != "" && t != "tmpfs") }' /proc/mounts 2>/dev/null
+  awk -v p="${1:-/storage}" '$2 == p { t = $3 } END { exit !(t != "" && t != "tmpfs") }' /proc/mounts 2>/dev/null
+}
+
+# the next start comes back to this system, also where GRUB has the menu of the systems (above); "no": it does not
+come_back() {
+  rm -f "$BACK" 2>/dev/null
+  [ "$1" != no ] && [ -f "$SYSTEMS" ] && storage_stays "$KEEPS" || return 0
+  { echo "for one start" >"$BACK"; } 2>/dev/null || kmsg "the menu of the systems is shown at the next start: $BACK could not be written"
+  return 0
 }
 
 # the partition that this system started from, as an entry names it
@@ -392,6 +411,7 @@ case "$1" in
       kmsg "Windows not set for the next start: the firmware did not keep BootNext=$WIN"
       exit 1
     fi
+    come_back no
     echo "bootnext=$WIN"
     kmsg "the next start, and only that one, starts Windows: BootNext=$WIN \"$WIN_NAME\""
     exit 0
@@ -439,12 +459,14 @@ case "$1" in
       kmsg "$what: the firmware did not keep BootNext=$2"
       exit 1
     fi
+    come_back no
     echo "bootnext=$2"
     kmsg "the next start, and only that one, starts another system: BootNext=$2 \"$NAME_OF\""
     exit 0
     ;;
   again)
     if [ "$2" = "--keep-chosen" ] && look && [ -n "$PENDING" ] && [ "$PENDING" != "$CURRENT" ]; then
+      come_back no
       echo "bootnext=none"
       echo "kept=$PENDING"
       kmsg "the next start was chosen already (BootNext=$PENDING \"$NEXT_NAME\"): left as it is"
@@ -456,6 +478,7 @@ case "$1" in
       exit 1
     fi
     if [ "$NEXT" = "$CURRENT" ]; then
+      come_back
       echo "bootnext=none"
       kmsg "a plain restart starts this system already (Boot$CURRENT \"$CURRENT_NAME\"): nothing written"
       exit 0
@@ -465,6 +488,7 @@ case "$1" in
       kmsg "the next start goes by the boot order (Boot${NEXT:-?} \"$NEXT_NAME\"): BootNext=$CURRENT could not be set"
       exit 1
     fi
+    come_back
     echo "bootnext=$CURRENT"
     kmsg "the next start, and only that one, starts this system again: BootNext=$CURRENT \"$CURRENT_NAME\" (a plain restart would start Boot${NEXT:-?} \"$NEXT_NAME\")"
     exit 0

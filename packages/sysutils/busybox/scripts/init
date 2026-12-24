@@ -716,6 +716,28 @@ update_partition() {
   fi
 }
 
+# Hades: the system of this update does not know the menu of the systems of this computer (a release before 3.0, or another
+# build): its lines go from the start menu, which that system could not change with them in it, and so does its folder. What
+# was chosen stays on the boot partition (hades-systems) for a release that knows it.
+hades_systems_leave() {
+  local b=/flash/EFI/BOOT
+  [ -d $b/hades-systems ] && [ ! -f /update/usr/lib/libreelec/hades-systems-menu ] || return 0
+  mount -o remount,rw /flash
+  if awk '{ l = $0; sub(/\r$/, "", l) }
+          l == "# hades-systems-begin" { inside = 1 }
+          !inside { print }
+          l == "# hades-systems-end" { inside = 0 }
+          END { exit inside }' $b/grub.cfg >$b/grub.cfg.new && grep -q '^menuentry ' $b/grub.cfg.new && sync; then
+    mv -f $b/grub.cfg.new $b/grub.cfg
+    sync
+    rm -rf $b/hades-systems
+  fi
+  rm -f $b/grub.cfg.new
+  [ "${disk%%=*}" = "FILE" ] || mount -o remount,ro /flash
+  sync
+  return 0
+}
+
 update_bootloader() {
   local result
 
@@ -1396,11 +1418,29 @@ keep_this_start() {
   return 0
 }
 
+# A restart that this system makes for itself comes back to it also where the menu of the systems of this computer is on:
+# GRUB finds this file in the storage, and goes on without the menu, for one start (hades-systems-menu). Taken away as soon
+# as the storage is there (mount_storage). hades-bootnext does the same for the restarts of the system that runs. Not where
+# another system was chosen for the next start.
+hades_back() {
+  local s
+  [ -z "$HADES_BOOT_CHOSEN" ] && [ "$LIVE" != yes ] || return 0
+  [ -f /flash/EFI/BOOT/hades-systems/menu.cfg ] || [ -f /sysroot/flash/EFI/BOOT/hades-systems/menu.cfg ] || return 0
+  for s in /storage "$HADES_STORE"; do
+    if /usr/bin/busybox mountpoint -q "$s"; then
+      rm -f "$s/.hades-back"
+      echo "for one start" >"$s/.hades-back"
+    fi
+  done 2>/dev/null
+  return 0
+}
+
 do_reboot() {
   echo "System reboots now..."
   # Hades: the copy of the kernel log of a start that this ends on purpose is not kept (hades_diag_early_log)
   hades_early_drop
   keep_this_start
+  hades_back
 
   # syncing filesystem
   sync
@@ -2491,6 +2531,8 @@ mount_storage() {
     else
       mount_part "$disk" "/storage" "rw,noatime"
     fi
+    # Hades: this is the start that it was for (hades_back)
+    rm -f /storage/.hades-back 2>/dev/null
   else
     # /storage should always be writable
     mount -t tmpfs none /storage
@@ -4094,6 +4136,7 @@ check_update() {
       do_cleanup
       return 0
     fi
+    hades_systems_leave
     hades_update_flash
     case $? in
       1)
@@ -5827,6 +5870,268 @@ hades_boot_forget() {
   return 0
 }
 
+# The menu of the systems of this computer, which GRUB shows where this computer starts this drive first
+# (hades-systems-menu of the system, which says how it is made and why it always ends): off until a person turns it on in
+# the settings, with a yes here. What was chosen is kept on the boot partition (the decision hades-systems):
+#   pc SUM           the computer that it is for, by what its firmware says of itself. In another one nothing of this is
+#                    done: this drive may be one that is taken along.
+#   default WORD     what starts when nobody chooses: "hades", "windows" or the SHA-256 of a boot entry
+#   system WORD      one of the systems of the menu: "windows" or the SHA-256 of its boot entry
+#   away             that the one that starts when nobody chooses is not there was told already
+# and the menu is made from that at every start, with the systems that the firmware has then: a system other than Windows
+# only while a person allows it as the next start as well (hades-boot-allowed), so that taking it away in the settings
+# takes it out of the menu. It is written only when it changes. Nothing of this protects anything: with every protection
+# off the menu stays as it was chosen, and so it does in a clean start.
+HADES_SYSTEMS=hades-systems
+HADES_SYSTEMS_DIR=/sysroot/flash/EFI/BOOT/hades-systems
+HADES_SYSTEMS_TOOL=/usr/lib/libreelec/hades-systems-menu
+HADES_SYSTEMS_DONE=""
+HADES_BOOT_STATUS=""
+
+hades_systems_pc() {
+  cat /sys/class/dmi/id/product_uuid /sys/class/dmi/id/board_serial 2>/dev/null | md5sum | awk '{ print $1 }'
+}
+
+# a result for the settings that nobody asked for with a request (the folder of the requests may not be there yet)
+hades_systems_tell() {
+  [ -d "$HADES_REQ" ] || [ -L "$HADES_REQ" ] || ( umask 077 && mkdir "$HADES_REQ" ) 2>/dev/null
+  hades_request_result "$1"
+}
+
+# $1: "on default=WORD systems=WORD,WORD...", the words of above; $2: "again" for what was chosen before and is not signed
+# for this computer. Asked here with the names that the firmware has, the first one the one that starts when nobody
+# chooses: where the menu is off, and where it gets a system that nobody allowed. The menu is made after it (hades_systems).
+hades_systems_on() {
+  local def words w s x st name first="" names="" new="" text="" ask="$2" facts=34702 left
+  def=$(echo "$1" | sed -n 's/^on default=\(hades\|windows\|[0-9a-f]\{64\}\) systems=[0-9a-z,]*$/\1/p')
+  words=$(echo "$1" | sed -n 's/^on default=[0-9a-z]* systems=\([0-9a-z,]*\)$/\1/p' | tr ',' ' ')
+  case " hades $words " in *" $def "*) ;; *) def="" ;; esac
+  if [ -z "$def" ] || [ -z "$words" ]; then
+    hades_request_result "systems: not a request (taken as nothing)"
+    return 0
+  fi
+  st=$(hades_bootnext status)
+  left=$(hades_boot_kept)
+  [ "$(hades_decision_lines $HADES_SYSTEMS | sed -n 's/^pc //p')" = "$(hades_systems_pc)" ] || ask=yes
+  for w in $words; do
+    case "$w" in
+      windows)
+        name=Windows
+        echo "$st" | grep -q '^windows=.' || name=""
+        ;;
+      *) name=$(echo "$st" | sed -n "s/^other=[0-9A-F]\{4\}|$w|[a-z]*|\(.*\)$/\1/p" | head -n 1) ;;
+    esac
+    if [ -z "$name" ]; then
+      # (chosen before, and gone since: the others are asked about)
+      [ "$2" != again ] || { [ "$def" != "$w" ] || def=hades; continue; }
+      hades_request_result "systems on: failed (the firmware no longer has one of them as it was)"
+      return 0
+    fi
+    text="$text
+system $w"
+    if [ "$w" = "$def" ]; then first=$name; else names="$names${names:+, }$name"; fi
+    if [ "$w" != windows ] && ! echo "$left" | grep -q "^$w "; then
+      ask=yes new=yes
+      # (what an entry of the same name was allowed as before it changed goes)
+      left=$(echo "$left" | while read -r s x; do
+        [ -n "$s" ] || continue
+        [ "$x" = "$name" ] && ! echo "$st" | grep -q "^other=[0-9A-F]*|$s|" || echo "$s $x"
+      done; echo "$w $name")
+    fi
+  done
+  [ -n "$text" ] || return 0
+  if [ -n "$first" ]; then
+    facts=34701
+    names="$first${names:+, $names}"
+  fi
+  if [ -n "$ask" ] && ! hades_confirm systems "$names" $facts; then
+    # (one that is not signed for this computer is not asked about at every start)
+    [ "$2" != again ] || hades_decision_drop $HADES_SYSTEMS
+    hades_systems_tell "systems on: not allowed (nobody allowed it at the computer)"
+    return 0
+  fi
+  if { [ -z "$new" ] || hades_boot_keep "$(echo "$left" | tail -n 8)"; } &&
+     printf 'pc %s\ndefault %s%s\n' "$(hades_systems_pc)" "$def" "$text" | hades_decision_keep $HADES_SYSTEMS; then
+    HADES_SYSTEMS_DONE=on
+  else
+    [ "$2" != again ] || hades_decision_drop $HADES_SYSTEMS
+    hades_systems_tell "systems on: failed (the boot partition could not keep it)"
+  fi
+  return 0
+}
+
+# the request "systems": "on default=WORD systems=WORD,WORD..." (hades_systems_on), or "off". Nothing is asked for that:
+# the start menu that there always was comes back.
+hades_systems_request() {
+  local f=$HADES_REQ/systems line=""
+  hades_request_file "$f" && line=$(head -n 1 "$f" 2>/dev/null)
+  if [ "$line" = off ]; then
+    # (the request goes once the menu is off, so that a power cut in between has it done at the next start: hades_systems)
+    HADES_SYSTEMS_DONE=off
+    return 0
+  fi
+  rm -f "$f"
+  hades_systems_on "$line"
+}
+
+# the menu as it was chosen, with the systems of now. After the comparison of the menus (hades_seal_prepare): it changes
+# nothing of how a start of this system is made, so the system does not start again for it.
+hades_systems() {
+  local cfg=$HADES_SYSTEMS_DIR/menu.cfg grub=${HADES_SYSTEMS_DIR%/*}/grub.cfg
+  local f=$HADES_REQ/systems v=/sysroot/sys/firmware/efi/efivars g=8be4df61-93ca-11d2-aa0d-00e098032b8c
+  local kept rc gave name="" def win="" sum st n s x start="" uuid mark out allowed here="" there=""
+  [ "$LIVE" != yes ] && [ -f "/sysroot$HADES_SYSTEMS_TOOL" ] || return 0
+  rm -f /dev/.hades_systems
+  if [ "$HADES_SYSTEMS_DONE" = off ]; then
+    rc=0
+    hades_decision_drop $HADES_SYSTEMS || rc=1
+    [ ! -d $HADES_SYSTEMS_DIR ] || hades_flash_open hades_system /usr/bin/python3 -I $HADES_SYSTEMS_TOOL off >/dev/null 2>&1 || rc=1
+    rm -f "$f"
+    if [ $rc = 0 ]; then
+      hades_request_result "systems off: done"
+      hades_systems_say off
+    else
+      hades_request_result "systems off: failed (the boot partition could not be written)"
+      hades_systems_say on "$(hades_decision_lines $HADES_SYSTEMS)"
+    fi
+    return 0
+  fi
+  kept=$(hades_decision $HADES_SYSTEMS)
+  rc=$?
+  if [ $rc = 3 ]; then
+    # (chosen before this computer had its key, which signs what is chosen here: asked once more)
+    kept=$(hades-verity get "$(hades_confirm_flash)" $HADES_SYSTEMS 2>/dev/null)
+    hades_systems_on "on default=$(echo "$kept" | sed -n 's/^default //p' | head -n 1) systems=$(echo "$kept" |
+      sed -n 's/^system //p' | tr '\n' ',' | sed 's/,$//')" again
+    kept=$(hades_decision $HADES_SYSTEMS)
+    rc=$?
+  fi
+  if [ $rc != 0 ]; then
+    # (no menu, or none that can be read: the start menu that there always was)
+    [ ! -d $HADES_SYSTEMS_DIR ] || hades_flash_open hades_system /usr/bin/python3 -I $HADES_SYSTEMS_TOOL off >/dev/null 2>&1
+    [ $rc = 1 ] || hades_seal_say "the menu of the systems that was chosen cannot be read on the boot partition: there is none"
+    hades_systems_say off
+    return 0
+  fi
+  if [ "$(echo "$kept" | sed -n 's/^pc //p')" != "$(hades_systems_pc)" ]; then
+    hades_seal_say "the menu of the systems was chosen in another computer: nothing of it changes here"
+    hades_systems_say off
+    return 0
+  fi
+  # what GRUB noted of a system that it did not start by itself
+  gave=$(sed -n 's/^hades_gave=\(back\|clock\)$/\1/p' $HADES_SYSTEMS_DIR/tries 2>/dev/null | head -n 1)
+  if [ -n "$gave" ]; then
+    n=$(sed -n 's/^# hades-systems: default=\([0-9A-F]\{4\}\)$/\1/p' $cfg 2>/dev/null)
+    name=$(sed -n "s/^# hades-system: boot$n //p" $cfg 2>/dev/null)
+    hades_systems_tell "systems $gave: $name"
+    hades_flash_open hades_system /usr/bin/python3 -I $HADES_SYSTEMS_TOOL forget >/dev/null 2>&1
+  fi
+  st=$(hades_bootnext status)
+  if ! echo "$st" | grep -qx 'uefi=yes'; then
+    hades_systems_say on "$kept"
+    return 0
+  fi
+  HADES_BOOT_STATUS=$st
+  def=$(echo "$kept" | sed -n 's/^default //p')
+  allowed=$(hades_boot_kept)
+  set --
+  if echo "$kept" | grep -qx 'system windows'; then
+    win=$(echo "$st" | sed -n 's/^windows=\([0-9A-F]\{4\}\)$/\1/p')
+    # (the initramfs has no sha256sum)
+    [ -z "$win" ] || sum=$(hades_system /usr/bin/sha256sum <"$v/Boot$win-$g" 2>/dev/null | awk '{ print $1 }')
+    if [ -n "$win" ] && [ ${#sum} = 64 ]; then
+      set -- "$@" --windows "$win:$sum"
+      [ "$def" != windows ] || start=$win
+    fi
+  fi
+  while IFS='|' read -r n s x name; do
+    if [ -n "$s" ] && echo "$kept" | grep -qx "system $s" && echo "$allowed" | grep -q "^$s "; then
+      set -- "$@" --system "$n:$s=$name"
+      [ "$def" != "$s" ] || start=$n
+    fi
+  done <<LIST
+$(echo "$st" | sed -n 's/^other=//p')
+LIST
+  if [ "$def" = hades ]; then
+    start=hades
+  else
+    here=$(echo "$kept" | grep -x away)
+    if [ -z "$start" ] && [ "$def" != windows ] && ! echo "$allowed" | grep -q "^$def "; then
+      # (taken away in the settings: nothing to tell)
+      kept=$(echo "$kept" | sed "/^system $def$/d; s/^default .*/default hades/; /^away$/d")
+      echo "$kept" | hades_decision_keep $HADES_SYSTEMS
+    elif [ -z "$start" ] && [ -z "$here" ]; then
+      hades_systems_tell "systems away: $(echo "$allowed" | sed -n "s/^$def //p")"
+      kept="$kept
+away"
+      echo "$kept" | hades_decision_keep $HADES_SYSTEMS
+    elif [ -n "$start" ] && [ -n "$here" ]; then
+      kept=$(echo "$kept" | sed '/^away$/d')
+      echo "$kept" | hades_decision_keep $HADES_SYSTEMS
+    fi
+    start=${start:-hades}
+  fi
+  # (none of them is there now: GRUB shows no menu either, until one is, and what is written is for then)
+  if [ $# -gt 0 ]; then
+    uuid=$(awk '$2 == "/sysroot/storage" { d = $1 } END { print d }' /proc/mounts)
+    uuid=$(hades_system /usr/sbin/blkid -o value -s UUID "$uuid" 2>/dev/null)
+    set -- on --storage "${uuid:-00000000-0000-0000-0000-000000000000}" --default "$start" "$@"
+    mark=$( { grep '^BUILD_ID=' /sysroot/etc/os-release 2>/dev/null; echo "$*"; } | md5sum | awk '{ print $1 }')
+    if ! grep -qx "# hades-mark: $mark" $cfg 2>/dev/null || ! grep -q '^# hades-systems-begin' $grub 2>/dev/null ||
+       [ "$(stat -t $HADES_SYSTEMS_DIR/tries 2>/dev/null | awk '{ print $2 }')" != 1024 ]; then
+      if out=$(hades_flash_open hades_system /usr/bin/python3 -I $HADES_SYSTEMS_TOOL "$@" --mark "$mark" 2>&1); then
+        hades_seal_say "the menu of the systems of this computer was written (by itself: $start)"
+      else
+        there=$(echo "$out" | sed -n 's/^error=//p' | head -n 1)
+        there=${there:-$(echo "$out" | tail -n 1)}
+        hades_seal_say "the menu of the systems of this computer could not be written: $there"
+      fi
+    fi
+  fi
+  if [ "$HADES_SYSTEMS_DONE" = on ]; then
+    if [ -z "$there" ]; then
+      hades_systems_tell "systems on: done"
+    else
+      hades_systems_tell "systems on: failed ($there)"
+      # (what it could not write now it would not write at any start: off, as it is said)
+      if [ ! -f $cfg ]; then
+        hades_decision_drop $HADES_SYSTEMS
+        hades_systems_say off
+        return 0
+      fi
+    fi
+  fi
+  hades_systems_say on "$kept"
+}
+
+# what is so, for the settings (/dev/.hades_systems)
+hades_systems_say() {
+  local text=off
+  [ ! -e ${HADES_SYSTEMS_DIR%/EFI/*}/hades-text ] || text=on
+  { echo "menu=$1"
+    echo "text=$text"
+    [ "$1" = off ] || echo "$2" | sed -n 's/^\(default\|system\) /\1=/p'; } >/dev/.hades_systems
+}
+
+# the request "menutext", "on" or "off": the menus written by the console of the firmware, for a screen that does not show
+# the ones that are drawn. Nothing asked: they are the same menus.
+hades_menutext_request() {
+  local f=$HADES_REQ/menutext line=""
+  hades_request_file "$f" && line=$(head -n 1 "$f" 2>/dev/null)
+  case "$line" in
+    on | off)
+      if hades_flash_open hades_system /usr/bin/python3 -I $HADES_SYSTEMS_TOOL text $line >/dev/null 2>&1; then
+        hades_request_result "menutext $line: done"
+      else
+        hades_request_result "menutext $line: failed (the boot partition could not be written)"
+      fi
+      ;;
+    *) hades_request_result "menutext: not a request (taken as nothing)" ;;
+  esac
+  rm -f "$f"
+  return 0
+}
+
 # The requests that the system left in the storage while it was sealed, done before the seal of this start. A request
 # is a file of /storage/.hades-requests, a regular file of root, never a link; what it says is taken only when it is one
 # of the words below. Each is done once: it goes, whatever comes of it, and its result is left in "result".
@@ -5840,6 +6145,9 @@ hades_boot_forget() {
 #   boot     another system of this computer started now, and allowed from then on (hades_boot_request). With a yes here;
 #            the computer then restarts into it, and the other requests wait for the next start of this system.
 #   noboot   systems that are no longer allowed (hades_boot_forget). Nothing asked.
+#   systems  the menu of the systems of this computer (hades_systems_request): "on" with what is in it and what starts when
+#            nobody chooses, with a yes here where it is off or gets a system that nobody allowed; "off", nothing asked.
+#   menutext "on" or "off": the boot menus written as text (hades_menutext_request). Nothing asked.
 #   protect  what was chosen of the protection (hades_protect_request): "none", every protection off, or what each part is
 #            to be, "seal=on notices=on ask=off dma=off" (those that it does not name stay). What lowers the protection is
 #            asked for here, once for all of it, and without a yes nothing of the request is done; what raises it is not.
@@ -6175,7 +6483,8 @@ hades_requests() {
   # Kodi starts, and a start that the menus changed by them is made again at once, before Kodi)
   [ -e "$d/unseal" ] || [ -L "$d/unseal" ] || [ -e "$d/seal" ] || [ -L "$d/seal" ] || [ -e "$d/menu" ] ||
     [ -L "$d/menu" ] || [ -e "$d/boot" ] || [ -L "$d/boot" ] || [ -e "$d/noboot" ] || [ -L "$d/noboot" ] ||
-    [ -e "$d/scripts" ] || [ -L "$d/scripts" ] || [ -e "$d/protect" ] || [ -L "$d/protect" ] || return 0
+    [ -e "$d/scripts" ] || [ -L "$d/scripts" ] || [ -e "$d/protect" ] || [ -L "$d/protect" ] || [ -e "$d/systems" ] ||
+    [ -L "$d/systems" ] || [ -e "$d/menutext" ] || [ -L "$d/menutext" ] || return 0
   rm -f "$d/result"
   if [ -e "$d/scripts" ] || [ -L "$d/scripts" ]; then
     what=""
@@ -6196,6 +6505,12 @@ hades_requests() {
   fi
   if [ -e "$d/protect" ] || [ -L "$d/protect" ]; then
     hades_protect_request
+  fi
+  if [ -e "$d/systems" ] || [ -L "$d/systems" ]; then
+    hades_systems_request
+  fi
+  if [ -e "$d/menutext" ] || [ -L "$d/menutext" ]; then
+    hades_menutext_request
   fi
   if [ -e "$d/unseal" ] || [ -L "$d/unseal" ]; then
     what=""
@@ -6582,6 +6897,7 @@ hades_decisions_read() {
   HADES_AGAIN_UNSEALED=$(hades_decision_lines hades-unsealed)
   HADES_AGAIN_WRITABLE=$(hades_decision_lines hades-writable)
   HADES_AGAIN_BOOT=$(hades_decision_lines $HADES_BOOT_ALLOWED)
+  HADES_AGAIN_SYSTEMS=$(hades_decision_lines $HADES_SYSTEMS)
   HADES_AGAIN_SCRIPTS=$(hades_decision_lines hades-scripts)
   HADES_AGAIN_PROTECTION=$(hades_decision_lines hades-protection)
   HADES_AGAIN_AUTORUN=$(hades_decision_lines hades-autorun)
@@ -6592,6 +6908,7 @@ hades_decisions_again() {
   [ -z "$HADES_AGAIN_UNSEALED" ] || echo "$HADES_AGAIN_UNSEALED" | hades_decision_keep hades-unsealed
   [ -z "$HADES_AGAIN_WRITABLE" ] || echo "$HADES_AGAIN_WRITABLE" | hades_decision_keep hades-writable
   [ -z "$HADES_AGAIN_BOOT" ] || echo "$HADES_AGAIN_BOOT" | hades_decision_keep $HADES_BOOT_ALLOWED
+  [ -z "$HADES_AGAIN_SYSTEMS" ] || echo "$HADES_AGAIN_SYSTEMS" | hades_decision_keep $HADES_SYSTEMS
   [ -z "$HADES_AGAIN_SCRIPTS" ] || echo "$HADES_AGAIN_SCRIPTS" | hades_decision_keep hades-scripts
   [ -z "$HADES_AGAIN_PROTECTION" ] || echo "$HADES_AGAIN_PROTECTION" | hades_decision_keep hades-protection
   [ -z "$HADES_AGAIN_AUTORUN" ] || echo "$HADES_AGAIN_AUTORUN" | hades_decision_keep hades-autorun
@@ -6639,6 +6956,7 @@ hades_seal_prepare() {
       HADES_REQ_RESTART=yes
     fi
     hades_menu_label
+    [ -n "$HADES_BOOT_CHOSEN" ] || hades_systems
     if [ -z "$HADES_SEAL_SKIP" ] && hades_unsealed_always; then
       HADES_SEAL_SKIP="chosen in the settings for every start, and allowed at the computer (hades-unsealed)"
       hades_off && HADES_SEAL_SKIP="every protection is off, chosen in the settings and allowed at the computer (hades-protection)"
@@ -6673,7 +6991,7 @@ hades_seal_prepare() {
     fi
     # BootNext: the entry of this start, the one of Windows and those of other systems that a person allowed here, as
     # hades-bootnext reads them
-    st=$(hades_bootnext status)
+    st=${HADES_BOOT_STATUS:-$(hades_bootnext status)}
     cur=$(echo "$st" | sed -n 's/^current=\([0-9A-F][0-9A-F][0-9A-F][0-9A-F]\)$/\1/p')
     win=$(echo "$st" | sed -n 's/^windows=\([0-9A-F][0-9A-F][0-9A-F][0-9A-F]\)$/\1/p')
     list=$cur
@@ -6732,6 +7050,7 @@ hades_seal_prepare() {
   if [ -n "$HADES_REQ_RESTART" ]; then
     hades_seal_say "${HADES_RESTART_SAY:-the boot menus were changed (as asked in the settings, or by the switch of the diagnostics): the system starts again, from them}"
     echo "${HADES_RESTART_SAY:-The boot menus were changed as asked: LibreELEC Hades starts again.}"
+    hades_back
     sync
     umount $HADES_LIVE_STORAGE 2>/dev/null
     umount /sysroot/storage 2>/dev/null
