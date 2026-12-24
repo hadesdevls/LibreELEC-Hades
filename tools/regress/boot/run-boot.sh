@@ -1429,7 +1429,7 @@ stage_confirm() {
   rg_log "$L" python3 -I "$HERE/confirm_test.py" "$T/$C" $S/src "$T/$I" $S/work
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item confirm "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
-  for m in P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P21 P22 F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 F13; do
+  for m in P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P21 P22 P26 P27 F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 F13; do
     if grep -a -q "^ok: mutation $m " "$L"; then rg_item confirm.mut.$m PASSED "$(grep -a -m1 "^ok: mutation $m " "$L" | cut -c5-150)"
     else rg_item confirm.mut.$m FAILED "$(grep -a -m1 "mutation $m " "$L" || echo 'no line of it')"; fi
   done

@@ -430,7 +430,8 @@ def look(path):
 
 class Devices:
     """the devices of /dev/input that can answer, each looked at once (a keyboard that a USB hub brings later is taken
-    as it comes): what each can answer, and the keys that it held down when it came"""
+    as it comes, and so is one that is unplugged and plugged in again, whatever name it gets): what each can answer, and
+    the keys that it held down when it came"""
 
     def __init__(self, folder='/dev/input'):
         self.folder = folder
@@ -442,6 +443,8 @@ class Devices:
             names = sorted(n for n in os.listdir(self.folder) if n.startswith('event'))
         except OSError:
             names = []
+        for p in [p for p in self.seen if os.path.basename(p) not in names]:
+            self.forget(p)
         for n in names:
             p = os.path.join(self.folder, n)
             if p not in self.seen:
@@ -449,6 +452,13 @@ class Devices:
                 self.seen[p] = got[:3] if got else None
                 if got:
                     self.held[p] = set(got[3])
+
+    def forget(self, p):
+        """a device that is gone, or whose name another one has now: what comes there is looked at as a new one"""
+        got = self.seen.pop(p, None)
+        self.held.pop(p, None)
+        if got:
+            os.close(got[0])
 
     def any(self):
         return any(self.seen.values())
@@ -465,8 +475,7 @@ class Devices:
             try:
                 data = os.read(fd, EVENT.size * 64)
             except OSError:
-                self.seen[p] = None
-                os.close(fd)
+                self.forget(p)
                 continue
             for i in range(0, len(data) - EVENT.size + 1, EVENT.size):
                 _, _, typ, key, value = EVENT.unpack_from(data, i)

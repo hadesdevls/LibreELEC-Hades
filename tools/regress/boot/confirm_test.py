@@ -22,6 +22,7 @@ the clock and the console:
     English where the language has no text or a text with a wrong %, and never a folder that a crafted language would
     name; the settings that send a person to that screen (#31611, #31623, #31625, #31627, #31631) say what it asks:
     the power button, or the code with the arrows and then OK or Enter, within the seconds that the init gives;
+  - the devices, each looked at once: one that is gone is forgotten, and what comes under its name is looked at;
   - the arguments, and the requests of evdev (EVIOCGID, EVIOCGPHYS, EVIOCGBIT, EVIOCGKEY) as linux/input.h makes them;
   - the init asks only what the program knows (once, always, menu, any, approved, older, installer, line, nokey,
     sealfail, writable, shell, rescue, internal, boot, script), for 60 seconds; each question says what it is about (the release, the
@@ -574,6 +575,49 @@ def checks(mod, say):
             say((ends[0] in f, ends[1] in f) == (off, not off),
                 f'{what} ({tries} attempts): the end of the question says '
                 f'{"the computer turns off" if off else "nothing changes"}')
+    # --- the devices: gone, and back under the same name
+    class Dev(mod.Devices):
+        pass
+    folder = os.path.join(WORK, 'input')
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder)
+    seen, real = [], mod.look
+    def look(path):
+        seen.append(os.path.basename(path))
+        return coming.pop(0)
+    mod.look = look
+    try:
+        open(os.path.join(folder, 'event3'), 'w').close()
+        gone = os.open(folder, os.O_RDONLY)   # (as an unplugged one: a read of it is an error)
+        rd, wr = os.pipe()
+        coming = [(gone, False, True, set()), (rd, False, True, {UP}), None]
+        d = Dev(folder)
+        d.refresh()
+        d.refresh()
+        say(seen == ['event3'] and d.any(), 'a device: looked at once')
+        got = d.read(1)
+        say(got == [] and not d.any(), 'a device that is unplugged: forgotten, and nothing breaks')
+        d.refresh()
+        os.write(wr, mod.EVENT.pack(0, 0, mod.EV_KEY, LEFT, 1) + mod.EVENT.pack(0, 0, 0, 0, 0))
+        got = d.read(1)
+        say(seen == ['event3'] * 2 and got == [(os.path.join(folder, 'event3'), False, True, LEFT, 1)] and
+            d.held == {os.path.join(folder, 'event3'): {UP}},
+            f'... plugged in again under the same name: looked at as a new one, and it types ({got})')
+        os.unlink(os.path.join(folder, 'event3'))
+        d.refresh()
+        try:
+            os.fstat(rd)
+            closed = False
+        except OSError:
+            closed = True
+        say(not d.any() and closed, 'a device whose name is gone: closed')
+        os.close(wr)
+        open(os.path.join(folder, 'event3'), 'w').close()
+        d.refresh()
+        d.refresh()
+        say(len(seen) == 3 and not d.any(), 'a device that cannot answer: looked at once')
+    finally:
+        mod.look = real
     # (a name as long as hades-bootnext may give it, 110 characters: what tells two systems apart may be at its end)
     detail = 'W' * 40 + ' (' + 'x' * 58 + ') Boot0001'
     r = Run(mod, ['button'], lambda c: iter(idle(8)), what='boot', detail=detail)
@@ -737,6 +781,10 @@ MUTANTS = {
     'P20 the kernel line and the step not shown': (
         "DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue', 'boot', 'script'}",
         "DETAILED = {'approved', 'older'}"),
+    'P26 a device that comes back under its name is not looked at': (
+        "            except OSError:\n                self.forget(p)\n", "            except OSError:\n                self.seen[p] = None\n"),
+    'P27 a device whose name is gone stays': (
+        '        for p in [p for p in self.seen if os.path.basename(p) not in names]:\n', '        for p in []:\n'),
     'P22 a truncated file digest': ("LONG = {'other', 'line',", "LONG = {'line',"),
     'P21 the end of the question for the power button alone as for the code': (
         "            out += self.para(t(self.ends[1], left))\n", "            out += self.para(t(31673, left))\n"),
