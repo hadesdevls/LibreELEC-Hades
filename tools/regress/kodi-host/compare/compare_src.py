@@ -97,7 +97,7 @@ files = {t.text for t in root.iter() if t.tag.startswith("texture")}
 check(all((tree / f.replace("special://xbmc/", "")).is_file() for f in files), "its pictures are there")
 shown = [(b.findtext("label"), b.findtext("visible"), b.findtext("texturefocus") and b.find("texturefocus").get("colordiffuse"))
          for b in rows[0].findall("control")]
-filled = {label[0].lower(): seen for label, seen, colour in shown if colour == "FFF5D6A9"}
+filled = {label[0].lower(): seen for label, seen, colour in shown if colour == "FFF7F6F2"}
 check(filled == {s: f"String.IsEqual(Window.Property(hades.compare.on),{s})" for s in "ab"},
       "the one that is on is the one that is filled")
 print("COMPARE-SRC PASSED" if not failed else f"COMPARE-SRC FAILED: {failed}")

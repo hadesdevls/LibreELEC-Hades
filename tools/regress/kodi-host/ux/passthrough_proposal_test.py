@@ -396,13 +396,14 @@ try:
            for n in c.body if isinstance(n, ast.FunctionDef) and n.name == 'run']
     loop = [n for n in ast.walk(run[0]) if isinstance(n, ast.While)] if run else []
     body = ast.unparse(loop[0]) if loop else ''
-    # (2.0, LibreELEC-settings-9441: the thread runs proposals(), which asks for the passthrough first and then for the
-    # time zone, so that two questions never come up at once; propose_passthrough() keeps whatever goes wrong in it)
+    # (the thread runs proposals(), which asks one after the other, so that two questions never come up at once: the two
+    # looks, once (3.0), the passthrough and the time zone; each keeps whatever goes wrong in it)
     m = re.search(r'if self\.waitForAbort\(60\):\s+break\s+threading\.Thread\(target=(\w+), daemon=True\)\.start\(\)',
                   body)
     pf = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'proposals']
-    first = ast.unparse(pf[0].body[0]) if pf and pf[0].body else ''
-    check(m is not None and m.group(1) == 'proposals' and first == 'propose_passthrough()',
+    asked = [ast.unparse(n) for n in pf[0].body] if pf else []
+    check(m is not None and m.group(1) == 'proposals' and
+          asked == ['propose_skin()', 'propose_passthrough()', 'propose_clock_zone()'],
           'service.py: started in its own thread once a minute, right after the wait')
 
     # ---- the strings
