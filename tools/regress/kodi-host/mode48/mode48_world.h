@@ -302,6 +302,7 @@ public:
   virtual bool DoubledMode(RESOLUTION base, bool ntsc, RESOLUTION_INFO& made) const = 0;
   virtual int DoubledModeOutcome() const = 0;
   virtual bool StereoIsTold(RESOLUTION res) const = 0;
+  bool TakesDVTiming(const RESOLUTION_INFO&) const { return true; } // (output/dvraster_test.cpp has it)
 };
 namespace KODI::WINDOWING::GBM
 {
