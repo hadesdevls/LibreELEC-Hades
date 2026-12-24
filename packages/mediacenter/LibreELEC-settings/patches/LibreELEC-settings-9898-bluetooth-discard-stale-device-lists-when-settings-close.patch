@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 17:09:17 +0000
+Subject: [PATCH] bluetooth: discard stale device lists when settings close
+
+A BlueZ lookup can finish after the settings window closes. A shutdown
+trace in issue 74 ends in ControlList.reset after get_devices failed.
+The logging wrapper returns None in this case. Treating it as an empty
+list discards good data and uses a control from before the query.
+
+Keep the window alive, acquire the list only after the last reply and
+check the adapter, the window and Kodi's abort request again. Keep the
+previous entries on a failed lookup. A successful empty reply still
+clears the list.
+---
+ resources/lib/modules/bluetooth.py | 75 +++++++++++++++++--------------
+ 1 file changed, 40 insertions(+), 35 deletions(-)
+
+diff --git a/resources/lib/modules/bluetooth.py b/resources/lib/modules/bluetooth.py
+index 8529028..e258dcb 100644
+--- a/resources/lib/modules/bluetooth.py
++++ b/resources/lib/modules/bluetooth.py
+@@ -295,55 +295,60 @@ class bluetooth(modules.Module):
+ 
+         return round((ratio ** 1.8) * 100)
+ 
++    @staticmethod
++    def _current_window(window):
++        return (window is not None and window is getattr(oe, 'winOeMain', None)
++                and window.visible and not oe.xbmcm.abortRequested())
++
+     @log.log_function()
+     def discover_devices(self):
+-        if not hasattr(oe, 'winOeMain'):
+-            return
+-        if not oe.winOeMain.visible:
++        window = getattr(oe, 'winOeMain', None)
++        if not self._current_window(window):
+             return
+-        control_list = oe.winOeMain.getControl(int(oe.listObject['btlist']))
++
++        # BlueZ can reply after Kodi has closed or replaced the window. Keep
++        # the window alive and wait for the reply before borrowing a control.
++        adapter = self.dbusBluezAdapter
++        devices = None
+         if not dbus_bluez.system_has_bluez():
+-            oe.winOeMain.getControl(1301).setLabel(oe._(32346))
+-            control_list.reset()
+-            self.clear_list()
++            empty_label = 32346
+             log.log('exit_function (BT Disabled)', log.DEBUG)
+-            oe.winOeMain.setProperty('show_bt_label', 'true')
+-            return
+-        if self.dbusBluezAdapter is None:
+-            oe.winOeMain.getControl(1301).setLabel(oe._(32338))
+-            control_list.reset()
+-            self.clear_list()
+-            log.log('exit_function (No Adapter)', log.DEBUG)
+-            oe.winOeMain.setProperty('show_bt_label', 'true')
++        elif adapter is None or not dbus_bluez.adapter_get_powered(adapter):
++            empty_label = 32338
++            log.log('exit_function (No Adapter)' if adapter is None else
++                    'exit_function (No Adapter Powered)', log.DEBUG)
++        else:
++            devices = self.get_devices()
++            # The logging wrapper returns None on a failed query. Only an
++            # actual empty result can tell us that the devices disappeared.
++            if devices is None:
++                return
++            empty_label = 32339
++
++        if adapter != self.dbusBluezAdapter or not self._current_window(window):
+             return
+-        if not dbus_bluez.adapter_get_powered(self.dbusBluezAdapter):
+-            oe.winOeMain.getControl(1301).setLabel(oe._(32338))
++        if devices is not None:
++            self.dbusDevices = devices
++        control_list = window.getControl(int(oe.listObject['btlist']))
++        if not devices:
++            window.getControl(1301).setLabel(oe._(empty_label))
+             control_list.reset()
+             self.clear_list()
+-            oe.winOeMain.setProperty('show_bt_label', 'true')
+-            log.log('exit_function (No Adapter Powered)', log.DEBUG)
++            window.setProperty('show_bt_label', 'true')
+             return
+ 
+-        self.dbusDevices = self.get_devices()
+-        if self.dbusDevices:
+-            oe.winOeMain.clearProperty('show_bt_label')
+-            oe.winOeMain.getControl(1301).setLabel('')
+-            found_devices = frozenset(self.dbusDevices.keys())
+-            existing_devices = frozenset(self.listItems.keys())
+-            new_devices = found_devices - existing_devices
+-            deactivated_devices = existing_devices - found_devices
+-        else:
+-            control_list.reset()
+-            self.clear_list()
+-            oe.winOeMain.getControl(1301).setLabel(oe._(32339))
+-            oe.winOeMain.setProperty('show_bt_label', 'true')
+-            return
++        window.clearProperty('show_bt_label')
++        window.getControl(1301).setLabel('')
++        found_devices = frozenset(devices)
++        existing_devices = frozenset(self.listItems)
++        new_devices = found_devices - existing_devices
++        deactivated_devices = existing_devices - found_devices
+ 
+         selected_dbus_device = None
+         selected_item = control_list.getSelectedItem()
+         if selected_item:
+             selected_dbus_device = selected_item.getProperty('entry')
+-        for dbusDevice, device_properties in self.dbusDevices.items():
++        for dbusDevice, device_properties in devices.items():
+             dictProperties = {}
+             apName = device_properties.get('Name') or device_properties.get('Alias', '')
+             dictProperties['entry'] = dbusDevice
+@@ -373,7 +378,7 @@ class bluetooth(modules.Module):
+                         value = str(int(value))
+                     dictProperties[name] = value
+             if dbusDevice in new_devices:
+-                self.listItems[dbusDevice] = oe.winOeMain.addConfigItem(apName, dictProperties, oe.listObject['btlist'])
++                self.listItems[dbusDevice] = window.addConfigItem(apName, dictProperties, oe.listObject['btlist'])
+             else:
+                 if dbusDevice in self.listItems:
+                     self.listItems[dbusDevice].setLabel(apName)
