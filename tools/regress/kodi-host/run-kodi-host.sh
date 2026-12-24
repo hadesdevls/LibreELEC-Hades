@@ -1293,7 +1293,7 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       sdr_gamut) ff=$(ffinc) &&
                    sed -n '/^enum EShaderFormat$/,/^};/p' "$X/cores/VideoPlayer/VideoRenderers/VideoShaders/ShaderFormats.h" >"$D/shader_format.h" &&
                    sed -n '/^void BaseYUV2RGBGLSLShader::SetColParams(/,/^}/p' "$X/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp" >"$D/set_col_params.h" &&
-                   $CXX $SAN -isystem $ff -c $X/cores/VideoPlayer/VideoRenderers/VideoShaders/ConversionMatrix.cpp \
+                   $CXX $SAN -isystem $ff -I $X -c $X/cores/VideoPlayer/VideoRenderers/VideoShaders/ConversionMatrix.cpp \
                    -o $D/cm.o && $CXX ${WERR:-} -Wshadow $SAN -I $D -I $X -isystem $ff $S/ux/sdr_gamut_test.cpp $D/cm.o -o $D/t ;;
       sdr_gamut_src) cp $S/ux/sdr_gamut_src.py $D/t ;;
       subtitle_bars_src) cp $S/ux/subtitle_bars_src.py $D/t ;;
