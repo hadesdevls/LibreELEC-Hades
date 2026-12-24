@@ -4304,6 +4304,14 @@ MUTANTS = [
     m('audio-place-wait-as-zeros', AAE,
       [('      m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::PLACEWAIT);\n', '      {}\n')],
       {'audio-seek_raw': '-'}),
+    # Keep the negative cases bounded. Restoring the old zero step would allocate forever.
+    m('audio-pool-short-as-one-ms', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp',
+      [('      requested *= format.m_sampleRate;', '      requested *= scaledFrames;')],
+      {'audio-units': 2}),
+    m('audio-pool-missing-duration', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp',
+      [('    if (!std::isfinite(ms) || ms < MIN_RAW_MS)\n      return 0;',
+        '    if (!std::isfinite(ms) || ms < MIN_RAW_MS)\n      return 5;')],
+      {'audio-units': 2}),
     # (1.3.1: the samples out of atempo end where the frame it gave ends; put back, every buffer through atempo is
     # stamped a frame early, 50 ms)
     m('audio-atempo-out-from-the-first-sample', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp',
