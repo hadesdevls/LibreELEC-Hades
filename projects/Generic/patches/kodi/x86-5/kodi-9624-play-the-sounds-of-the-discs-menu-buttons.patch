@@ -1,0 +1,579 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 07:30:19 +0000
+Subject: [PATCH] [Hades][Bluray] Play the sounds of the disc's menu buttons
+
+A Blu-ray disc can carry sounds for the buttons of its menus, played as one
+is chosen or pressed. The event of libbluray was handled, the sound read
+from the disc, and nothing done with it.
+
+It now goes to the audio engine as a sound of the content, a new kind next
+to those of the interface: made from samples in memory, mixed with the audio
+of the disc also under the default of "Play GUI sounds" (only when nothing
+plays), at its own level under the volume of the program.
+
+- "Never" leaves them out too, which gives an off switch without another
+  setting; the help of the setting says so.
+- A stream in passthrough goes out as it is, and nothing can be mixed in.
+  The sounds are left out then: decoding the audio for them would open the
+  output again at each change, with the gap that receivers make.
+- The audio of a menu often ends while its picture stays. A sound does not
+  wait for a stream that has nothing to give: after 80 ms it goes out alone.
+- One at a time, the last; the one before is faded out in 5 ms.
+- One that would come more than half a second after its key is left out.
+
+The sounds are read once, as the menu opens; a disc without them is asked
+once.
+---
+ .../resources/strings.po                      |   6 +
+ system/settings/settings.xml                  |   2 +-
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 145 +++++++++++++++++-
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  15 ++
+ .../Engines/ActiveAE/ActiveAESound.cpp        |   1 +
+ .../Engines/ActiveAE/ActiveAESound.h          |  16 ++
+ xbmc/cores/AudioEngine/Interfaces/AE.h        |  28 ++++
+ .../DVDInputStreams/DVDInputStreamBluray.cpp  |  47 ++++--
+ .../DVDInputStreams/DVDInputStreamBluray.h    |   7 +
+ 9 files changed, 249 insertions(+), 18 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index fd828789805e06d8378fa3b6a835b9da5f6ef514..3875935268792c30b41aa61d7b33f4d68a2468ef 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -32189,6 +32189,12 @@ msgctxt "#66341"
+ msgid "That permission is only given with the remote control of the TV"
+ msgstr ""
+ 
++#. Hades: help of the setting "Play GUI sounds" (34120). The names in quotes are the choices of that setting (34121 and 34123)
++#: system/settings/settings.xml
++msgctxt "#66480"
++msgid "Configure how interface sounds are handled, such as menu navigation and important notifications. The sounds that a Blu-ray disc has for its own menu are played with the disc, unless this is \"Never\" or the audio of the disc goes out in passthrough, which nothing can be mixed into."
++msgstr ""
++
+ #. Hades: Notice after "Remove safely" (#13420) on a removable drive, when it could not be unmounted. The name of the drive is above.
+ #: xbmc/storage/MediaManager.cpp
+ msgctxt "#66630"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index e1496f8fa7daa7b6a81cc60614679ad582027ebf..18371a7d548a3c47fda92aa0d7258950e5e51428 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -6961,7 +6961,7 @@
+         </setting>
+       </group>
+       <group id="2" label="15108">
+-        <setting id="audiooutput.guisoundmode" type="integer" label="34120" help="36373">
++        <setting id="audiooutput.guisoundmode" type="integer" label="34120" help="66480">
+           <level>0</level>
+           <default>1</default> <!-- AE_SOUND_IDLE -->
+           <constraints>
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 79994c4ac1914aa4549e6d4e62074540bb074840..34debbfcdd9f88b560ed0fc4effe2a8af5eba4e9 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -59,6 +59,12 @@ constexpr float MIN_WATER_LEVEL_RESAMPLE = 0.1f; // min buffer time in resample
+ constexpr float BUFFER_LEVEL_INCREMENT = 0.0001f; // increment step for ramp-up
+ constexpr double MAX_BUFFER_TIME = 0.1; // max time of a buffer in seconds;
+ constexpr double MAX_LATE_START_MS = 500.0; // late start of audio left to the player's clock
++// Hades: the sounds of the menu of a disc (IAE::MakeContentSound()): the time one waits for the
++// stream it would be mixed with before it goes out by itself, the time after which it no longer
++// goes with what was pressed and is left out, and the longest one taken
++constexpr std::chrono::milliseconds CONTENT_SOUND_ALONE{80};
++constexpr std::chrono::milliseconds CONTENT_SOUND_LATE{500};
++constexpr unsigned int CONTENT_SOUND_MAX_S = 30;
+ 
+ // Hades: the longest a passthrough stream waits for the sink to give back a pause of the silence
+ // pool in the middle of a correction (SyncStream()): about the length of the pool
+@@ -1410,7 +1416,9 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+         case CActiveAEDataProtocol::PLAYSOUND:
+           CActiveAESound *sound;
+           sound = SoundFromMessage(*msg);
+-          if (sound)
++          if (sound && sound->IsContent())
++            PlayContentSound(sound);
++          else if (sound)
+           {
+             if (m_settings.guisoundmode == AE_SOUND_OFF ||
+                (m_settings.guisoundmode == AE_SOUND_IDLE && !m_streams.empty()))
+@@ -2249,6 +2257,12 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+         (*it)->SetConverted(false);
+       }
+     }
++    // Hades: ... and those of what plays, which are also mixed while a stream runs
++    for (CActiveAESound* sound : m_sounds)
++    {
++      if (sound->IsContent())
++        sound->SetConverted(false);
++    }
+     m_sounds_playing.clear();
+   }
+ 
+@@ -4161,7 +4175,7 @@ bool CActiveAE::RunStages()
+     if (m_mode != MODE_RAW)
+     {
+       CSampleBuffer *out = NULL;
+-      if (!m_sounds_playing.empty() && m_streams.empty())
++      if (SoundsGoOutAlone())
+       {
+         if (m_silenceBuffers && !m_silenceBuffers->m_freeSamples.empty())
+         {
+@@ -5367,6 +5381,71 @@ CActiveAE::SyncResult CActiveAE::SyncStream(CActiveAEStream* stream)
+   return sync;
+ }
+ 
++void CActiveAE::PlayContentSound(CActiveAESound* sound)
++{
++  // (Never: no sound but that of the video itself)
++  if (m_settings.guisoundmode == AE_SOUND_OFF)
++    return;
++
++  // Passthrough goes out as the disc has it: there is no sound here to mix another one into.
++  // Decoding it for a click of a menu would open the output again, twice, with the silence that
++  // receivers make at each change. A player does the same with its mixing of the sounds of the disc
++  // turned off, which is how it gives the bitstream as it is.
++  if (m_mode == MODE_RAW)
++  {
++    if (!m_contentSoundRawTold)
++    {
++      m_contentSoundRawTold = true;
++      CLog::Log(LOGINFO, "ActiveAE - the sounds of the menu of the disc are not played: its audio "
++                         "goes out in passthrough, which nothing can be mixed into");
++    }
++    return;
++  }
++
++  // One at a time, the last: the one before goes in some milliseconds, not in a step
++  const int fade = static_cast<int>(m_internalFormat.m_sampleRate / 200);
++  std::erase_if(m_sounds_playing, [](const SoundState& state)
++                { return state.sound->IsContent() && state.samples_played == 0; });
++  for (SoundState& state : m_sounds_playing)
++  {
++    if (state.sound->IsContent() && !state.fading)
++      state.fading = fade;
++  }
++  m_sounds_playing.push_back({sound, 0});
++  m_extTimeout = 0ms;
++  m_state = AE_TOP_CONFIGURED_PLAY;
++}
++
++bool CActiveAE::SoundsGoOutAlone()
++{
++  if (m_sounds_playing.empty())
++    return false;
++  if (m_streams.empty())
++    return true;
++
++  // Hades: a sound of the menu of a disc does not wait for a stream that has nothing to give: the
++  // audio of a menu that ended while its picture stays, or a pause. Once it began without the
++  // stream, it goes on without it.
++  if (std::any_of(m_streams.begin(), m_streams.end(),
++                  [](const CActiveAEStream* stream)
++                  {
++                    return !stream->m_paused && stream->m_processingBuffers &&
++                           !stream->m_processingBuffers->m_outputSamples.empty();
++                  }))
++    return false;
++
++  bool alone = false;
++  for (SoundState& state : m_sounds_playing)
++  {
++    if (!state.sound->IsContent())
++      continue;
++    if (!state.alone && state.sound->SinceAsked() >= CONTENT_SOUND_ALONE)
++      state.alone = true;
++    alone = alone || state.alone;
++  }
++  return alone;
++}
++
+ void CActiveAE::MixSounds(CSoundPacket &dstSample)
+ {
+   if (m_sounds_playing.empty())
+@@ -5380,6 +5459,13 @@ void CActiveAE::MixSounds(CSoundPacket &dstSample)
+   std::list<SoundState>::iterator it;
+   for (it = m_sounds_playing.begin(); it != m_sounds_playing.end(); )
+   {
++    // Hades: (kept waiting, by an output that was opening for example)
++    if (it->sound->IsContent() && it->samples_played == 0 &&
++        it->sound->SinceAsked() > CONTENT_SOUND_LATE)
++    {
++      it = m_sounds_playing.erase(it);
++      continue;
++    }
+     if (!it->sound->IsConverted())
+       ResampleSound(it->sound);
+     // Hades: a sound is mixed into a packet of the format that it was converted for. Mixed into
+@@ -5417,6 +5503,9 @@ void CActiveAE::MixSounds(CSoundPacket &dstSample)
+     }
+     int available_samples = it->sound->GetSound(false)->nb_samples - it->samples_played;
+     int mix_samples = std::min(max_samples, available_samples);
++    // Hades: another sound of the disc took the place of this one (PlayContentSound())
++    if (it->fading)
++      mix_samples = std::min(mix_samples, *it->fading);
+     int start = it->samples_played *
+                 av_get_bytes_per_sample(it->sound->GetSound(false)->config.fmt) *
+                 it->sound->GetSound(false)->config.channels /
+@@ -5428,6 +5517,14 @@ void CActiveAE::MixSounds(CSoundPacket &dstSample)
+       out = (float*)dstSample.data[j];
+       sample_buffer = (float*)(it->sound->GetSound(false)->data[j]+start);
+       int nb_floats = mix_samples * dstSample.config.channels / dstSample.planes;
++      if (it->fading)
++      {
++        const int values = dstSample.config.channels / dstSample.planes;
++        const float step = 200.0f / dstSample.config.sample_rate;
++        for (int k = 0; k < nb_floats; ++k)
++          out[k] += sample_buffer[k] * volume * std::min(1.0f, (*it->fading - k / values) * step);
++        continue;
++      }
+ #if defined(HAVE_SSE) && defined(__SSE__)
+       CAEUtil::SSEMulAddArray(out, sample_buffer, volume, nb_floats);
+ #else
+@@ -5437,9 +5534,12 @@ void CActiveAE::MixSounds(CSoundPacket &dstSample)
+     }
+ 
+     it->samples_played += mix_samples;
++    if (it->fading)
++      *it->fading -= mix_samples;
+ 
+     // no more frames, so remove it from the list
+-    if (it->samples_played >= it->sound->GetSound(false)->nb_samples)
++    if (it->samples_played >= it->sound->GetSound(false)->nb_samples ||
++        (it->fading && *it->fading <= 0))
+     {
+       it = m_sounds_playing.erase(it);
+       continue;
+@@ -7426,6 +7526,34 @@ IAE::SoundPtr CActiveAE::MakeSound(const std::string& file)
+   return {sound.release(), IAESoundDeleter(*this)};
+ }
+ 
++IAE::SoundPtr CActiveAE::MakeContentSound(std::span<const int16_t> samples,
++                                          unsigned int channels,
++                                          unsigned int sampleRate)
++{
++  if (channels < 1 || channels > 2 || sampleRate == 0 || samples.size() < channels ||
++      samples.size() / channels > CONTENT_SOUND_MAX_S * sampleRate)
++    return nullptr;
++
++  SampleConfig config{};
++  config.fmt = AV_SAMPLE_FMT_S16;
++  config.channels = static_cast<int>(channels);
++  config.sample_rate = static_cast<int>(sampleRate);
++  config.channel_layout = channels == 1 ? AV_CH_LAYOUT_MONO : AV_CH_LAYOUT_STEREO;
++  config.bits_per_sample = 16;
++
++  const int frames = static_cast<int>(samples.size() / channels);
++  auto sound = std::make_unique<CActiveAESound>("", this);
++  sound->SetContent();
++  // (StoreSound() copies them: it does not write to what it is given)
++  uint8_t* planes[1] = {reinterpret_cast<uint8_t*>(const_cast<int16_t*>(samples.data()))};
++  if (!sound->InitSound(true, config, frames) || !sound->StoreSound(true, planes, frames, 0))
++    return nullptr;
++
++  auto* registered = sound.get();
++  m_dataPort.SendOutMessage(CActiveAEDataProtocol::NEWSOUND, &registered, sizeof(registered));
++  return {sound.release(), IAESoundDeleter(*this)};
++}
++
+ void CActiveAE::FreeSound(IAESound *sound)
+ {
+   auto* released = static_cast<CActiveAESound*>(sound);
+@@ -7449,15 +7577,18 @@ void CActiveAE::StopSound(CActiveAESound *sound)
+  */
+ void CActiveAE::ResampleSounds()
+ {
+-  if ((m_settings.guisoundmode == AE_SOUND_OFF ||
+-      (m_settings.guisoundmode == AE_SOUND_IDLE && !m_streams.empty())) &&
+-      !m_aeGUISoundForce)
++  if (m_settings.guisoundmode == AE_SOUND_OFF && !m_aeGUISoundForce)
+     return;
+ 
++  // Hades: while a stream runs and the sounds of the interface wait for it to end, only those of
++  // what plays (PlayContentSound())
++  const bool contentOnly =
++      m_settings.guisoundmode == AE_SOUND_IDLE && !m_streams.empty() && !m_aeGUISoundForce;
++
+   std::vector<CActiveAESound*>::iterator it;
+   for (it = m_sounds.begin(); it != m_sounds.end(); ++it)
+   {
+-    if (!(*it)->IsConverted())
++    if (!(*it)->IsConverted() && (!contentOnly || (*it)->IsContent()))
+     {
+       ResampleSound(*it);
+       // only do one sound, then yield to main loop
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index c1e5560ca09eabb368d5a9fdcc9bcc885192137a..9646e3e1b9c459611ded682d2fbb27a5bf9ef660 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -27,7 +27,9 @@
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <optional>
+ #include <queue>
++#include <span>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -364,6 +366,9 @@ public:
+ 
+   /* returns a new sound object */
+   IAE::SoundPtr MakeSound(const std::string& file) override;
++  IAE::SoundPtr MakeContentSound(std::span<const int16_t> samples,
++                                 unsigned int channels,
++                                 unsigned int sampleRate) override;
+ 
+   void EnumerateOutputDevices(AEDeviceList &devices, bool passthrough) override;
+   //! Hades: the output of the display that Kodi uses (INTERNAL::OutputOfTheDisplay()), for the
+@@ -601,6 +606,10 @@ protected:
+   //! positive, the sound ahead); none without a time
+   std::optional<double> StartError(CActiveAEStream* stream);
+ 
++  //! Hades: puts a sound of what plays (IAE::MakeContentSound()) among those that sound, or not
++  void PlayContentSound(CActiveAESound* sound);
++  //! Hades: whether the sounds go out over silence: no stream has anything to mix them with
++  bool SoundsGoOutAlone();
+   void ResampleSounds();
+   bool ResampleSound(CActiveAESound *sound);
+   void MixSounds(CSoundPacket &dstSample);
+@@ -739,6 +748,10 @@ protected:
+   {
+     CActiveAESound *sound;
+     int samples_played;
++    //! Hades: a sound of what plays (IAE::MakeContentSound()) that began to go out over silence
++    bool alone{false};
++    //! ... and the samples it has left while it is faded out, as another one took its place
++    std::optional<int> fading{};
+   };
+   std::list<SoundState> m_sounds_playing;
+   std::vector<CActiveAESound*> m_sounds;
+@@ -761,6 +774,8 @@ protected:
+   // Hades: a GUI sound whose samples did not fit the packet they were to be mixed into was told of
+   // in the log (MixSounds())
+   bool m_soundMismatchTold{false};
++  // Hades: a sound of what plays was not played over passthrough, told once in the log
++  bool m_contentSoundRawTold{false};
+ 
+   float m_targetBufferLevel{0.0f};
+   float m_initialTargetBufferLevel{0.0f};
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESound.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESound.cpp
+index a4edc0e134fe8f8a192cf5884b29bb0177476cb8..836afa0297e30aaf041d149c1726f787e95533d3 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESound.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESound.cpp
+@@ -41,6 +41,7 @@ CActiveAESound::~CActiveAESound()
+ 
+ void CActiveAESound::Play()
+ {
++  m_asked = std::chrono::steady_clock::now();
+   m_activeAE->PlaySound(this);
+ 
+ }
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESound.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESound.h
+index 69fac022bf5a7aa19c3e8b3b9860edb2ab9e49f3..0f09e08e83774612aaab109db79f621c3e428b8d 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESound.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESound.h
+@@ -11,6 +11,9 @@
+ #include "cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h"
+ #include "cores/AudioEngine/Interfaces/AESound.h"
+ 
++#include <atomic>
++#include <chrono>
++
+ class DllAvUtil;
+ 
+ namespace XFILE
+@@ -51,6 +54,16 @@ public:
+   int GetFileSize() { return m_fileSize; }
+   bool IsSeekPossible() { return m_isSeekPossible; }
+ 
++  //! Hades: a sound of what plays, not of the interface (IAE::MakeContentSound())
++  void SetContent() { m_content = true; }
++  bool IsContent() const { return m_content; }
++  //! ... and how long ago it was last asked for (Play())
++  std::chrono::milliseconds SinceAsked() const
++  {
++    return std::chrono::duration_cast<std::chrono::milliseconds>(
++        std::chrono::steady_clock::now() - m_asked.load());
++  }
++
+   static int Read(void *h, uint8_t* buf, int size);
+   static int64_t Seek(void *h, int64_t pos, int whence);
+ 
+@@ -67,5 +80,8 @@ protected:
+   CSoundPacket *m_dst_sound;
+ 
+   bool m_isConverted;
++
++  bool m_content{false};
++  std::atomic<std::chrono::steady_clock::time_point> m_asked{};
+ };
+ }
+diff --git a/xbmc/cores/AudioEngine/Interfaces/AE.h b/xbmc/cores/AudioEngine/Interfaces/AE.h
+index 2480f66dc7c323bcb2340743099f1db981bad4b3..cfb846a8abd8e7996c255c206ac00f315140a1bb 100644
+--- a/xbmc/cores/AudioEngine/Interfaces/AE.h
++++ b/xbmc/cores/AudioEngine/Interfaces/AE.h
+@@ -11,9 +11,11 @@
+ #include "cores/AudioEngine/Utils/AEAudioFormat.h"
+ 
+ #include <cassert>
++#include <cstdint>
+ #include <list>
+ #include <map>
+ #include <memory>
++#include <span>
+ #include <utility>
+ #include <vector>
+ 
+@@ -206,6 +208,25 @@ public:
+    */
+   virtual SoundPtr MakeSound(const std::string& file) = 0;
+ 
++  /*!
++   * \brief Hades: creates an IAESound that belongs to what plays, not to the interface: the sound
++   *        that a Blu-ray disc has for the buttons of its menu
++   *
++   * It is mixed with the sound of the disc also where the sounds of the interface are only played
++   * when nothing plays, and at its own level, under the volume of the program. It is not played
++   * where the sounds of the interface are turned off ("Never"), nor while a stream goes out in
++   * passthrough, which nothing can be mixed into: the output is neither changed nor opened again
++   * for it. The one asked for last is the one heard.
++   *
++   * \param samples 16 bit samples, interleaved, which are copied
++   * \param channels the channels in them, 1 or 2
++   * \param sampleRate their rate, in Hz
++   * \return a new IAESound, or nullptr where there is nothing to play
++   */
++  virtual SoundPtr MakeContentSound(std::span<const int16_t> samples,
++                                    unsigned int channels,
++                                    unsigned int sampleRate);
++
+   /*!
+    * \brief Enumerate the supported audio output devices
+    *
+@@ -361,3 +382,10 @@ public:
+     m_iae->FreeSound(sound);
+   }
+ };
++
++inline IAE::SoundPtr IAE::MakeContentSound(std::span<const int16_t> samples,
++                                           unsigned int channels,
++                                           unsigned int sampleRate)
++{
++  return {};
++}
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+index c734c72551f0b2ae21ceb5d82aaf90716dca809a..7f4b8c81428265cdcec00ce4e48ab711729c2df7 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -23,6 +23,7 @@
+ #include "LangInfo.h"
+ #include "ServiceBroker.h"
+ #include "URL.h"
++#include "cores/AudioEngine/Interfaces/AESound.h"
+ #include "cores/VideoPlayer/MultiviewChoice.h"
+ #include "cores/VideoPlayer/MultiviewDisc.h"
+ #include "filesystem/BlurayCallback.h"
+@@ -68,6 +69,9 @@ namespace
+     a row, about 6 MB, is a disc that has gone rather than a damaged patch to play past */
+ constexpr unsigned int MAX_CONSECUTIVE_READ_ERRORS{1000};
+ 
++//! Hades: the rate of the sounds that a disc has for its menus (BLURAY_SOUND_EFFECT)
++constexpr unsigned int MENU_SOUND_RATE{48000};
++
+ #if defined(BD_HAVE_IMAGE_CACHE)
+ /*! Hades: an image that libbluray reads itself (bd_open_stream(): an image that is opened directly)
+     is read in aligned chunks of 64 KiB, the last of them kept (BLURAY_PLAYER_SETTING_IMAGE_CACHE),
+@@ -602,6 +606,7 @@ bool CDVDInputStreamBluray::Open()
+ void CDVDInputStreamBluray::Close()
+ {
+   FreeTitleInfo();
++  m_menuSounds.clear();
+ 
+   if(m_bd)
+   {
+@@ -629,6 +634,27 @@ void CDVDInputStreamBluray::Close()
+ #endif
+ }
+ 
++IAESound* CDVDInputStreamBluray::GetMenuSound(unsigned int id)
++{
++  const auto known = m_menuSounds.find(id);
++  if (known != m_menuSounds.end())
++    return known->second.get();
++
++  IAE* const audio = CServiceBroker::GetActiveAE();
++  if (!m_bd || !audio)
++    return nullptr;
++
++  // One that cannot be had is kept as such: the disc is not asked for it again at each key (a disc
++  // without sounds has no file for them, and libbluray would look for it each time)
++  IAE::SoundPtr& sound = m_menuSounds[id];
++  BLURAY_SOUND_EFFECT effect{};
++  if (bd_get_sound_effect(m_bd, id, &effect) > 0 && effect.samples)
++    sound = audio->MakeContentSound(
++        std::span(effect.samples, static_cast<size_t>(effect.num_frames) * effect.num_channels),
++        effect.num_channels, MENU_SOUND_RATE);
++  return sound.get();
++}
++
+ void CDVDInputStreamBluray::FreeTitleInfo()
+ {
+   if (m_titleInfo)
+@@ -1099,6 +1125,10 @@ void CDVDInputStreamBluray::ProcessEvent() {
+                 "only while the plane shows something",
+                 m_event.param != 0 ? "opened" : "closed");
+     m_menu = (m_event.param != 0);
++    // Hades: the sounds of its buttons are read as the menu opens, not at the first key (a pop-up
++    // menu that a film brings with it opens when it is asked for)
++    if (m_menu)
++      GetMenuSound(0);
+     if (!m_menu)
+       m_isInMainMenu = false;
+     else if (!m_popupMenu)
+@@ -1120,16 +1150,13 @@ void CDVDInputStreamBluray::ProcessEvent() {
+ 
+   case BD_EVENT_SOUND_EFFECT:
+   {
+-    BLURAY_SOUND_EFFECT effect;
+-    if (bd_get_sound_effect(m_bd, m_event.param, &effect) <= 0)
+-    {
+-      CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_SOUND_EFFECT {} not valid",
+-                m_event.param);
+-    }
+-    else
+-    {
+-      CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_SOUND_EFFECT {}", m_event.param);
+-    }
++    // (Hades: the sound that the disc has for its button that was chosen or pressed)
++    IAESound* sound = GetMenuSound(m_event.param);
++    CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_SOUND_EFFECT {}{}", m_event.param,
++              sound ? "" : " not valid");
++    if (sound)
++      sound->Play();
++    break;
+   }
+ 
+   case BD_EVENT_IG_STREAM:
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+index af92de505eef57fd65e1770cb6860c8ed76e38bc..111ba5e49c8a8132b775919b5e4ba2fa65528284 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+@@ -13,6 +13,7 @@
+ #include "BlurayStateSerializer.h"
+ #include "BlurayTitleTime.h"
+ #include "DVDInputStream.h"
++#include "cores/AudioEngine/Interfaces/AE.h"
+ #include "cores/VideoPlayer/DVDDemuxers/BlurayOffsetMetadata.h"
+ #include "filesystem/BlurayJava.h"
+ #include "filesystem/bluray/PlaylistStructure.h"
+@@ -488,6 +489,12 @@ protected:
+   uint32_t m_angle = 0;
+   bool m_menu = false;
+   bool m_isInMainMenu = false;
++
++  //! Hades: the sound that the disc has for a button of its menus (BD_EVENT_SOUND_EFFECT), or
++  //! nullptr; read from the disc once
++  IAESound* GetMenuSound(unsigned int id);
++  //! ... and those already asked for, by their number; empty for one that the disc does not have
++  std::map<unsigned int, IAE::SoundPtr> m_menuSounds;
+   //! The loaded menu is a pop-up menu. libbluray reports this only when it changes, also across
+   //! playlists.
+   bool m_popupMenu = false;
