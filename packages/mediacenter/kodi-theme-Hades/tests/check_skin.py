@@ -758,6 +758,13 @@ def check_scrolling(roots):
                       f"{call.get('content')} scrolls without the focus")
 
 
+def check_partial_rows(roots):
+    """The settings have rows and headings of different heights: a list of them must not end through the text of a row."""
+    lists = [c for root in roots for c in root.iter("control") if c.get("type") == "grouplist" and c.get("id") == "5"
+             and c.findtext("orientation") != "horizontal"]
+    check(len(lists) >= 4 and all(c.findtext("fadepartial") == "true" for c in lists), "a list of settings that cuts a row")
+
+
 def check_sliders(roots, media):
     """Kodi draws the knob of a slider as much higher than the slider as its picture is than the one of the line."""
     height = lambda name: int.from_bytes((media / name).read_bytes()[20:24], "big")
@@ -965,6 +972,10 @@ def exercise(tmp, estuary, system, before):
             for node in root.findall(f"default[@type='{kind}']/textureslidernib"):
                 node.text = "hades/dot.png"
         rejected(lambda: check_sliders(cut, skin / "media"))
+    check_partial_rows(roots)
+    cut = copy.deepcopy(roots)
+    next(e for root in cut for e in root.iter("fadepartial")).text = "false"
+    rejected(lambda: check_partial_rows(cut))
     check_scrolling(roots)
     check_conditions(skin / "xml")
     dead = tmp / "dead-condition"
