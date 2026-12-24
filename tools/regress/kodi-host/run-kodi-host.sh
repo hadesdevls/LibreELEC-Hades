@@ -2709,6 +2709,8 @@ stage_ux() {
     'Playback bar failures: 0/27' || return 1
   check_summary bar-place ux/bar_place 'the bar of the player pixel by pixel, and its slider where a seek will go' \
     $'Bar place failures: 0/27\nChanges caught: 6/6' || return 1
+  check_summary pointer-focus ux/pointer_focus 'the arrows of a remote after its pointer went over a button that they cannot reach' \
+    $'Pointer focus failures: 0/20\nChanges caught: 7/7' || return 1
   check_summary home-sources-mutants ux/home_sources_mutants '76 changes of the code that those checks must catch' \
     'Home source mutants caught: 76/76' || return 1
   # the Bluetooth logic of the LibreELEC settings add-on: bluetooth.py of its recipe (archive checked against
