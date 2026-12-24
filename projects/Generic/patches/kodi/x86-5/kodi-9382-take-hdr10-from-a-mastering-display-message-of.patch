@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Thu, 10 Dec 2026 00:48:29 +0000
+Subject: [PATCH] [Bluray] Take HDR10 from a mastering display message of 24
+ bytes or more
+
+A mastering display colour volume SEI message of fewer than the 24 bytes
+of its metadata, an empty one among them, set HDR10 for a playlist's
+stream that is neither PQ nor HLG. FFmpeg's decoder reads the metadata
+only from 24 bytes, so the scan of the same stream in a file gives it
+no HDR type. Such a message now sets nothing.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+(cherry picked from commit bdd3260d3f8df1710fc20208a1b0d3efd971a376)
+
+Hades: the same change; the size is checked on the message itself, as
+this tree's parser has no span of its payload.
+---
+ xbmc/filesystem/bluray/M2TSParser.cpp   | 5 +++--
+ xbmc/filesystem/test/TestM2TSParser.cpp | 7 +++++++
+ 2 files changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/filesystem/bluray/M2TSParser.cpp b/xbmc/filesystem/bluray/M2TSParser.cpp
+index 4519a1d83e754d6e7e389e718991da698eea7778..a448701080a4aa064f585a87341c81e174b7cb13 100644
+--- a/xbmc/filesystem/bluray/M2TSParser.cpp
++++ b/xbmc/filesystem/bluray/M2TSParser.cpp
+@@ -1741,10 +1741,11 @@ bool ParseSEI(const std::span<std::byte>& buffer, bool prefixSei, TSVideoStreamI
+     switch (payloadType)
+     {
+       // Not a content light level alone, which the scan of the same stream in a file takes for no
+-      // HDR type
++      // HDR type, nor a message of fewer than the 24 bytes of metadata FFmpeg's decoder reads
+       case SEI_PAYLOAD_MASTERING_DISPLAY_COLOUR_VOLUME:
+       {
+-        streamInfo->hdr10 = true;
++        if (std::min(payloadSize, length - offset) >= 24)
++          streamInfo->hdr10 = true;
+         break;
+       }
+       case SEI_PAYLOAD_UNREGISTERED:
+diff --git a/xbmc/filesystem/test/TestM2TSParser.cpp b/xbmc/filesystem/test/TestM2TSParser.cpp
+index b4b1903a47b75fe8f04831e4f81852d75458e003..e1cc017b138ec8f44ce9a9235edf9bf48789dc6f 100644
+--- a/xbmc/filesystem/test/TestM2TSParser.cpp
++++ b/xbmc/filesystem/test/TestM2TSParser.cpp
+@@ -718,6 +718,13 @@ TEST(TestM2TSParser, Hdr10MetadataIsAMasteringDisplayColourVolume)
+   EXPECT_TRUE(isHdr10({MasteringDisplayMessage()}));
+   EXPECT_TRUE(isHdr10({ContentLightLevelMessage(), MasteringDisplayMessage()}));
+   EXPECT_FALSE(isHdr10({ContentLightLevelMessage()}));
++
++  // nor one of fewer than the 24 bytes of metadata FFmpeg's decoder reads, empty or not
++  std::vector<uint8_t> shorter{MasteringDisplayMessage()};
++  shorter[1] = 23;
++  shorter.pop_back();
++  EXPECT_FALSE(isHdr10({shorter}));
++  EXPECT_FALSE(isHdr10({std::vector<uint8_t>{0x89, 0x00}}));
+ }
+ 
+ namespace
