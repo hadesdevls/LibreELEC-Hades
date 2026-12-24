@@ -10,7 +10,9 @@ metadata; issue #37: a TV applies trims only to a video mastered brighter than i
 the trials of a way of sending a signal (CWinSystemGbm::RunDVTrial()): one card in Dolby Vision, in HDR10+, and in
 the Dolby Vision of the 3D films (profile 20: IPT-PQ-c2, as profile 5). And three of 3D (3.0; views_3d()): a picture
 of its own for each eye, side by side with every pixel of each, side by side at half the width, and top and bottom at
-half the height. Runs at build time on the build host: x265 encodes, the rest is Python of this
+half the height. And two that are black from end to end, in SDR and in HDR10: what plays while a display is measured
+with a colour meter, whose colours Kodi draws in place of the picture (windowing/gbm/measure/Picture.h). Runs at
+build time on the build host: x265 encodes, the rest is Python of this
 directory and of the clips of "Check this setup" (hades-check: card.py, hevc.py, mkv.py, dovi.py), standard
 library only. Deterministic: the same bytes on every run.
 
@@ -80,6 +82,12 @@ FORMATS = [
     {"id": "dv20", "label": "Dolby Vision profile 20 trial", "file": "hades-trial-dv20.mkv",
      "width": 3840, "height": 2160, "bits": 10, "signal": "ipt", "matrix": 15, "transfer": 16,
      "primaries": 9, "dovi_profile": 20},
+    # (black: under the colours of a measurement with a colour meter. Its light is that of what is drawn over it, a tenth
+    # of the screen as bright as the master: by its own it would say that it gives none, which is what 0 means)
+    {"id": "metersdr", "label": "Black for a colour meter (SDR)", "file": "hades-meter-sdr.mkv", "width": 1920,
+     "height": 1080, "bits": 8, "signal": "sdr", "matrix": 1, "transfer": 1, "primaries": 1},
+    {"id": "meterhdr10", "label": "Black for a colour meter (HDR10)", "file": "hades-meter-hdr10.mkv", "width": 3840,
+     "height": 2160, "bits": 10, "signal": "pq", "matrix": 9, "transfer": 16, "primaries": 9, "light": (1000, 100)},
 ]
 
 # grid of 1920x1080 (as card.py): rectangles in grid pixels, multiples of 8, doubled at 3840x2160
@@ -183,6 +191,13 @@ def converter_card(grey=None, colour=None):
 def card_ipt():
     """... in IPT-PQ-c2, of full range"""
     return converter_card(grey_ipt, colour_ipt)
+
+
+METER_HOURS = 6  # longer than any measurement: the program that reads the meter ends before (hades-meter@.service)
+
+
+def meter_black(black):
+    return [("Black for a colour meter, hour %d of %d" % (k + 1, METER_HOURS), black, []) for k in range(METER_HOURS)]
 
 
 # skin, in % of the BT.709 signal at gamma 2.4: five of our own, from the lightest to the darkest, that every display
@@ -689,7 +704,8 @@ def make(f, pats, x265, out_dir, tmp):
     if f["signal"] in ("pq", "ipt"):
         # (of IPT, measured on the same picture coded as HDR10, as level1() of card.py)
         lights = [light(f, bg, rects) for _, bg, rects in (pats if f["signal"] == "pq" else converter_card())]
-        cll = (int(math.floor(max(l[0] for l in lights) + 0.5)), int(math.floor(max(l[1] for l in lights) + 0.5)))
+        cll = f.get("light") or (int(math.floor(max(l[0] for l in lights) + 0.5)),
+                                 int(math.floor(max(l[1] for l in lights) + 0.5)))
     if f["signal"] == "pq":
         mm = mastering_of(f)
         md = master_display(mm)
@@ -773,7 +789,8 @@ def all_patterns(fid):
         if f["id"] == fid and "eye" in f:
             return patterns_3d(f)
     return {"sdr": patterns_sdr, "dv81black": patterns_black, "converter": converter_card,
-            "hdr10plus": converter_card, "dv20": card_ipt}.get(fid, patterns_hdr)()
+            "hdr10plus": converter_card, "dv20": card_ipt, "metersdr": lambda: meter_black(grey_sdr(0)),
+            "meterhdr10": lambda: meter_black(grey_pq(0))}.get(fid, patterns_hdr)()
 
 
 def main():

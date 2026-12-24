@@ -36,7 +36,7 @@ import gen_patterns as g  # noqa: E402
 fails = 0
 # the peak of the mastering display of each format of HDR, in cd/m2: written here, not taken from gen_patterns.py
 PEAK = {"hdr10": 1000, "dv81": 1000, "dv81black": 4000, "converter": 1000, "hdr10plus": 1000,
-        "dv20": 1000}
+        "dv20": 1000, "meterhdr10": 1000}
 # the metadata of the HDR10+ card, written here too: 3840x2160 with two patches of 100 cd/m2 (BT.709) of each
 # primary, on 3 cd/m2: in 1/100000 of 10000 cd/m2, so 1000 for 100 cd/m2 and 30 for the ground
 # (and 10 at 1 %: the bars of 0 cd/m2 are less than that, and the ones of 1 cd/m2 come next)
@@ -172,8 +172,8 @@ def main():
     check(meta["hold_ms"] == g.HOLD_MS, "patterns.json: hold of %d ms" % meta["hold_ms"])
     made = {e["format"]: e for e in meta["formats"]}
     check(only or set(made) == {"sdr", "hdr10", "dv81", "dv81black", "converter", "hdr10plus", "dv20", "3dfull", "3dsbs",
-                                "3dtab"} and len(meta["formats"]) == 10,
-          "one file for each calibration format, the three trials and the three of 3D")
+                                "3dtab", "metersdr", "meterhdr10"} and len(meta["formats"]) == 12,
+          "one file for each calibration format, the three trials, the three of 3D and the two of a colour meter")
     check(sorted(made) == sorted(f["id"] for f in g.FORMATS if not only or f["id"] in only),
           "patterns.json lists %s" % ", ".join(sorted(made)))
     for f in g.FORMATS:
@@ -193,6 +193,14 @@ def main():
             subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, "converter_test.py"),
                             a.ffmpeg, path] + (["ipt"] if f["id"] == "dv20" else []), check=True)
         pats = g.all_patterns(f["id"])
+        if f["id"] in ("metersdr", "meterhdr10"):
+            # (written here: the black of each signal and nothing else, whatever gen_patterns.py says)
+            black = [64, 512, 512] if f["bits"] > 8 else [16, 128, 128]
+            check(e["file"] == {"metersdr": "hades-meter-sdr.mkv", "meterhdr10": "hades-meter-hdr10.mkv"}[f["id"]] and
+                  len(e["chapters"]) >= 6 and all(c["background"] == black and not c["regions"] for c in e["chapters"]),
+                  "%s: black from end to end, for six hours or more, at the path Kodi plays" % f["id"])
+            check(f["signal"] != "pq" or (e["max_cll"], e["max_fall"]) == (1000, 100),
+                  "%s: it says how bright what is drawn over it is" % f["id"])
         n = len(pats)
         check(len(e["chapters"]) == n, "%s: %d patterns" % (f["id"], n))
 
@@ -312,8 +320,11 @@ def main():
                 break
             name, bg, rects = pats[min(k, n - 1)]
             if mutate and min(k, n - 1) == min(2, n - 1):
-                r0, v0 = rects[0]
-                rects = [(r0, (v0[0] + 1, v0[1], v0[2]))] + rects[1:]
+                if rects:
+                    r0, v0 = rects[0]
+                    rects = [(r0, (v0[0] + 1, v0[1], v0[2]))] + rects[1:]
+                else:
+                    bg = (bg[0] + 1,) + tuple(bg[1:])
             if len(pic) != size or pic != b"".join(g.planes(f, bg, rects)):
                 wrong.append(k)
             if view and len(pic) == size:
