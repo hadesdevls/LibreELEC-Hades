@@ -3177,6 +3177,121 @@ int main(void)
   }
 #endif
 
+#if defined(DVBRIDGE_COVER_REACH) && defined(DVBRIDGE_DV_COVER_SUBTITLES)
+  // 14f. (3.0) how far the area goes over a bar with something drawn in it: to the end of its line, not to the end of
+  // the bar, and without a change of the area for each line (dvbridge_candidate_cover_reach())
+  {
+    // how far a rectangle reaches into the bars above and below
+    static const struct
+    {
+      unsigned margins[4];
+      int box[4];
+      unsigned top, bottom;
+    } boxes[] = {
+        {{0, 0, 280, 280}, {900, 1900, 2900, 1960}, 0, 80},
+        {{0, 0, 280, 280}, {900, 200, 2900, 260}, 80, 0},
+        {{0, 0, 280, 280}, {900, 1700, 2900, 1880}, 0, 0},
+        {{0, 0, 280, 280}, {0, 0, 3840, 2160}, 280, 280},
+        {{0, 0, 280, 280}, {0, -40, 3840, 2300}, 280, 280},
+        {{0, 0, 280, 280}, {900, 1960, 900, 2000}, 0, 0},
+        {{480, 480, 0, 0}, {300, 1960, 3500, 2060}, 0, 0},
+    };
+    int ok = 1;
+    char line[512];
+    for (unsigned i = 0; i < sizeof(boxes) / sizeof(*boxes); ++i)
+    {
+      unsigned reach[4] = {9, 9, 9, 9};
+      dvbridge_cover_reach(boxes[i].margins, boxes[i].box, reach);
+      ok &= !reach[0] && !reach[1] && reach[2] == boxes[i].top && reach[3] == boxes[i].bottom;
+    }
+    Check(ok, "level 5, how far a box reaches into the bars: the rows above and below, within the raster; never the "
+              "bars at the sides");
+    struct dvbridge_context* ctx = dvbridge_create();
+    struct md d = NewMetadata();
+    AddL1(&d, 62, 1000, 3000);
+    AddL5(&d, 0, 0, 0, 0);
+    const unsigned M = DVBRIDGE_DV_COVER_MEASURED, S = DVBRIDGE_DV_COVER_SUBTITLES, G = DVBRIDGE_DV_COVER_GUESS;
+    const double s = 1000000.0;
+    // (time in seconds; what: 1 a line in the bottom bar down to row 1880 + rows, 2 the OSD over all of it with that
+    // line, 3 the OSD alone, 4 the OSD supposed (not measured yet), 0 nothing; the bottom offset to be sent)
+    static const struct
+    {
+      double t;
+      int what;
+      unsigned rows, bottom;
+      const char* say;
+    } steps[] = {
+        {0.00, 0, 0, 280, "nothing drawn: the film's area"},
+        {1.00, 1, 100, 152, "a line down to 100 rows in the bar: taken out to it, the rest of the bar left out"},
+        {1.04, 1, 88, 152, "... one without a descending letter: the same area"},
+        {4.00, 0, 0, 280, "over 2 s after it: let go"},
+        {5.00, 1, 82, 152, "a second line, shorter: the bar is held from here, at the furthest of the two"},
+        {8.00, 0, 0, 152, "between the lines: as they left it"},
+        {9.00, 1, 82, 152, "a third: no change"},
+        {12.00, 1, 160, 88, "one of two rows, further down: out to it"},
+        {15.00, 0, 0, 88, "... and it stays there between the lines"},
+        {16.00, 1, 84, 88, "a short one again: no change"},
+        {17.00, 2, 84, 0, "the OSD over all of the bar: the whole bar"},
+        {18.00, 1, 84, 0, "the OSD gone, a line still there: held 2 s, as anything drawn"},
+        {19.10, 1, 84, 88, "... and back to the lines after them"},
+        {20.00, 0, 0, 88, "between the lines"},
+        {21.00, 4, 0, 0, "the OSD supposed, not measured yet: the whole bar"},
+        {21.04, 1, 84, 88, "measured, and it was a line: back at once"},
+        {52.00, 0, 0, 280, "over 30 s without a line: the film's area"},
+        {53.00, 1, 84, 184, "a line after that: out to it, not to the furthest of those before"},
+        {54.00, 1, 250, 0, "a line that leaves less than a step of the bar: the whole bar"},
+    };
+    ok = 1;
+    for (unsigned i = 0; i < sizeof(steps) / sizeof(*steps); ++i)
+    {
+      const struct dvbridge_geometry scope = {3840, 1600, 0, 280, 3840, 1600};
+      struct dvbridge_candidate* c = dvbridge_prepare(ctx, d.m, d.size, steps[i].t * s, scope, false);
+      const int w = steps[i].what;
+      const unsigned reach[4] = {0, 0, 0, w == 1 ? steps[i].rows : w ? 280 : 0};
+      const unsigned subs[4] = {0, 0, 0, w == 1 || w == 2 ? steps[i].rows : 0};
+      const unsigned cover = w == 1 || w == 2 ? M | 8 | 8 * S : w == 3 ? M | 8 : w == 4 ? G | 8 : 0;
+      int done = c && (!cover || dvbridge_candidate_cover_reach(c, cover, reach, subs));
+      const struct frame f = Read(c);
+      done = done && Full(&f) && f.hasL5 && dvbridge_commit(ctx, c);
+      dvbridge_candidate_destroy(c);
+      const int right = done && f.l5[2] == 280 && f.l5[3] == steps[i].bottom;
+      snprintf(line, sizeof line, "level 5, the area to the end of the line in a bar, %.2f s: %s (bottom %u; want %u)",
+               steps[i].t, steps[i].say, f.l5[3], steps[i].bottom);
+      Check(right, line);
+      ok &= right;
+    }
+    Check(ok, "level 5, the area to the end of the line in a bar: one area for lines of the same rows, the furthest of "
+              "them while they keep coming, the whole bar only for what fills it");
+    // twenty lines of one and two rows, one every 3 s: the area changes at most three times (it opens, is held from the
+    // second, and goes out once to the two rows)
+    unsigned last = 280, times = 0;
+    dvbridge_destroy(ctx);
+    ctx = dvbridge_create();
+    for (int i = 0; i < 20 * 72; ++i)
+    {
+      const struct dvbridge_geometry scope = {3840, 1600, 0, 280, 3840, 1600};
+      struct dvbridge_candidate* c = dvbridge_prepare(ctx, d.m, d.size, i * s / 24.0, scope, false);
+      const int number = i / 72, shown = i % 72 < 40;
+      const unsigned rows = (number % 3 == 2 ? 150u : 84u) + (unsigned)(number % 4) * 3u;
+      const unsigned reach[4] = {0, 0, 0, shown ? rows : 0};
+      if (c && shown)
+        dvbridge_candidate_cover_reach(c, M | 8 | 8 * S, reach, reach);
+      const struct frame f = Read(c);
+      if (c)
+        dvbridge_commit(ctx, c);
+      dvbridge_candidate_destroy(c);
+      if (f.l5[3] != last)
+        ++times;
+      last = f.l5[3];
+    }
+    snprintf(line, sizeof line, "level 5, twenty lines of one and two rows in a bar, one every 3 s: the area changes %u "
+             "times (want 1 to 3), and ends at %u (want 88)", times, last);
+    Check(times >= 1 && times <= 3 && last == 88, line);
+    Free(&d);
+    dvbridge_destroy(ctx);
+  }
+#endif
+
 #ifdef DVBRIDGE_BLACK_STEP
   BlackStepTests();
 #endif

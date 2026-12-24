@@ -877,7 +877,8 @@ static void CoverPart(struct gl* g, const struct picture* p)
       g_picture = NULL;
       unsigned measuredL5[4];
       memcpy(measuredL5, sent, sizeof measuredL5);
-      const unsigned measured = (sent[2] == 0 ? 4u : 0u) | (sent[3] == 0 ? 8u : 0u);
+      // (the bars it takes in, as far as the GUI goes into them: less than the margins of the film)
+      const unsigned measured = (sent[2] < margins[2] ? 4u : 0u) | (sent[3] < margins[3] ? 8u : 0u);
       // where the composite drew: the pixels that differ from the frame with nothing drawn
       int ext[4] = {W, H, 0, 0};
       if (ci)
@@ -915,10 +916,18 @@ static void CoverPart(struct gl* g, const struct picture* p)
       ok &= GuiFrame(g, p, gui, w, h, DVBRIDGE_COVER_BOX, NULL, part, NULL);
       unsigned boxL5[4];
       memcpy(boxL5, sent, sizeof boxL5);
+      // (the tiles of the mask are 16 pixels of the GUI, 32 rows of the raster for one of 1920x1080, and the blocks of
+      // the measurement 16 rows: the area of the box holds the measured one, and goes two steps of 32 rows further at
+      // most)
+      int same = 1;
+      for (int e = 0; e < 4; ++e)
+        same &= boxL5[e] <= measuredL5[e] && (measuredL5[e] - boxL5[e] <= 64 || !boxL5[e]) &&
+                (boxL5[e] < margins[e]) == (measuredL5[e] < margins[e]);
       snprintf(line, sizeof line, "cover, GUI %dx%d, %s: the frame packed with the box of the mask sends the level 5 "
-               "block of the frame measured (%u %u %u %u; measured %u %u %u %u)", w, h, cases[ci].what, boxL5[0],
-               boxL5[1], boxL5[2], boxL5[3], measuredL5[0], measuredL5[1], measuredL5[2], measuredL5[3]);
-      Check(ok && !memcmp(boxL5, measuredL5, sizeof boxL5), line);
+               "block of the frame measured, or up to two steps of its area more (%u %u %u %u; measured %u %u %u %u)", w,
+               h, cases[ci].what, boxL5[0], boxL5[1], boxL5[2], boxL5[3], measuredL5[0], measuredL5[1], measuredL5[2],
+               measuredL5[3]);
+      Check(ok && same, line);
       if (!ci)
       {
         // nothing drawn: the bytes of a frame with nothing drawn over it

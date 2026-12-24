@@ -266,6 +266,8 @@ static void Pattern(GLuint fbo, int k, const unsigned m[4])
 }
 
 // the edges beyond the margins where the picture read back has something drawn over it (alpha not 2)
+// (and how many rows into the bar above and the one below it goes, counted from the picture: g_cpuReach)
+static unsigned g_cpuReach[2];
 static unsigned CpuEdges(GLuint fbo, float* floats, const unsigned m[4])
 {
   glBindFramebuffer(GL_FRAMEBUFFER, fbo);
@@ -273,11 +275,18 @@ static unsigned CpuEdges(GLuint fbo, float* floats, const unsigned m[4])
   glReadPixels(0, 0, W, H, GL_RGBA, GL_FLOAT, floats);
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
   unsigned e = 0;
+  g_cpuReach[0] = g_cpuReach[1] = 0;
   for (int y = 0; y < H; ++y)
     for (int x = 0; x < W; ++x)
       if (floats[((size_t)y * W + x) * 4 + 3] != 2.0f)
+      {
         e |= (x < (int)m[0] ? 1u : 0u) | (x >= W - (int)m[1] ? 2u : 0u) | (y < (int)m[2] ? 4u : 0u) |
              (y >= H - (int)m[3] ? 8u : 0u);
+        if (y < (int)m[2] && m[2] - (unsigned)y > g_cpuReach[0])
+          g_cpuReach[0] = m[2] - (unsigned)y;
+        if (y >= H - (int)m[3])
+          g_cpuReach[1] = (unsigned)y + 1 - (unsigned)(H - (int)m[3]);
+      }
   return e;
 }
 
@@ -921,12 +930,16 @@ static void FramesPart(struct gl* g, struct picture* pictures, unsigned count)
         const int ok = ComposedFrame(g, &pictures[i], kinds[ki], &hash, l5, &id, &refresh, &cpu);
         const int sourceWay = ok && dvbridge_render_source(g->renderer, NULL);
         // what the level 5 block should say: the film's active area, taken out on each edge that something was
-        // drawn beyond (CPU), where it has bars
+        // drawn beyond (CPU), where it has bars: over the bars above and below, as far as what is drawn there goes and
+        // 8 rows more, in steps of 32 rows; the whole bar where less than a step of it would be left
         unsigned margins[4] = {0};
         dvbridge_active_area(dvbridge_render_candidate(g->renderer), margins);
         unsigned want[4];
         for (int j = 0; j < 4; ++j)
-          want[j] = cpu >> j & 1 ? 0 : margins[j];
+        {
+          const unsigned area = j < 2 ? margins[j] : (g_cpuReach[j - 2] + 8 + 31) / 32 * 32;
+          want[j] = !(cpu >> j & 1) ? margins[j] : area + 32 > margins[j] ? 0 : margins[j] - area;
+        }
         ++frames;
         const int right = ok && !memcmp(want, l5, sizeof(want));
         wrong += !right;
@@ -940,7 +953,7 @@ static void FramesPart(struct gl* g, struct picture* pictures, unsigned count)
   }
   Check(frames > 0 && wrong == 0,
         "every frame with something drawn over it is presented, and its level 5 block is the film's taken out to "
-        "the edges that something is drawn beyond (read back from the packed bytes)");
+        "what is drawn beyond its edges (read back from the packed bytes)");
 
   // in a stream: an OSD strip over the bottom bar for 6 frames, then nothing for 3 s of film; what is sent, read
   // back from the packed bytes: the edge stays taken out for 2 s after the last frame drawn over, the metadata id

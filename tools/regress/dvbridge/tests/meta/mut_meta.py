@@ -90,17 +90,37 @@ MUTANTS = [
     ('ser-cover-measure-keeps-guess', D + 'dvbridge_metadata.h',
      [('    if (cover & DVBRIDGE_DV_COVER_MEASURED)\n        memset(d->guessed_until, 0, sizeof(d->guessed_until));\n',
        '')],
-     'serializer', '5', 'a measurement of what is drawn does not let go of the edges supposed before it: the bars '
+     'serializer', '7', 'a measurement of what is drawn does not let go of the edges supposed before it: the bars '
      'stay in the area 2 s after a subtitle inside the picture'),
     # (issue #40, 2.0: subtitles over a bar after a seek)
     ('ser-subtitles-not-rearmed', D + 'dvbridge_metadata.h',
      [('                rearm |= 1u << j;\n', '                rearm |= 0u;\n')],
      'serializer', '8', 'a seek lets the bar held for subtitles go and arms nothing: the first line after it is held '
      'as anything drawn, the bar let go 2 s after it and taken out again with the next line'),
+    # (how far the area goes over a bar with text in it: dvbridge_candidate_cover_reach())
+    ('ser-reach-whole-bar', D + 'dvbridge_metadata.h',
+     [('        drawn[j] = dvbridge_dv_reach(d->reach_drawn[j]);\n', '        drawn[j] = DVBRIDGE_DV_REACH_ALL;\n')],
+     'serializer', '-', 'the rule before: one line of text in a bar takes the whole bar into the area sent, and a display '
+     'that lifts the shadows inside the area lifts the black of all of it'),
+    ('ser-reach-no-steps', D + 'dvbridge_metadata.h',
+     [('    return (given + DVBRIDGE_DV_REACH_CLEAR + DVBRIDGE_DV_REACH_STEP - 1) / DVBRIDGE_DV_REACH_STEP *\n'
+       '           DVBRIDGE_DV_REACH_STEP;\n', '    return given;\n')],
+     'serializer', '-', 'the area goes to the last row drawn: it changes with every line that has a descending letter'),
+    ('ser-reach-not-kept', D + 'dvbridge_metadata.h',
+     [('                d->sub_reach[j] = DV_MAX(d->sub_reach[j], lines[j]);\n',
+       '                d->sub_reach[j] = lines[j];\n')],
+     'serializer', '-', 'a bar held for subtitles follows each line: the area changes between lines of one and two rows'),
+    ('ser-reach-osd-stays', D + 'dvbridge_metadata.h',
+     [('        if (d->held_low[j] && d->held_reach_until[j] <= pts) {\n', '        if (false) {\n')],
+     'serializer', '-', 'after the OSD the whole bar stays in the area for as long as the subtitles keep coming'),
+    ('ser-reach-sides', D + 'dvbridge_core.c',
+     [('    if (edges & 4)\n        reach[2]', '    if (edges & 1)\n        reach[0] = margins[0] - (unsigned)box[0];\n'
+       '    if (edges & 4)\n        reach[2]')],
+     'serializer', '-', 'the bars at the sides taken in as far as each line is wide: the area changes with every line'),
     ('ser-subtitles-seek-guessed', D + 'dvbridge_metadata.h',
      [('(back || (d->sub_seek && pts - d->last_pts >= DVBRIDGE_DV_SUBTITLE_JUMP))',
        '(back || (pts - d->last_pts >= DVBRIDGE_DV_SUBTITLE_JUMP))')],
-     'serializer', '3', 'any jump of 1 s or more between the times of two frames is taken as a seek, told or not: '
+     'serializer', '5', 'any jump of 1 s or more between the times of two frames is taken as a seek, told or not: '
      'playback given in frames far apart arms the bar held for subtitles, and the first line after 30 s without one '
      'holds it at once'),
     ('ser-subtitles-seek-any-frame', D + 'dvbridge_metadata.h',
@@ -112,8 +132,8 @@ MUTANTS = [
      'serializer', '3', 'a seek told while a frame is prepared is lost with the commit of that frame: the first line '
      'after the real jump is a first one'),
     ('ser-cover-guess-held', D + 'dvbridge_metadata.h',
-     [('            if (cover & DVBRIDGE_DV_COVER_GUESS)\n', '            if (false)\n')],
-     'serializer', '5', 'supposed edges are held as measured ones (as a frame ahead did before)'),
+     [('            if (cover & DVBRIDGE_DV_COVER_GUESS) {\n', '            if (false) {\n')],
+     'serializer', '7', 'supposed edges are held as measured ones (as a frame ahead did before)'),
     ('ser-cover-edge-row', D + 'dvbridge_core.c',
      [('    if (margins[3] && box[3] > 2160 - (int)margins[3])', '    if (margins[3] && box[3] >= 2160 - (int)margins[3])')],
      'serializer', '2', 'a box that ends on the last row of the picture is taken as reaching into the bottom bar'),
