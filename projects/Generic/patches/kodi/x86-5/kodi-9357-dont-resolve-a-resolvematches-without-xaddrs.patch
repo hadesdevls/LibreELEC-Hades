@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sun, 13 Dec 2026 01:55:07 +0000
+Subject: [PATCH] [WSDiscovery] Don't resolve a ResolveMatches without XAddrs
+ again
+
+A Hello or ProbeMatches without XAddrs makes Kodi send a Resolve for the
+device. A ResolveMatches without XAddrs did too, but it is already the
+answer to a Resolve. A Canon printer answers every Resolve without XAddrs,
+so Kodi sent it a Resolve about every 4 s for as long as it ran. Each one
+keeps the listener from reading other messages for 4 s while it is sent.
+
+Only a Hello or ProbeMatches is resolved now. NeedsResolve() is in
+SMBWSDiscoveryUtils, with the actions it compares, which move there from
+the listener, and has a test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit d33cc81ca07572aae18c1f99ec9b817904b14e82)
+
+Hades: the check alone, where the message is read; this tree has no
+SMBWSDiscoveryUtils, and no test of it.
+---
+ .../posix/filesystem/SMBWSDiscoveryListener.cpp     | 13 +++++++++----
+ 1 file changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/platform/posix/filesystem/SMBWSDiscoveryListener.cpp b/xbmc/platform/posix/filesystem/SMBWSDiscoveryListener.cpp
+index b143341674f735703a9bb59c1be89b652e23431a..dbf09c166509a90bc2493a39d7a48e5fb42ff144 100644
+--- a/xbmc/platform/posix/filesystem/SMBWSDiscoveryListener.cpp
++++ b/xbmc/platform/posix/filesystem/SMBWSDiscoveryListener.cpp
+@@ -432,10 +432,15 @@ void CWSDiscoveryListenerUDP::ParseBuffer(const std::string& buffer)
+ 
+   if (xaddrs.empty() && (action != WSD_ACT_BYE))
+   {
+-    // Do a resolve against address to hopefully receive an xaddrs field=
+-    CLog::Log(LOGDEBUG, LOGWSDISCOVERY,
+-              "CWSDiscoveryListenerUDP::ParseBuffer - Resolve Action dispatched");
+-    AddCommand(WSD_ACT_RESOLVE, address);
++    // Do a resolve against address to hopefully receive an xaddrs field. A ResolveMatches is the
++    // answer to a Resolve: some devices answer every one without XAddrs, and resolving it again
++    // would repeat for as long as Kodi runs
++    if (action == WSD_ACT_HELLO || action == WSD_ACT_PROBEMATCH)
++    {
++      CLog::Log(LOGDEBUG, LOGWSDISCOVERY,
++                "CWSDiscoveryListenerUDP::ParseBuffer - Resolve Action dispatched");
++      AddCommand(WSD_ACT_RESOLVE, address);
++    }
+     // Discard this message
+     PrintWSDInfo(info);
+     return;
