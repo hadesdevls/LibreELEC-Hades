@@ -81,6 +81,12 @@ HOME = (
     ('an add-on asked twice at once', PAGE, 'return other.row.Loading() &&', 'return false &&'),
     ('a row that nobody knows how to fill', PAGE, "return !source.answer.empty() && ", "return "),
     ('focus taken from the user', PAGE, 'if (m_moved || ', 'if ('),
+    ('a visit taken for a change', SOURCES,
+     'typeid(event) == typeid(ADDON::AddonEvents::UnInstalled)))',
+     'typeid(event) == typeid(ADDON::AddonEvents::MetadataChanged) ||\n'
+     '         typeid(event) == typeid(ADDON::AddonEvents::UnInstalled)))'),
+    ('an updated add-on that is not asked again', PAGE, 'result.gone = it == sources.end();', 'result.gone = true;'),
+    ('an add-on that never comes back', PAGE, '      if (m_results[i].gone)\n        Renew(i);\n', '      ;\n'),
     ('results left behind', PAGE, '  if (!stays)\n', '  if (false)\n'),
     ('results of a locked profile', PAGE,
      'void CGUIWindowHadesSearch::FrameMove()\n{\n'

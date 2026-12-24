@@ -1187,15 +1187,16 @@ void Availability()
   Home h;
   h.OnInitWindow();
   h.Add("Alpha / Find", "66007");
-  for (const auto& publish : std::array<std::function<void()>, 5>{
+  for (const auto& publish : std::array<std::function<void()>, 4>{
            [] { state.extensions.events.Publish(ADDON::AddonEvents::Disabled("plugin.video.alpha")); },
            [] { state.extensions.events.Publish(ADDON::AddonEvents::ReInstalled("plugin.video.alpha")); },
            [] { state.extensions.events.Publish(ADDON::AddonEvents::UnInstalled("plugin.video.alpha")); },
-           [] { state.extensions.events.Publish(ADDON::AddonEvents::MetadataChanged("plugin.video.alpha")); },
            [] { state.favourites.events.Publish({}); }})
   {
     h.Act("next");
     state.extensions.events.Publish(ADDON::AddonEvents::Disabled("plugin.video.mix"));
+    // Kodi sends this for each visit to the add-on.
+    state.extensions.events.Publish(ADDON::AddonEvents::MetadataChanged("plugin.video.alpha"));
     h.FrameMove();
     availability("other source ignored", h.Listing(folder));
     publish();
@@ -2225,6 +2226,7 @@ void SearchPage()
   p.Click(28222);
   page("see all goes to the results", Opened(alpha + "?q=matrix", true));
   p.Leave(WINDOW_VIDEO_NAV);
+  state.extensions.events.Publish(ADDON::AddonEvents::MetadataChanged("plugin.video.alpha"));
   const auto asked = trace.asked;
   p.OnInitWindow();
   windows.active = WINDOW_HADES_SEARCH;
@@ -2255,12 +2257,28 @@ void SearchPage()
   p.lists[28201].Fetch({first});
   p.FrameMove();
   page("the focus belongs to the user", p.focused == 28200 && p.Get("1.State") == "ready");
+  const auto before = trace.asked;
+  state.extensions.events.Publish(ADDON::AddonEvents::ReInstalled("plugin.video.alpha"));
+  p.FrameMove();
+  page("an updated add-on is asked again", p.Get("1.State") == "loading" && trace.asked == before + 1 &&
+       p.lists[28201].provider->url == lookup);
+  p.lists[28201].Fetch({first});
+  p.FrameMove();
+  const auto installed = state.extensions.installed;
+  std::erase_if(state.extensions.installed, [](const auto& addon) { return addon->ID() == "plugin.video.mix"; });
   state.extensions.events.Publish(ADDON::AddonEvents::Disabled("plugin.video.mix"));
   p.FrameMove();
   page("an add-on that goes", p.Get("3.State") == "gone" && p.Get("3.Message") == "10005" &&
        !p.lists[28203].provider && p.Get("3.Action").empty());
   p.Click(28223);
   page("nothing to press there", trace.opened.size() == 1);
+  p.Click(28221);
+  p.Leave(WINDOW_VIDEO_NAV);
+  state.extensions.installed = installed;
+  p.OnInitWindow();
+  windows.active = WINDOW_HADES_SEARCH;
+  p.FrameMove();
+  page("an add-on that is back", p.Get("3.State") == "loading" && p.Get("1.State") == "ready");
 
   const auto request = p.lists[28202].provider ? p.lists[28202].provider->request : nullptr;
   p.Leave(WINDOW_HOME);

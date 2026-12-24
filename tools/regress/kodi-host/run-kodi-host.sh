@@ -2581,7 +2581,7 @@ stage_ux() {
   mutants_clean
   check_summary home-pins ux/home_pins '82807 profile setting checks' \
     'Home pin failures: 0/82807' || return 1
-  check_summary home-sources ux/home_sources '315 folder, profile, search, page, menu, focus and return checks' \
+  check_summary home-sources ux/home_sources '314 folder, profile, search, page, menu, focus and return checks' \
     'Home source failures: editor 0/19 profiles 0/21 availability 0/28 search 0/29 focus 0/29 return 0/53 notes 0/38 words 0/16 folders 0/18 rows 0/20 page 0/23 menu 0/21' || return 1
   check_summary home-video-row ux/home_video_row '109 selection, navigation, library, lifetime, answer and cancellation checks' \
     'Video row failures: sources 0/8, rows 0/15, answers 0/23, cancellation 0/8, regular 0/10, library 0/27, clicks 0/18' || return 1
@@ -2589,7 +2589,7 @@ stage_ux() {
     'Checks 171, failures 0' || return 1
   check_summary game-ports ux/game_ports 'the ports window with a game, without one, and as it stopped' \
     'Port window failures: 0/6' || return 1
-  check_summary home-sources-mutants ux/home_sources_mutants '45 changes of the code that those checks must catch' \
+  check_summary home-sources-mutants ux/home_sources_mutants '48 changes of the code that those checks must catch' \
     'Home source mutants caught: 45/45' || return 1
   # the Bluetooth logic of the LibreELEC settings add-on: bluetooth.py of its recipe (archive checked against
   # PKG_SHA256, every patch with -F0), and the same with the part of LibreELEC-settings-9019 that changes it reversed
