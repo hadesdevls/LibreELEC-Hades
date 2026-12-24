@@ -1,0 +1,612 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:53:37 +0000
+Subject: [PATCH] [Hades][Addons] Undo an installation cut short at the next
+ start
+
+An update moves the old files of an add-on to a temporary folder and the
+new ones to their place. If the power went between the two, the next
+start didn't find the add-on, forgot its record, its settings of updates
+and its repository, and nobody looked for the old files again. After the
+second move the add-on could be there with empty files, as nothing had
+made sure that they were on the disk, and with the old ones deleted.
+
+The new files are now written to the disk before the first change, along
+with a journal in the same temporary folder: which add-ons, their folders
+and which ones were disabled. Its removal is what completes the
+installation, and the old files are deleted after it. A start that finds
+one puts everything back before it looks for add-ons. If it is cut short
+as well, or can't move a folder, the next one goes on.
+
+The temporary folders of an installation are called .new and .old now,
+and those that no journal needs are deleted at the start. Nothing did
+that before. Other folders there are left alone.
+---
+ xbmc/addons/AddonInstallJournal.cpp     | 229 ++++++++++++++++++++++++
+ xbmc/addons/AddonInstallJournal.h       |  57 ++++++
+ xbmc/addons/AddonInstallTransaction.cpp |  20 +++
+ xbmc/addons/AddonInstallTransaction.h   |   8 +-
+ xbmc/addons/AddonManager.cpp            |   3 +
+ xbmc/addons/CMakeLists.txt              |   2 +
+ xbmc/addons/FilesystemInstaller.cpp     |  74 +++++++-
+ xbmc/addons/FilesystemInstaller.h       |  19 ++
+ 8 files changed, 406 insertions(+), 6 deletions(-)
+ create mode 100644 xbmc/addons/AddonInstallJournal.cpp
+ create mode 100644 xbmc/addons/AddonInstallJournal.h
+
+diff --git a/xbmc/addons/AddonInstallJournal.cpp b/xbmc/addons/AddonInstallJournal.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..92344a92192a3f90b9ccf4c5588a8c9b5c4525a6
+--- /dev/null
++++ b/xbmc/addons/AddonInstallJournal.cpp
+@@ -0,0 +1,229 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "AddonInstallJournal.h"
++
++#include "FileItem.h"
++#include "FileItemList.h"
++#include "FilesystemInstaller.h"
++#include "addons/AddonDatabase.h"
++#include "addons/addoninfo/AddonInfo.h"
++#include "filesystem/Directory.h"
++#include "filesystem/File.h"
++#include "filesystem/SpecialProtocol.h"
++#include "utils/StringUtils.h"
++#include "utils/URIUtils.h"
++#include "utils/log.h"
++
++#include <charconv>
++#include <set>
++
++#if defined(TARGET_LINUX) && !defined(TARGET_ANDROID)
++#include <fcntl.h>
++#include <unistd.h>
++#endif
++
++using namespace XFILE;
++
++namespace ADDON
++{
++namespace
++{
++constexpr const char* FOLDER = "special://home/addons/temp/";
++constexpr const char* EXTENSION = ".journal";
++
++// One line for each thing to undo, and a last one that tells that none is missing
++constexpr std::string_view DATABASE = "database ";
++constexpr std::string_view DISABLED = "disabled ";
++constexpr std::string_view UPDATE = "update ";
++constexpr std::string_view INSTALL = "install ";
++constexpr std::string_view END = "end";
++
++struct Contents
++{
++  std::string database;
++  std::vector<CAddonInstallJournal::Entry> entries;
++  std::vector<std::pair<std::string, AddonDisabledReason>> disabled;
++};
++
++// The database that has the state of the add-ons belongs to the profile
++std::string GetDatabaseFolder()
++{
++  return CSpecialProtocol::TranslatePath("special://database/");
++}
++
++// An ID or the name of a folder, never a path to somewhere else
++bool IsName(std::string_view name)
++{
++  return !name.empty() && name != "." && name != ".." &&
++         name.find_first_of("/\\ ") == std::string_view::npos;
++}
++
++// The name of a file may reach the disk long before what is in it. The old files of an add-on are
++// deleted once it is installed, so the new ones have to be there by then.
++void SyncFiles()
++{
++#if defined(TARGET_LINUX) && !defined(TARGET_ANDROID)
++  const int fd =
++      open(CSpecialProtocol::TranslatePath(FOLDER).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++  if (fd < 0 || syncfs(fd) != 0)
++    CLog::Log(LOGWARNING, "Can't make sure that the files of an add-on are on the disk");
++  if (fd >= 0)
++    close(fd);
++#endif
++}
++
++bool Read(const std::string& path, Contents& contents)
++{
++  CFile file;
++  std::vector<uint8_t> buffer;
++  if (file.LoadFile(path, buffer) <= 0)
++    return false;
++
++  bool complete = false;
++  for (const auto& text : StringUtils::Split(std::string(buffer.begin(), buffer.end()), "\n"))
++  {
++    std::string_view line{text};
++    const auto word = [&line](std::string_view prefix)
++    {
++      if (!line.starts_with(prefix))
++        return false;
++      line.remove_prefix(prefix.size());
++      return true;
++    };
++
++    if (line.empty())
++      continue;
++    if (line == END)
++      complete = true;
++    else if (word(DATABASE))
++      contents.database = line;
++    else
++    {
++      const bool disabled = word(DISABLED);
++      const bool update = !disabled && word(UPDATE);
++      if (!disabled && !update && !word(INSTALL))
++        return false;
++
++      const size_t space = line.find(' ');
++      if (space == std::string_view::npos)
++        return false;
++      const std::string_view first = line.substr(0, space);
++      const std::string_view id = line.substr(space + 1);
++      if (!IsName(first) || !IsName(id))
++        return false;
++
++      if (disabled)
++      {
++        int reason = 0;
++        if (std::from_chars(first.data(), first.data() + first.size(), reason).ec != std::errc())
++          return false;
++        contents.disabled.emplace_back(id, static_cast<AddonDisabledReason>(reason));
++      }
++      else
++        contents.entries.emplace_back(std::string(id), std::string(first), update);
++    }
++  }
++  return complete;
++}
++
++bool Delete(const std::string& path)
++{
++  return !CFile::Exists(path, false) || CFile::Delete(path);
++}
++} // unnamed namespace
++
++bool CAddonInstallJournal::Write(
++    const std::vector<Entry>& entries,
++    const std::vector<std::pair<std::string, AddonDisabledReason>>& disabled)
++{
++  SyncFiles();
++
++  std::string text = StringUtils::Format("{}{}\n", DATABASE, GetDatabaseFolder());
++  for (const auto& [id, reason] : disabled)
++    text += StringUtils::Format("{}{} {}\n", DISABLED, static_cast<int>(reason), id);
++  for (const auto& [id, name, isInstalled] : entries)
++    text += StringUtils::Format("{}{} {}\n", isInstalled ? UPDATE : INSTALL, name, id);
++  text += StringUtils::Format("{}\n", END);
++
++  m_path = FOLDER + StringUtils::CreateUUID() + EXTENSION;
++  CFile file;
++  if (file.OpenForWrite(m_path, true) &&
++      file.Write(text.data(), text.size()) == static_cast<ssize_t>(text.size()))
++  {
++    file.Flush();
++    file.Close();
++    return true;
++  }
++  file.Close();
++  CLog::Log(LOGERROR, "Failed to write '{}'", m_path);
++  Remove();
++  return false;
++}
++
++bool CAddonInstallJournal::Remove()
++{
++  if (m_path.empty())
++    return true;
++  if (!Delete(m_path))
++  {
++    CLog::Log(LOGERROR, "Failed to delete '{}'", m_path);
++    return false;
++  }
++  m_path.clear();
++  return true;
++}
++
++void CAddonInstallJournal::Recover(CAddonDatabase& database)
++{
++  CFileItemList items;
++  if (!CDirectory::Exists(FOLDER, false) ||
++      !CDirectory::GetDirectory(FOLDER, items, "",
++                                DIR_FLAG_NO_FILE_DIRS | DIR_FLAG_BYPASS_CACHE))
++    return;
++
++  std::set<std::string, std::less<>> needed;
++  for (const auto& item : items)
++  {
++    if (item->IsFolder() || !item->GetPath().ends_with(EXTENSION))
++      continue;
++
++    // Without its last line, nothing has been changed yet
++    Contents contents;
++    bool undone = true;
++    if (Read(item->GetPath(), contents))
++    {
++      for (const auto& [id, name, isInstalled] : contents.entries)
++      {
++        CLog::Log(LOGWARNING, "The installation of add-on '{}' was cut short, undoing it", id);
++        undone = CFilesystemInstaller::Undo(id, name, isInstalled) && undone;
++      }
++
++      const bool sameDatabase = contents.database == GetDatabaseFolder();
++      for (const auto& [id, reason] : contents.disabled)
++      {
++        if (sameDatabase)
++          undone = database.DisableAddon(id, reason) && undone;
++        else
++          CLog::Log(LOGWARNING, "Add-on '{}' was disabled in another profile, and may not be now",
++                    id);
++      }
++    }
++
++    // The next start needs the folders of one that can't be undone now, or that is still there
++    if (!undone || !Delete(item->GetPath()))
++    {
++      CLog::Log(LOGERROR, "Failed to undo the installation in '{}'", item->GetPath());
++      for (const auto& entry : contents.entries)
++        needed.insert(entry.name);
++    }
++  }
++
++  CFilesystemInstaller::DeleteLeftovers(needed);
++}
++} // namespace ADDON
+diff --git a/xbmc/addons/AddonInstallJournal.h b/xbmc/addons/AddonInstallJournal.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f7c95dab6e1709c79786ff2b4956b2b7081a95a
+--- /dev/null
++++ b/xbmc/addons/AddonInstallJournal.h
+@@ -0,0 +1,57 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace ADDON
++{
++class CAddonDatabase;
++enum class AddonDisabledReason;
++
++/*!
++ * \brief Says how to undo an installation that Kodi or the computer did not live to finish.
++ *
++ * It is on the disk while the folders of add-ons are being replaced. If there is one when Kodi
++ * starts, nothing of that installation is kept: the add-ons have the files and the state they had.
++ */
++class CAddonInstallJournal
++{
++public:
++  struct Entry
++  {
++    std::string id;
++    std::string name; //!< of its folders, see CFilesystemInstaller::GetName()
++    bool isInstalled{false}; //!< There is a previous version
++  };
++
++  /*!
++   * \brief Write it, after the unpacked files have reached the disk
++   * \param entries the add-ons that are going to be replaced or installed
++   * \param disabled those that are disabled now, which the installation may enable
++   */
++  bool Write(const std::vector<Entry>& entries,
++             const std::vector<std::pair<std::string, AddonDisabledReason>>& disabled);
++
++  /*! \brief The installation is complete, or undone. False if it is still there. */
++  bool Remove();
++
++  /*!
++   * \brief Undo what was cut short, and delete the folders that nobody needs any more
++   *
++   * To be called once, before the installed add-ons are looked for and any of them is installed.
++   */
++  static void Recover(CAddonDatabase& database);
++
++private:
++  std::string m_path;
++};
++} // namespace ADDON
+diff --git a/xbmc/addons/AddonInstallTransaction.cpp b/xbmc/addons/AddonInstallTransaction.cpp
+index 1609040018d844e802a33f020c93f583eb4e4ae8..fdf073b32aacff23a5e04d5d6941d33404c867dc 100644
+--- a/xbmc/addons/AddonInstallTransaction.cpp
++++ b/xbmc/addons/AddonInstallTransaction.cpp
+@@ -69,6 +69,15 @@ bool CAddonInstallTransaction::Apply(const std::vector<std::string>& needed)
+   for (const auto& item : m_items)
+     remember(item.addon->ID());
+ 
++  std::vector<CAddonInstallJournal::Entry> entries;
++  for (const auto& item : m_items)
++    entries.emplace_back(item.addon->ID(), item.files->GetName(), item.files->HasPrevious());
++  if (!m_journal.Write(entries, m_disabled))
++  {
++    m_failed = m_items.back().addon;
++    return false;
++  }
++
+   // The add-on that is asked for comes last: it isn't stopped in vain if another one is in use
+   for (auto& item : m_items)
+   {
+@@ -90,6 +99,10 @@ bool CAddonInstallTransaction::Apply(const std::vector<std::string>& needed)
+   if (!Enable())
+     return false;
+ 
++  // From here on it is installed
++  if (!m_journal.Remove())
++    return Fail(m_items.back().addon, false);
++
+   for (auto& item : m_items)
+   {
+     manager.FinishAddonChange(item.addon->ID());
+@@ -153,5 +166,12 @@ void CAddonInstallTransaction::RollBack()
+     if (m_items[i].unloaded)
+       manager.CancelAddonChange(m_items[i].addon->ID(), restored[i]);
+   }
++
++  // What can't be undone now is undone at the next start
++  if (std::ranges::find(restored, false) != restored.end() || !m_journal.Remove())
++  {
++    for (const auto& item : m_items)
++      item.files->Keep();
++  }
+ }
+ } // namespace ADDON
+diff --git a/xbmc/addons/AddonInstallTransaction.h b/xbmc/addons/AddonInstallTransaction.h
+index 594a74d7c63ae1747f73cb8032f1cf860bb0fec4..ba8fababc9061413e6238057ebf26c25ea598bf5 100644
+--- a/xbmc/addons/AddonInstallTransaction.h
++++ b/xbmc/addons/AddonInstallTransaction.h
+@@ -8,6 +8,8 @@
+ 
+ #pragma once
+ 
++#include "addons/AddonInstallJournal.h"
++
+ #include <memory>
+ #include <string>
+ #include <utility>
+@@ -25,8 +27,9 @@ enum class AddonDisabledReason;
+  * \brief Installs an add-on and all that it needs, or nothing.
+  *
+  * Every package is unpacked before the first change. If one of the add-ons can't be replaced or
+- * loaded, all of them are again what they were: installed or not, with their files and their record,
+- * enabled or disabled.
++ * loaded, all of them are again what they were: installed or not, with their files and their
++ * record, enabled or disabled. So they are at the next start if this one, or the power, ends in
++ * between (CAddonInstallJournal).
+  */
+ class CAddonInstallTransaction
+ {
+@@ -78,6 +81,7 @@ private:
+ 
+   std::vector<Item> m_items;
+   std::vector<std::pair<std::string, AddonDisabledReason>> m_disabled; // before Apply()
++  CAddonInstallJournal m_journal;
+   AddonPtr m_failed;
+   bool m_failedInUse{false};
+ };
+diff --git a/xbmc/addons/AddonManager.cpp b/xbmc/addons/AddonManager.cpp
+index b11ebe733985c51653d48f6c013db4251ea34341..8359571332f3f94d5d55130424243b1af57d4496 100644
+--- a/xbmc/addons/AddonManager.cpp
++++ b/xbmc/addons/AddonManager.cpp
+@@ -17,6 +17,7 @@
+ #include "addons/AddonBuilder.h"
+ #include "addons/AddonDatabase.h"
+ #include "addons/AddonEvents.h"
++#include "addons/AddonInstallJournal.h"
+ #include "addons/AddonInstaller.h"
+ #include "addons/AddonRepos.h"
+ #include "addons/AddonSystemSettings.h"
+@@ -149,6 +150,8 @@ bool CAddonMgr::Init()
+     return false;
+   }
+ 
++  CAddonInstallJournal::Recover(*m_database);
++
+   if (!FindAddons())
+     return false;
+ 
+diff --git a/xbmc/addons/CMakeLists.txt b/xbmc/addons/CMakeLists.txt
+index 8153405184704f025fafedbf14c8c5d5a0f292db..fa82b80855ca2b1696c1f791e2a9348b65abe3d9 100644
+--- a/xbmc/addons/CMakeLists.txt
++++ b/xbmc/addons/CMakeLists.txt
+@@ -4,6 +4,7 @@ set(SOURCES Addon.cpp
+             AddonDatabase.cpp
+             AddonDependencies.cpp
+             AddonInstaller.cpp
++            AddonInstallJournal.cpp
+             AddonInstallTransaction.cpp
+             AddonManager.cpp
+             AddonRepos.cpp
+@@ -43,6 +44,7 @@ set(HEADERS Addon.h
+             AddonDatabase.h
+             AddonDependencies.h
+             AddonInstaller.h
++            AddonInstallJournal.h
+             AddonInstallTransaction.h
+             AddonManager.h
+             AddonProvider.h
+diff --git a/xbmc/addons/FilesystemInstaller.cpp b/xbmc/addons/FilesystemInstaller.cpp
+index 5fd3975ba508963e850615a9caf651a0588565f5..ff1755a981ba65a497c1881e2a6a95491c179538 100644
+--- a/xbmc/addons/FilesystemInstaller.cpp
++++ b/xbmc/addons/FilesystemInstaller.cpp
+@@ -21,6 +21,10 @@ using namespace XFILE;
+ 
+ namespace
+ {
++// An add-on that is not in place yet, and one that no longer is
++constexpr const char* STAGED = ".new";
++constexpr const char* PREVIOUS = ".old";
++
+ bool UnpackArchive(std::string path, const std::string& dest)
+ {
+   if (!URIUtils::IsProtocol(path, "zip"))
+@@ -57,7 +61,7 @@ CFilesystemInstaller::~CFilesystemInstaller()
+ {
+   // Only the new, unpacked files are disposable. A failed restore may
+   // have left the user's previous version in m_previous.
+-  if (!m_staged.empty() && !m_replaced && !CDirectory::RemoveRecursive(m_staged))
++  if (!m_staged.empty() && !m_replaced && !m_keep && !CDirectory::RemoveRecursive(m_staged))
+     CLog::Log(LOGWARNING, "Failed to remove staged add-on files in '{}'", m_staged);
+ }
+ 
+@@ -66,7 +70,8 @@ bool CFilesystemInstaller::Prepare(const std::string& archive, const std::string
+   if (!m_staged.empty())
+     return false;
+   m_destination = URIUtils::AddFileToFolder(m_addonFolder, addonId);
+-  const auto path = URIUtils::AddFileToFolder(m_tempFolder, StringUtils::CreateUUID());
++  m_name = StringUtils::CreateUUID();
++  const auto path = URIUtils::AddFileToFolder(m_tempFolder, m_name + STAGED);
+   if (CDirectory::Exists(path) || !CDirectory::Create(path))
+     return false;
+   m_staged = path;
+@@ -86,7 +91,7 @@ bool CFilesystemInstaller::Replace()
+   m_ready = false;
+   if (CDirectory::Exists(m_destination))
+   {
+-    const auto previous = URIUtils::AddFileToFolder(m_tempFolder, StringUtils::CreateUUID());
++    const auto previous = URIUtils::AddFileToFolder(m_tempFolder, m_name + PREVIOUS);
+     if (CDirectory::Exists(previous) || !CFile::Rename(m_destination, previous))
+     {
+       CLog::Log(LOGERROR, "Failed to move old add-on files from '{}' to '{}'", m_destination,
+@@ -135,9 +140,70 @@ void CFilesystemInstaller::Commit()
+   m_previous.clear();
+ }
+ 
++bool CFilesystemInstaller::HasPrevious() const
++{
++  return CDirectory::Exists(m_destination);
++}
++
++bool CFilesystemInstaller::Undo(const std::string& addonId,
++                                const std::string& name,
++                                bool isInstalled)
++{
++  const CFilesystemInstaller folders;
++  const auto destination = URIUtils::AddFileToFolder(folders.m_addonFolder, addonId);
++  const auto staged = URIUtils::AddFileToFolder(folders.m_tempFolder, name + STAGED);
++  const auto previous = URIUtils::AddFileToFolder(folders.m_tempFolder, name + PREVIOUS);
++
++  // The previous one has not been moved, or is back
++  if (isInstalled && !CDirectory::Exists(previous, false))
++    return true;
++
++  if (CDirectory::Exists(destination, false))
++  {
++    // The new one is not there yet: that is another one
++    if (CDirectory::Exists(staged, false))
++      return true;
++    if (!CFile::Rename(destination, staged))
++    {
++      CLog::Log(LOGERROR, "Cannot move the new files of '{}' aside", destination);
++      return false;
++    }
++  }
++  if (isInstalled && !CFile::Rename(previous, destination))
++  {
++    CLog::Log(LOGERROR, "Cannot restore '{}' from '{}'", destination, previous);
++    return false;
++  }
++  return true;
++}
++
++void CFilesystemInstaller::DeleteLeftovers(const std::set<std::string, std::less<>>& needed)
++{
++  CFileItemList items;
++  CDirectory::GetDirectory(CFilesystemInstaller().m_tempFolder, items, "",
++                           DIR_FLAG_NO_FILE_DIRS | DIR_FLAG_BYPASS_CACHE);
++  for (const auto& item : items)
++  {
++    std::string path = item->GetPath();
++    URIUtils::RemoveSlashAtEnd(path);
++    std::string name = URIUtils::GetFileName(path);
++    if (!item->IsFolder() || !(name.ends_with(STAGED) || name.ends_with(PREVIOUS)))
++      continue;
++
++    name.erase(name.size() - std::string_view(STAGED).size());
++    if (needed.contains(name))
++      continue;
++
++    CLog::Log(LOGINFO, "Deleting the files that an installation has left in '{}'", path);
++    if (!CDirectory::RemoveRecursive(item->GetPath()))
++      CLog::Log(LOGWARNING, "Failed to delete '{}'", path);
++  }
++}
++
+ bool CFilesystemInstaller::UnInstallFromFilesystem(const std::string& addonFolder) const
+ {
+-  const std::string tempFolder = URIUtils::AddFileToFolder(m_tempFolder, StringUtils::CreateUUID());
++  const std::string tempFolder =
++      URIUtils::AddFileToFolder(m_tempFolder, StringUtils::CreateUUID() + PREVIOUS);
+   if (!CFile::Rename(addonFolder, tempFolder))
+   {
+     CLog::Log(LOGERROR, "Failed to move old addon files from '{}' to '{}'", addonFolder,
+diff --git a/xbmc/addons/FilesystemInstaller.h b/xbmc/addons/FilesystemInstaller.h
+index 61241b5cd5d20d135c1dcd6380533be5ae83132b..6326a56a56e92c002d12cf4d5faa39c4896d35bf 100644
+--- a/xbmc/addons/FilesystemInstaller.h
++++ b/xbmc/addons/FilesystemInstaller.h
+@@ -8,6 +8,8 @@
+ 
+ #pragma once
+ 
++#include <functional>
++#include <set>
+ #include <string>
+ 
+ /*!
+@@ -28,14 +30,31 @@ public:
+   bool Restore();
+   void Commit();
+ 
++  //! Leave the folders as they are for the next start, which can still tell which one is which.
++  void Keep() { m_keep = true; }
++
++  //! The name of the folders that this one uses until Commit()
++  const std::string& GetName() const { return m_name; }
++
++  //! Whether the add-on has files that this one is going to replace
++  bool HasPrevious() const;
++
++  //! Do at the next start what Restore() would have done.
++  static bool Undo(const std::string& addonId, const std::string& name, bool isInstalled);
++
++  //! Delete the folders that replaced or removed add-ons have left, except those of these names.
++  static void DeleteLeftovers(const std::set<std::string, std::less<>>& needed);
++
+   bool UnInstallFromFilesystem(const std::string& addonPath) const;
+ 
+ private:
+   std::string m_addonFolder;
+   std::string m_tempFolder;
++  std::string m_name;
+   std::string m_destination;
+   std::string m_staged;
+   std::string m_previous;
+   bool m_ready{false};
+   bool m_replaced{false};
++  bool m_keep{false};
+ };
