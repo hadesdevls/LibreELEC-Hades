@@ -397,13 +397,14 @@ try:
     loop = [n for n in ast.walk(run[0]) if isinstance(n, ast.While)] if run else []
     body = ast.unparse(loop[0]) if loop else ''
     # (the thread runs proposals(), which asks one after the other, so that two questions never come up at once: the two
-    # looks, once (3.0), the passthrough and the time zone; each keeps whatever goes wrong in it)
+    # looks, once (3.0), the passthrough and the time zone; each keeps whatever goes wrong in it. None in a clean start,
+    # which is without anything of the person's and changes nothing of theirs)
     m = re.search(r'if self\.waitForAbort\(60\):\s+break\s+threading\.Thread\(target=(\w+), daemon=True\)\.start\(\)',
                   body)
     pf = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'proposals']
     asked = [ast.unparse(n) for n in pf[0].body] if pf else []
     check(m is not None and m.group(1) == 'proposals' and
-          asked == ['propose_skin()', 'propose_passthrough()', 'propose_clock_zone()'],
+          asked == ['if is_clean():\n    return', 'propose_skin()', 'propose_passthrough()', 'propose_clock_zone()'],
           'service.py: started in its own thread once a minute, right after the wait')
 
     # ---- the strings
