@@ -28,7 +28,8 @@ MUTANTS = {
     if sha256(done) != after:
 """, '    done = emptied(source) if name == DRIVER else example(source)\n    if False:\n', '^FAIL: (it stops at a driver with a (row more|code changed)|[.]{3} and leaves it)'),
     'one-order': ('codes', G, "[word.to_bytes(4, 'little'), word.to_bytes(4, 'big')]", "[word.to_bytes(4, 'little')]", '^FAIL: .*it finds a code (in a program, the most first|jar in)'),
-    'not-inside': ('codes', G, 'DEEP = 6 ', 'DEEP = 0 ', '^FAIL: (--others: it finds a code|the original has them|and in the archive of the sources|an archive that is broken|[.]{3} in the tests)'),
+    'not-inside': ('codes', G, 'DEEP = 6 ', 'DEEP = 0 ', '^FAIL: (--others: it finds a code|the original has them|and in the archive of the sources|an archive that is broken|'
+                   'in a file with holes|[.]{3} (in the tests|of every kind|and what comes after))'),
     'the-seam': ('codes', G, 'window = window[-OVERLAP:] + more if more', 'window = more if more', '^FAIL: .*between two parts of what is read'),
     'only-the-last': ('codes', G, "'rev-list', '--objects', ", "'rev-list', '--objects', '--max-count=1', ", '^FAIL: the commits that had them once'),
     'says-it': ('codes', G, '            while name and self.codes.look(', '            while False and self.codes.look(', '^FAIL: (it says no code|in the name of a folder)'),
