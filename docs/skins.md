@@ -25,7 +25,7 @@ While the player information is open, or while an add-on [asks for the details](
 | Property | What it holds |
 | --- | --- |
 | `hades.sum.state` | `ok`, `note` (something worth knowing) or `warn` (something is wrong) |
-| `hades.sum.head` | The heading: what goes out, against what the video is. `dv`, `hdr10plus`, `hdr10`, `hlg` and `sdr` for a video that goes out as it was made; `dv_hdr10`, `dv_sdr` or `hdr10plus_hdr10` for one that goes out as something else; `hdr_as_sdr` and `hdr_lost` for HDR sent as SDR, by choice or not |
+| `hades.sum.head` | The heading: what goes out, against what the video is. `dv`, `hdr10plus`, `hdr10`, `hlg` and `sdr` for a video that goes out as it was made; since 3.0.1, `hdr10_adapted` for HDR10 whose light is fitted to the display, and `sdr_as_hdr10` for SDR that goes out in HDR10; `dv_hdr10`, `dv_sdr` or `hdr10plus_hdr10` for one that goes out as something else; `hdr_as_sdr` and `hdr_lost` for HDR sent as SDR, by choice or not |
 | `hades.sum.code` | What the sentence says, such as `ok`, `dv_not_native`, `hdr_to_sdr`, `frames_dropped`, `frames_gpu`, `rate_mismatch`, `audio_decoded` or `hdr10plus_not_sent` |
 | `hades.sum.arg` | The reason or the number that the sentence has in it, or empty |
 | `hades.sum.todo` | What to do about it, such as `tv`, `mode`, `rate`, `hdr` or `system`, or empty |
@@ -41,6 +41,7 @@ Since 3.0, while the player information is open:
 | --- | --- |
 | `hades.conn.code` | `plenty`, `tight`, `short`, `waiting` (the player waits for it) or `complete` (all of the file is here); empty where the source does not say. `hades.conn.state` is the same in words |
 | `hades.conn.from`, `.arriving`, `.takes`, `.fastest`, `.ahead`, `.least`, `.emptyin`, `.out`, `.note` | Where the video is read from, what arrives, what the film takes on average, the most that arrived, how much is held ahead, the least that was, when it would run out, the times it did, and why nothing is known |
+| `hades.conn.room` | Since 3.0.1. `yes` where the video arrives as fast as it is asked for and no faster: the connection can give more than `hades.conn.arriving` says. Empty otherwise |
 | `hades.conn.arrivingbar`, `.takesbar` | What arrives and what the film takes, as two bars of the same scale: whole numbers from 0 to 100, the larger one 100. A `progress` control takes them with `<info>Window(Home).Property(...)</info>` |
 | `hades.ev.lost` | The pictures lost since the video began, and the time played, in words |
 | `hades.ev.lostearly` | How many of them were at the start or just after a jump or a pause, in words; empty where none was |
@@ -164,10 +165,12 @@ Since 2.0 these are published with the player information closed too: once the p
 | `hades.out.colour`, `hades.out.said` and `hades.out.differs` | Since 3.0. The colors and the range that the driver says it sends; all that it says, in the words of `kodi.log`; and, where that is not what was asked for and stays so, a sentence with both, ready to show. Empty where the driver does not say |
 | `hades.out.vrr` | VRR: `follows` (a video at its own rate), `repeats` (each picture shown more than once, below the display's VRR minimum), `dv` (native Dolby Vision, which changes the mode), `on`, `nomode`, `setting`, `held`, `offered`, `none` or `unknown` |
 | `hades.out.stereo` and `hades.out.stereo3d` | How a 3D output goes: `fp` (frame packing), `tab`, `sbs` or `other`, empty for 2D; and what a 3D video goes out as there |
+| `hades.video.eye` and `hades.out.eye` | Since 3.0.1. What each eye has of a 3D video, such as `3840x2160`, and what each eye gets of a 3D output, such as `1920x2160`; the second is empty in 2D |
 | `hades.out.adapt` and `hades.out.adaptpeaks` | HDR10 and HDR10+ adapted to the display: `always`, `brighter`, `notbrighter` or `no`, empty where nothing is to be said; and the peaks, such as `4000 > 800` |
 | `hades.sum.abadge` | The badge of the sound, such as `TrueHD Atmos 7.1.2`, `DTS-HD MA 5.1` or `DD+ 5.1, no Atmos` (Atmos decoded here, without its objects) |
 | `hades.audio.path` | `bitstream` (passed through), `pcm` (decoded) or `none` |
 | `hades.audio.format` | The format passed through |
+| `hades.av.state` and `hades.av.offset` | Since 3.0.1. Whether the picture leaves together with its sound: `together`, `late` or `early` (the picture, against the sound), and how far from it in ms. What the display or the receiver delays is not in it. Empty until it is measured |
 | `hades.audio.channels`, `hades.audio.rate` and `hades.audio.bits` | What goes out: the channels, the sample rate, and the bits of PCM (`float` for floating point) |
 | `hades.audio.why` | Why the sound is decoded: `syncdisplay` (Kodi's *Sync playback to display* keeps it from passing through), `passthroughoff` (passthrough is off) or `codecoff` (passthrough is off for this format) |
 | `hades.audio.objects`, `hades.audio.spk` and `hades.audio.spkobj` | The plan of the speakers of the player information: what it says of the objects of the sound, and the speakers that it marks |
@@ -193,6 +196,8 @@ Since 3.0. A skin that asks for none of this, as Estuary, works as it does in Ko
 ## The picture on another display
 
 Since 3.0. The built-in function `Action(switchdisplay)` moves the picture to the next display of the same graphics card. `System.CanSwitchDisplay` is true while there is one, and `System.SwitchDisplayLabel` is the text for its button, such as "Show on LG TV", empty while there is none. The power menu of Estuary has it so.
+
+Since 3.0.1. The built-in function `Action(resendsignal)` sends the signal to the display again, for one that shows no picture, or a wrong one, after a change of mode: the output goes off for half a second and on again, and a video that plays waits and goes on. It works with any graphics card.
 
 ## Restarting into another system
 
@@ -226,11 +231,11 @@ Their rounded shapes are the pictures in `special://xbmc/system/hades/shapes`. A
 
 Since 3.0. Kodi fills these only in the Hades look (`skin.hades`), and not while a profile has its videos, its files or its add-ons locked. They are listed here for whoever changes that look. What an add-on says of itself reaches them as plain text.
 
-**On Home,** the folder of an add-on that is shown now is in properties of the Home window. The group or button that names it has the id 28112, and the list of a row 28113.
+**On the first page of Home,** the folder of an add-on that is shown now is in properties of the Home window. The group or button that names it has the id 28112, and the list of a row 28113.
 
 | Property | Value |
 | --- | --- |
-| `Hades.Home.Count` | How many folders the profile has on Home; empty with none |
+| `Hades.Home.Count` | How many folders the profile has on that page; empty with none |
 | `Hades.Home.Search` | `1` where the profile has a folder in the search |
 | `Hades.Home.Index` | The position of the folder that is shown, from 1; empty with none |
 | `Hades.Home.Type` | `row` or `shortcut` |
@@ -238,7 +243,21 @@ Since 3.0. Kodi fills these only in the Hades look (`skin.hades`), and not while
 | `Hades.Home.State` | Of a row: `loading`, `slow` (after 8 seconds), `ready`, `empty` or `failed` |
 | `Hades.Home.Message` | What to tell the user about that state, in the language of Kodi; empty where there is nothing to say |
 
-`Skin.HadesHome(...)` works them: `next` and `previous` change the folder, `open` opens it, `retry` asks the add-on again, `back` and `clear` leave the folders (`back` moves the focus too), `search` asks for the words and searches, `add` asks which folder of an add-on to show and shows it, and `edit` opens the editor.
+`Skin.HadesHome(...)` works them: `next` and `previous` change the folder, `open` opens it, `retry` asks the add-on again, `back` and `clear` leave the folders (`back` moves the focus too), `search` asks for the words and searches, and `edit` and `add` open the page where the rows are chosen, the second one at the choice of an add-on.
+
+**In the sections of Home,** since 3.0.1, each section S has rows of add-ons, from 1 to 12. S is `movies`, `tvshows`, `videos`, or `own1` to `own3`, which are the entries that an add-on has in the main menu. Kodi finds the controls of row N by their ids: 30000 + 1000 for each section, in that order from 1, + 10 × N, and then 1 for the list of posters, 2 for the list of wide pictures, 3 for the one of tiles, and 4 for the button. The row 2 of TV shows has 32021 to 32024. It fills the list that the row uses.
+
+| Property of the Home window | Value |
+| --- | --- |
+| `Hades.Home.S.Count` | How many rows the section has; empty with none |
+| `Hades.Home.S.Slots` | For how many rows the file needs a place. Read it in the condition of an `<include>`: Home is loaded again when it grows |
+| `Hades.Home.S.Label`, `.Icon`, `.Path` | Of an entry of its own: the name and the picture of the add-on, and its first folder |
+| `Hades.Home.S.N.Label`, `.AddOn`, `.Icon` | The name of the row, and the name and the picture of its add-on |
+| `Hades.Home.S.N.Look` | `poster`, `landscape` or `tiles`: which list it uses |
+| `Hades.Home.S.N.State` | `waiting`, `loading`, `slow`, `ready`, `failed`, `again` (the user pressed the button), `calls` (the add-on wants the user), `empty`, or `hidden` (empty, and the section has other rows) |
+| `Hades.Home.S.N.Message`, `.Action` | What to tell the user about that state, and the text of the button; empty where there is nothing |
+
+**The page where the rows are chosen** is a window of its own, `HadesRows.xml`, with a list, 28300, and two buttons, 28301 and 28302. `Hades.Rows.Page` is `rows`, `addons` or `folders`; `Hades.Rows.Title` and `.Text` are what to say at the side, `.Button` and `.Other` the texts of the buttons, and `.Waits` is not empty while the add-on is asked. An entry of the list has the property `Kind` (`row`, `addon`, `folder`, `titles`, `tiles` or `search`) and, where they apply, `Mark` (`on` or `off`), `Open` (`yes` or `no`), `Depth` (0 to 3), `State` (`waits` or `away`), `Section`, `Place` and `Moving`.
 
 **The search** is a window of its own, `HadesSearch.xml`. A button with the id 28200 has the words. Each add-on N, from 1 to 12, has a list with the id 28200 + N and a button with the id 28220 + N. The window fills the lists, two at a time, as the user gets near them.
 
@@ -278,6 +297,8 @@ Published when Kodi starts, after each hot-plug event and each new output, and w
 | --- | --- |
 | `hades.tv.hdr` | The HDR formats that it declares, such as `HDR10, HLG, HDR10+`, or `none` |
 | `hades.tv.dv` and `hades.tv.dvversion` | Its Dolby Vision: `stdll` (Standard and Low-Latency), `std`, `ll`, `old` (only the HDMI 1.4b signaling), `unread` (a block that is not taken) or `none`; and the version of its block |
+| `hades.tv.hdrpeak` | Since 3.0.1. The peak that its HDR block declares, in nits, or empty |
+| `hades.tv.dvpeak` and `hades.tv.dvblack` | Since 3.0.1. The peak and the black that its Dolby Vision block declares, in nits, or empty |
 | `hades.tv.vrrmin` and `hades.tv.vrrmax` | Its VRR range in Hz, or `none` |
 | `hades.tv.frl`, `hades.tv.frllanes`, `hades.tv.frlgbps` and `hades.tv.tmdsmhz` | Its fastest link: `frl` with its lanes and Gbps, `tmds` with its MHz, or `none` |
 | `hades.tv.features` | `ALLM`, `QMS` and `FreeSync` where it declares them, or `none` |

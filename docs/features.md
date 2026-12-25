@@ -281,7 +281,7 @@ JVC D-ILA (NZ, NX, NP, N, X, RS and V series), Sony ADCP (VPL-XW, and the VPL-VW
 
 ### Lift the black, and brighter than mastered
 
-**What they do.** Choices for experts that change the picture, so their names say "not the most faithful". *Lift the black (Dolby Vision, not the most faithful)* raises the darkest shades of standard Dolby Vision in the signal itself, for TVs that crush them; everything brighter is sent exactly as before (issue #37). *Brighter than mastered (not the most faithful)* takes scenes mastered below the display's peak up toward it where the player maps Dolby Vision (Low-Latency, and Dolby Vision shown as HDR10 mapped to the display), the highlights or the mid-tones too, and two settings choose where it starts and how much it rises. *Brighter than mastered, standard Dolby Vision (not the most faithful)* does the same in standard Dolby Vision, in the picture and in the metadata together, never above the peak of the display the film was mastered on.
+**What they do.** Choices for experts that change the picture, so their names say "not the most faithful". *Lift the black (Dolby Vision, not the most faithful)* raises the darkest shades of standard Dolby Vision in the signal itself, for TVs that crush them; black itself, the black bars and everything brighter are sent exactly as before (issue #37). *Brighter than mastered (not the most faithful)* takes scenes mastered below the display's peak up toward it where the player maps Dolby Vision (Low-Latency, and Dolby Vision shown as HDR10 mapped to the display), the highlights or the mid-tones too, and two settings choose where it starts and how much it rises. *Brighter than mastered, standard Dolby Vision (not the most faithful)* does the same in standard Dolby Vision, in the picture and in the metadata together, never above the peak of the display the film was mastered on.
 
 **Where.** *Settings > System > Dolby Vision* (*Brighter than mastered* and its two settings) and *Settings > System > Dolby Vision > Dolby Vision engine* (the other two), Expert, off.
 
@@ -353,9 +353,9 @@ The rate is the one Kodi first gives the video renderer. When Kodi detects inter
 
 ### HDR in 4:2:2 at 12 bits on Intel and AMD
 
-**What it does.** At 3840x2160 and 50 or 60 Hz, Intel graphics and some AMD graphics (such as those of the Ryzen 7000 series) sent HDR in YCbCr 4:2:0, which halves the color detail of the menus and subtitles drawn over the video. Hades now sends HDR10, HLG and HDR10+ there as YCbCr 4:2:2 at 12 bits, inside the same signal that carries Dolby Vision, where the TV takes 4:2:2. The video arrives exactly as decoded, and the text over it keeps its color edges.
+**What it does.** At 3840x2160 and 50 or 60 Hz, Intel graphics and some AMD graphics (such as those of the Ryzen 7000 series) sent HDR in YCbCr 4:2:0, which halves the color detail of the menus and subtitles drawn over the video. Hades now sends HDR10, HLG and HDR10+ there as YCbCr 4:2:2 at 12 bits, inside the same signal that carries Dolby Vision, where the TV takes 4:2:2. The video arrives exactly as decoded, and the text over it keeps its color edges. The same goes for films at 24 Hz where the graphics or the display carry less than HDMI 2.0 (Intel HD and UHD 600 graphics, among others), which sent HDR in RGB at only 8 bits.
 
-**You would notice** sharper color at the edges of subtitles and menus over an HDR video at 50 or 60 Hz, and one more change of picture mode of the TV as such a video starts.
+**You would notice** sharper color at the edges of subtitles and menus over an HDR video at 50 or 60 Hz, smoother skies and shadows in films on those Intel graphics, and one more change of picture mode of the TV as such a video starts.
 
 **Where.** *Settings > System > HDR > HDR in 4:2:2 at 12 bits over HDMI 2.0*, Advanced, on by default, shown only where the driver offers it. If the graphics cannot keep up, Hades goes back to the ordinary output by itself.
 
@@ -765,11 +765,13 @@ The first start shows the two side by side, a picture of each, and asks once. A 
 
 ### Your add-ons on Home
 
-**What it does.** Puts any folder of a video add-on on the home screen of the Hades look: as a row with its titles, or as a shortcut. Your list of a streaming add-on, its new films or one of its genres is then one press away. You can rename each one, change the order and remove it, up to 24 in each Kodi profile.
+**What it does.** Puts the lists of your video add-ons on the home screen of the Hades look: the latest, the most popular, your own list, the genres. They are rows inside *Movies*, *TV shows* and *Videos*, like those of the library: the poster or the picture of each title, its year and rating, what you have seen and where you stopped, and *See all* at the end. Genres are small tiles, and each one opens its films or its series. An add-on can also have an entry of its own in the main menu, or a row or a shortcut on the first page of Home.
 
-Nothing is there until you add it, and no add-on runs when you turn the PC on. A row asks its add-on only when you get to it, and says so if the add-on is slow or does not answer, with a button to try again. Going back to a row shows what it had at once. A locked profile does not show them.
+You choose them on one page. It shows the lists as the add-on has them, you tick the ones you want, several at once, and Hades puts each one in its section. Where an add-on does not say whether a list has films or series, it asks. There you can also change their order, their names and their places, and take them off. Up to 12 in each section, and 48 in each Kodi profile.
 
-**Where.** In the Hades look, open the menu of a folder of the add-on (*C* on a keyboard, a long press of OK on many remotes) and choose *Show on Home*. Or do it from Home: the button on the right, over the row of what is new, takes you to the folder of an add-on. To arrange them: *Edit widgets* on the home screen or in the settings of the skin.
+Nothing is there until you add it, and no add-on runs when you turn the PC on. A row asks its add-on when you open its section, at most two add-ons at a time and never while a video plays. What it had the last time is there at once, also without a network, and is renewed while you look. If an add-on is slow or does not answer, its row says so, with a button to try again. If it wants something from you, such as to sign in, its row says that too: nothing of the add-on opens over Home. A locked profile does not show the rows.
+
+**Where.** In the Hades look, *Rows from add-ons* in the empty *Movies*, *TV shows* and *Videos*, and after the last row where there are some. It is also in *Settings > Interface > Skin > Configure skin*. Choose the add-on, press OK on a folder to see what it has (*Movies*, then *Genres*, then *Horror*), tick what you want and choose *Save*. Or in the add-on itself: open the menu of a folder (*C* on a keyboard, a long press of OK on many remotes) and choose *Show on Home*.
 
 ### One search for the add-ons that you choose
 
@@ -788,6 +790,12 @@ The first search opens in the add-on, because that is how Hades learns where its
 It lasts until Kodi closes: the *Monitor* setting is never changed. A disc with its menu open and a 3D video stay on their display.
 
 **Where.** The power menu, only while another display is connected. For a button of a remote, map the action `switchdisplay`.
+
+### Send the signal to the display again
+
+**What it does.** For a TV, a projector or an AV receiver that shows no picture, or a wrong one, after a change of mode. The output goes off for half a second and on again, as if the cable had been unplugged and plugged back, with any graphics card. The film waits a few seconds and goes on where it was.
+
+**Where.** Ctrl+Shift+L on a keyboard, or the green key of a remote held down while a video is on the screen. Also in the video settings of the player. For another button of a remote, map the action `resendsignal`.
 
 ### Fans and temperatures
 
@@ -840,7 +848,11 @@ Changes are tried first. A setting that may leave the screen black asks whether 
 
 **For home automation.** A program of your home can have a key of its own, which does only what you tick when you make it, pausing the film for example, and learns nothing of what plays. The TV asks before the key is made. The page shows it once, to the phone that made it.
 
+**On the Home screen of the phone.** *This phone* says where the menu of your browser has it, and it gets an icon of its own. On an iPhone it opens as an app, without the bar of the browser; an iPhone keeps what an app knows apart from Safari, so the TV has to let it in once more. The browsers of other phones install only pages that come over https, which a page of your own home does not: there the icon opens the page in the browser, and *This phone > Use the whole screen* takes the bars away. The browser asks for a touch each time, so that is when it happens, and if you leave the whole screen it stays so until you open the page again. On a computer, *This phone > Install Hades* says where the browser has it.
+
 **Where.** *Settings > Services > Control > Hades in your browser*, off by default. The phone has to be on the same home network, and the firewall (*Settings > LibreELEC > Network*) must not be set to Public. The page opens in the language of the phone or of the computer, and you can choose another of its 72. It cannot turn the PC on: no browser can. Apps such as Kore and Yatse work as before and do not need this. [Known limits](known-limits.md#hades-in-your-browser) and [the settings](settings.md#services--control) have the details.
+
+**The code.** It is open source, under GPL-2.0-or-later: the page and the program that gives it, [in this repository](../packages/mediacenter/hades-web), and the part inside the player, in `xbmc/network/hadesweb` of [the Kodi of this build](https://github.com/hadesdevls/xbmc). The three libraries that encrypt the connection, noble-curves, noble-ciphers and noble-hashes, are under the MIT licence. It is made for this build and needs its player: as it is, it does not work with another Kodi.
 
 ## The system
 

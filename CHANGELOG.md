@@ -4,6 +4,101 @@ The versions of LibreELEC Hades. Before 1.0 RC1 there were only private test bui
 
 Patch numbers are those of the version in whose section they appear. In 1.0 the patches of Hades were numbered again in the order in which they apply, so a number in an older section may name another patch today.
 
+## 3.0.1
+
+3.0.1 polishes what 3.0 brought. The lists of your add-ons become part of *Movies*, *TV shows* and *Videos* in the Hades look, the video analyzer no longer takes time from the film, and the remote in the browser answers the first touch. HDR changes take effect in cases where they did not, Intel HD and UHD 6xx graphics send HDR over HDMI from the first start of a new installation, and a display that shows no picture can be sent the signal again with one key. It updates over 3.0 like any other version and keeps your settings, your add-ons and your look.
+
+### What's new for you
+
+**The Hades look**
+
+- **The lists of your add-ons inside *Movies*, *TV shows* and *Videos*:** the latest, the most popular, your own list, and the genres as tiles that open each one. *Settings > Interface > Skin > Configure skin > Rows from add-ons* shows the lists of an add-on, you tick the ones you want, and each one goes to its section, or to an entry of the add-on in the main menu. What a row had the last time is there at once and is renewed quietly, nothing is asked while a video plays, and nothing of an add-on opens over Home. The empty sections have a button for it too, and so does the end of the rows. The button that 3.0 had on Home is gone, and what you had there stays ([add-ons on the home screen](docs/features.md)).
+
+- **The film stays in sight** behind the first page of Home too, as behind the others.
+- **The focus is where it should be:** on the menu when a film that you went back to from Home ends, where nothing had it, and up from the first button of an empty section goes to the menu, not to the last button. And the lines of *System information* no longer blink when a value changes.
+
+**Hades in your browser**
+
+- **On the Home screen of your phone,** with its own icon: *This phone* says where it is in the menu of your browser. On an iPhone it opens as an app. Other phones install only pages that come over https, which one of your home does not, so there it can use the whole screen instead: *This phone > Use the whole screen*.
+
+- **The first touch counts.** After the phone had been asleep, the first one was lost without a word. Now it waits for the connection and is sent.
+- **The remote does not wait for a slow cover.** What your finger does, what the page shows and the analyzer each go their own way, so pause and volume answer while a picture is still coming from the internet.
+- **You see what you press,** the page says what is being opened, and *Back* closes a panel instead of leaving the page.
+- **New: the chapters of the film** with their names, and what the film is about, from *Now*.
+
+**Video analyzer**
+
+- **It measures the signal that goes out, in almost every picture,** without making a picture of its own for it, which is what could make a film lose pictures while a phone was looking. The graphs move with the film, on the TV and on the phone.
+- **Opening it and going on after a pause disturb the film less:** what the graphics card needs for it is ready before the film starts, once you have used it, and its work goes up little by little.
+- **The phone no longer stays on "Paused"** after a first measure that took long.
+
+**Player information (O)**
+
+- **It tells you about lost pictures as soon as you open it.** They are counted all the time, not only while the panel is open.
+- **Clearer words:** SDR sent as HDR10 and HDR10 adapted to your TV are named as what they are, the time of the graphics card is that of the film alone, a connection with room to spare says so, and music shows its speakers.
+- **New lines:** the peak that your TV declares, whether picture and sound leave together, and what each eye gets of a 3D video.
+- **No more blinking tabs,** and the panel comes up complete in its first picture.
+
+**Picture**
+
+- **Dolby Vision FEL, more exact.** The enhancement layer now stays with its picture from the first to the last, in Matroska films and across the joins of a disc made of several parts.
+- **HDR where the refresh rate does not change** (issue #79): on some older Radeon cards, HDR that started without a change of mode had its range expanded twice, and looked washed out.
+- **Dolby Vision on older Radeon cards (RX 400, RX 500 and Vega)** (issue #80): where it started without a change of mode, as at the refresh rate of the menus, one setting of the card stayed as the menus had left it, and Dolby Vision was refused until the next start of the PC. It is set each time now, and a first bad check no longer closes the door.
+- **Colour range in HDR** (*Settings > System > HDR*, Expert): a range for HDR alone, for the TV or projector whose blacks look grey only in HDR (issue #79).
+- **HDR over HDMI on Intel HD and UHD 6xx graphics** is on in a new installation. In one you already have, Hades offers it after an HDR video that went out in SDR, once for each TV, and says how to go back.
+- **HDR films at 12 bits on those graphics:** at 3840x2160 and 24 Hz they went out at 8 bits. Skies and shadows are smoother.
+- **Whites above 100 % in SDR and HLG** are kept with an upscaler too, in limited range.
+- **Lift the black** leaves pure black and the black bars exactly as they are (issue #37).
+- **NVIDIA RTX 30 and newer: the memory clock of the card does not go to rest during a video,** because a change of clock in the middle of a film can hold a picture up. It takes a few watts more, and `gpuclockfloor` in `advancedsettings.xml` turns it off ([settings](docs/settings.md)).
+- **Less work for the graphics card** with the menus or the player information over a Dolby Vision video.
+
+**When a film starts**
+
+- **Picture and sound in step from the first moment.** The clock of a film now begins together with the refresh of the display, also after a pause, so that a film starts smoothly and the sound that goes out as it is (TrueHD, DTS-HD, Dolby Digital Plus) keeps the same distance from the picture every time.
+
+**Sound**
+
+- **One short cut instead of two** when HDR starts or ends.
+- **The click of a held key** is asked for a moment before, so that it sounds with the movement (issue #49).
+
+**Films over the network**
+
+- **A film no longer stops every few seconds after some jumps** when its picture, sound and subtitles are far apart in the file, as in some MP4 films in 3D, read from a NAS or a computer at home (issue #51).
+
+**Displays, receivers and starting up**
+
+- **Send the signal to the display again:** Ctrl+Shift+L, the green key held down, or the video settings of the player. For a TV, a projector or a receiver that shows no picture after a change of mode (issue #78).
+- **On Intel graphics with a receiver or a sound bar in between,** the port stays off a little longer at a change between two modes that are almost the same, which a receiver may take for no change at all (issue #78).
+- **Hades starts up to 4 seconds sooner** where the router does not answer when it is asked for the address of the last time, as some do once it was given back at the last shutdown. It is asked for any address after 1 second, not 5.
+- **A start with the TV off** no longer takes up to 30 seconds more (issue #28).
+- **`i915.hdmi_resume_relink`** can be tried without restarting (issue #28).
+
+**Also fixed**
+
+- Kodi could close with an error at the moment of shutting down, if the TV was turned off at the same time.
+- With the scaling method on *Auto*, each change of zoom loaded the shaders again.
+- The thumbnails of the chapters are made one at a time while a film plays.
+- From Kodi: a slideshow that an app clears, or that stops a video; an external player closed while it runs; the main film of a Blu-ray with shuffled copies; short Blu-ray titles marked as watched; the end of a file told to FFmpeg; the TV guide of channels that are not loaded yet; the data of artists and episodes that an incomplete source could erase.
+
+The new texts are in all the languages of 3.0.
+
+### Details
+
+- The Kodi changes of this version are `kodi-9017` to `kodi-9050` in `projects/Generic/patches/kodi/x86-6`; ten of them are fixes of Kodi's own main branch, each with its author: pull requests 31391, 31493, 31536, 31540, 31553 (a part of it), 31559, 31567, 31568, 31582 and 31596.
+- `connman-9004`: a DHCPDISCOVER goes out one second after an INIT-REBOOT request that nobody answered. The messages that went out before go out when they did.
+- Linux: `linux-9906` and `linux-9907` (AMD), `linux-9908` and `linux-9902` (Intel). `LibreELEC-settings-9994`: *Check this setup* knows the new headings.
+- `hades-diag`: its check of the Dolby Vision output leaves the settings of the port as it found them (issue #79).
+- The base is that of 3.0: LibreELEC `master` up to `b18c00bc49`, Kodi 22 (Piers) up to `6f3170b16c`.
+- `tools/regress` gained the tests of each change.
+- When 3.0.1 came out, it had been tested on the host, in virtual machines and on my own PC and TV. [What has been tested](docs/tested.md) says what was seen there, and what has been since.
+
+### Credits
+
+- Thank you to corgeone for the start with the TV off (issue #28); to wright96d for the black that was not black and the click of a held key (issues #37 and #49); to pjg for the receiver without a picture (issue #78); to dandysmods for HDR and Dolby Vision on the RX 560 (issues #79 and #80); to NTM-3D for the film that stopped after the jumps and its records (issue #51); to COMPsmith and fezster for what they tried on their Intel PCs (issues #56 and #27).
+- HDR on Intel HD and UHD 6xx: codyrocco (issue #55), ivankc (LibreELEC forum) and TheGed, who saw 4:2:2 at 12 bits work on an HD 620.
+- CroqueMr, whose build found first the error at shutting down, the zoom with the scaling on *Auto*, the cut of the sound as HDR starts and the whites above 100 % with an upscaler. I wrote my own code for each of them.
+- 78andyp, kel-mo, ddimension and alexlancaster, for the fixes of Kodi; and 78andyp for the thumbnails one at a time, which are adapted from their pull requests 31600 and 31601.
+
 ## 3.0
 
 3.0 is the largest release of LibreELEC Hades so far. It has a look of its own, next to Kodi's Estuary, and a remote control that opens in the browser of a phone, a tablet or a computer, with nothing to install. A guide calibrates the display with a color meter, on the TV or on the phone. The picture can be adjusted by hand with the film in front of you, and fitted to a screen of any shape. A projector is controlled from the sofa, and 3D asks less of a small PC. The sound that the PC decodes gets an equalizer, room correction and the settings of each speaker.

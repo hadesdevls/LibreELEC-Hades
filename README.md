@@ -148,7 +148,7 @@ Two looks for the TV, and the same care on the screen in your hand, in 72 langua
   <br><sub>Hades in your browser on a computer. On a phone, the same controls fit one hand.</sub>
 </p>
 
-- **Two looks:** Kodi's Estuary, and Hades, with rounded cards, a home screen led by the artwork of what is selected, folders of your add-ons on Home and one search for several of them. The first start shows both and asks.
+- **Two looks:** Kodi's Estuary, and Hades, with rounded cards, a home screen led by the artwork of what is selected, the lists of your add-ons inside *Movies*, *TV shows* and *Videos*, and one search for several of them. The first start shows both and asks.
 - **Hades in your browser:** a phone, a tablet or a computer of your home as the remote, with nothing to install: what plays, the library, the picture and the sound adjusted with the film in front of you, and the state of the PC. Off until you turn it on.
 
 ### A home cinema
@@ -267,7 +267,7 @@ If the same problem happens with an official LibreELEC image, it belongs to Libr
 | [Building from source](docs/building.md) | How to make the image yourself |
 | [Changelog](CHANGELOG.md), [Credits](CREDITS.md), [Contributing](CONTRIBUTING.md), [Security](SECURITY.md) | What each version brought, whose work is in it, how to help, and how to report a security problem |
 
-Hades 3.0 uses LibreELEC `master` through b18c00bc493e (13.0 in development), Kodi 22 (`Piers` through 6f3170b16c97) and Linux 7.4. It includes FFmpeg 9.1 through c04ebf51dcbb, with later fixes from its development branch, Mesa 26.3.3, libplacebo through aaafef9d3f42 and OpenJDK 27.0.1.1 for Blu-ray Java menus. The NVIDIA driver is 620.85.02, or 580.196.11 for GeForce GTX 900 and GTX 10 cards and the TITAN V.
+Hades 3.0.1 uses LibreELEC `master` through b18c00bc493e (13.0 in development), Kodi 22 (`Piers` through 6f3170b16c97) and Linux 7.4. It includes FFmpeg 9.1 through c04ebf51dcbb, with later fixes from its development branch, Mesa 26.3.3, libplacebo through aaafef9d3f42 and OpenJDK 27.0.1.1 for Blu-ray Java menus. The NVIDIA driver is 620.85.02, or 580.196.11 for GeForce GTX 900 and GTX 10 cards and the TITAN V.
 
 ## Why the screen says "LibreELEC Hades"
 
@@ -292,7 +292,7 @@ LibreELEC Hades is built on LibreELEC and Kodi, and on the work of many people. 
 - LibreELEC's build system is under the GNU General Public License, version 2; each patch has the license of the program it changes. Kodi is GPL-2.0-or-later, and so is the code that this build adds to it. As LibreELEC builds it, Kodi is linked with the Samba client (GPL-3.0-or-later), FFmpeg built under version 3 of the GPL and OpenSSL (Apache-2.0), so the Kodi built here is distributed under GPL-3.0-or-later. The upscalers are LGPL-3.0-or-later (RAVU, FSRCNNX), GPL-3.0 (AiUpscale) and MIT (ArtCNN, ACNet), with their license texts beside them.
 - The NVIDIA user-space libraries and firmware, and the closed core of the kernel module of driver 580, are proprietary and come under the NVIDIA Driver License Agreement. Some firmware files for other hardware have their own licenses.
 - The complete source of a build is this repository at the commit named in `BUILD_ID` in `/etc/os-release` of the running system, plus the source archives that its recipes name. [NOTICE.md](NOTICE.md) has the license of each part, the trademarks and how to obtain the source, and LibreELEC's own README is kept as [README.LibreELEC.md](README.LibreELEC.md).
-- [hadesdevls/xbmc, branch `hades-3.0`](https://github.com/hadesdevls/xbmc/tree/hades-3.0) contains the Kodi changes, with one commit per change and the reason for it.
+- [hadesdevls/xbmc, branch `hades-3.0.1`](https://github.com/hadesdevls/xbmc/tree/hades-3.0.1) contains the Kodi changes, with one commit per change and the reason for it.
 
 There is no warranty of any kind. You use this at your own risk.
 
