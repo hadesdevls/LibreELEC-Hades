@@ -1,0 +1,449 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sun, 20 Dec 2026 22:20:46 +0000
+Subject: [PATCH] [Bluray] Keep the movie among shuffled copies of it
+
+Discs hiding the movie among copies that play its clips in other orders
+(eg. Dirty Dancing (1987) UHD) left the choice to the lowest numbered
+copy, which plays the movie out of order. The clips are cut from one
+timeline, so of shuffled copies presenting the content as fully, keep the
+one with most clips starting where the one before ended. Copies swapping
+in substitute clips match the movie in that, so then keep the one whose
+clips most playlists use.
+
+Copies all in one order are versions of the movie (eg. Hoppers (2026)),
+so those still keep the lowest numbered.
+
+[Bluray] Log how a playlist's clips follow on from each other
+
+With this and clip durations to the millisecond, a debug log shows which
+of a disc's shuffled copies plays the movie in order.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+(cherry picked from commit 93f1dae61366416225ac486f82dea19bbcff0a8c)
+(cherry picked from commit fc900599ee77f4cf997d524cf0e8600ef926df6a)
+---
+ xbmc/filesystem/BlurayDirectory.cpp           |   8 +-
+ xbmc/filesystem/DiscDirectoryHelper.cpp       | 121 ++++++++++++++++--
+ xbmc/filesystem/DiscDirectoryHelper.h         |   6 +
+ xbmc/filesystem/bluray/StreamParser.cpp       |   5 +
+ .../test/TestDiscDirectoryHelper.cpp          | 114 +++++++++++++++++
+ xbmc/filesystem/test/TestStreamParser.cpp     |  25 ++++
+ 6 files changed, 264 insertions(+), 15 deletions(-)
+
+diff --git a/xbmc/filesystem/BlurayDirectory.cpp b/xbmc/filesystem/BlurayDirectory.cpp
+index cdde20783e0379000d843cd6bcb01ee39aab0d46..74911c179db0eee44da630bad34495638b18f38c 100644
+--- a/xbmc/filesystem/BlurayDirectory.cpp
++++ b/xbmc/filesystem/BlurayDirectory.cpp
+@@ -572,21 +572,21 @@ bool CBlurayDirectory::GetPlaylistsInformation(const CURL& url,
+ 
+       ProcessPlaylist(playlists, titleInfo, clips);
+ 
+-      CLog::LogF(LOGDEBUG, "Playlist {}, Duration {}, Langs {}, Subs {}, Clips {} ", playlist,
++      CLog::LogF(LOGDEBUG, "Playlist {}, Duration {}, Langs {}, Subs {}, Clips {}, Continuous joins {}", playlist,
+                  title->GetVideoInfoTag()->GetDuration(), titleInfo.languages,
+                  fmt::join(titleInfo.pgStreams |
+                                std::views::transform([](const auto& stream)
+                                                      { return stream.language.AsBcp47(); }),
+                            ","),
+-                 fmt::join(titleInfo.clips, ","));
++                 fmt::join(titleInfo.clips, ","), titleInfo.continuousJoins);
+     }
+ 
+     // List clip info (automatically sorted as map)
+     for (const auto& c : clips)
+     {
+       const auto& [clip, clipInformation] = c;
+-      CLog::LogF(LOGDEBUG, "Clip {:d} duration {:d} - playlists {}", clip,
+-                 clipInformation.duration.count() / 1000,
++      CLog::LogF(LOGDEBUG, "Clip {:d} duration {:.3f} - playlists {}", clip,
++                 std::chrono::duration<double>(clipInformation.duration).count(),
+                  fmt::join(clipInformation.playlists, ","));
+     }
+ 
+diff --git a/xbmc/filesystem/DiscDirectoryHelper.cpp b/xbmc/filesystem/DiscDirectoryHelper.cpp
+index f6007f43be47b5bd4c425f7943903789b2d308b6..04bcc0f8ac0d9409f2c5df14d52d8eb548502c73 100644
+--- a/xbmc/filesystem/DiscDirectoryHelper.cpp
++++ b/xbmc/filesystem/DiscDirectoryHelper.cpp
+@@ -2513,9 +2513,10 @@ void InitialiseMoviePlaylistSearch(std::vector<PlaylistInformation>& playlists,
+   LogMoviePlaylists("Candidate -", playlists);
+ }
+ 
+-//! \brief The sorted durations of a playlist's clips, or none at all if any of them is unknown.
+-std::vector<std::chrono::milliseconds> GetSortedClipDurations(const PlaylistInformation& playlist,
+-                                                              const ClipMap& clips)
++//! \brief The durations of a playlist's clips in the order it plays them, or none at all if any of
++//! them is unknown.
++std::vector<std::chrono::milliseconds> GetClipDurations(const PlaylistInformation& playlist,
++                                                        const ClipMap& clips)
+ {
+   std::vector<std::chrono::milliseconds> durations;
+   durations.reserve(playlist.clips.size());
+@@ -2526,6 +2527,14 @@ std::vector<std::chrono::milliseconds> GetSortedClipDurations(const PlaylistInfo
+       return {};
+     durations.emplace_back(it->second.duration);
+   }
++  return durations;
++}
++
++//! \brief The sorted durations of a playlist's clips, or none at all if any of them is unknown.
++std::vector<std::chrono::milliseconds> GetSortedClipDurations(const PlaylistInformation& playlist,
++                                                              const ClipMap& clips)
++{
++  std::vector<std::chrono::milliseconds> durations{GetClipDurations(playlist, clips)};
+   std::ranges::sort(durations);
+   return durations;
+ }
+@@ -2609,7 +2618,8 @@ const PlaylistInformation& GetBestMoviePlaylist(const std::vector<PlaylistInform
+   return *best;
+ }
+ 
+-bool IsRicherPresentation(const PlaylistInformation& a, const PlaylistInformation& b)
++//! \brief Whether a presents the content more fully than b, or nothing when neither does.
++std::optional<bool> IsRicherPresentation(const PlaylistInformation& a, const PlaylistInformation& b)
+ {
+   // A stereoscopic playlist is the flat one plus a second eye, so the flat one is what its base
+   // view already plays. Dropping the other way round would leave a 3D disc with no way to reach
+@@ -2629,7 +2639,94 @@ bool IsRicherPresentation(const PlaylistInformation& a, const PlaylistInformatio
+     return a.chapters.size() > b.chapters.size();
+   if (a.hasDolbyVision != b.hasDolbyVision)
+     return a.hasDolbyVision;
+-  return a.playlist < b.playlist;
++  return std::nullopt;
++}
++
++/*!
++ * \brief How a playlist stands among the copies of the movie a disc holds.
++ *
++ * A disc hiding the movie among copies that play its clips in other orders (see IsSamePresentation)
++ * can also hide it among copies in its own order that swap some of its clips for substitutes. The
++ * timestamps of the clips tell the first from the movie (see PlaylistInformation::continuousJoins)
++ * but not the second, whose substitutes are given those of the clips they replace. The substitutes
++ * are used by few other copies (eg. Dirty Dancing (1987) UHD, whose movie is playlist 706 and whose
++ * substitutes are each used by 4 copies, against at least 178 for the clips they replace).
++ *
++ * Copies all playing the clips in one order are no such decoys, even where each has its own copies
++ * of some clips: they are versions of the movie (eg. Hoppers (2026), whose playlists 800 to 804
++ * differ only in such clips), and how many playlists use those says nothing of which is the movie.
++ */
++struct CopyStanding
++{
++  //! Whether another copy of its presentation plays the clips in another order
++  bool shuffled{false};
++  //! The fewest playlists any one of its clips is used by
++  size_t leastClipUse{0};
++};
++
++std::vector<CopyStanding> GetCopyStandings(
++    const std::vector<PlaylistInformation>& playlists,
++    const ClipMap& clips,
++    const std::vector<std::vector<std::chrono::milliseconds>>& sortedClipDurations)
++{
++  std::vector<std::vector<std::chrono::milliseconds>> orders;
++  orders.reserve(playlists.size());
++  std::ranges::transform(playlists, std::back_inserter(orders),
++                         [&clips](const PlaylistInformation& playlist)
++                         { return GetClipDurations(playlist, clips); });
++
++  const auto clipUse{[&clips](unsigned int clip)
++                     {
++                       const auto it{clips.find(clip)};
++                       return it == clips.end() ? size_t{0} : it->second.playlists.size();
++                     }};
++
++  std::vector<CopyStanding> standings(playlists.size());
++  for (size_t i = 0; i < playlists.size(); ++i)
++  {
++    if (!playlists[i].clips.empty())
++      standings[i].leastClipUse =
++          std::ranges::min(playlists[i].clips | std::views::transform(clipUse));
++
++    for (size_t j = i + 1; j < playlists.size(); ++j)
++    {
++      if (orders[i] != orders[j] && IsSamePresentation(playlists[i], sortedClipDurations[i],
++                                                       playlists[j], sortedClipDurations[j]))
++      {
++        standings[i].shuffled = true;
++        standings[j].shuffled = true;
++      }
++    }
++  }
++  return standings;
++}
++
++/*!
++ * \brief Which of two copies of the same presentation to keep, and why.
++ *
++ * The fuller presentation is kept. Of shuffled copies presenting the content as fully, the one with
++ * more clips following on from the one before and then the one whose clips more playlists use (see
++ * CopyStanding). Otherwise the lowest numbered.
++ *
++ * \return whether to keep a, and the reason the other copy is rejected for
++ */
++std::pair<bool, std::string_view> ChooseCopy(const PlaylistInformation& a,
++                                             const CopyStanding& aStanding,
++                                             const PlaylistInformation& b,
++                                             const CopyStanding& bStanding)
++{
++  if (const std::optional<bool> richer{IsRicherPresentation(a, b)})
++    return {*richer, "presents the same content more fully"};
++  if (aStanding.shuffled || bStanding.shuffled)
++  {
++    if (a.continuousJoins != b.continuousJoins)
++      return {a.continuousJoins > b.continuousJoins,
++              "presents the same content with more clips following on from the one before"};
++    if (aStanding.leastClipUse != bStanding.leastClipUse)
++      return {aStanding.leastClipUse > bStanding.leastClipUse,
++              "presents the same content from clips more playlists use"};
++  }
++  return {a.playlist < b.playlist, "presents the same content as fully"};
+ }
+ 
+ //! \brief Whether a search wants one of each presentation or every playlist the disc holds
+@@ -2662,6 +2759,7 @@ void RemoveDuplicateMoviePlaylists(std::vector<PlaylistInformation>& playlists,
+   std::ranges::transform(playlists, std::back_inserter(clipDurations),
+                          [&clips](const PlaylistInformation& playlist)
+                          { return GetSortedClipDurations(playlist, clips); });
++  const std::vector<CopyStanding> standings{GetCopyStandings(playlists, clips, clipDurations)};
+ 
+   std::unordered_set<unsigned int> duplicatePlaylists;
+   for (size_t i = 0; i + 1 < playlists.size(); ++i)
+@@ -2679,16 +2777,17 @@ void RemoveDuplicateMoviePlaylists(std::vector<PlaylistInformation>& playlists,
+       // content
+       const bool firstIsMain{std::cmp_equal(playlists[i].playlist, mainPlaylist)};
+       const bool secondIsMain{std::cmp_equal(playlists[j].playlist, mainPlaylist)};
+-      const bool keepFirst{firstIsMain ||
+-                           (!secondIsMain && IsRicherPresentation(playlists[i], playlists[j]))};
++      const auto [keepFirst, reason] =
++          firstIsMain || secondIsMain
++              ? std::pair{firstIsMain, std::string_view{}}
++              : ChooseCopy(playlists[i], standings[i], playlists[j], standings[j]);
+       const PlaylistInformation& duplicate{keepFirst ? playlists[j] : playlists[i]};
+       const PlaylistInformation& kept{keepFirst ? playlists[i] : playlists[j]};
+       const bool keptIsMain{keepFirst ? firstIsMain : secondIsMain};
+       LogMoviePlaylist(
+-          StringUtils::Format(keptIsMain
+-                                  ? "Rejected (main playlist {} presents the same content) -"
+-                                  : "Rejected (playlist {} presents the same content as fully) -",
+-                              kept.playlist),
++          keptIsMain ? StringUtils::Format(
++                           "Rejected (main playlist {} presents the same content) -", kept.playlist)
++                     : StringUtils::Format("Rejected (playlist {} {}) -", kept.playlist, reason),
+           duplicate);
+       duplicatePlaylists.emplace(duplicate.playlist);
+ 
+diff --git a/xbmc/filesystem/DiscDirectoryHelper.h b/xbmc/filesystem/DiscDirectoryHelper.h
+index d25e266d84a6a64baefb6254951b11da40ef84b8..6565c7c7e3dc8d8618ccd54d261b7c2f62d9f33f 100644
+--- a/xbmc/filesystem/DiscDirectoryHelper.h
++++ b/xbmc/filesystem/DiscDirectoryHelper.h
+@@ -121,6 +121,11 @@ struct PlaylistInformation
+   std::chrono::milliseconds duration{0ms};
+   std::vector<unsigned int> clips;
+   std::map<unsigned int, std::chrono::milliseconds> clipDuration;
++
++  //! How many of the clips start at the timestamp the one before ended at, as clips cut from the
++  //! same content do when played in its order
++  unsigned int continuousJoins{0};
++
+   std::vector<std::chrono::milliseconds> chapters;
+   std::vector<VideoStreamInfo> videoStreams;
+   std::vector<AudioStreamInfo> audioStreams;
+@@ -148,6 +153,7 @@ struct PlaylistInformation
+     duration = 0ms;
+     clips.clear();
+     clipDuration.clear();
++    continuousJoins = 0;
+     chapters.clear();
+     videoStreams.clear();
+     audioStreams.clear();
+diff --git a/xbmc/filesystem/bluray/StreamParser.cpp b/xbmc/filesystem/bluray/StreamParser.cpp
+index e1c7a53704fe731e5934f688546e98d7f464bf95..04ca70dcfe91de78886394a969210542dc937d5b 100644
+--- a/xbmc/filesystem/bluray/StreamParser.cpp
++++ b/xbmc/filesystem/bluray/StreamParser.cpp
+@@ -434,6 +434,11 @@ void CStreamParser::ConvertBlurayPlaylistInformation(const BlurayPlaylistInforma
+     p.clips.emplace_back(clip.clip);
+     p.clipDuration[clip.clip] = clip.duration;
+   }
++  for (size_t i = 1; i < b.playItems.size(); ++i)
++  {
++    if (b.playItems[i].inTime == b.playItems[i - 1].outTime)
++      ++p.continuousJoins;
++  }
+   p.dependentViewClips.reserve(b.extensionSubPlayItems.size());
+   for (const SubPlayItemInformation& subPlayItem : b.extensionSubPlayItems)
+   {
+diff --git a/xbmc/filesystem/test/TestDiscDirectoryHelper.cpp b/xbmc/filesystem/test/TestDiscDirectoryHelper.cpp
+index 3ab432361e8445616d5693e48c4839c118edaa2f..ed161766404106dc18cf4f9c0a559de3e0f4ac2e 100644
+--- a/xbmc/filesystem/test/TestDiscDirectoryHelper.cpp
++++ b/xbmc/filesystem/test/TestDiscDirectoryHelper.cpp
+@@ -21,6 +21,7 @@
+ 
+ #include <array>
+ #include <chrono>
++#include <map>
+ #include <memory>
+ #include <numeric>
+ #include <ranges>
+@@ -4862,6 +4863,119 @@ TEST_F(TestDiscDirectoryHelper, GetMoviePlaylists_RemovesHundredsOfDuplicates)
+   EXPECT_EQ(items.Size(), 200);
+ }
+ 
++// Discs hide the movie among copies playing its clips in other orders, and among copies in its own
++// order with some of its clips swapped for substitutes
++// (Example: Dirty Dancing (1987) UHD, whose movie is playlist 706)
++TEST_F(TestDiscDirectoryHelper, GetMoviePlaylists_KeepsMovieAmongShuffledCopies)
++{
++  struct Copy
++  {
++    std::vector<unsigned int> clips;
++    unsigned int continuousJoins;
++    bool hasAudio{true};
++  };
++  const std::map<unsigned int, Copy> shuffled{
++      {16u, {{504u, 505u, 506u, 507u, 500u, 503u, 509u}, 1u}},
++      {427u, {{504u, 505u, 507u, 500u, 503u, 506u, 509u}, 4u}},
++      {827u, {{503u, 507u, 500u, 505u, 504u, 506u, 509u}, 2u}},
++      {999u, {{500u, 506u, 507u, 505u, 504u, 503u, 509u}, 1u}},
++  };
++  const std::map<unsigned int, Copy> movie{
++      {706u, {{505u, 507u, 500u, 504u, 503u, 506u, 509u}, 6u}},
++  };
++  // 501, 502 and 508 are the substitutes for 507, 506 and 504
++  const std::map<unsigned int, Copy> substituted{
++      {81u, {{505u, 501u, 500u, 508u, 503u, 502u, 509u}, 6u}},
++      {342u, {{505u, 501u, 500u, 504u, 503u, 502u, 509u}, 6u, false}},
++      {431u, {{505u, 507u, 500u, 504u, 503u, 502u, 509u}, 6u, false}},
++      {722u, {{505u, 507u, 500u, 508u, 503u, 502u, 509u}, 6u}},
++      {792u, {{505u, 501u, 500u, 504u, 503u, 506u, 509u}, 6u, false}},
++      {933u, {{505u, 501u, 500u, 508u, 503u, 506u, 509u}, 6u}},
++      {955u, {{505u, 507u, 500u, 508u, 503u, 506u, 509u}, 6u}},
++  };
++  const std::map<unsigned int, std::chrono::milliseconds> durations{
++      {500u, 238739ms}, {501u, 26735ms}, {502u, 17434ms}, {503u, 343677ms}, {504u, 17767ms},
++      {505u, 443902ms}, {506u, 17434ms}, {507u, 26735ms}, {508u, 17767ms},  {509u, 4935097ms}};
++
++  const auto expectMovie{
++      [&durations](const std::vector<std::map<unsigned int, Copy>>& discCopies)
++      {
++        PlaylistMap playlists;
++        ClipMap clips;
++        for (const auto& copies : discCopies)
++        {
++          for (const auto& [playlist, copy] : copies)
++          {
++            PlaylistInformation information{MakePlaylist(
++                playlist, 6023351ms, copy.clips, {3000s, 3023s}, copy.hasAudio ? "eng" : "",
++                MakeAudioStreams(copy.hasAudio ? 5 : 0), MakeSubtitleStreams(3))};
++            information.continuousJoins = copy.continuousJoins;
++            playlists.emplace(playlist, std::move(information));
++            for (const unsigned int clip : copy.clips)
++            {
++              clips[clip].duration = durations.at(clip);
++              clips[clip].playlists.emplace_back(playlist);
++            }
++          }
++        }
++        ASSERT_TRUE(Validate(clips, playlists));
++
++        CDiscDirectoryHelper helper;
++        const CURL url("bluray://test/");
++        const CFileItemList allTitles;
++        for (const GetTitle job : {GetTitle::MAIN, GetTitle::SINGLE})
++        {
++          CFileItemList items;
++          EXPECT_TRUE(helper.GetMoviePlaylists(url, items, allTitles, -1, job, clips, playlists));
++          ASSERT_EQ(items.Size(), 1);
++          EXPECT_EQ(GetPlaylistFromPath(items[0]->GetPath()), 706u);
++        }
++      }};
++
++  {
++    SCOPED_TRACE("as on the disc");
++    expectMovie({shuffled, movie, substituted});
++  }
++  {
++    SCOPED_TRACE("without the copies using substitutes");
++    expectMovie({shuffled, movie});
++  }
++}
++
++// Discs give each version of the movie its own copies of some clips, all played in one order, so
++// how many playlists use those says nothing of which is the movie
++// (Example: Hoppers (2026), whose playlists 800 to 804 differ only in such clips)
++TEST_F(TestDiscDirectoryHelper, GetMoviePlaylists_KeepsLowestNumberedOfVersionsInOneOrder)
++{
++  CDiscDirectoryHelper helper;
++  CURL url("bluray://test/");
++  CFileItemList items;
++  CFileItemList allTitles;
++
++  // 801's own copy of the clip is used by another playlist too, unlike 800's
++  PlaylistMap playlists{
++      {800u, MakePlaylist(800u, 120min, {1u, 2u}, {60min, 60min}, "eng", MakeAudioStreams(2))},
++      {801u, MakePlaylist(801u, 120min, {1u, 3u}, {60min, 60min}, "eng", MakeAudioStreams(2))},
++      {802u, MakePlaylist(802u, 120min, {1u, 3u}, {60min, 60min}, "eng", MakeAudioStreams(2))},
++  };
++  ClipMap clips{
++      {1u, MakeClip(119min, {800u, 801u, 802u})},
++      {2u, MakeClip(1min, {800u})},
++      {3u, MakeClip(1min, {801u, 802u})},
++  };
++  ASSERT_TRUE(Validate(clips, playlists));
++
++  EXPECT_TRUE(
++      helper.GetMoviePlaylists(url, items, allTitles, -1, GetTitle::MAIN, clips, playlists));
++  ASSERT_EQ(items.Size(), 1);
++  EXPECT_EQ(GetPlaylistFromPath(items[0]->GetPath()), 800u);
++
++  EXPECT_TRUE(
++      helper.GetMoviePlaylists(url, items, allTitles, -1, GetTitle::SINGLE, clips, playlists));
++  ASSERT_EQ(items.Size(), 1);
++  EXPECT_EQ(GetPlaylistFromPath(items[0]->GetPath()), 800u);
++}
++
+ // Playlists of the same overall length cut into clips of the same durations are only the same
+ // presentation when they are cut into the same number of chapters
+ TEST_F(TestDiscDirectoryHelper, GetMoviePlaylists_KeepsCopiedClipsHoldingDifferentChapters)
+diff --git a/xbmc/filesystem/test/TestStreamParser.cpp b/xbmc/filesystem/test/TestStreamParser.cpp
+index eeebb2a17ae77f733a05bce43624c6d1f58b3a99..d6c29c7d55935b6f421541ff56f061118da48b2d 100644
+--- a/xbmc/filesystem/test/TestStreamParser.cpp
++++ b/xbmc/filesystem/test/TestStreamParser.cpp
+@@ -11,6 +11,7 @@
+ #include "filesystem/bluray/StreamParser.h"
+ #include "utils/StreamDetails.h"
+ 
++#include <chrono>
+ #include <memory>
+ #include <string>
+ #include <utility>
+@@ -143,6 +144,30 @@ TEST(TestStreamParser, StreamsComeFromThePlaylistNotTheSharedClip)
+   EXPECT_EQ(SubtitleLanguagesOf(japanese), (std::vector<std::string>{"ja", "en"}));
+ }
+ 
++TEST(TestStreamParser, ClipsFollowingOnFromTheOneBeforeAreCounted)
++{
++  const auto continuousJoins{
++      [](const std::vector<std::pair<std::chrono::milliseconds, std::chrono::milliseconds>>& times)
++      {
++        BlurayPlaylistInformation b;
++        for (const auto& [inTime, outTime] : times)
++        {
++          PlayItemInformation& playItem{b.playItems.emplace_back()};
++          playItem.inTime = inTime;
++          playItem.outTime = outTime;
++        }
++
++        PlaylistInformation p;
++        CStreamParser::ConvertBlurayPlaylistInformation(b, p, {}, StreamDetails::DEFER);
++        return p.continuousJoins;
++      }};
++
++  EXPECT_EQ(continuousJoins({{10s, 20s}}), 0U);
++  EXPECT_EQ(continuousJoins({{10s, 20s}, {20s, 50s}, {50s, 90s}}), 2U);
++  EXPECT_EQ(continuousJoins({{20s, 50s}, {50s, 90s}, {10s, 20s}}), 1U);
++  EXPECT_EQ(continuousJoins({{10s, 20s}, {10s, 20s}}), 0U);
++}
++
+ TEST(TestStreamParser, TheFirstStreamOfEachTypeIsFlaggedAsTheDefault)
+ {
+   // A player starts with audio stream number 1 and presentation graphic stream number 1, so those

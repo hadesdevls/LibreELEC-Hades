@@ -116,6 +116,43 @@ static void Compare(const std::vector<uint32_t>& gpu, const std::vector<uint32_t
          line);
 }
 
+// ... and where a power makes the codes (IPT-PQ-c2), that a GPU works out with fewer digits: the sum of how far the samples
+// went, in codes, is at most one in 100 of them, and what is greatest and least is a code from it at most
+static void CompareNear(const std::vector<uint32_t>& gpu, const std::vector<uint32_t>& ref, const char* what)
+{
+  char line[256];
+  const auto codes = [&](uint32_t from)
+  {
+    int64_t ahead = 0;
+    uint64_t sum = 0;
+    for (uint32_t i = 0; i < CODES; ++i)
+    {
+      ahead += static_cast<int64_t>(gpu[from + i]) - static_cast<int64_t>(ref[from + i]);
+      sum += static_cast<uint64_t>(std::abs(ahead));
+    }
+    return sum;
+  };
+  const auto next = [&](uint32_t word)
+  { return std::abs(static_cast<int64_t>(gpu[word]) - static_cast<int64_t>(ref[word])) <= 1; };
+  const uint32_t total = ref[W_TOTAL];
+  const uint64_t most = codes(OFF_HIST_MAX), light = codes(OFF_HIST_Y);
+  const uint64_t chart = Moved(gpu, ref, OFF_CIE, OFF_CLIP_HIGH);
+  uint64_t waves = 0;
+  for (int channel = 0; channel < 4; ++channel)
+    for (int column = 0; column < WAVE_COLUMNS; ++column)
+      for (int level = 0; level < WAVE_LEVELS; ++level)
+        waves += static_cast<uint64_t>(std::abs(static_cast<int64_t>(WaveCount(gpu.data(), channel, column, level)) -
+                                                static_cast<int64_t>(WaveCount(ref.data(), channel, column, level))));
+  waves /= 2;
+  std::printf("%s: %u samples; codes moved: brightest channel %llu, luminance %llu; waveforms %llu, chart %llu (of %u)\n", what,
+              total, static_cast<unsigned long long>(most), static_cast<unsigned long long>(light),
+              static_cast<unsigned long long>(waves), static_cast<unsigned long long>(chart), ref[W_CIE_TOTAL]);
+  std::snprintf(line, sizeof(line), "%s: every sample, a code at most from the reference", what);
+  expect(gpu[W_TOTAL] == total && next(W_MAX_CODE) && next(W_MIN_CODE_INV) && most * 100 <= total && light * 100 <= total &&
+             waves * 100 <= total * 4ull && chart * 100 <= ref[W_CIE_TOTAL],
+         line);
+}
+
 static bool Wait(CEngine& e, Pass& pass)
 {
   for (int i = 0; i < 20000; ++i)
@@ -212,11 +249,12 @@ static uint64_t Checksum(GLuint fbo, int w, int h)
 // one pass of the output alone, back
 static bool MeasureOut(CEngine& e, const OutputSource& src, const Params& p, Pass& pass)
 {
-  if (!e.MeasureOutput(src, p))
+  if (!e.Take(src, p) || !e.Keep(false))
     return false;
-  e.Submit(0.0);
-  return Wait(e, pass);
+  return e.Count(0.0) && Wait(e, pass);
 }
+
+static GLuint Plane(GLenum format, GLenum fmt, GLenum type, int w, int h, const void* data);
 
 static Signal Pq()
 {
@@ -363,8 +401,8 @@ static void Output(CEngine& e)
     expect(pass.gpuUs > 0.0, "a timed pass has its time");
     // a period whose time the GPU lost while a pass is in flight (the window system's notice): untimed
     Pass lost;
-    expect(e.MeasureOutput(src, p), "a pass in flight");
-    e.Submit(0.0);
+    expect(e.Take(src, p), "a pass in flight");
+    e.Count(0.0);
     e.TimesLost();
     expect(Wait(e, lost) && lost.gpuUs < 0.0, "a disjoint period: the pass in flight comes back untimed");
   }
@@ -407,13 +445,13 @@ static void Output(CEngine& e)
   expect(MeasureOut(e, src, p4k, q), "4K measured and back");
   if (q.outputCounts.size() == WORDS)
   {
-    bool ok = q.outputCounts[W_TOTAL] == 2048u * 1152u;
+    bool ok = q.outputCounts[W_TOTAL] == 3840u * 2160u;
     for (int g : greys)
-      ok = ok && q.outputCounts[OFF_HIST_MAX + g] == 1024u * 576u;
-    expect(ok, "4K: 2048 x 1152 samples, a quarter each grey");
+      ok = ok && q.outputCounts[OFF_HIST_MAX + g] == 1920u * 1080u;
+    expect(ok, "4K: every pixel of it, a quarter each grey");
     // the top left quarter (100) in the left half of the waveform, the bottom left (700) too
-    expect(WaveCount(q.outputCounts.data(), 1, 10, 100 >> 2) == 8u * 576u &&
-               WaveCount(q.outputCounts.data(), 1, 10, 700 >> 2) == 8u * 576u,
+    expect(WaveCount(q.outputCounts.data(), 1, 10, 100 >> 2) == 15u * 1080u &&
+               WaveCount(q.outputCounts.data(), 1, 10, 700 >> 2) == 15u * 1080u,
            "4K: the top of the picture is the top");
   }
   glDeleteFramebuffers(1, &fbo4k);
@@ -483,8 +521,8 @@ static void Input(CEngine& e)
   out.y1 = 144;
   const Params po = ParamsOf(Pq(), 1, 144, 0.0);
   expect(e.MeasureInput(in, p), "P010 measured");
-  expect(e.MeasureOutput(out, po), "with the output of its frame");
-  e.Submit(0.0);
+  expect(e.Take(out, po), "with the output of its frame");
+  e.Count(0.0);
   Pass pass;
   expect(Wait(e, pass) && pass.hasInput && pass.inputCounts.size() == WORDS, "input and output back together");
   if (pass.inputCounts.size() == WORDS)
@@ -528,8 +566,8 @@ static void Input(CEngine& e)
                                                        u8[static_cast<size_t>(py >> 1) * (w8 / 2) + (px >> 1)],
                                                        v8[static_cast<size_t>(py >> 1) * (w8 / 2) + (px >> 1)]);
                               });
-  expect(e.MeasureInput(in8, p8) && e.MeasureOutput(out, po), "8-bit planes measured");
-  e.Submit(0.0);
+  expect(e.MeasureInput(in8, p8) && e.Take(out, po), "8-bit planes measured");
+  e.Count(0.0);
   Pass p8back;
   expect(Wait(e, p8back) && p8back.hasInput, "8-bit planes back");
   if (p8back.inputCounts.size() == WORDS)
@@ -612,8 +650,8 @@ static void Aside(CEngine& e)
   expect(e.MeasureInput(in, p), "a picture drawn aside measured as the input");
   e.TimeFrom(true);
   expect(e.MeasureInput(cmp, pc, true), "another measured as its comparison");
-  expect(e.MeasureOutput(out, po), "with the output of its frame");
-  e.Submit(0.0);
+  expect(e.Take(out, po), "with the output of its frame");
+  e.Count(0.0);
   Pass pass;
   expect(Wait(e, pass) && pass.hasInput && pass.hasCompare && pass.inputCounts.size() == WORDS &&
              pass.compareCounts.size() == WORDS,
@@ -633,8 +671,8 @@ static void Aside(CEngine& e)
   // a comparison asked and nothing came to measure (TimeDrop()): the frame goes on without it
   e.TimeFrom(true);
   e.TimeDrop();
-  expect(e.MeasureOutput(out, po), "a frame whose comparison was not drawn");
-  e.Submit(0.0);
+  expect(e.Take(out, po), "a frame whose comparison was not drawn");
+  e.Count(0.0);
   Pass none;
   expect(Wait(e, none) && !none.hasCompare && !none.hasInput && none.compareCounts.empty(),
          "... comes back without it");
@@ -684,8 +722,8 @@ static void Aside(CEngine& e)
     return std::array<int, 3>{static_cast<int>(rgb[0]), static_cast<int>(rgb[1]), static_cast<int>(rgb[2])};
   };
   const auto ref8 = Sampled(p8, k8, ycc);
-  expect(e.MeasureInput(k8, p8) && e.MeasureOutput(out, po), "Kodi's 8-bit planes, V in GL_ALPHA, measured");
-  e.Submit(0.0);
+  expect(e.MeasureInput(k8, p8) && e.Take(out, po), "Kodi's 8-bit planes, V in GL_ALPHA, measured");
+  e.Count(0.0);
   Pass b8;
   expect(Wait(e, b8) && b8.hasInput, "... back");
   if (b8.inputCounts.size() == WORDS)
@@ -696,8 +734,8 @@ static void Aside(CEngine& e)
   nv.textures = {k8.textures[0], Plane(GL_LUMINANCE_ALPHA, GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE, cw, ch, uv.data()),
                  0};
   nv.planar = false;
-  expect(e.MeasureInput(nv, p8) && e.MeasureOutput(out, po), "NV12 in GL_LUMINANCE_ALPHA measured");
-  e.Submit(0.0);
+  expect(e.MeasureInput(nv, p8) && e.Take(out, po), "NV12 in GL_LUMINANCE_ALPHA measured");
+  e.Count(0.0);
   Pass bn;
   expect(Wait(e, bn) && bn.hasInput, "... back");
   if (bn.inputCounts.size() == WORDS)
@@ -768,6 +806,13 @@ static void Preview(CEngine& e)
     pass.small[0].pixels.clear();
     for (int i = 0; i < 2000 && pass.small[0].pixels.empty(); ++i)
     {
+      // (as the service does: its program is one of those asked for before a pass, and never made in one)
+      e.WantSmall();
+      if (!e.Ready())
+      {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        continue;
+      }
       e.AskSmall(small, false);
       if (!MeasureOut(e, out, p, pass))
         break;
@@ -799,10 +844,13 @@ static void Preview(CEngine& e)
   const Params pc = ParamsOf(sdr, d, RowsFor(d, in.x1 - in.x0, in.y1 - in.y0), 0.0);
   const Small part = SmallOf(sdr, in.x1 - in.x0, in.y1 - in.y0, 0.0);
   e.AskSmall(part, true);
-  expect(e.MeasureInput(in, pc, true) && e.MeasureOutput(out, p), "small: the comparison measured");
-  e.Submit(0.0);
+  expect(e.MeasureInput(in, pc, true) && e.Take(out, p), "small: the comparison measured");
+  e.Count(0.0);
   expect(Wait(e, pass) && pass.small[0].pixels.empty(), "small: only that of the comparison was asked for");
   Held(pass.small[1], part, in.x0, in.y0, in.x1, in.y1, aside, "small: SDR, a part of the comparison");
+  const bool again = e.MeasureInput(in, pc, true) && e.Take(out, p);
+  e.Count(0.0);
+  expect(again && Wait(e, pass) && pass.small[1].pixels.empty(), "small: and made once of the comparison too");
   glDeleteFramebuffers(1, &fc);
   glDeleteTextures(1, &tc);
   glDeleteFramebuffers(1, &fbo);
@@ -821,10 +869,10 @@ static void InFlight(CEngine& e)
   const Params p = ParamsOf(Pq(), 1, 144, 0.0);
   for (int i = 0; i < 3; ++i)
   {
-    e.MeasureOutput(out, p);
-    e.Submit(0.0);
+    e.Take(out, p);
+    e.Count(0.0);
   }
-  expect(e.Busy() && !e.MeasureOutput(out, p), "three passes in flight at most");
+  expect(e.Busy() && !e.Take(out, p), "three passes in flight at most");
   uint64_t last = 0;
   bool ordered = true;
   for (int i = 0; i < 3; ++i)
@@ -866,8 +914,8 @@ static void StateKept(CEngine& e)
   out.framebuffer = fbo;
   out.x1 = 256;
   out.y1 = 144;
-  e.MeasureOutput(out, ParamsOf(Pq(), 1, 144, 0.0));
-  e.Submit(0.0);
+  e.Take(out, ParamsOf(Pq(), 1, 144, 0.0));
+  e.Count(0.0);
   GLint v[8] = {};
   glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &v[0]);
   glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &v[1]);
@@ -893,6 +941,188 @@ static void StateKept(CEngine& e)
   glDeleteTextures(4, textures);
   glDeleteBuffers(1, &ssbo);
   glDeleteBuffers(1, &ubo);
+}
+
+// (3.0.1) the signal of native Dolby Vision read as it is sent: its codes in RGB888, and the planes that they are packed
+// from. The reference is RgbCodesOfSent(), on the processor
+static SentFormat Transport(bool affine)
+{
+  SentFormat f;
+  if (affine)
+  {
+    // (the narrow range of ITU-R BT.2100 and the matrix of BT.2020)
+    const float y = 4096.0f / 3504.0f, c = 4096.0f / 3584.0f;
+    const float kr = 0.2627f, kb = 0.0593f, kg = 1.0f - kr - kb;
+    f.toRgb = {y, 0.0f, c * 2.0f * (1.0f - kr), y, -c * 2.0f * (1.0f - kb) * kb / kg, -c * 2.0f * (1.0f - kr) * kr / kg,
+               y, c * 2.0f * (1.0f - kb), 0.0f};
+    f.offset = {256.0f / 4096.0f, 0.5f, 0.5f};
+    f.black = {256, 2048, 2048};
+  }
+  else
+  {
+    // (IPT-PQ-c2 as the metadata of a film have it)
+    f.toRgb = {1.0f, 0.0976f, 0.2052f, 1.0f, -0.1139f, 0.1332f, 1.0f, 0.0326f, -0.6769f};
+    f.offset = {0.0f, 0.5f, 0.5f};
+    f.lms = {3.4367f, -2.5064f, 0.0697f, -0.7913f, 1.9836f, -0.1923f, -0.0259f, -0.0989f, 1.1248f};
+    f.affine = false;
+    f.black = {0, 2048, 2048};
+  }
+  return f;
+}
+
+static void Sent(CEngine& e)
+{
+  for (const bool affine : {true, false})
+    for (const bool after : {false, true})
+    {
+      SentFormat f = Transport(affine);
+      const int w = 640, h = 362; // the raster
+      const int px = 8, py = 12, pw = 620, ph = 340; // the picture on it
+      f.active = {px + 2, py + 10, px + pw - 4, py + ph - 20};
+      if (after)
+      {
+        f.lift = 40;
+        f.brighter = {1500, 2400, 2700};
+      }
+      const auto inside = [&](int x, int y) { return x >= f.active[0] && x < f.active[2] && y >= f.active[1] && y < f.active[3]; };
+      const auto luma = [&](int x, int y)
+      { return inside(x, y) ? static_cast<unsigned>(f.black[0] + (x * 5 + y * 3) % 3400) : static_cast<unsigned>(f.black[0]); };
+      // (of the pair whose even pixel is x)
+      const auto chroma = [&](int x, int y, int i)
+      { return inside(x, y) ? 2048 + ((x * (i ? 3 : 1) + y * (i ? 1 : 4)) % 900 - 450) / (affine ? 1 : 2) : f.black[1 + i]; };
+      const Picture codes = [&](int x, int y)
+      {
+        const int even = x & ~1;
+        std::array<float, 2> c{};
+        for (int i = 0; i < 2; ++i)
+        {
+          c[i] = static_cast<float>(chroma(even, y, i));
+          if (x != even && even + 2 < f.active[2])
+            c[i] = (c[i] + static_cast<float>(chroma(even + 2, y, i))) * 0.5f;
+        }
+        if (!inside(x, y) && !affine)
+          return std::array<int, 3>{0, 0, 0};
+        return RgbCodesOfSent(f, luma(x, y), c[0], c[1]);
+      };
+      const std::string of = std::string(affine ? "narrow YCbCr" : "IPT") + (after ? ", black lifted and brighter" : "");
+      const Params p = ParamsOf(Pq(), 2, 300, 1000.0);
+      // (the region measured begins at an odd column)
+      const int x0 = 11, y0 = 5, x1 = 631, y1 = 355;
+      const auto ref = Reference(p, [&](int x, int y)
+                                 { return codes(x0 + NearestOf(x, p.width, x1 - x0), y0 + NearestOf(y, p.height, y1 - y0)); });
+      Pass pass;
+      {
+        // the planes, whose first texel is where the picture begins
+        std::vector<uint16_t> y16(static_cast<size_t>(w) * h);
+        for (int y = 0; y < h; ++y)
+          for (int x = 0; x < w; ++x)
+            y16[static_cast<size_t>(y) * w + x] =
+                static_cast<uint16_t>((luma(std::min(x + px, w), y + py) * 65535u + 2048u) / 4096u);
+        std::vector<uint16_t> rows(static_cast<size_t>(pw / 2) * (ph / 2) * 4);
+        for (int y = 0; y < ph; ++y)
+          for (int x = 0; x < pw / 2; ++x)
+            for (int i = 0; i < 2; ++i)
+              rows[(static_cast<size_t>(y / 2) * (pw / 2) + x) * 4 + (y & 1) * 2 + i] =
+                  static_cast<uint16_t>(chroma(px + 2 * x, py + y, i));
+        OutputSource src;
+        src.kind = OutputSource::Kind::PLANES;
+        src.luma = Plane(GL_R16_EXT, GL_RED, GL_UNSIGNED_SHORT, w, h, y16.data());
+        src.rows = Plane(GL_RGBA16UI, GL_RGBA_INTEGER, GL_UNSIGNED_SHORT, pw / 2, ph / 2, rows.data());
+        src.planeX = px;
+        src.planeY = py;
+        src.x0 = x0;
+        src.y0 = y0;
+        src.x1 = x1;
+        src.y1 = y1;
+        src.sent = f;
+        expect(MeasureOut(e, src, p, pass), "the planes measured and back");
+        if (pass.outputCounts.size() == WORDS)
+          (affine ? Compare : CompareNear)(pass.outputCounts, ref, ("planes, " + of).c_str());
+        const std::array<GLuint, 2> textures{src.luma, src.rows};
+        glDeleteTextures(2, textures.data());
+      }
+      if (after)
+        continue; // (the codes that are packed have it already)
+      GLuint tex = 0;
+      glGenTextures(1, &tex);
+      glBindTexture(GL_TEXTURE_2D, tex);
+      glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
+      std::vector<uint8_t> raster(static_cast<size_t>(w) * h * 4);
+      for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+        {
+          const unsigned l = luma(x, y);
+          const int c = chroma(x & ~1, y, x & 1);
+          uint8_t* to = &raster[(static_cast<size_t>(h - 1 - y) * w + x) * 4]; // the first row the bottom
+          to[0] = static_cast<uint8_t>(c >> 4);
+          to[1] = static_cast<uint8_t>(l >> 4);
+          to[2] = static_cast<uint8_t>((c & 15) << 4 | (l & 15));
+        }
+      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, raster.data());
+      GLuint fbo = 0;
+      glGenFramebuffers(1, &fbo);
+      glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+      OutputSource src;
+      src.kind = OutputSource::Kind::PACKED;
+      src.framebuffer = fbo;
+      src.height = h;
+      src.x0 = x0;
+      src.y0 = y0;
+      src.x1 = x1;
+      src.y1 = y1;
+      src.sent = f;
+      // (every row, as the grid of 300 is taken from the 350 of the copy)
+      Params full = p;
+      full.height = y1 - y0;
+      const auto each = Reference(full, [&](int x, int y) { return codes(x0 + NearestOf(x, p.width, x1 - x0), y0 + y); });
+      expect(MeasureOut(e, src, full, pass), "the signal measured and back");
+      if (pass.outputCounts.size() == WORDS)
+        (affine ? Compare : CompareNear)(pass.outputCounts, each, ("the signal, " + of).c_str());
+      // copied before the framebuffer goes, and only then
+      expect(e.Take(src, full), "the signal taken");
+      expect(!e.Count(0.0), "... and not counted where nothing was copied of it");
+      expect(e.Take(src, full) && e.Keep(true) && e.Keep(false), "... copied when it leaves");
+      glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+      glClearColor(1.0f, 0.0f, 1.0f, 1.0f);
+      glClear(GL_COLOR_BUFFER_BIT);
+      Pass late;
+      expect(e.Count(0.0) && Wait(e, late), "... and counted once it is gone");
+      if (late.outputCounts.size() == WORDS)
+        expect(late.outputCounts == pass.outputCounts, "... the same");
+      glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      glDeleteFramebuffers(1, &fbo);
+      glDeleteTextures(1, &tex);
+    }
+}
+
+// (3.0.1) a picture in a texture that stays: read where it is, and copied where something is about to be drawn over it
+static void Stays(CEngine& e)
+{
+  const int w = 512, h = 288;
+  const Picture picture = [&](int x, int y) { return Synthetic(x, y, w, h); };
+  const Params p = ParamsOf(Pq(), 2, h, 1000.0);
+  GLuint tex = 0;
+  const GLuint fbo = Framebuffer(tex, GL_RGB10_A2, w, h, true, picture);
+  OutputSource src;
+  src.framebuffer = fbo;
+  src.texture = tex;
+  src.topFirst = true;
+  src.x1 = w;
+  src.y1 = h;
+  Pass read, kept;
+  const auto ref = Reference(p, picture);
+  expect(MeasureOut(e, src, p, read), "a picture that stays: measured where it is");
+  if (read.outputCounts.size() == WORDS)
+    Compare(read.outputCounts, ref, "a texture");
+  expect(e.Take(src, p) && e.Keep(false) && e.Keep(true), "a picture about to be drawn over: copied");
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+  glClearColor(1.0f, 1.0f, 1.0f, 1.0f);
+  glClear(GL_COLOR_BUFFER_BIT);
+  expect(e.Count(0.0) && Wait(e, kept) && kept.outputCounts == read.outputCounts, "... and what is drawn after it is not in it");
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glDeleteFramebuffers(1, &fbo);
+  glDeleteTextures(1, &tex);
 }
 
 int main()
@@ -927,7 +1157,7 @@ int main()
     CEngine closed;
     OutputSource out;
     out.x1 = out.y1 = 16;
-    expect(!closed.MeasureOutput(out, ParamsOf(Pq(), 1, 16, 0.0)) && CEngine::LiveObjects() == 0,
+    expect(!closed.Take(out, ParamsOf(Pq(), 1, 16, 0.0)) && CEngine::LiveObjects() == 0,
            "closed: a frame asks and nothing is made");
   }
   CEngine e;
@@ -965,6 +1195,8 @@ int main()
     ClipGeometry();
     Letterbox(e);
     Output(e);
+    Sent(e);
+    Stays(e);
     Input(e);
     Aside(e);
     Preview(e);
@@ -972,7 +1204,17 @@ int main()
     StateKept(e);
   }
   e.Release();
-  expect(CEngine::LiveObjects() == 0 && CEngine::ReservedBytes() == 0, "closed again: nothing left");
+  if (ready)
+  {
+    // (3.0.1) closed, its programs stay for the next time: who opens it again in the middle of a film waits for none
+    expect(CEngine::HasPrograms() && CEngine::LiveObjects() == 4 && CEngine::ReservedBytes() == 0, "closed again: its programs alone");
+    CEngine again;
+    again.WantSmall();
+    expect(again.Init(why) && again.Ready() && CEngine::LiveObjects() > 4, "opened again: ready at once");
+    again.Release();
+  }
+  CEngine::ForgetPrograms();
+  expect(CEngine::LiveObjects() == 0 && CEngine::ReservedBytes() == 0, "... and let go: nothing left");
   expect(glGetError() == GL_NO_ERROR, "no GL error");
   if (failed)
     std::printf("FAILED (%d)\n", failed);

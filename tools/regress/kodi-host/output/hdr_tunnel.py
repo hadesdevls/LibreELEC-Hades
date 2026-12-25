@@ -30,6 +30,7 @@ def method(src, sig):
 
 
 print(r'''
+#include "windowing/gbm/DVRefusedRun.h"
 #include "windowing/gbm/HDR10PlusOutput.h"
 #include "windowing/HDRFrame.h"
 #include <array>
@@ -41,7 +42,9 @@ print(r'''
 #include <utility>
 #include <vector>
 
+using KODI::WINDOWING::GBM::CDVRefusedRun;
 using KODI::WINDOWING::GBM::CHDR10PlusOutput;
+using KODI::WINDOWING::GBM::CHdr10TunnelRetry;
 using Packet = CHDR10PlusOutput::Payload;
 using Payload = std::optional<Packet>;
 using Clock = std::chrono::steady_clock;
@@ -157,7 +160,10 @@ struct State
   bool TransportOn() const { return live; }
   bool HoldsOutput() const { return true; }
 };
-struct DVFlip { bool fenced = false, ahead = false, refused = false, entryReady = true; };
+struct DVFlip
+{
+  bool fenced = false, ahead = false, refused = false, rejected = false, entryReady = true;
+};
 struct CHDRSignal
 {
   struct Before { uint64_t request; };
@@ -229,7 +235,7 @@ print(r'''
   {
     auto drm = m_DRM;
     auto* bo = this;
-    bool valid = true, accepted = false, inPlace = true, ahead = false;
+    bool valid = true, accepted = false, inPlace = true, ahead = false, waits = false;
     const auto stage = [this](bool) { return ++staged > 0; };
 ''')
 flip = method(win, 'bool CWinSystemGbm::FlipDVBridgePage(')
@@ -259,6 +265,8 @@ struct CWinSystemGbmGLESContext : CWinSystemGbm
   Clock::duration m_dvShownTime{};
   double m_dvFramePts = DVD_NOPTS_VALUE, m_dvLastShownPts = DVD_NOPTS_VALUE;
   double m_dvLastFailedPts = DVD_NOPTS_VALUE;
+  CDVRefusedRun m_dvRefusedRun;
+  CHdr10TunnelRetry retry; // (as CWinSystemGbm has it)
   bool m_dvFrame = false, m_dvWorked = false, disabled = false, dvOff = false;
   // (native output is never left for the link here: relink_test.cpp)
   struct { bool Holds(int64_t, bool) const { return false; } } m_dvNativeRelink;
@@ -273,7 +281,11 @@ struct CWinSystemGbmGLESContext : CWinSystemGbm
   bool Hdr10TunnelDisabled() { return disabled; }
   bool NativeDVOutputDisabled() { return dvOff; }
   void Hdr10TunnelGuardFrame(double, bool) { ++misses; }
-  void DisableHdr10Tunnel(const char*) { disabled = true; }
+  void DisableHdr10Tunnel(const char*, const char* = nullptr, bool byDriver = false)
+  {
+    disabled = true;
+    retry.Failed(byDriver);
+  }
   void DisableNativeDVOutput(const char*, const char*)
   {
     if (m_outputHandover.tunnel)
@@ -314,7 +326,7 @@ print(r'''
     };
     (void)load();
   }
-  void Report(bool presented)
+  void Report(bool presented, bool refused = false)
   {
 ''')
 print(indent(between(ctx, '      DVBridgeFrameShown(presented, m_dvFramePts', ';\n') + ';', '  '))
@@ -547,6 +559,71 @@ static void Timing()
   }
   Check(other.dvOff && !other.disabled, "a failing native output leaves the HDR tunnel available");
 }
+
+// Issue #79: the driver refuses the frames, and the player does not get past the first of them
+static void Refusals()
+{
+  CWinSystemGbmGLESContext w;
+  auto pass = [](CWinSystemGbmGLESContext& c, unsigned id, int ms, bool shown, bool refused) {
+    c.Prepare(id, id);
+    c.now += std::chrono::milliseconds(ms);
+    c.Report(shown, refused);
+  };
+  for (int i = 0; i < 48; ++i)
+    pass(w, 7, 41, false, true);
+  Check(!w.disabled && w.m_dvFailedFrames == 1, "less than two seconds of refusals end nothing");
+  for (int i = 0; i < 2; ++i)
+    pass(w, 7, 41, false, true);
+  Check(w.disabled && w.endings == 1, "one picture refused for two seconds ends the tunnel");
+  Check(!w.m_dvRefusedRun.Any() && w.retry.VideoOpened() && !w.retry.VideoOpened(),
+        "the next video tries the tunnel once more");
+  w.disabled = false;
+  for (int i = 0; i < 50; ++i)
+    pass(w, 9, 41, false, true);
+  Check(w.disabled && !w.retry.VideoOpened(), "a second refusal is the last word");
+  w.retry.Forget();
+  Check(!w.retry.Failed(false) && !w.retry.VideoOpened() && w.retry.Failed(true),
+        "another display starts again, and only the driver's refusals are tried again");
+
+  CWinSystemGbmGLESContext p;
+  for (int i = 0; i < 500; ++i)
+    pass(p, 7, 41, false, false);
+  Check(!p.disabled, "a paused picture that is not drawn is no refusal");
+  for (int i = 0; i < 18; ++i)
+    pass(p, 7, 60000, false, true);
+  Check(!p.disabled, "refusals a minute apart are not two seconds in a row");
+  p = CWinSystemGbmGLESContext{};
+  for (int i = 0; i < 200; ++i)
+  {
+    pass(p, 7, 41, false, true);
+    if (i % 40 == 39)
+      pass(p, 7, 41, true, false);
+  }
+  Check(!p.disabled, "a frame that is shown starts the count again");
+
+  CWinSystemGbmGLESContext n;
+  n.m_outputHandover.tunnel = false;
+  for (int i = 0; i < 50; ++i)
+  {
+    n.m_dvFramePts = 5;
+    n.now += std::chrono::milliseconds(41);
+    n.Report(false, true);
+  }
+  Check(n.dvOff && !n.disabled && n.endings == 1, "the same rule ends native Dolby Vision");
+
+  CWinSystemGbmGLESContext d;
+  DVFlip flip;
+  d.m_DRM->refused = 1;
+  Check(!d.FlipDVBridgePage(d.m_outputHandover, false, &flip) && flip.rejected,
+        "a refused commit is told as one");
+  flip = {};
+  flip.entryReady = false;
+  Check(!d.FlipDVBridgePage(d.m_outputHandover, false, &flip) && !flip.rejected,
+        "a frame that was not committed is no refusal");
+  flip = {};
+  Check(d.FlipDVBridgePage(d.m_outputHandover, false, &flip) && !flip.rejected,
+        "nor is one that was taken");
+}
 ''')
 
 # Check the tunnel's actual re-use predicate. Keep all GL inputs identical
@@ -678,6 +755,7 @@ int main()
   CaptureAndCallers();
   LightRetry();
   Staging();
+  Refusals();
   std::printf("HDR tunnel: %u checks, %u failed\n", checks, errors);
   return errors ? 1 : 0;
 }

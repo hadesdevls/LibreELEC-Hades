@@ -8,6 +8,7 @@
 
 #include "pairing_shim.h"
 
+#include <cmath>
 #include <vector>
 
 struct pairing
@@ -109,5 +110,38 @@ extern "C" void pairing_units(void (*check)(int ok, const char* what))
     check(times.TimeOf(numbers.back()) == NONE, "nor one from before a flush");
     times.Next(0, 0);
     check(times.Number() > numbers.back(), "and the numbers go on after it");
+  }
+  {
+    // from the demuxer to the bridge, as CDVDVideoCodecFFmpeg does it: the base picture has the time that Kodi gives its
+    // packet (cut to whole microseconds, after what the player takes off), the layer is found by the demuxer's (rounded),
+    // and the bridge adds it only where the two times it gets are one (dvbridge_render.c). A film of Matroska, whose
+    // times are whole milliseconds, for two hours and three quarters; and the same after a jump that the player joined
+    // to its clock, by an offset that is not whole.
+    constexpr double PLAYER_BASE = 1000000.0;
+    AVFrame* layer = av_frame_alloc();
+    for (const double offset : {0.0, 1234567.8, -5000000.0})
+    {
+      CDVPairingTime times;
+      unsigned apart = 0;
+      unsigned without = 0;
+      constexpr unsigned PICTURES = 238537;
+      for (unsigned i = 0; layer && i < PICTURES; ++i)
+      {
+        const double given = std::round(i * 1001 / 24.0) * 1000.0;
+        const double moved = given - offset;
+        times.Next(std::llround(given / PLAYER_BASE * AV_TIME_BASE), NONE);
+        times.Taken();
+        const int64_t picture = static_cast<int64_t>(moved / PLAYER_BASE * AV_TIME_BASE);
+        layer->pts = times.TimeOf(times.Number());
+        apart += layer->pts != picture ? 1 : 0;
+        CDVPairingTime::Paired(*layer, picture);
+        without += std::fabs(static_cast<double>(picture) - static_cast<double>(layer->pts)) < 0.00001 ? 0 : 1;
+      }
+      check(layer && (offset == 0.0 ? apart > PICTURES / 100 && apart < PICTURES / 20 : apart == PICTURES) && !without,
+            offset == 0.0 ? "every picture of a Matroska film goes to the bridge with its layer, one to five in a "
+                            "hundred of them in times a microsecond apart"
+                          : "and every picture after a jump that the player joined, whose times are all apart");
+    }
+    av_frame_free(&layer);
   }
 }

@@ -1,0 +1,481 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Tue, 22 Dec 2026 20:38:10 +0000
+Subject: [PATCH] [Bluray] Mark a short playlist watched when it is the item
+ itself
+
+A playlist of five minutes or less was taken for a clip of a menu when it
+was closed, so nothing was kept of it: it was never marked watched, however
+much of it was. That tells the main title from what else a disc's menu
+plays, but an episode, an extra or a video opened directly can be a short
+playlist too.
+
+Don't ask for the length of a playlist that is the item itself. It is still
+asked of one picked from the disc for an item, and of a library movie's, as
+the pick is saved as the movie's file. Watching a trailer picked from a
+movie's disc doesn't make the movie watched.
+
+With no length to rule them out, two more cases need care. A playlist that
+never started, such as one stopped while it opens, isn't played. And the
+last five seconds, which count as the end, are at most a tenth of the
+playlist when it is stopped.
+
+Such an item can also be the playlist's own file (00024.mpls), whose path
+was turned into one relative to nothing. Leave a path that names a playlist
+already as it is.
+
+[Application] Don't mark a stack watched when its first playlist ends
+
+A Blu-ray playlist that was played to its end is closed with a time past any
+end, so that it counts as watched. In a stack of playlists that time went on
+to the whole stack: when the first part ended, the stack was marked watched
+and its resume point was lost.
+
+Take the start of the next part as the time of a part that ended. Only the
+last part finishes the stack.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+(cherry picked from commit 07f37842168fc44acd3eb4c36a8922779025c11f)
+(cherry picked from commit 7ac5707076bc8469dcca659109f7b753f6b0eec5)
+---
+ .../application/ApplicationPlayerCallback.cpp |  31 +++++-
+ xbmc/application/ApplicationPlayerCallback.h  |  14 +++
+ .../DVDInputStreams/DVDInputStream.cpp        |  25 +++--
+ .../DVDInputStreams/DVDInputStream.h          |   4 +-
+ .../DVDInputStreams/DVDInputStreamBluray.cpp  |  20 +++-
+ .../test/TestDVDInputStreamBluray.cpp         | 101 +++++++++++++++++-
+ xbmc/video/test/TestStacks.cpp                |  46 ++++++++
+ 7 files changed, 222 insertions(+), 19 deletions(-)
+
+diff --git a/xbmc/application/ApplicationPlayerCallback.cpp b/xbmc/application/ApplicationPlayerCallback.cpp
+index c1207b591d1bdf525733d82af09a984640f05b0c..3d0ecc906a2ca785d6eb74040e307faccee81da8 100644
+--- a/xbmc/application/ApplicationPlayerCallback.cpp
++++ b/xbmc/application/ApplicationPlayerCallback.cpp
+@@ -47,6 +47,7 @@
+ #endif
+ #include "video/VideoUtils.h"
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <memory>
+ 
+@@ -349,6 +350,31 @@ bool IsFinished(double timeInSeconds, double totalTimeInSeconds)
+   constexpr double FINISH_THRESHOLD{1.0}; // 1 second from end is considered finished
+   return totalTimeInSeconds > 0.0 && (totalTimeInSeconds - timeInSeconds) <= FINISH_THRESHOLD;
+ }
++} // namespace
++
++namespace KODI::APPLICATION
++{
++void UpdateTimedStackBookmark(CBookmark& bookmark,
++                              const CFileItem& file,
++                              const std::shared_ptr<CApplicationStackHelper>& stackHelper)
++{
++  const bool partFinished{IsFinished(bookmark.timeInSeconds, bookmark.totalTimeInSeconds)};
++  stackHelper->SetCurrentPartFinished(partFinished);
++
++  ConvertRelativeStackTimesToAbsolute(bookmark, file, stackHelper);
++
++  // The time of a disc's title that finished is past any end (see CVideoPlayer::UpdateClosingItem),
++  // which would finish the whole stack
++  if (const int nextPart{stackHelper->GetStackPartNumber(file) + 1};
++      partFinished && nextPart < stackHelper->GetTotalPartNumbers())
++    bookmark.timeInSeconds = std::min(
++        bookmark.timeInSeconds,
++        static_cast<double>(stackHelper->GetStackPartStartTime(nextPart).count()) / 1000.0);
++}
++} // namespace KODI::APPLICATION
++
++namespace
++{
+ 
+ void UpdateStackAndItem(const CFileItem& file,
+                         CFileItem& fileItem,
+@@ -393,10 +419,7 @@ void UpdateStackAndItem(const CFileItem& file,
+   }
+   else
+   {
+-    stackHelper->SetCurrentPartFinished(
+-        IsFinished(bookmark.timeInSeconds, bookmark.totalTimeInSeconds));
+-
+-    ConvertRelativeStackTimesToAbsolute(bookmark, file, stackHelper);
++    APPLICATION::UpdateTimedStackBookmark(bookmark, file, stackHelper);
+   }
+ }
+ 
+diff --git a/xbmc/application/ApplicationPlayerCallback.h b/xbmc/application/ApplicationPlayerCallback.h
+index 21fa28250d2cfd343bdc25c5c0cc3214779bbfa8..1e241327c281ca170993746fc77dacdb888686ac 100644
+--- a/xbmc/application/ApplicationPlayerCallback.h
++++ b/xbmc/application/ApplicationPlayerCallback.h
+@@ -54,3 +54,17 @@ public:
+                          const CVideoSettings& vs,
+                          bool restored) override;
+ };
++
++namespace KODI::APPLICATION
++{
++/*!
++ \brief Update the bookmark of a part closed by the player for the whole stack, of which all parts
++ are timed.
++ \param bookmark The player's bookmark, relative to the part
++ \param file The part closed
++ \param stackHelper The stack being played
++ */
++void UpdateTimedStackBookmark(CBookmark& bookmark,
++                              const CFileItem& file,
++                              const std::shared_ptr<CApplicationStackHelper>& stackHelper);
++} // namespace KODI::APPLICATION
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp
+index 168cfe11068517273872eda67e387b165fd64fe9..51cdbb0acc21719b16c3faece20291ffff6bb817 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp
+@@ -161,7 +161,8 @@ CDVDInputStream::UpdateState CDVDInputStream::UpdateItemFromPlaylistDetails(
+     std::vector<PlaylistInformation>& playedPlaylists,
+     CFileItem& item,
+     double time,
+-    bool& closed)
++    bool& closed,
++    std::chrono::milliseconds minDuration)
+ {
+   using enum UpdateState;
+   if (playedPlaylists.empty())
+@@ -187,12 +188,12 @@ CDVDInputStream::UpdateState CDVDInputStream::UpdateItemFromPlaylistDetails(
+   // Decide if main title ever played
+   if (mainTitlePlayed)
+   {
+-    mainTitlePlayed = [&playedPlaylists]
++    mainTitlePlayed = [&playedPlaylists, minDuration]
+     {
+       if (playedPlaylists.empty())
+         return false; // No playlists played
+-      if (std::ranges::none_of(playedPlaylists, [](const PlaylistInformation& p)
+-                               { return p.duration > MIN_PLAYLIST_DURATION; }))
++      if (std::ranges::none_of(playedPlaylists, [minDuration](const PlaylistInformation& p)
++                               { return p.duration > minDuration; }))
+         return false; // No playlists with sufficient duration
+       return true;
+     }();
+@@ -210,8 +211,8 @@ CDVDInputStream::UpdateState CDVDInputStream::UpdateItemFromPlaylistDetails(
+ 
+   // Find the playlist that was played the longest (of those that remain)
+   auto filteredPlaylists{playedPlaylists |
+-                         std::views::filter([](const PlaylistInformation& p)
+-                                            { return p.duration > MIN_PLAYLIST_DURATION; })};
++                         std::views::filter([minDuration](const PlaylistInformation& p)
++                                            { return p.duration > minDuration; })};
+ 
+   if (std::ranges::empty(filteredPlaylists))
+   {
+@@ -235,8 +236,11 @@ CDVDInputStream::UpdateState CDVDInputStream::UpdateItemFromPlaylistDetails(
+           return false; // If watched main playlist more than once then assume finished (as some discs repeat automatically)
+         if (endPlaylist.playlist != it3->playlist)
+           return false; // If the main playlist is not the last playlist watched then assume main playlist watched completely
+-        if (endPlaylist.position == 0ms ||
+-            endPlaylist.duration - endPlaylist.position < CLOSE_TO_END)
++        // Five seconds can be much of a short playlist, so a stop has to be closer to its end
++        const std::chrono::milliseconds closeToEnd{
++            closed ? std::min<std::chrono::milliseconds>(CLOSE_TO_END, endPlaylist.duration / 10)
++                   : CLOSE_TO_END};
++        if (endPlaylist.position == 0ms || endPlaylist.duration - endPlaylist.position < closeToEnd)
+           return false; // If within 5 seconds of the end then assume watched (as sometimes slight mismatch between time and total time
+         return true;
+       }()};
+@@ -258,9 +262,10 @@ CDVDInputStream::UpdateState CDVDInputStream::UpdateItemFromPlaylistDetails(
+   }
+   else if (type == DVDSTREAM_TYPE_BLURAY)
+   {
+-    // Covert dynpath to a bluray:// path with playlist
++    // Convert dynpath to a bluray:// path with playlist, unless it is that of a playlist already
+     const std::string path{item.GetDynPath()};
+-    item.SetDynPath(URIUtils::GetBlurayPlaylistPath(path, playlist));
++    if (!URIUtils::HasExtension(path, ".mpls"))
++      item.SetDynPath(URIUtils::GetBlurayPlaylistPath(path, playlist));
+   }
+ 
+   return stoppedBeforeEnd ? NONE : FINISHED;
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.h
+index 4166196b803189e212fe056b7dafc81c160bc308..bcd6e1c8ec9f775b85eb267eaba4499d734a697b 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.h
+@@ -301,6 +301,7 @@ public:
+   \param item fileitem to update
+   \param time current playback time
+   \param closed sets closed to indicate if the stream was closed (=true) (ie. playback stopped before end) or finished (=false)
++  \param minDuration the main title is a playlist/title longer than this
+   \returns an UpdateState flag indicating if no main title was played (=NOT_PLAYED), the main title was played completely (=FINISHED) 
+   \        or no update needs to be made (=NONE)
+   */
+@@ -309,7 +310,8 @@ public:
+       std::vector<PlaylistInformation>& playedPlaylists,
+       CFileItem& item,
+       double time,
+-      bool& closed);
++      bool& closed,
++      std::chrono::milliseconds minDuration = MIN_PLAYLIST_DURATION);
+ 
+   virtual void UpdateStack(CFileItem& item) {}
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+index 729a7c6d278edf6f3090dd0448965416ecc49dfa..f7c7b59d913713a281c80cdc31be14a3328260e6 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -30,12 +30,14 @@
+ #include "filesystem/BlurayJava.h"
+ #include "filesystem/SpecialProtocol.h"
+ #include "filesystem/bluray/MPLSParser.h"
++#include "media/MediaType.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "utils/Geometry.h"
+ #include "utils/LanguageTag.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
++#include "utils/Variant.h"
+ #include "utils/XTimeUtils.h"
+ #include "utils/log.h"
+ #include "video/VideoFileItemClassify.h"
+@@ -3489,8 +3491,22 @@ CDVDInputStream::UpdateState CDVDInputStreamBluray::UpdateItemFromSavedStates(CF
+   if (item.HasVideoInfoTag())
+     SaveCurrentState(item.GetVideoInfoTag()->m_streamDetails);
+ 
+-  return UpdateItemFromPlaylistDetails(DVDSTREAM_TYPE_BLURAY, m_playedPlaylists, item, time,
+-                                       closed);
++  // Without a menu to have gone back to, nothing has played at the start (eg. stopped while opening)
++  if (!m_navmode && time < 1.0)
++    return UpdateState::NOT_PLAYED;
++
++  // A playlist that is the item itself (eg. a short episode or extra) is what played, however short.
++  // One picked from the disc for the item is not, as it could be a trailer picked for a movie. That
++  // is saved as the movie's file, so a library movie is not either.
++  const std::string path{item.GetDynPath()};
++  const bool isMovie{item.HasVideoInfoTag() &&
++                     item.GetVideoInfoTag()->m_type == MediaTypeMovie};
++  const bool isOwnPlaylist{!isMovie && URIUtils::HasExtension(path, ".mpls") &&
++                           item.GetProperty("original_listitem_url").asString(path) ==
++                               path};
++
++  return UpdateItemFromPlaylistDetails(DVDSTREAM_TYPE_BLURAY, m_playedPlaylists, item, time, closed,
++                                       isOwnPlaylist ? 0min : MIN_PLAYLIST_DURATION);
+ }
+ 
+ void CDVDInputStreamBluray::UpdateStack(CFileItem& item)
+diff --git a/xbmc/cores/VideoPlayer/test/TestDVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/test/TestDVDInputStreamBluray.cpp
+index 0e20c57a8340e13855fee18a41f7e5025fa27be3..6964a8a2a6be582f1bfb9ce0985472fbbb22b18b 100644
+--- a/xbmc/cores/VideoPlayer/test/TestDVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/test/TestDVDInputStreamBluray.cpp
+@@ -9,13 +9,16 @@
+ #include "FileItem.h"
+ #include "cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h"
+ #include "cores/VideoPlayer/IVideoPlayer.h"
++#include "media/MediaType.h"
+ #include "utils/Variant.h"
++#include "video/VideoInfoTag.h"
+ 
+ #include <chrono>
+ #include <cstddef>
+ #include <cstdint>
+ #include <initializer_list>
+ #include <optional>
++#include <string>
+ #include <vector>
+ 
+ #include <gtest/gtest.h>
+@@ -123,10 +126,10 @@ public:
+   }
+ 
+   // As BD_EVENT_PLAYLIST does, which needs a disc to read the playlist from
+-  void ChangePlaylist(uint32_t playlist, std::chrono::minutes duration)
++  void ChangePlaylist(uint32_t playlist, std::chrono::seconds duration)
+   {
+     m_playlistInfo.playlist = playlist;
+-    m_playlistInfo.duration = static_cast<uint64_t>(duration.count()) * 60 * 90000;
++    m_playlistInfo.duration = static_cast<uint64_t>(duration.count()) * 90000;
+     m_menuPlaylist = false;
+   }
+ 
+@@ -135,6 +138,14 @@ public:
+ 
+   bool PlaylistIsAMenu() const { return m_menuPlaylist; }
+ 
++  // What closing an item that played for this long makes of it
++  UpdateState Close(CFileItem& item, std::chrono::milliseconds time, bool stopped = true)
++  {
++    item.GetVideoInfoTag();
++    bool closed{stopped};
++    return UpdateItemFromSavedStates(item, static_cast<double>(time.count()), closed);
++  }
++
+   // The playlist the disc is saved as having played when stopped, if a main title played
+   std::optional<int> PlaylistSavedAtStop()
+   {
+@@ -355,3 +366,89 @@ TEST(TestDVDInputStreamBluray, BdjMenuDoesNotMakeItsPlaylistAMenu)
+ 
+   EXPECT_EQ(stream.PlaylistSavedAtStop(), 801);
+ }
++
++// The five minutes tell the main title from the clips a menu plays, of which there are none here
++TEST(TestDVDInputStreamBluray, AShortPlaylistThatIsTheItemIsWhatPlayed)
++{
++  using enum CDVDInputStream::UpdateState;
++  for (const std::string& path :
++       {std::string{"bluray://%2fmovies%2fFilm%2f/BDMV/PLAYLIST/00024.mpls"},
++        std::string{"/movies/Film/BDMV/PLAYLIST/00024.mpls"}})
++  {
++    SCOPED_TRACE(path);
++    TestMenuStream stream{false, 24};
++    stream.ChangePlaylist(24, 2min);
++
++    CFileItem stopped{path, false};
++    EXPECT_EQ(NONE, stream.Close(stopped, 1min));
++    EXPECT_TRUE(stopped.GetProperty("stopped_before_end").asBoolean(false));
++    EXPECT_EQ(path, stopped.GetDynPath());
++
++    CFileItem finished{path, false};
++    EXPECT_EQ(FINISHED, stream.Close(finished, 2min));
++  }
++}
++
++// Such as one that fails to open, or is stopped while it opens
++TEST(TestDVDInputStreamBluray, APlaylistThatNeverStartedIsNotPlayed)
++{
++  for (const std::chrono::minutes duration : {2min, 45min})
++  {
++    SCOPED_TRACE(duration.count());
++    TestMenuStream stream{false, 24};
++    stream.ChangePlaylist(24, duration);
++
++    CFileItem item{"bluray://%2fmovies%2fFilm%2f/BDMV/PLAYLIST/00024.mpls", false};
++    EXPECT_EQ(CDVDInputStream::UpdateState::NOT_PLAYED, stream.Close(item, 0ms));
++    EXPECT_FALSE(item.GetProperty("no_main_title").asBoolean(false));
++  }
++}
++
++// The last five seconds count as the end, but are much of a playlist this short
++TEST(TestDVDInputStreamBluray, AVeryShortPlaylistIsNotFinishedByAStopWellBeforeItsEnd)
++{
++  using enum CDVDInputStream::UpdateState;
++  const std::string path{"bluray://%2fmovies%2fFilm%2f/BDMV/PLAYLIST/00024.mpls"};
++  TestMenuStream stream{false, 24};
++  stream.ChangePlaylist(24, 12s);
++
++  CFileItem item{path, false};
++  EXPECT_EQ(NONE, stream.Close(item, 7500ms));
++  EXPECT_EQ(FINISHED, stream.Close(item, 11s));
++  // Its time can be some way off when it ends by itself
++  EXPECT_EQ(FINISHED, stream.Close(item, 7500ms, false));
++}
++
++// The trailer picked is saved as the movie's file, so that the movie plays it from then on
++TEST(TestDVDInputStreamBluray, AShortPlaylistOfALibraryMovieIsNotItsMainTitle)
++{
++  const std::string path{"bluray://%2fmovies%2fFilm%2f/BDMV/PLAYLIST/00024.mpls"};
++  TestMenuStream stream{false, 24};
++  stream.ChangePlaylist(24, 2min);
++
++  CFileItem movie{path, false};
++  movie.GetVideoInfoTag()->m_type = MediaTypeMovie;
++  EXPECT_EQ(CDVDInputStream::UpdateState::NOT_PLAYED, stream.Close(movie, 2min));
++
++  CFileItem episode{path, false};
++  episode.GetVideoInfoTag()->m_type = MediaTypeEpisode;
++  EXPECT_EQ(CDVDInputStream::UpdateState::FINISHED, stream.Close(episode, 2min));
++}
++
++// A trailer picked from a movie's disc doesn't make the movie watched
++TEST(TestDVDInputStreamBluray, AShortPlaylistPickedForAnItemIsNotItsMainTitle)
++{
++  const std::string path{"bluray://%2fmovies%2fFilm%2f/BDMV/PLAYLIST/00024.mpls"};
++  TestMenuStream stream{false, 24};
++  stream.ChangePlaylist(24, 2min);
++
++  CFileItem item{DISC_PATH, false};
++  item.SetDynPath(path);
++  item.SetProperty("original_listitem_url", DISC_PATH);
++  EXPECT_EQ(CDVDInputStream::UpdateState::NOT_PLAYED, stream.Close(item, 2min));
++
++  // Unless it is the one the item has already
++  item.SetDynPath(path);
++  item.SetProperty("original_listitem_url", path);
++  EXPECT_EQ(CDVDInputStream::UpdateState::FINISHED, stream.Close(item, 2min));
++}
+diff --git a/xbmc/video/test/TestStacks.cpp b/xbmc/video/test/TestStacks.cpp
+index 8b76079e5d6b62e0cf0ed9832dd4b3c2be8dc44b..afbb2d570c81d7c40e0872ed8faa2776a0998fb9 100644
+--- a/xbmc/video/test/TestStacks.cpp
++++ b/xbmc/video/test/TestStacks.cpp
+@@ -11,6 +11,7 @@
+ #include "ServiceBroker.h"
+ #include "URL.h"
+ #include "Util.h"
++#include "application/ApplicationPlayerCallback.h"
+ #include "application/ApplicationStackHelper.h"
+ #include "cores/IPlayer.h"
+ #include "filesystem/Directory.h"
+@@ -21,9 +22,12 @@
+ #include "test/TestUtils.h"
+ #include "utils/RegExp.h"
+ #include "utils/URIUtils.h"
++#include "video/Bookmark.h"
+ #include "video/VideoFileItemClassify.h"
+ 
++#include <chrono>
+ #include <fstream>
++#include <limits>
+ #include <memory>
+ #include <string>
+ #include <system_error>
+@@ -32,6 +36,7 @@
+ #include <gtest/gtest.h>
+ 
+ using namespace XFILE;
++using namespace std::chrono_literals;
+ 
+ using ::testing::Test;
+ using ::testing::ValuesIn;
+@@ -195,6 +200,47 @@ TEST_F(TestStacks, TestChosenDiscStackPartWithoutTimes)
+   EXPECT_EQ(options.starttime, 0.0);
+ }
+ 
++// The time of a Blu-ray's playlist that finished is past any end
++TEST_F(TestStacks, TestFinishedPartOnlyFinishesTheStackIfItIsTheLast)
++{
++  const std::string movieFolder =
++      XBMC_REF_FILE_PATH("xbmc/video/test/testdata/moviestack_dvdiso/Movie_(2001)");
++  CFileItemList items;
++  CDirectory::GetDirectory(movieFolder, items, VIDEO_EXTENSIONS, DIR_FLAG_DEFAULTS);
++  items.Stack();
++  ASSERT_EQ(items.Size(), 1);
++
++  const auto stackHelper{std::make_shared<CApplicationStackHelper>()};
++  ASSERT_TRUE(stackHelper->InitializeStack(*items.Get(0)));
++
++  std::vector<std::string> paths;
++  CStackDirectory::GetPaths(items.Get(0)->GetDynPath(), paths);
++  ASSERT_EQ(paths.size(), 2);
++  const CFileItem part1{paths[0], false};
++  const CFileItem part2{paths[1], false};
++  stackHelper->SetStackPartStartTime(part2, 600s);
++  stackHelper->SetStackTotalTime(1200s);
++
++  CBookmark bookmark;
++  bookmark.timeInSeconds = bookmark.totalTimeInSeconds = std::numeric_limits<double>::max() / 1000;
++  KODI::APPLICATION::UpdateTimedStackBookmark(bookmark, part1, stackHelper);
++  EXPECT_TRUE(stackHelper->IsCurrentPartFinished());
++  EXPECT_EQ(bookmark.timeInSeconds, 600.0);
++  EXPECT_EQ(bookmark.totalTimeInSeconds, 1200.0);
++
++  bookmark.timeInSeconds = bookmark.totalTimeInSeconds = std::numeric_limits<double>::max() / 1000;
++  KODI::APPLICATION::UpdateTimedStackBookmark(bookmark, part2, stackHelper);
++  EXPECT_TRUE(stackHelper->IsCurrentPartFinished());
++  EXPECT_GE(bookmark.timeInSeconds, 1200.0);
++
++  // A part that was stopped keeps its place in the stack
++  bookmark.timeInSeconds = 300.0;
++  bookmark.totalTimeInSeconds = 600.0;
++  KODI::APPLICATION::UpdateTimedStackBookmark(bookmark, part2, stackHelper);
++  EXPECT_FALSE(stackHelper->IsCurrentPartFinished());
++  EXPECT_EQ(bookmark.timeInSeconds, 900.0);
++}
++
+ TEST_F(TestStacks, TestMovieFilesStackBlurayIso)
+ {
+   const std::string movieFolder =

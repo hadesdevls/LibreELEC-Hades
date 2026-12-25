@@ -1,0 +1,413 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Tue, 22 Dec 2026 23:31:25 +0000
+Subject: [PATCH] [Slideshow] Don't start a video again that was stopped
+
+A video that was stopped while its slide was showing, as by a remote app,
+was started again at once, and so after every further stop.
+
+Leave it stopped until it is asked to play, its slide is come back to, the
+slideshow is started or opened again, or the slides are shuffled and another
+video takes its place.
+
+Tell a slide's video from what else is played, by the application's item. A
+stop can be that of what the video has replaced: another slide's video, or
+music. What is started over the video stops it, though a radio channel does
+so without a stop being reported. What happens while the video's file is
+still being resolved, or waits for the music's player to close, is about
+what was played before, unless the slideshow has gone on to another video
+meanwhile, as behind the menu of a disc.
+
+Take the playlist player out of the way when a slide's video plays. It took
+the stop of its music for the video's and had that stopped too, after which
+the slideshow started it again so far. With a film as its item, the
+slideshow closed.
+
+[application] Forget a cancelled playback when something is played
+
+Cancelling the menu of a disc is noted, for a film of several discs to stop
+there, but that was never cleared. Every film of several files stopped after
+its first part from then on, as its next one was taken for cancelled.
+
+[application] Don't take a file for the song queued before it
+
+The next song of a playlist is queued a few seconds before the last one
+ends. If that happened while a file was still being resolved, such as an
+add-on's or one whose black bars are measured first, its start was then
+taken for that of the song. A slideshow has no playlist by then, so the
+start of its video went unnoticed: remote apps and add-ons weren't told,
+and it had no title.
+
+Forget the song when the file is opened.
+
+[JSON-RPC] Play the stopped video of a slideshow when asked to
+
+Player.PlayPause of the picture player goes by whether an image is loaded,
+and whether the slideshow is paused. A video without a thumbnail has no
+image, and a slideshow that is browsed by hand isn't paused, so a video that
+was stopped could not be played again, or was by asking it to pause.
+
+Look at the slide on the application's thread, on which the slides change.
+
+[JSON-RPC] Shuffle a slideshow on the application's thread
+
+The slides were reordered on the thread of the request while the window was
+reading them, which could find an empty one, or start a video twice.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+(cherry picked from commit 35c34248e2fc42da343d9502e9dad9a6db0a0d4c)
+(cherry picked from commit 64636937bfcf84196bac1527d23a81be6667020a)
+(cherry picked from commit 15aac15420694b7a1864eba9ef8326ec44f6836a)
+(cherry picked from commit 179673f6672effb25976fb7497c3c10cf76a9e08)
+(cherry picked from commit 9b40c5bab9f4ec5155a15b4402ab6bc93c45c8c4)
+---
+ xbmc/application/Application.cpp              |   6 +
+ xbmc/interfaces/json-rpc/PlayerOperations.cpp |  34 ++++-
+ xbmc/pictures/GUIWindowSlideShow.cpp          | 119 ++++++++++++++++--
+ xbmc/pictures/GUIWindowSlideShow.h            |   3 +
+ 4 files changed, 144 insertions(+), 18 deletions(-)
+
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index 03db1122392b3a2aa7be136a1882ddf7946dc299..bbb30e8fa91699b1251c51f64149e29c20e3dc2b 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -2723,6 +2723,8 @@ bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRes
+   const auto appPlayer{GetComponent<CApplicationPlayer>()};
+   const auto stackHelper{GetComponent<CApplicationStackHelper>()};
+ 
++  m_cancelPlayback = false;
++
+   if (!bRestart)
+   {
+     appPlayer->SetPlaySpeed(1);
+@@ -2783,6 +2785,10 @@ bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRes
+   if (const int dMsgCount{RemovePreviousPlaybackMessages()}; dMsgCount > 0)
+     CLog::LogF(LOGDEBUG, "Ignored {} playback thread messages", dMsgCount);
+ 
++  // The music can have queued its next song while this file was resolved
++  if (!bRestart)
++    m_nextPlaylistItem = -1;
++
+   appPlayer->OpenFile(editionItem ? *editionItem : resolvedItem, appPlay.GetPlayerOptions(),
+                       m_ServiceManager->GetPlayerCoreFactory(), appPlay.GetResolvedPlayer(), *this);
+ 
+diff --git a/xbmc/interfaces/json-rpc/PlayerOperations.cpp b/xbmc/interfaces/json-rpc/PlayerOperations.cpp
+index 05a13f694384f5f42366dd199edc592109fb7432..1c6871c7a1ddb392490a88e5c98f7c91c3c1c86d 100644
+--- a/xbmc/interfaces/json-rpc/PlayerOperations.cpp
++++ b/xbmc/interfaces/json-rpc/PlayerOperations.cpp
+@@ -55,7 +55,9 @@
+ #include "utils/URIUtils.h"
+ #include "utils/Variant.h"
+ #include "video/VideoDatabase.h"
++#include "video/VideoFileItemClassify.h"
+ 
++#include <functional>
+ #include <map>
+ #include <tuple>
+ 
+@@ -80,6 +82,15 @@ void AppendSubtitleStreamFlagsAsBooleans(CVariant& list, StreamFlags flags)
+   list["isimpaired"] = ((flags & StreamFlags::FLAG_HEARING_IMPAIRED) != 0);
+ }
+ 
++//! Runs \p work on the application's thread and waits for it. The slideshow window changes its
++//! slides there without a lock.
++void RunOnAppThread(std::function<void()> work)
++{
++  KODI::MESSAGING::ThreadMessageCallback callback{
++      [](void* userptr) { (*static_cast<std::function<void()>*>(userptr))(); }, &work};
++  CServiceBroker::GetAppMessenger()->SendMsg(TMSG_CALLBACK, -1, -1, static_cast<void*>(&callback));
++}
++
+ bool IsReachable(const CFileItem& item)
+ {
+   const std::string& path = item.GetDynPath();
+@@ -382,10 +393,23 @@ JSONRPC_STATUS CPlayerOperations::PlayPause(const std::string &method, ITranspor
+     case Picture:
+     {
+       CSlideShowDelegator& slideShow = CServiceBroker::GetSlideShowDelegator();
+-      if (slideShow.IsPlaying() && (parameterObject["play"].isString() ||
+-                                    (parameterObject["play"].isBoolean() &&
+-                                     parameterObject["play"].asBoolean() == slideShow.IsPaused())))
+-        SendSlideshowAction(ACTION_PAUSE);
++      RunOnAppThread(
++          [&slideShow, &play = parameterObject["play"]]
++          {
++            const std::shared_ptr<const CFileItem> slide{slideShow.GetCurrentSlide()};
++            if (slide && VIDEO::IsVideo(*slide))
++            {
++              // Plays one that was stopped, and is ignored while it plays. It is paused by its own
++              // player.
++              if ((play.isString() || play.asBoolean()) &&
++                  CServiceBroker::GetGUI()->GetWindowManager().IsWindowActive(WINDOW_SLIDESHOW))
++                SendSlideshowAction(ACTION_PAUSE);
++            }
++            else if (slideShow.IsPlaying() &&
++                     (play.isString() ||
++                      (play.isBoolean() && play.asBoolean() == slideShow.IsPaused())))
++              SendSlideshowAction(ACTION_PAUSE);
++          });
+ 
+       if (slideShow.IsPlaying() && !slideShow.IsPaused())
+         result["speed"] = slideShow.GetDirection();
+@@ -1242,7 +1266,7 @@ JSONRPC_STATUS CPlayerOperations::SetShuffle(const std::string &method, ITranspo
+       {
+         if ((shuffle.isBoolean() && shuffle.asBoolean()) ||
+             (shuffle.isString() && shuffle.asString() == "toggle"))
+-          slideShow.Shuffle();
++          RunOnAppThread([&slideShow] { slideShow.Shuffle(); });
+       }
+       break;
+     }
+diff --git a/xbmc/pictures/GUIWindowSlideShow.cpp b/xbmc/pictures/GUIWindowSlideShow.cpp
+index 12ea6f7aa6b28364a66d46021d5eafce1805594d..4ae249bcf49ddb39912a4047f0dd433ff2e3ce78 100644
+--- a/xbmc/pictures/GUIWindowSlideShow.cpp
++++ b/xbmc/pictures/GUIWindowSlideShow.cpp
+@@ -13,6 +13,7 @@
+ #include "GUIDialogPictureInfo.h"
+ #include "GUIInfoManager.h"
+ #include "GUIUserMessages.h"
++#include "PlayListPlayer.h"
+ #include "ServiceBroker.h"
+ #include "URL.h"
+ #include "application/Application.h"
+@@ -54,6 +55,7 @@
+ #include <algorithm>
+ #include <memory>
+ #include <mutex>
++#include <utility>
+ 
+ using namespace KODI;
+ using namespace KODI::VIDEO;
+@@ -93,6 +95,18 @@ bool IsVideoSlide(const CFileItem& item)
+ 
+ static float zoomamount[10] = { 1.0f, 1.2f, 1.5f, 2.0f, 2.8f, 4.0f, 6.0f, 9.0f, 13.5f, 20.0f };
+ 
++namespace
++{
++// Whether what the application started last, if it is still playing that, is no slide
++// (Hades: ours: what the slide of a video plays, which for a photo of HDR is the still made of it)
++bool IsOtherCurrentItem(const std::vector<CFileItemPtr>& slides, const std::string& ours)
++{
++  const std::string& path{g_application.CurrentFileItem().GetPath()};
++  return !path.empty() && path != ours && std::ranges::none_of(slides, [&path](const auto& slide)
++                                               { return slide->GetPath() == path; });
++}
++} // unnamed namespace
++
+ CBackgroundPicLoader::CBackgroundPicLoader() : CThread("BgPicLoader")
+ {
+ }
+@@ -507,6 +521,10 @@ void CGUIWindowSlideShow::Process(unsigned int currentTime, CDirtyRegionList &re
+     m_pBackgroundLoader->Create(this);
+   }
+ 
++  // A video that was stopped plays again when its slide is come back to
++  if (!m_bPlayingVideo && m_iVideoSlide != m_iCurrentSlide)
++    m_iVideoSlide = -1;
++
+   bool bSlideShow = m_bSlideShow && !m_bPause && !m_bPlayingVideo;
+   // A thumbnail still loading into the current image would land after the skip, so wait for it
+   const bool loadingCurrent = m_pBackgroundLoader->IsLoading() &&
+@@ -771,8 +789,12 @@ void CGUIWindowSlideShow::Process(unsigned int currentTime, CDirtyRegionList &re
+     m_fRotate = 0.0f;
+   }
+ 
+-  if (bPlayVideo && !PlayVideo())
+-      return;
++  if (bPlayVideo)
++  {
++    // The slides can be cleared while the video is opened
++    PlayVideo();
++    return;
++  }
+ 
+   // Only the current and next pictures' clips can still play
+   if (m_iMotionClipsSlide != m_iCurrentSlide)
+@@ -1174,6 +1196,14 @@ bool CGUIWindowSlideShow::OnMessage(CGUIMessage& message)
+       else
+         m_Resolution = CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution();
+ 
++      // A closed window isn't told that its video was stopped or replaced. The video plays again.
++      if (!CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->IsPlaying() ||
++          m_iVideoSlide < 0 || m_iVideoSlide >= static_cast<int>(m_slides.size()) ||
++          m_videoPath != g_application.CurrentFileItem().GetPath())
++        m_bPlayingVideo = false;
++      if (!m_bPlayingVideo)
++        m_iVideoSlide = -1;
++
+       CGUIDialog::OnMessage(message);
+ 
+       // turn off slideshow if we only have 1 image
+@@ -1224,20 +1254,27 @@ bool CGUIWindowSlideShow::OnMessage(CGUIMessage& message)
+       }
+       break;
+ 
+-    case GUI_MSG_PLAYBACK_STOPPED:
++      case GUI_MSG_PLAYBACK_STARTED:
++        // Music, or a video that is no slide, was started over the slide's video, which isn't
++        // always reported as stopped then. While the video still waits for the music's player to
++        // close, it is a song that started just before that.
++        if (m_bPlayingVideo && !m_bPlayingMotion && !m_openingVideo &&
++            !CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->HasNextItem() &&
++            IsOtherCurrentItem(m_slides, m_videoPath))
++          VideoStopped();
++        break;
++
++      case GUI_MSG_PLAYBACK_STOPPED:
+       {
+         if (m_bPlayingMotion)
+         {
+           EndMotion();
+           break;
+         }
+-        if (m_bPlayingVideo)
+-        {
+-          m_bPlayingVideo = false;
+-          m_iVideoSlide = -1;
+-          if (m_bSlideShow)
+-            m_bPause = true;
+-        }
++        // While a player is running, the stop is that of what it has replaced
++        if (m_bPlayingVideo && !m_openingVideo &&
++            !CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->IsPlaying())
++          VideoStopped();
+       }
+       break;
+ 
+@@ -1248,7 +1285,7 @@ bool CGUIWindowSlideShow::OnMessage(CGUIMessage& message)
+           EndMotion();
+           break;
+         }
+-        if (m_bPlayingVideo)
++        if (m_bPlayingVideo && !m_openingVideo)
+         {
+           m_bPlayingVideo = false;
+           m_iVideoSlide = -1;
+@@ -1279,10 +1316,16 @@ bool CGUIWindowSlideShow::OnMessage(CGUIMessage& message)
+           break;
+         }
+         // While a player is running, the error is a late one from a video already left behind
+-        if (m_bPlayingVideo && m_iVideoSlide >= 0 &&
++        if (m_bPlayingVideo && !m_openingVideo && m_iVideoSlide >= 0 &&
+             m_iVideoSlide < static_cast<int>(m_slides.size()) &&
+             !CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->IsPlaying())
+         {
++          // What was started over the video can fail before this window is told of its start
++          if (IsOtherCurrentItem(m_slides, m_videoPath))
++          {
++            VideoStopped();
++            break;
++          }
+           // Skip it like a picture that won't load. m_iVideoSlide stays set, so it isn't retried.
+           CLog::Log(LOGINFO, "set video {} unplayable", m_slides.at(m_iVideoSlide)->GetPath());
+           m_slides.at(m_iVideoSlide)->SetProperty("unplayable", true);
+@@ -1395,20 +1438,52 @@ bool CGUIWindowSlideShow::PlayVideo()
+   // The clip plays inside the slideshow, so it mustn't switch the display mode like a film
+   const bool startWindowed = CMediaSettings::GetInstance().DoesMediaStartWindowed();
+   CMediaSettings::GetInstance().SetMediaStartWindowed(true);
++  // Messages handled while the file is resolved are about what was played before
++  m_openingVideo = true;
++  m_videoPath = play.GetPath();
+   bool ret = g_application.PlayFile(play, "");
++  // Another slide's video can have been opened meanwhile, as behind the menu of a disc
++  const bool isLatest{std::exchange(m_openingVideo, false)};
+   CMediaSettings::GetInstance().SetMediaStartWindowed(startWindowed);
+   if (ret == true)
++  {
++    // The slide's own video wasn't opened: the user cancelled the menu of a disc, or was asked to
++    // insert one. A disc played from that question can be the playlist player's, so that is left
++    // alone.
++    if (g_application.WasPlaybackCancelled() || IsDiscStub(*item))
++    {
++      if (isLatest && GetCurrentSlide() == item)
++        VideoStopped();
++      else if (isLatest && !m_bPlayingMotion)
++        m_bPlayingVideo = false; // The slideshow has gone on to a picture
++      return true;
++    }
++
++    // The video isn't the playlist player's. That would take the stop of its music for the video's,
++    // and have the video stopped as well. With a film as its item, this window would close.
++    CServiceBroker::GetPlaylistPlayer().Reset();
++    CServiceBroker::GetPlaylistPlayer().SetCurrentPlaylist(PLAYLIST::Id::TYPE_NONE);
+     return true;
++  }
+   else
+   {
+     CLog::Log(LOGINFO, "set video {} unplayable", item->GetPath());
+     item->SetProperty("unplayable", true);
+   }
+   // m_iVideoSlide stays set, so the video isn't retried while it's showing
+-  m_bPlayingVideo = false;
++  if (isLatest && !m_bPlayingMotion)
++    m_bPlayingVideo = false;
+   return false;
+ }
+ 
++void CGUIWindowSlideShow::VideoStopped()
++{
++  // m_iVideoSlide stays set, so the video isn't started again while it's showing
++  m_bPlayingVideo = false;
++  if (m_bSlideShow)
++    m_bPause = true;
++}
++
+ bool CGUIWindowSlideShow::PlayMotion()
+ {
+   const std::string clip = GetMotionClip(*m_slides.at(m_iCurrentSlide));
+@@ -1542,9 +1617,17 @@ void CGUIWindowSlideShow::OnLoadPic(int iPic,
+ 
+ void CGUIWindowSlideShow::Shuffle()
+ {
++  const auto shown{GetCurrentSlide()};
++  const bool isVideoShown{m_iVideoSlide == m_iCurrentSlide};
+   KODI::UTILS::RandomShuffle(m_slides.begin(), m_slides.end());
+   m_iCurrentSlide = 0;
+   m_iNextSlide = GetNextSlide();
++  // A video still shown plays on, or stays stopped. One that was stopped can have made way for
++  // another.
++  if (isVideoShown && GetCurrentSlide() == shown)
++    m_iVideoSlide = m_iCurrentSlide;
++  else if (!m_bPlayingVideo)
++    m_iVideoSlide = -1;
+   m_bShuffled = true;
+ 
+   AnnouncePropertyChanged("shuffled", true);
+@@ -1596,6 +1679,16 @@ void CGUIWindowSlideShow::RunSlideShow(const std::string& strPath,
+   if (appPlayer->IsPlayingVideo())
+     g_application.StopPlaying();
+ 
++  // It plays again as the slideshow is started, as does one that was stopped before
++  if (m_iVideoSlide >= 0 && !m_bPlayingMotion)
++  {
++    m_bPlayingVideo = false;
++    m_iVideoSlide = -1;
++  }
++  // The stop of a video has paused the slideshow
++  if (startSlideShow)
++    m_bPause = false;
++
+   AddFromPath(strPath, bRecursive, method, order, sortAttributes, strExtensions);
+ 
+   if (!NumSlides())
+diff --git a/xbmc/pictures/GUIWindowSlideShow.h b/xbmc/pictures/GUIWindowSlideShow.h
+index 103c34d0448b87f33672d6e7f39e4e433b2a1b2a..061e83c583672d160c6c8f5521d1d8c8baf9a2c8 100644
+--- a/xbmc/pictures/GUIWindowSlideShow.h
++++ b/xbmc/pictures/GUIWindowSlideShow.h
+@@ -134,6 +134,7 @@ private:
+                 SortOrder order = SortOrder::ASCENDING,
+                 SortAttribute sortAttributes = SortAttributeNone);
+   bool PlayVideo();
++  void VideoStopped();
+   bool PlayMotion();
+   void EndMotion();
+   void CloseMotionClip();
+@@ -171,6 +172,8 @@ private:
+   bool m_bPause;
+   bool m_bPlayingVideo;
+   int m_iVideoSlide = -1;
++  bool m_openingVideo = false; //!< The file of a video slide is being resolved
++  std::string m_videoPath; //!< Hades: what the last video slide plays (PlayVideo())
+   bool m_bPlayingMotion = false;
+   std::string m_motionClip;
+   int m_iMotionSlide = -1;

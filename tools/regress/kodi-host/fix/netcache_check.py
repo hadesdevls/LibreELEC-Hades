@@ -135,6 +135,8 @@ LIMITS = {
     'jumps-smb-usual': {'start': 0.75, 'seekwait': 1.6, 'stalls': 0, 'requests': 2000},
     'jumps-smb-slow': {'start': 3.9, 'seekwait': 18.5, 'stalls': 0, 'requests': 1200},
     'jumps-smb-edge': {'start': 3.9, 'seekwait': 17.5, 'requests': 1400},
+    # (3.0.1) three jumps close together; 3.0: 14.5 s and four stops of 15 s in all; now 5.3, 12.9 and none
+    'jumps-smb-words-ff': {'start': 7, 'seekwait': 15.5, 'stalls': 0, 'requests': 3000},
     # 8 s of playback, a seek and another 25 s. Four positions have to stay supplied.
     'many-smb-4reg-1024': {'wall': 40, 'start': 3, 'stalls': 0, 'seekwait': 3.5,
                            'requests': 5100, 'link': 670 * MB},
@@ -276,7 +278,8 @@ def main():
             need(r.get('fillseeks') == 0 and r.get('sourceseeks') == r.get('seeks'),
                  '%s: all seeks after settling came from the reader' % name)
         if name.startswith('jumps-'):
-            need(r.get('seekwaits') == 4, '%s: the video went on after each of the four jumps' % name)
+            jumps = 3 if name == 'jumps-smb-words-ff' else 4
+            need(r.get('seekwaits') == jumps, '%s: the video went on after each of the %d jumps' % (name, jumps))
             early = r.get('early', -1)
             if name in ('jumps-smb-slow', 'jumps-smb-edge'):
                 need(early == 0, '%s: a full queue was waited for each time (%d times not)' % (name, early))

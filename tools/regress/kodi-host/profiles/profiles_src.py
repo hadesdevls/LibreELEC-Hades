@@ -93,7 +93,11 @@ need('std::unique_lock lock(m_videoCodecSection); return {m_videoIsInterlaced, m
      in flags and compact.count('m_processInfo.GetPictureFlags(') == 1 and
      'm_processInfo.GetVideoInterlaced(' not in compact and 'm_processInfo.GetVideoStereoMode(' not in compact and
      'if (stereoChanged) { m_processInfo.SetVideoStereoMode(pPicture->stereoMode); '
-     'KODI::SETTINGS::PROFILES::SetTwoViews(KODI::UTILS::STEREO3D::IsStereo(pPicture->stereoMode)); '
+     'const bool twoViews = KODI::UTILS::STEREO3D::IsStereo(pPicture->stereoMode); '
+     'KODI::SETTINGS::PROFILES::SetTwoViews(twoViews); ' in compact and
+     # (3.0.1: and the picture of one eye, for the player information, before the GUI is told too)
+     'twoViews ? KODI::UTILS::STEREO3D::ViewSize( KODI::UTILS::STEREO3D::PackingOf(pPicture->stereoMode), ' in compact and
+     'SetVideoEyeSize(eye.width, eye.height); '
      'm_messageParent.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_AVCHANGE)); }' in compact and
      'm_hints.progressive && (m_filmCadence || (!decodedInterlaced && '
      '!(pPicture->iFlags & DVP_FLAG_INTERLACED)))' in compact,

@@ -105,6 +105,9 @@ need('m_buffering.startSeeks = status.sourceSeeks;' in watch and
 need(re.search(r'm_zones->AllowTurns\(\);\s*(//[^\n]*\n\s*)*'
                r'm_zones->FreeMoves\(url\.IsProtocol\("smb"\) \|\| url\.IsProtocol\("nfs"\)\);', open_),
      'the cache is not told that a move of SMB or NFS is free')
+# (3.0.1, #51) the cache is told how fast the source sends, by turns or not, from each read that gave something
+need(re.search(r'if \(m_zones && iRead > 0\)\s*\{.{0,600}?m_zones->SetSourceRate\(sentBytes / sentSeconds\);', process, re.S),
+     'the cache is not told how fast the source sends')
 need('std::max(m_source->GetLongChunkSize(), 0)' in open_ and
      re.search(r'std::min<int64_t>\(m_longChunkSize, m_forwardCacheSize / 16\)', open_),
      'the reads of the source do not grow to what it says, up to a part of the room ahead')

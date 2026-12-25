@@ -346,11 +346,11 @@ void Timeline()
             Near(film()[0].outAverage, (NitsOfCode(sdr, 600) + NitsOfCode(sdr, 620)) / 2),
         "new pictures in one video second: the greatest peak and the mean");
   Check(run(Frame(3, 1.0, 620)) && film().size() == 2 && film()[1].at == 1, "a new second of video has its own place");
-  const auto timed = shown.drawn->displayPeak.cover;
+  const auto timed = shown.drawn->whole->displayPeak.cover;
   want.mode = WaveMode::LUMA;
   drawer.Show(want);
   Await(idle);
-  Check(changed() && shown.drawn->displayPeak.cover == timed && shown.drawn->mode == WaveMode::LUMA,
+  Check(changed() && shown.drawn->whole->displayPeak.cover == timed && shown.drawn->mode == WaveMode::LUMA,
         "waveform changes leave time and film intact");
   Check(run(Frame(4, -1.0, 630)) && film().size() == 2 && film()[1].passes == 1, "an untimed pass has no fabricated second");
   service.contexts[31] = Context{};

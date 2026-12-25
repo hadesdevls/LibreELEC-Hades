@@ -25,5 +25,5 @@ method = service[start:service.index('\n  ~Service()', start)]
 members = []
 for one in ('  Cadence cadence;', '  bool decided = ', '  std::optional<unsigned int> stoppedIn;', '  std::map<uint64_t, Context> contexts;'):
     members.append(next(line for line in service.splitlines() if line.startswith(one)))
-code += '\n'.join(['struct Service {', '  CDrawer drawer;', *members, '  std::mutex lastLock;', '  CLastPictures last;', '  std::optional<int> kept;', method + '};', ''])
+code += '\n'.join(['struct Service {', '  CDrawer drawer;', *members, '  std::mutex lastLock;', '  CLastPictures last;', '  std::optional<int> taken;', method + '};', ''])
 (Path(sys.argv[2]) / 'scopedrawer.inc').write_text(code)

@@ -91,8 +91,13 @@ static void Reference(int row, int pair, unsigned codes[4])
 
 static void UploadWindow(GLuint picture)
 {
-  // Two extra pixels of black catch a black lift carried over from a Standard frame.
+  // Two extra pixels just above black, code 264, catch a black lift carried over from a Standard frame (which leaves
+  // black itself as it is).
   float input[HEIGHT][WIDTH + 2][4] = {0};
+  for (int row = 0; row < HEIGHT; ++row)
+    for (int x = 0; x < 2; ++x)
+      for (int i = 0; i < 3; ++i)
+        input[row][x][i] = (float)(8.0 / 3504.0);
   for (int row = 0; row < HEIGHT; ++row)
     for (int pair = 0; pair < WIDTH / 2; ++pair)
     {
@@ -139,7 +144,7 @@ static void CheckWords(struct dvbridge_gl_packer* packer, GLuint picture, GLuint
     {
       alpha += line[x][3] != 255;
       if (x < 2)
-        black += line[x][0] != 128 || line[x][1] != 16 || line[x][2] != 0;
+        black += line[x][0] != 128 || line[x][1] != 264 / 16 || line[x][2] != 264 % 16;
     }
     for (int pair = 0; pair < WIDTH / 2; ++pair)
     {

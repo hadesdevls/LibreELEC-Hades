@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Tue, 22 Dec 2026 22:54:24 +0000
+Subject: [PATCH] [ExternalPlayer] Don't lose a stop while the player is
+ launched
+
+CloseFile() ends the player's process, but found none while Windows was
+still creating it. The player then ran on, and Kodi waited for it to be
+closed by hand. Create the process under a lock that CloseFile() takes too.
+
+Elsewhere the player was launched even if it had been stopped by then, while
+Kodi waited for its own audio to be suspended. Look at that before.
+
+The player is kept for a file that is opened next in the same one, so the
+stop has to be forgotten then.
+
+Hades: only a part of this, and of 843d2a809a8c of the same pull request, on
+Linux: a stop or a question of the file before is forgotten when the next one
+opens, and a player stopped while it was being launched is not launched.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+(cherry picked from commit e8b79867316b8374a95a23a47e93abd270c465c9)
+---
+ xbmc/cores/ExternalPlayer/ExternalPlayer.cpp | 7 +++++++
+ xbmc/cores/ExternalPlayer/ExternalPlayer.h   | 3 ++-
+ 2 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/ExternalPlayer/ExternalPlayer.cpp b/xbmc/cores/ExternalPlayer/ExternalPlayer.cpp
+index b9656604e267597b8bcf4b6c7283f5dd8a040552..a6757553873c18da2c0d89f3a6cb955c20f23aeb 100644
+--- a/xbmc/cores/ExternalPlayer/ExternalPlayer.cpp
++++ b/xbmc/cores/ExternalPlayer/ExternalPlayer.cpp
+@@ -103,6 +103,9 @@ bool CExternalPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &opti
+       else
+         StopThread();
+     }
++    // (a stop, and the question of a launcher, of the file before are not this one's: Kodi pull request 31553)
++    m_bAbortRequest = false;
++    m_dialog = nullptr;
+     m_openId = options.openId;
+     m_file = file;
+     m_bIsPlaying = true;
+@@ -478,6 +481,10 @@ bool CExternalPlayer::ExecuteAppLinux(const char* strSwitches)
+ {
+   CLog::Log(LOGINFO, "{}: {}", __FUNCTION__, strSwitches);
+ 
++  // (stopped while it was being launched)
++  if (m_bAbortRequest)
++    return false;
++
+   int ret = system(strSwitches);
+   if (ret != 0)
+   {
+diff --git a/xbmc/cores/ExternalPlayer/ExternalPlayer.h b/xbmc/cores/ExternalPlayer/ExternalPlayer.h
+index 768abb890362d4f8e97a0d01ac78ea95903eb9db..43bd9645c7c55259c5ed735f2e0dc27aea87127f 100644
+--- a/xbmc/cores/ExternalPlayer/ExternalPlayer.h
++++ b/xbmc/cores/ExternalPlayer/ExternalPlayer.h
+@@ -12,6 +12,7 @@
+ #include "cores/IPlayer.h"
+ #include "threads/Thread.h"
+ 
++#include <atomic>
+ #include <string>
+ #include <vector>
+ 
+@@ -61,7 +62,7 @@ private:
+   void GetCustomRegexpReplacers(TiXmlElement *pRootElement, std::vector<std::string>& settings);
+   void Process() override;
+ 
+-  bool m_bAbortRequest;
++  std::atomic<bool> m_bAbortRequest;
+   bool m_bIsPlaying;
+   std::chrono::time_point<std::chrono::steady_clock> m_playbackStartTime;
+   float m_speed;

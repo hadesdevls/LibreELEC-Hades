@@ -87,7 +87,8 @@ for name, src, fn in (('HDR10 adapted', ws, 'void CWinSystemGbmGLESContext::Hdr1
         readers.setdefault(r, name)
 print(f'readers: {len(readers)} ({", ".join(sorted(readers))})')
 pr = span(ws, 'void CWinSystemGbmGLESContext::PresentRender(')
-if not pr or 'm_gpuDisjoint.Frame();' not in ws[pr[0]:pr[0] + 400]:
+# (before anything that the function calls: MeasurePresented() is its first call)
+if not pr or not 0 <= ws[pr[0]:pr[1]].find('m_gpuDisjoint.Frame();') < ws[pr[0]:pr[1]].find('MeasurePresented();'):
     fail('PresentRender() does not count the frame at its start (m_gpuDisjoint.Frame())')
 print(f'DISJOINT-SRC FAILED ({len(fails)})' if fails else 'DISJOINT-SRC PASSED')
 sys.exit(1 if fails else 0)

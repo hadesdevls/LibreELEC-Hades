@@ -123,6 +123,7 @@
 #             as HDR10, why and what would carry the data of its scenes, 9942; what does not keep up with a 3D video, 9943, and the same with each reversed), the settings that change the picture
 #             from the film (PictureDefaults.h), and (1.2.3) the pictures left out before the first one of a video or
 #             of its stream set up again and each choice that skips pictures, told (start_skips_test.cpp: StartSkips.h),
+#             the clock started in step with the refreshes of the output (3.0.1, clock_align_test.cpp: ClockAlign.h),
 #             where a correction of the sync of passthrough sound lands (sync_landing_test.cpp: ActiveAESyncLanding.h,
 #             within a millisecond either way) and the display latency measured elsewhere, taken until a mode is
 #             measured, and taken at a seek (measured_latency_test.cpp: MeasuredLatency.h),
@@ -132,7 +133,8 @@
 #             kodi.log when the black adjustment of Dolby Vision most likely cannot act on a video, the help of the
 #             setting and its test patterns (dv_black_hold_test.cpp: DVBlackStep.h, and in the source), and (2.0, issue
 #             #49) a repeat of a held key that clicks only when it changed what one sees (held_sound_test.cpp:
-#             HeldActionSound.h; held_sound_src.py: where CInputManager takes it); (2.0, #55) a connector without
+#             HeldActionSound.h; held_sound_src.py: where CInputManager takes it; (3.0.1) held_scroller_test.cpp: heard
+#             as the row crosses, behind what the audio engine has queued); (2.0, #55) a connector without
 #             HDR property tells the display SDR, and what to do names the Intel setting that gives it one
 #             (verdict_test.cpp; signal_src.py: where the player information says it); (2.0, #14) the drivers
 #             that do not start, of the LibreELEC settings add-on (drivers_settings_test.py, LibreELEC-settings-9251,
@@ -965,6 +967,9 @@ build() {
       linkdepth) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/linkdepth/linkdepth_test.cpp -o $D/t ;;
       linkbpc|outputsaid) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/linkdepth/${t}_test.cpp -o $D/t ;;
       src_check) cp $S/linkdepth/src_check.py $D/t ;;
+      # (3.0.1: the colour range, and that of HDR: Kodi's own TestRgbRange.cpp)
+      rgbrange) GT=$(gtest) && $CXX ${WERR:-} $SAN -pthread -I $X -isystem $GT $X/windowing/test/TestRgbRange.cpp \
+                  $RG_SHARED/gtest/main.o $RG_SHARED/gtest/gtest-all.o -o $D/t ;;
       render_refused) RG_BRIDGE_SKIP="dvbridge_fel dvbridge_dmabuf" EXTRA_CF="$SAN" \
                         LDEXTRA="$SAN -Wl,--wrap=pl_renderer_get_errors" \
                         rg_bridge "$K" "$LP" "$FF" $S/fix/render_refused_test.c $D/t || { cat $D/t.build.log; false; } ;;
@@ -1455,6 +1460,9 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       # (2.0, issue #49: a repeat of a held key clicks only when it changed what one sees, input/HeldActionSound.h;
       # and in the source, where CInputManager takes it)
       held_sound) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/ux/held_sound_test.cpp -o $D/t ;;
+      # (3.0.1) ... and asked for as much before its row as the audio engine takes to play it, with the CScroller of Kodi
+      held_scroller) $RG_PY $S/ux/held_scroller_gen.py $K $D/held_scroller.h &&
+        $CXX ${WERR:-} -Wshadow $SAN -I $D -I $X $S/ux/held_scroller_test.cpp -o $D/t ;;
       # (Kodi's ConversionMatrix.cpp as it is, without -Wshadow: three of its locals shadow one, upstream)
       sdr_gamut) ff=$(ffinc) &&
                    sed -n '/^enum EShaderFormat$/,/^};/p' "$X/cores/VideoPlayer/VideoRenderers/VideoShaders/ShaderFormats.h" >"$D/shader_format.h" &&
@@ -1471,6 +1479,10 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       # manager, the player, VA-API and the renderer read where they take it)
       scene_ahead) $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X $S/video/scene_ahead_test.cpp -o $D/t ;;
       # (Hades 1.2.3: where a correction of the sync of a passthrough stream lands, ActiveAESyncLanding.h)
+      # (3.0.1: the clock of the player started in step with the refreshes of the output, ClockAlign.h, RefreshGrid.h)
+      # (3.0.1) the memory clock of an NVIDIA card held for the sound and for a video at once; the program is its NVML
+      gpu_clock_two) $CXX ${WERR:-} -Wshadow $SAN -rdynamic -I $X $S/ux/gpu_clock_two_test.cpp -ldl -o $D/t ;;
+      clock_align) $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X $S/ux/clock_align_test.cpp -o $D/t ;;
       sync_landing) $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X $S/ux/sync_landing_test.cpp -o $D/t ;;
       # (Hades 1.2.3, av3: the display latency measured elsewhere, taken until a mode is measured, and taken at a seek,
       # MeasuredLatency.h; with the source of WinSystemGbmGLESContext.cpp and RenderManager.cpp)
@@ -1784,6 +1796,7 @@ run() {
     fontweight) $D/t $H/../../../packages/mediacenter/kodi/brand/src/Jost-VariableFont_wght.ttf \
                   $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf ;;
     libasspar) bash $D/run-libass.sh $K $D/out ;;
+    scopes) timeout 300 "$D/t" ;;
     scopes_gl) timeout 900 $D/t ;;
     scopeactions|scopepercentiles|scopedrawer|scopesdr) timeout 35 "$D/t" ;;
     stopsteps|stopsteps-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 30 "$D/t" ;;
@@ -1839,7 +1852,7 @@ pass_re() {
     swig) echo "^lines with Hades text: $SWIG_HADES_LINES\$" ;;
     fadelabel) echo '^PASSED: 0 of [1-9][0-9]* passes' ;;
     textbox) echo '^TEXTBOX-TEST PASSED: 0 of [1-9][0-9]* checks failed$' ;;
-    audio-follow|audio-kept|offsets|capture-convert|cec-keys|cefix-ae|stereo-eye|permemory|video-frame|ae-actor|ae-devchange|activearea|eac3burst) echo '^\[  PASSED  \] [1-9][0-9]* tests?\.' ;;
+    audio-follow|audio-kept|offsets|capture-convert|cec-keys|cefix-ae|stereo-eye|permemory|video-frame|ae-actor|ae-devchange|activearea|eac3burst|rgbrange) echo '^\[  PASSED  \] [1-9][0-9]* tests?\.' ;;
     videoframe_gl) echo '^PASSED$' ;;
     videoframe_src) echo '^VIDEOFRAME-SRC PASSED$' ;;
     pngmeta*) echo '^PNGMETA-TEST ALL PASSED$' ;;
@@ -1938,7 +1951,7 @@ pass_re() {
     bluray_analysis) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
     filecache|cacheturns) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
     netcache) echo '^NETCACHE PASSED: [0-9]+ of [0-9]+$' ;;
-    picture_defaults|sound_changes|light_seen|subtitle_bars|subtitle_bars_gl|info_refresh|verdict|start_skips|sync_landing|measured_latency|dv_black_hold|held_sound|sdr_gamut|subtitle_bars_mode|scene_ahead) echo '^PASSED$' ;;
+    picture_defaults|sound_changes|light_seen|subtitle_bars|subtitle_bars_gl|info_refresh|verdict|start_skips|clock_align|gpu_clock_two|sync_landing|measured_latency|dv_black_hold|held_sound|held_scroller|sdr_gamut|subtitle_bars_mode|scene_ahead) echo '^PASSED$' ;;
     delay_accounting) echo '^DELAY-ACCOUNTING PASSED$' ;;
     vrr_pacer) echo '^interval against the one asked for: ' ;;
     chroma_start) echo '^CHROMA-START PASSED$' ;;
@@ -2017,7 +2030,7 @@ pass_re() {
 fail_re() {
   case $1 in
     converter_precision|converter_paths) echo '^FAIL: ' ;;
-    audio-follow|audio-kept|offsets|capture-convert|cec-keys|cefix-ae|stereo-eye|permemory|video-frame|ae-actor|ae-devchange|activearea|eac3burst) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
+    audio-follow|audio-kept|offsets|capture-convert|cec-keys|cefix-ae|stereo-eye|permemory|video-frame|ae-actor|ae-devchange|activearea|eac3burst|rgbrange) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
     audio-speed*|audio-remap) echo '^\[  FAILED  \] [A-Za-z0-9_/]+\.[A-Za-z0-9_]+' ;;
     audio-*) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
     jobmanager|jobmanager-tsan) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
@@ -2247,7 +2260,7 @@ check_built() {
   elif [ "$t" = scopepercentiles ]; then
     v=$(rg_exact_checks "$L" 44 0 "SCOPEPERCENTILES PASSED (0 failed)")
   elif [ "$t" = scopedrawer ]; then
-    v=$(rg_exact_checks "$L" 81 0 "SCOPEDRAWER PASSED (0 failed)")
+    v=$(rg_exact_checks "$L" 91 0 "SCOPEDRAWER PASSED (0 failed)")
   elif [ "$t" = scopesdr ]; then
     v=$(rg_exact_checks "$L" 41 0 "SCOPESDR PASSED (0 failed)")
   elif [ "$t" = chosen ]; then
@@ -2333,7 +2346,15 @@ mutants() {
   while read -r name t want; do
     n=$((n + 1))
     while [ "$(jobs -r | wc -l)" -ge "$RG_JOBS" ]; do wait -n; done
+    # (netcache is timed, but it mostly waits: its mutants go four at a time, after the others)
+    if [ "$t" = netcache ]; then continue; fi
     if heavy $t; then mutant_one "$name" "$t" "$want"; else mutant_one "$name" "$t" "$want" & fi
+  done < "$order"
+  wait
+  while read -r name t want; do
+    [ "$t" = netcache ] || continue
+    while [ "$(jobs -r | wc -l)" -ge 4 ]; do wait -n; done
+    mutant_one "$name" "$t" "$want" &
   done < "$order"
   wait
   while read -r name t want; do mutant_item "$name" "$t" "$want"; done < "$list"
@@ -2436,7 +2457,7 @@ mutant_item() { # <mutant> <test> <expected>
         v=$(rg_exact_checks "$D/run.log" 44 "$want" "SCOPEPERCENTILES FAILED ($want failed)" \
               "$H/scopes/scopepercentiles.tsv" "$name")
       elif [ "$t" = scopedrawer ]; then
-        v=$(rg_exact_checks "$D/run.log" 81 "$want" "SCOPEDRAWER FAILED ($want failed)" \
+        v=$(rg_exact_checks "$D/run.log" 91 "$want" "SCOPEDRAWER FAILED ($want failed)" \
               "$H/scopes/scopedrawer.tsv" "$name")
       elif [ "$t" = scopesdr ]; then
         v=$(rg_exact_checks "$D/run.log" 41 "$want" "SCOPESDR FAILED ($want failed)" \
@@ -2590,7 +2611,7 @@ hdr_frame_result() {
   local log=$1 want=$2 name=$3 task=$4 n label
   case $task in
     hdr_frame) n=179; label="HDR frame" ;;
-    hdr_tunnel) n=63; label="HDR tunnel" ;;
+    hdr_tunnel) n=75; label="HDR tunnel" ;;
     dv_signal) n=14; label="DV signal" ;;
     first_draw) n=178; label="First draw" ;;
     *) echo "FAILED unknown output test $task"; return ;;
@@ -2634,7 +2655,7 @@ hdr_frame_inventory() {
   local task=$2 total
   case $task in
     hdr_frame) total=31 ;;
-    hdr_tunnel) total=25 ;;
+    hdr_tunnel) total=32 ;;
     dv_signal) total=4 ;;
     first_draw) total=32 ;;
     *) return 1 ;;
@@ -2682,8 +2703,8 @@ for line in open(sys.argv[1], encoding="utf-8"):
   mutants_clean
 }
 stage_linkdepth() {
-  check linkdepth linkbpc outputsaid src_check
-  mutants linkdepth linkbpc outputsaid src_check
+  check linkdepth linkbpc outputsaid src_check rgbrange
+  mutants linkdepth linkbpc outputsaid src_check rgbrange
   mutants_clean
 }
 # the FFmpeg of bluray_analysis_test.cpp: the MPEG-TS demuxer and the decoders and parsers of the streams of its clips
@@ -2803,17 +2824,19 @@ check_summary() {
 stage_ux() {
   GT=$(gtest) || rg_fail "googletest of the build folder"
   GLINC=$(rg_glinc) || rg_fail "no GLES headers in the build folder"
-  check fadelabel textbox audio-follow audio-kept picture_defaults sound_changes light_seen panel_facts_src start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl panel readers bitmap bitmapwhen bitmaplive info_refresh info_refresh_src keymap_check \
-    verdict lost_frames_src sdrwide_src dvpage_src dv_black_hold held_sound held_sound_src signal_src sdr_gamut sdr_gamut_src \
+  check fadelabel textbox audio-follow audio-kept picture_defaults sound_changes light_seen panel_facts_src start_skips clock_align gpu_clock_two sync_landing measured_latency subtitle_bars subtitle_bars_gl panel readers bitmap bitmapwhen bitmaplive info_refresh info_refresh_src keymap_check \
+    verdict lost_frames_src sdrwide_src dvpage_src dv_black_hold held_sound held_scroller held_sound_src signal_src sdr_gamut sdr_gamut_src \
     subtitle_bars_mode subtitle_bars_src settings_default_src
-  mutants fadelabel textbox audio-follow audio-kept picture_defaults sound_changes light_seen panel_facts_src start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl panel readers bitmap bitmapwhen bitmaplive info_refresh info_refresh_src keymap_check \
-    verdict lost_frames_src dv_black_hold held_sound held_sound_src signal_src sdr_gamut sdr_gamut_src \
+  mutants fadelabel textbox audio-follow audio-kept picture_defaults sound_changes light_seen panel_facts_src start_skips clock_align gpu_clock_two sync_landing measured_latency subtitle_bars subtitle_bars_gl panel readers bitmap bitmapwhen bitmaplive info_refresh info_refresh_src keymap_check \
+    verdict lost_frames_src dv_black_hold held_sound held_scroller held_sound_src signal_src sdr_gamut sdr_gamut_src \
     subtitle_bars_mode subtitle_bars_src settings_default_src
   mutants_clean
-  check_summary home-pins ux/home_pins '82807 profile setting checks' \
-    'Home pin failures: 0/82807' || return 1
-  check_summary home-sources ux/home_sources '415 folder, profile, search, page, menu, focus and return checks' \
-    'Home source failures: editor 0/24 profiles 0/21 availability 0/25 search 0/39 focus 0/29 return 0/53 notes 0/41 words 0/40 folders 0/25 rows 0/26 page 0/33 recent 0/30 menu 0/29' || return 1
+  check_summary home-pins ux/home_pins '84387 profile setting checks' \
+    'Home pin failures: 0/84387' || return 1
+  check_summary home-sources ux/home_sources '402 folder, profile, search, page, menu, focus and return checks' \
+    'Home source failures: editor 0/16 profiles 0/19 availability 0/23 search 0/39 focus 0/29 return 0/53 notes 0/41 words 0/40 folders 0/19 rows 0/26 page 0/33 recent 0/30 menu 0/34' || return 1
+  check_summary home-rows ux/home_rows '176 checks of the rows of add-ons in the sections of Home, and of the page where they are chosen' \
+    'Home row failures: kinds 0/20 copies 0/21 asking 0/19 answers 0/28 away 0/24 focus 0/6 chooser 0/39 places 0/19' || return 1
   check_summary home-video-row ux/home_video_row '115 selection, navigation, library, lifetime, answer and cancellation checks' \
     'Video row failures: sources 0/8, rows 0/15, answers 0/29, cancellation 0/8, regular 0/10, library 0/27, clicks 0/18' || return 1
   check_summary folder-filter ux/folder_filter '171 plug-in URL, filter, search and return checks' \
@@ -2830,8 +2853,10 @@ stage_ux() {
     $'Values with the wrong sign: 0/11\nChanges caught: 4/4' || return 1
   check_summary pointer-focus ux/pointer_focus 'the arrows of a remote after its pointer went over a button that they cannot reach' \
     $'Pointer focus failures: 0/20\nChanges caught: 7/7' || return 1
-  check_summary home-sources-mutants ux/home_sources_mutants '93 changes of the code that those checks must catch' \
-    'Home source mutants caught: 93/93' || return 1
+  check_summary skin-lists ux/skin_lists 'no list of buttons whose first one goes up to the last' \
+    'Lists inside a list of the same way: 0' || return 1
+  check_summary home-sources-mutants ux/home_sources_mutants '160 changes of the code that those checks must catch' \
+    'Home source mutants caught: 160/160' || return 1
   # the Bluetooth logic of the LibreELEC settings add-on: bluetooth.py of its recipe (archive checked against
   # PKG_SHA256, every patch with -F0), and the same with the part of LibreELEC-settings-9019 that changes it reversed
   local P=packages/mediacenter/LibreELEC-settings ver sha tb S=$RG_W/settings L p
@@ -3174,6 +3199,21 @@ MUT
     fi
   else rg_item check-verdict.without-9972 FAILED "9972 does not reverse"; fi
   rg_rm $S/without-9972
+  # (3.0.1) ... and with 9994 reversed, which must fail: the headings of an SDR video in HDR10 and of an adapted HDR10
+  rg_fresh $S/without-9994 && cp -a $S/src/. $S/without-9994/
+  L=$RG_W/logs/check-verdict.without-9994.log
+  for later in $(settings_after 9994); do
+    patch -R -p1 -F0 -s --no-backup-if-mismatch -d $S/without-9994 < "$later" || rg_item check-verdict.without-9994 FAILED "$(basename $later) does not reverse"
+  done
+  if patch -R -p1 -F0 -s --no-backup-if-mismatch -d $S/without-9994 < "$(ls $S/le/$P/patches/LibreELEC-settings-9994-*.patch)"; then
+    rg_log "$L" $RG_PY $H/ux/check_verdict_test.py $S/without-9994/resources/lib "$K"
+    if verdict_failed_for "$L" 'heading sdr_as_hdr10: ' 'heading hdr10_adapted: '; then
+      rg_item check-verdict.without-9994 PASSED "confirmed the expected failures without 9994"
+    else
+      rg_item check-verdict.without-9994 FAILED "expected failures missing or test incomplete without 9994"
+    fi
+  else rg_item check-verdict.without-9994 FAILED "9994 does not reverse"; fi
+  rg_rm $S/without-9994
   # (2.0, issue #14) "Drivers that do not start" (system.py of LibreELEC-settings-9251, with stand-ins for Kodi and a
   # made-up computer: what is offered, what is written, every answer), and the same with 9251 reversed, which must fail
   L=$RG_W/logs/drivers-settings.log
@@ -5313,7 +5353,7 @@ pass_re() {
     skinsysinfo) echo '^ALL PASSED: 17 of 17$' ;;
     skinviews) echo '^ALL PASSED: 36 of 36$' ;;
     skinhadesfont) echo '^ALL PASSED: 15 of 15$' ;;
-    skinscriptdialog) echo '^ALL PASSED: 4 of 4$' ;;
+    skinscriptdialog) echo '^ALL PASSED: 5 of 5$' ;;
     skins_src) echo '^SKINS-SRC PASSED$' ;;
     *) pass_re_before_skins "$@" ;;
   esac
@@ -5529,6 +5569,47 @@ first~3~the first answer is taken without the others~*answer != best~false
 EOF
 }
 STAGES="$STAGES whichdisplay"
+
+# (3.0.1) the signal sent to the display again because somebody asks for it (issue #78): LinkAgain.h, the functions of the
+# window system that do it and the parts of FlipDVBridgePage() that turn the output off and on, on an output that
+# remembers when it was off (linkagain/link_again_test.cpp); the action, its keys, its button and its texts in the sources
+# (linkagain/link_again_src.py); and their mutants
+eval "build_before_linkagain() $(declare -f build | tail -n +2)"
+build() {
+  case $1 in
+    linkagain)
+      mkdir -p "$3" && {
+        $RG_PY "$H/linkagain/link_again_gen.py" "$2" "$3" &&
+          $CXX ${WERR:-} $SAN -fno-sanitize-recover=all -I "$3" -I "$2/xbmc" "$H/linkagain/link_again_test.cpp" -o "$3/t"
+      } > "$3/build.log" 2>&1 < /dev/null ;;
+    linkagain_src) mkdir -p "$3" && cp "$H/linkagain/link_again_src.py" "$3/t" ;;
+    *) build_before_linkagain "$@" ;;
+  esac
+}
+eval "run_before_linkagain() $(declare -f run | tail -n +2)"
+run() {
+  case $1 in
+    linkagain) timeout 60 "$3/t" ;;
+    linkagain_src) $RG_PY "$3/t" "$2" ;;
+    *) run_before_linkagain "$@" ;;
+  esac
+}
+eval "pass_re_before_linkagain() $(declare -f pass_re | tail -n +2)"
+pass_re() {
+  case $1 in
+    linkagain) echo '^PASSED$' ;;
+    linkagain_src) echo '^LINK-AGAIN-SRC PASSED$' ;;
+    *) pass_re_before_linkagain "$@" ;;
+  esac
+}
+eval "fail_re_before_linkagain() $(declare -f fail_re | tail -n +2)"
+fail_re() { case $1 in linkagain*) echo '^FAIL: ' ;; *) fail_re_before_linkagain "$@" ;; esac; }
+stage_linkagain() {
+  check linkagain linkagain_src
+  mutants linkagain linkagain_src
+  mutants_clean
+}
+STAGES="$STAGES linkagain"
 
 . "$RG_LIB/run_parts.sh"
 rg_parts_main audio mode48 "$STAGES" "$@"

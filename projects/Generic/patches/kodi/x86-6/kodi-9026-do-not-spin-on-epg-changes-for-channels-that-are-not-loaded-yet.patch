@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Andr=C3=A9=20Valentin?=
+ <6164476+ddimension@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:05:31 +0100
+Subject: [PATCH] [PVR][EPG] Do not spin on EPG changes for channels that are
+ not loaded yet
+
+A change for a channel that is not loaded yet goes back to the queue the loop is working on, so the loop
+processed it over and over until its time was up: one second at full CPU load per cycle while channels
+were loading. Once a change was put back, the loop now ends after one round through the queue.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+(cherry picked from commit 880e6079a363098eedcd86b833cace970d036039)
+---
+ xbmc/pvr/epg/EpgContainer.cpp | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/pvr/epg/EpgContainer.cpp b/xbmc/pvr/epg/EpgContainer.cpp
+index c625a5f312c54974d424aea6205c8813c4f6924f..96ff27e5dfd8e155d8af04031f25a3a7eb5662f5 100644
+--- a/xbmc/pvr/epg/EpgContainer.cpp
++++ b/xbmc/pvr/epg/EpgContainer.cpp
+@@ -398,13 +398,25 @@ void CPVREpgContainer::Process()
+       XbmcThreads::EndTime<> processTimeslice(
+           1000ms); // max 1 sec per cycle, regardless of how many events are in the queue
+ 
++      // Changes for channels that are not loaded yet go back to the queue. Once there is one, only go
++      // through what was queued at the start, or this would try the same changes over and over again
++      // until the time is up.
++      bool bRequeued = false;
++      size_t iSeen = 0;
++      size_t iQueuedAtStart = 0;
++      {
++        std::unique_lock lock(m_epgTagChangesLock);
++        iQueuedAtStart = m_epgTagChanges.size();
++      }
++
+       while (!InterruptUpdate())
+       {
+         CEpgTagStateChange change;
+         std::shared_ptr<CPVREpg> epg;
+         {
+           std::unique_lock lock(m_epgTagChangesLock);
+-          if (processTimeslice.IsTimePast() || m_epgTagChanges.empty())
++          if (processTimeslice.IsTimePast() || m_epgTagChanges.empty() ||
++              (bRequeued && iSeen >= iQueuedAtStart))
+           {
+             if (iProcessed > 0)
+               CLog::LogFC(LOGDEBUG, LOGEPG, "Processed {} queued epg event changes.", iProcessed);
+@@ -412,6 +424,7 @@ void CPVREpgContainer::Process()
+             break;
+           }
+ 
++          iSeen++;
+           change = m_epgTagChanges.front();
+           m_epgTagChanges.pop_front();
+ 
+@@ -425,6 +438,7 @@ void CPVREpgContainer::Process()
+           {
+             // try later; channel might not have been loaded yet
+             QueueEpgTagChange(key, change);
++            bRequeued = true;
+             continue;
+           }
+         }

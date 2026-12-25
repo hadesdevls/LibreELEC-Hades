@@ -1,0 +1,709 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:25:44 +0000
+Subject: [PATCH] [Hades] Give HDR a colour range of its own
+
+Some TVs and projectors take full range right in SDR and wrong in HDR, or
+the other way round, and there was one setting for both (issue #79).
+
+"Colour range in HDR" (Expert) is as SDR, full or limited, and as SDR by
+default. It is changed in the commit that starts or ends the signalling of
+HDR, so that no frame goes out with one range and is announced as the
+other. It is shown where the driver makes the range.
+---
+ .../resources/strings.po                      |  30 ++++
+ .../resource.language.en_gb/strings.po        |  30 ++++
+ system/settings/settings.xml                  |  23 +++
+ xbmc/settings/DisplaySettings.cpp             |   1 +
+ xbmc/settings/SettingConditions.cpp           |   9 ++
+ xbmc/settings/Settings.h                      |   3 +
+ .../dialogs/GUIDialogSettingsBase.cpp         |   3 +
+ xbmc/windowing/WinSystem.h                    |   3 +
+ xbmc/windowing/gbm/RgbRange.h                 |  84 +++++++++-
+ xbmc/windowing/gbm/WinSystemGbm.cpp           |  60 +++++--
+ xbmc/windowing/gbm/WinSystemGbm.h             |  10 +-
+ xbmc/windowing/test/TestRgbRange.cpp          | 146 ++++++++++++++++++
+ 12 files changed, 380 insertions(+), 22 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 4c998799231e97b2a149e11b963aaaf79badf2bb..3bd139a953356afe14f01798d82f123e534445fa 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -30757,6 +30757,36 @@ msgctxt "#64866"
+ msgid "For experts, with \"HDR10 mapped scene by scene\" and hardware decoding (VA-API). A light that comes into a scene is measured 2 pictures before it is shown, and the mapping rises toward it over those pictures. On: it is measured 4 pictures before, so the mapping changes more gently and less often within a shot. Most useful on projectors and dim displays, where the mapping changes the most. Costs 2 more decoded pictures in video memory (about 50 MB for 4K). Off by default. Applies from the next video."
+ msgstr ""
+ 
++#. Hades: label of setting "videoscreen.hadeshdrrange"; translated in Estuary (#56900)
++#: system/settings/settings.xml
++msgctxt "#64900"
++msgid "Colour range in HDR"
++msgstr ""
++
++#. Hades: help of setting "videoscreen.hadeshdrrange"; translated in Estuary (#56901)
++#: system/settings/settings.xml
++msgctxt "#64901"
++msgid "The range of the colours sent with HDR, where the graphics card sends HDR in RGB. \"Same as SDR\" follows \"Colour range\" in System > Display. Some TVs take the range of HDR in their own way: if blacks look grey, or dark detail is lost, only with HDR, try \"Limited\" or \"Full\" here. Dolby Vision, and HDR that goes out as YCbCr, stay as they are. Applies with the next HDR video."
++msgstr ""
++
++#. Hades: value 0 of setting "videoscreen.hadeshdrrange"; translated in Estuary (#56902)
++#: system/settings/settings.xml
++msgctxt "#64902"
++msgid "Same as SDR"
++msgstr ""
++
++#. Hades: value 1 of setting "videoscreen.hadeshdrrange"; translated in Estuary (#56903)
++#: system/settings/settings.xml
++msgctxt "#64903"
++msgid "Full (0-255)"
++msgstr ""
++
++#. Hades: value 2 of setting "videoscreen.hadeshdrrange"; translated in Estuary (#56904)
++#: system/settings/settings.xml
++msgctxt "#64904"
++msgid "Limited (16-235)"
++msgstr ""
++
+ #. Hades: label of setting "audiooutput.hadeswakereceiver"; translated in Estuary (#57000)
+ #: system/settings/settings.xml
+ msgctxt "#65000"
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 138cb59456cc63b8fe02524ec24ad6d14e3282fb..6e3a824177bd043b45a70a0c804677dfc805b7d1 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -8495,6 +8495,36 @@ msgctxt "#56882"
+ msgid "specks left out"
+ msgstr ""
+ 
++#: system/settings/settings.xml
++#. Hades: label of setting "videoscreen.hadeshdrrange" (core #64900)
++msgctxt "#56900"
++msgid "Colour range in HDR"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: help of setting "videoscreen.hadeshdrrange" (core #64901)
++msgctxt "#56901"
++msgid "The range of the colours sent with HDR, where the graphics card sends HDR in RGB. \"Same as SDR\" follows \"Colour range\" in System > Display. Some TVs take the range of HDR in their own way: if blacks look grey, or dark detail is lost, only with HDR, try \"Limited\" or \"Full\" here. Dolby Vision, and HDR that goes out as YCbCr, stay as they are. Applies with the next HDR video."
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: value 0 of setting "videoscreen.hadeshdrrange" (core #64902)
++msgctxt "#56902"
++msgid "Same as SDR"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: value 1 of setting "videoscreen.hadeshdrrange" (core #64903)
++msgctxt "#56903"
++msgid "Full (0-255)"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: value 2 of setting "videoscreen.hadeshdrrange" (core #64904)
++msgctxt "#56904"
++msgid "Limited (16-235)"
++msgstr ""
++
+ #: system/settings/settings.xml
+ #. Hades: label of setting "audiooutput.hadeswakereceiver" (core #65000)
+ msgctxt "#57000"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 9f618fbed101f43c18194d1b3ba964e2acde907c..9f6ac8b273b5d709dc6131b4111a95ff234f89c9 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -6283,6 +6283,29 @@
+         </dependencies>
+         <control type="spinner" format="string" />
+       </setting>
++      <!-- Hades: the colour range of RGB while HDR is sent, for a TV that takes it otherwise than that of
++           SDR. The driver makes it (the property "Broadcast RGB"); by default that of System > Display. -->
++      <setting id="videoscreen.hadeshdrrange" type="integer" label="64900" help="64901">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <level>3</level>
++        <default>0</default>
++        <constraints>
++          <options>
++            <option label="64902">0</option> <!-- as SDR -->
++            <option label="64903">1</option> <!-- full -->
++            <option label="64904">2</option> <!-- limited -->
++          </options>
++        </constraints>
++        <dependencies>
++          <dependency type="visible" on="property" name="supportshdrrange"/>
++        </dependencies>
++        <control type="spinner" format="string" />
++      </setting>
+       <setting id="videoscreen.hadesmaxbpc" type="integer" label="61317" help="61318">
+         <requirement>
+           <and>
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 0ee39781e61b3687a94bbfd28c78eee861185c34..76a94f2dc15a38725b2aaa83c7974fd441282b60 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -502,6 +502,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadeshdrrgb12",
+     "videoscreen.hadeshdr420",
+     "videoscreen.hadescolorformat",
++    "videoscreen.hadeshdrrange",
+     "videoscreen.hadesmaxbpc",
+     "videoscreen.hadespassivedeep",
+     "videoscreen.hadesfloatoutput",
+diff --git a/xbmc/settings/SettingConditions.cpp b/xbmc/settings/SettingConditions.cpp
+index 362d2d3f0553141786fe89096e9d3fb13aa4db67..d08c092cbd8b3ff5a1891bcf6eaebfd46bebde25 100644
+--- a/xbmc/settings/SettingConditions.cpp
++++ b/xbmc/settings/SettingConditions.cpp
+@@ -180,6 +180,14 @@ bool SupportsOutputFormatChoice(const std::string& /*condition*/,
+   return winSystem && winSystem->SupportsOutputFormatChoice();
+ }
+ 
++bool SupportsHdrRangeChoice(const std::string& /*condition*/,
++                            const std::string& /*value*/,
++                            const SettingConstPtr& /*setting*/)
++{
++  const auto* winSystem = CServiceBroker::GetWinSystem();
++  return winSystem && winSystem->SupportsHdrRangeChoice();
++}
++
+ bool SupportsMaxBitsChoice(const std::string& /*condition*/,
+                            const std::string& /*value*/,
+                            const SettingConstPtr& /*setting*/)
+@@ -749,6 +757,7 @@ void CSettingConditions::Initialize()
+   m_complexConditions.try_emplace("offersdvdce", OffersBootOptionDVDce);
+   m_complexConditions.try_emplace("offerspconaudio", OffersBootOptionPconAudio);
+   m_complexConditions.try_emplace("supportsoutputformat", SupportsOutputFormatChoice);
++  m_complexConditions.try_emplace("supportshdrrange", SupportsHdrRangeChoice);
+   m_complexConditions.try_emplace("supportshdr10tunnel", SupportsHdr10TunnelChoice);
+   m_complexConditions.try_emplace("supportsdeeprgb", SupportsDeepRgbChoice);
+   m_complexConditions.try_emplace("supportsmaxbits", SupportsMaxBitsChoice);
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index a5dd92b9d69fd5ac99a432db8925e7e5607a8c9c..66d62b5ca3f59bd84243dc9633900d20adf35358 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -575,6 +575,9 @@ public:
+   //! 1 RGB, 2 YCbCr 4:4:4, 3 YCbCr 4:2:2, 4 YCbCr 4:2:0 (the connector property "color format" of
+   //! Linux 7.3, amdgpu); OutputFormat.h
+   static constexpr auto SETTING_VIDEOSCREEN_HADESCOLORFORMAT = "videoscreen.hadescolorformat";
++  //! Hades: the colour range of RGB while HDR is signalled: 0 the one of SDR (videoscreen.colorrange),
++  //! 1 full, 2 limited (CRgbRange::ChoiceNow())
++  static constexpr auto SETTING_VIDEOSCREEN_HADESHDRRANGE = "videoscreen.hadeshdrrange";
+   //! Hades: HDR10, HLG and HDR10+ over the tunnel as YCbCr 4:2:2 at 12 bits where the ordinary
+   //! output would send 4:2:0 or RGB at 8 bits (3840x2160 at 50 and 60 Hz over HDMI 2.0):
+   //! HDR10Tunnel.h
+diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+index 7945b8cbb21b5ed0a38ac6a6a15383953a9956a0..a54cd64fa9d2596c985f59c31abf727df4e29f17 100644
+--- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
++++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+@@ -979,6 +979,9 @@ std::string CGUIDialogSettingsBase::SettingText(uint32_t labelId)
+   // Hades: the colour format and the bits of the link: labels, helps, values
+   if (labelId >= 61310 && labelId <= 61322)
+     return CGUIUtils::GetHadesString(labelId, 52910 + (labelId - 61310));
++  // Hades: the colour range in HDR (label, help, values), and the signal sent to the display again (label, help)
++  if (labelId >= 64900 && labelId <= 64906)
++    return CGUIUtils::GetHadesString(labelId, 56900 + (labelId - 64900));
+   // Hades: the test of Dolby Vision through a display converter: label, help
+   if (labelId >= 60700 && labelId <= 60701)
+     return CGUIUtils::GetHadesString(labelId, 57700 + (labelId - 60700));
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index aa658bf376935f56fc2d01c835b20c99032fdcf0..c65d649cbe4c7b9fe311e99695721f629ffdec6c 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -123,6 +123,9 @@ public:
+   //! \brief Hades: the output has the connector property "color format" (amdgpu, Linux 7.3): the
+   //! setting of the colour format is shown.
+   virtual bool SupportsOutputFormatChoice() const { return false; }
++  //! \brief Hades: the driver makes the full and the limited range of RGB on this output (the
++  //! connector property "Broadcast RGB"): the setting of the colour range of HDR is shown.
++  virtual bool SupportsHdrRangeChoice() const { return false; }
+   //! \brief Hades: the connector has DVBRIDGE_HDR10_TUNNEL_LAB (HDR as YCbCr 4:2:2 at 12 bits over
+   //! the
+   //! tunnel, i915 and amdgpu): the setting of it is shown.
+diff --git a/xbmc/windowing/gbm/RgbRange.h b/xbmc/windowing/gbm/RgbRange.h
+index 4e1c71ffd92d56d5ede895584113f9fe817286fc..e973f3088a51aaa98a90b05b2b00c902a80bdff7 100644
+--- a/xbmc/windowing/gbm/RgbRange.h
++++ b/xbmc/windowing/gbm/RgbRange.h
+@@ -77,6 +77,14 @@ namespace GBM
+  * "Automatic" with Auto as it does its "Limited 16:235", and gives up after REFUSALS refusals (Kodi
+  * draws full range all along). Kodi's boolean setting becomes Limited once (Migrated()).
+  *
++ * While the output signals HDR the range may be another one (videoscreen.hadeshdrrange, Same as for
++ * SDR by default): some TVs take the range of an HDR signal otherwise than that of an SDR one (issue
++ * #79). It goes in the commit that starts the HDR signalling, which is a mode set, and the range of
++ * SDR comes back in the one that ends it. Kodi never compresses the range for it: where the driver
++ * does not make it (no property, "Limited 16:235" or "Full" refused REFUSALS times), HDR goes out
++ * with the range of SDR, so that the picture and what the display is told always agree. HDR over the
++ * tunnel and native Dolby Vision keep the range of their transport (ChoiceNow()).
++ *
+  * Nothing of DRM is here: a test runs it on the host (TestRgbRange.cpp).
+  */
+ class CRgbRange
+@@ -105,6 +113,22 @@ public:
+     return static_cast<Choice>(value);
+   }
+ 
++  //! Hades: the colour range while the output signals HDR (videoscreen.hadeshdrrange, with the
++  //! values of its setting)
++  enum class HdrChoice
++  {
++    SAME = 0, //!< the colour range of SDR
++    FULL = 1,
++    LIMITED = 2,
++  };
++
++  static HdrChoice HdrChoiceOf(int value)
++  {
++    if (value < static_cast<int>(HdrChoice::SAME) || value > static_cast<int>(HdrChoice::LIMITED))
++      return HdrChoice::SAME;
++    return static_cast<HdrChoice>(value);
++  }
++
+   /*!
+    * \brief Hades: what the colour range becomes at a start where Kodi's boolean "Use limited colour
+    *        range" (legacyLimited) may still be on: Limited where the colour range is still at its
+@@ -137,7 +161,10 @@ public:
+     //! the kernel has "Full" because Kodi asked for it (Full, or Limited in place of "Limited
+     //! 16:235"): it is taken back with Auto, as Kodi's "Limited 16:235" is
+     bool ownFull = false;
++    //! commits refused with the range of HDR in them, where it is not that of SDR
++    unsigned int hdrRefused = 0;
+ 
++    bool HdrGivenUp() const { return hdrRefused >= REFUSALS; }
+     bool GivenUp() const { return refused >= REFUSALS; }
+     bool FullGivenUp() const { return fullRefused >= REFUSALS; }
+     //! the choice changed: what it asks for is asked again, whatever the other one met
+@@ -145,9 +172,47 @@ public:
+     {
+       refused = 0;
+       fullRefused = 0;
++      hdrRefused = 0;
+     }
+   };
+ 
++  //! The choice that holds for what the output signals
++  struct InEffect
++  {
++    Choice choice = Choice::AUTO;
++    bool ofHdr = false; //!< that of HDR, and not the same as that of SDR
++
++    //! Who compresses the range follows this one (UseLimitedColor()): Kodi never does it for the
++    //! range of HDR, which is only ever the driver's
++    Choice Applied() const { return ofHdr ? Choice::FULL : choice; }
++    bool operator==(const InEffect&) const = default;
++  };
++
++  /*!
++   * \brief Hades: the choice that holds now: the one of HDR (hdrChoice) while the output signals HDR
++   *        (hdr), where the driver makes both ranges and Kodi does not compress the range of SDR
++   *        itself; else the one of SDR
++   */
++  static InEffect ChoiceNow(bool hdr,
++                            HdrChoice hdrChoice,
++                            Choice sdr,
++                            const Connector& connector,
++                            const Requests& requests)
++  {
++    if (!hdr || hdrChoice == HdrChoice::SAME || requests.HdrGivenUp() || !HdrChoiceMade(connector))
++      return {sdr, false};
++    if (sdr == Choice::LIMITED && requests.GivenUp())
++      return {sdr, false};
++    const Choice choice = hdrChoice == HdrChoice::FULL ? Choice::FULL : Choice::LIMITED;
++    return {choice, choice != sdr};
++  }
++
++  //! The driver makes both ranges on this connector: the setting of HDR is shown
++  static bool HdrChoiceMade(const Connector& connector)
++  {
++    return connector.automatic && connector.full && connector.limited && connector.kernel;
++  }
++
+   //! The driver compresses the range of the RGB output: the kernel has "Limited 16:235"
+   static bool KernelLimits(const Connector& connector)
+   {
+@@ -295,27 +360,32 @@ public:
+    * \brief Hades: what came of a commit (outcome, for staged; connector as the kernel has it
+    *        after it) counted in requests. "Full" taken leaves the refusals of "Limited 16:235" as
+    *        they are: asking for it again would set a mode for every try. A "Full" taken is Kodi's
+-   *        own (Full, or Limited in place of "Limited 16:235"): Auto takes it back.
++   *        own (Full, or Limited in place of "Limited 16:235"): Auto takes it back. A refusal of the
++   *        range of HDR (ofHdr) says nothing of that of SDR: it has a count of its own.
+    */
+   static void Count(Outcome outcome,
+                     std::optional<uint64_t> staged,
+                     const Connector& connector,
+-                    Requests& requests)
++                    Requests& requests,
++                    bool ofHdr = false)
+   {
+     const bool full = staged && connector.full && *staged == *connector.full;
+     if (outcome == Outcome::TAKEN)
+     {
+-      if (full)
+-      {
++      if (ofHdr)
++        requests.hdrRefused = 0;
++      else if (full)
+         requests.fullRefused = 0;
+-        requests.ownFull = true;
+-      }
+       else
+         requests.refused = 0;
++      if (full)
++        requests.ownFull = true;
+     }
+     else if (outcome == Outcome::REFUSED)
+     {
+-      if (full)
++      if (ofHdr)
++        ++requests.hdrRefused;
++      else if (full)
+         ++requests.fullRefused;
+       else
+         ++requests.refused;
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index a3da9b493c40431c590a421aa0022a197fac619a..f2d6aa1aa08388e3fae5f1817293c043eaf1ab5e 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -5656,6 +5656,23 @@ CRgbRange::Choice CWinSystemGbm::RangeChoice() const
+                                                                         : CRgbRange::Choice::AUTO;
+ }
+ 
++CRgbRange::HdrChoice CWinSystemGbm::HdrRangeChoice() const
++{
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto settings = component ? component->GetSettings() : nullptr;
++  if (!settings || !settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESHDRRANGE))
++    return CRgbRange::HdrChoice::SAME;
++  return CRgbRange::HdrChoiceOf(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESHDRRANGE));
++}
++
++CRgbRange::InEffect CWinSystemGbm::RangeChoiceNow(const CRgbRange::Connector& range) const
++{
++  // (the InfoFrame that says SDR in BT.2020 is no HDR)
++  const bool hdr = m_queuedHdrMetadata.value_or(0) != 0 && !SdrSignalQueued();
++  return CRgbRange::ChoiceNow(hdr, hdr ? HdrRangeChoice() : CRgbRange::HdrChoice::SAME,
++                              RangeChoice(), range, m_rgbRange);
++}
++
+ namespace
+ {
+ const char* RangeChoiceName(CRgbRange::Choice choice)
+@@ -8123,6 +8140,8 @@ void CWinSystemGbm::ReadRgbRangeOutput()
+   m_rgbRangeSetting.reset();
+   m_rgbRangeTold.clear();
+   m_rgbRangeDriver.clear();
++  m_hdrRangeChoice =
++      m_DRM && CRgbRange::HdrChoiceMade(RgbRangeOf(m_DRM->GetConnector()));
+   if (!m_DRM)
+     return;
+   if (drmVersionPtr version = drmGetVersion(m_DRM->GetFileDescriptor()))
+@@ -8140,17 +8159,21 @@ void CWinSystemGbm::StageRgbRange()
+   CDRMConnector* connector = drm ? drm->GetConnector() : nullptr;
+   if (!connector)
+     return;
+-  const CRgbRange::Choice setting = RangeChoice();
+   // (a change of the choice is asked again on an output where the driver refused the other)
+-  if (m_rgbRangeSetting != setting)
++  if (const auto settings = std::make_pair(RangeChoice(), HdrRangeChoice());
++      m_rgbRangeSetting != settings)
+   {
+-    m_rgbRangeSetting = setting;
++    m_rgbRangeSetting = settings;
+     m_rgbRange.NewSetting();
+   }
+   const CRgbRange::Connector range = RgbRangeOf(connector);
++  // Hades: the range of HDR goes in the commit that starts the signalling of HDR, and that of SDR in
++  // the one that ends it (both allow a mode set: SetHDR())
++  const CRgbRange::InEffect inEffect = RangeChoiceNow(range);
++  const CRgbRange::Choice setting = inEffect.choice;
+   // (who compresses follows the setting once the kernel has what it asks for: UseLimitedColor())
+   if (CRgbRange::Settled(setting, range, m_rgbRange))
+-    m_rgbRangeApplied = static_cast<int>(setting);
++    m_rgbRangeApplied = static_cast<int>(inEffect.Applied());
+   const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+   const CRgbRange::Step step =
+       CRgbRange::Stage(setting, range, m_rgbRange, NativeDVOutputInUse(),
+@@ -8159,6 +8182,7 @@ void CWinSystemGbm::StageRgbRange()
+   if (!step.value || !drm->AddProperty(connector, CRgbRange::PROPERTY, *step.value))
+     return;
+   m_rgbRangeStaged = step.value;
++  m_rgbRangeStagedOfHdr = inEffect.ofHdr;
+   if (!step.allowModeset)
+     return;
+   drm->AllowModeset();
+@@ -8384,7 +8408,7 @@ void CWinSystemGbm::HandBackIntents(COutputHandover& state)
+     {
+       CRgbRange::Connector range = RgbRangeOf(connector);
+       range.kernel = found;
+-      if (const auto value = CRgbRange::AtHandBack(RangeChoice(), range, m_rgbRange))
++      if (const auto value = CRgbRange::AtHandBack(RangeChoiceNow(range).choice, range, m_rgbRange))
+       {
+         intents.emplace_back(CRgbRange::PROPERTY, *value);
+         // (Kodi's own "Full", chosen or in place of "Limited 16:235": taken back with Auto)
+@@ -8463,11 +8487,19 @@ void CWinSystemGbm::RgbRangeCommitted()
+         value ? connector->GetPropertyEnumName(CRgbRange::PROPERTY, *value) : std::nullopt;
+     return text ? "\"" + *text + "\"" : std::string("nothing readable");
+   };
+-  const CRgbRange::Choice setting = RangeChoice();
+-  const bool limited = setting == CRgbRange::Choice::LIMITED;
+   const auto outcome = CRgbRange::AfterCommit(staged, range.kernel, drm->LastCommitRefused());
+-  CRgbRange::Count(outcome, staged, range, m_rgbRange);
+-  if (outcome == CRgbRange::Outcome::REFUSED)
++  CRgbRange::Count(outcome, staged, range, m_rgbRange, m_rgbRangeStagedOfHdr);
++  // (after the count: a range of HDR that the driver refused leaves the one of SDR)
++  const CRgbRange::InEffect inEffect = RangeChoiceNow(range);
++  const CRgbRange::Choice setting = inEffect.choice;
++  const bool limited = setting == CRgbRange::Choice::LIMITED;
++  if (outcome == CRgbRange::Outcome::REFUSED && m_rgbRangeStagedOfHdr)
++    CLog::Log(LOGWARNING,
++              "RGB range: the driver refused the commit with Broadcast RGB {} for HDR on {}: {}",
++              name(staged), connector->GetName(),
++              m_rgbRange.HdrGivenUp() ? "HDR goes out with the colour range of SDR on this output"
++                                      : "it is asked again with the next mode set");
++  else if (outcome == CRgbRange::Outcome::REFUSED)
+   {
+     const bool full = range.full && *staged == *range.full;
+     if (full && m_rgbRange.FullGivenUp() && setting == CRgbRange::Choice::FULL)
+@@ -8501,7 +8533,7 @@ void CWinSystemGbm::RgbRangeCommitted()
+   }
+   // who compresses follows the choice once the kernel has what it asks for (UseLimitedColor())
+   if (CRgbRange::Settled(setting, range, m_rgbRange))
+-    m_rgbRangeApplied = static_cast<int>(setting);
++    m_rgbRangeApplied = static_cast<int>(inEffect.Applied());
+ 
+   // Once for each mode and range: what Kodi asks for, the property and its value, and who
+   // compresses the range. (Native Dolby Vision says what its transport sends.)
+@@ -8509,13 +8541,13 @@ void CWinSystemGbm::RgbRangeCommitted()
+     return;
+   const int applied = m_rgbRangeApplied;
+   const bool kodiCompresses =
+-      CRgbRange::KodiCompresses(applied < 0 ? setting : CRgbRange::ChoiceOf(applied), range);
++      CRgbRange::KodiCompresses(applied < 0 ? inEffect.Applied() : CRgbRange::ChoiceOf(applied), range);
+   const auto* mode = m_DRM->GetSelectedMode();
+   const std::string told = StringUtils::Format(
+       "{}|{}|{}x{}|{}|{}x{}|{}|{}|{}|{}|{}", connector->GetName(), m_rgbRangeDriver,
+       mode ? mode->hdisplay : 0, mode ? mode->vdisplay : 0, mode ? mode->clock : 0,
+       mode ? mode->htotal : 0, mode ? mode->vtotal : 0, range.kernel.value_or(UINT64_MAX),
+-      static_cast<int>(setting),
++      static_cast<int>(setting) + (inEffect.ofHdr ? 10 : 0),
+       m_rgbRange.GivenUp(), m_rgbRange.FullGivenUp(), kodiCompresses);
+   if (told == m_rgbRangeTold)
+     return;
+@@ -8524,11 +8556,11 @@ void CWinSystemGbm::RgbRangeCommitted()
+                              ? mode->clock * 1000.0 / (mode->htotal * mode->vtotal)
+                              : 0;
+   const std::string where =
+-      StringUtils::Format("RGB range: {} ({}), {}x{} at {:.3f} Hz: the colour range is {}",
++      StringUtils::Format("RGB range: {} ({}), {}x{} at {:.3f} Hz: the colour range is {}{}",
+                           connector->GetName(),
+                           m_rgbRangeDriver.empty() ? "unknown driver" : m_rgbRangeDriver,
+                           mode ? mode->hdisplay : 0, mode ? mode->vdisplay : 0, refresh,
+-                          RangeChoiceName(setting));
++                          RangeChoiceName(setting), inEffect.ofHdr ? " for HDR" : "");
+   const bool automatic = range.automatic && range.kernel && *range.kernel == *range.automatic;
+   const char* const automaticRule =
+       automatic ? " (at \"Automatic\": Intel's limited range on every TV mode, AMD's on the TV modes "
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index bdd577bee008a2e89ecae2988360956276e67bcf..24929f0aa25e9c2583b9a116b34516750a35da8c 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -347,6 +347,7 @@ public:
+   bool SupportsHDRYCbCr420Choice() const override { return m_hdrYCbCr420Choice; }
+   bool SupportsHDRDepthChoice() const override { return m_hdrDepthChoice; }
+   bool SupportsOutputFormatChoice() const override { return m_outputFormatChoice; }
++  bool SupportsHdrRangeChoice() const override { return m_hdrRangeChoice; }
+   bool SupportsHdr10TunnelChoice() const override { return m_hdr10TunnelProperty; }
+   bool SupportsDeepRgbChoice() const override
+   {
+@@ -896,12 +897,15 @@ protected:
+   //! after the commit, with a line of the log for each mode and range (RgbRangeCommitted()), and
+   //! read again with each output (ReadRgbRangeOutput())
+   std::optional<uint64_t> m_rgbRangeStaged;
++  bool m_rgbRangeStagedOfHdr = false; //!< ... for the range of HDR (CRgbRange::InEffect)
+   //! what came of Kodi's requests of the range on this output (refusals, Kodi's own "Full")
+   CRgbRange::Requests m_rgbRange;
+   //! the choice that who compresses the range follows (UseLimitedColor()): the one that the
+   //! kernel has (CRgbRange::Settled()); -1 none yet (the choice itself), else a CRgbRange::Choice
+   std::atomic<int> m_rgbRangeApplied{-1};
+-  std::optional<CRgbRange::Choice> m_rgbRangeSetting;
++  std::optional<std::pair<CRgbRange::Choice, CRgbRange::HdrChoice>> m_rgbRangeSetting;
++  //! the connector has both ranges: the setting of the one of HDR is shown
++  bool m_hdrRangeChoice = false;
+   std::string m_rgbRangeTold;
+   std::string m_rgbRangeDriver;
+   void StageRgbRange();
+@@ -934,6 +938,10 @@ protected:
+   //! Kodi's "Colour range" (videoscreen.colorrange of Kodi's b4fd1ce; where the settings do not
+   //! have it, its boolean "Use limited colour range (16-235)": Limited or Auto)
+   CRgbRange::Choice RangeChoice() const;
++  //! Hades: the colour range of HDR (videoscreen.hadeshdrrange), and the choice that holds for what
++  //! the request of the next commit signals (CRgbRange::ChoiceNow()), on the thread that commits
++  CRgbRange::HdrChoice HdrRangeChoice() const;
++  CRgbRange::InEffect RangeChoiceNow(const CRgbRange::Connector& range) const;
+   //! Kodi's boolean made the colour range once (CRgbRange::Migrated()), and the colour range shown
+   //! in its place (InitWindowSystem())
+   void SetUpColourRangeSetting();
+diff --git a/xbmc/windowing/test/TestRgbRange.cpp b/xbmc/windowing/test/TestRgbRange.cpp
+index de3d1a687a8e1d8d3d7ba9605562329e88b8afd9..4fae52842d95e0d86ad73fc3f910320a58d79868 100644
+--- a/xbmc/windowing/test/TestRgbRange.cpp
++++ b/xbmc/windowing/test/TestRgbRange.cpp
+@@ -11,6 +11,7 @@
+ #include <algorithm>
+ #include <cstdint>
+ #include <optional>
++#include <utility>
+ #include <vector>
+ 
+ #include <gtest/gtest.h>
+@@ -471,3 +472,148 @@ TEST(TestRgbRange, AValueThatIsNoChoiceIsAuto)
+   EXPECT_EQ(CRgbRange::ChoiceOf(2), LIM);
+   EXPECT_EQ(CRgbRange::ChoiceOf(3), AUT);
+ }
++
++namespace
++{
++using HdrChoice = CRgbRange::HdrChoice;
++
++/*!
++ * The same output with the colour range of HDR (videoscreen.hadeshdrrange): the commits that start and
++ * end the signalling of HDR allow a mode set, and those of the video between them do not
++ */
++struct HdrOutput : Output
++{
++  Choice sdr = AUT;
++  HdrChoice hdrChoice = HdrChoice::SAME;
++  bool hdr = false;
++  int range = 0; //!< the values of the property that Kodi put in a request
++
++  bool Compresses() const
++  {
++    return CRgbRange::KodiCompresses(applied < 0 ? sdr : CRgbRange::ChoiceOf(applied), connector);
++  }
++
++  void Commit(bool mayModeset)
++  {
++    // StageRgbRange()
++    const auto now = CRgbRange::ChoiceNow(hdr, hdrChoice, sdr, connector, requests);
++    if (CRgbRange::Settled(now.choice, connector, requests))
++      applied = static_cast<int>(now.Applied());
++    const auto step =
++        CRgbRange::Stage(now.choice, connector, requests, false, false, mayModeset, videoPlays);
++    bool refusedNow = false;
++    if (step.value)
++    {
++      ++range;
++      refusedNow = std::find(refused.begin(), refused.end(), *step.value) != refused.end();
++      if (!refusedNow)
++        connector.kernel = *step.value;
++    }
++    // RgbRangeCommitted()
++    CRgbRange::Count(CRgbRange::AfterCommit(step.value, connector.kernel, refusedNow), step.value,
++                     connector, requests, now.ofHdr);
++    const auto after = CRgbRange::ChoiceNow(hdr, hdrChoice, sdr, connector, requests);
++    if (CRgbRange::Settled(after.choice, connector, requests))
++      applied = static_cast<int>(after.Applied());
++  }
++
++  void Signal(bool on)
++  {
++    hdr = on;
++    videoPlays = on;
++    Commit(true);
++    Commit(false);
++  }
++};
++} // namespace
++
++TEST(TestRgbRange, HdrHasTheRangeOfSdrByDefault)
++{
++  for (const Choice sdr : {AUT, FUL, LIM})
++  {
++    HdrOutput out;
++    out.sdr = sdr;
++    out.Commit(true);
++    const auto kernel = out.connector.kernel;
++    const int range = out.range;
++    out.Signal(true);
++    out.Signal(false);
++    EXPECT_EQ(out.connector.kernel, kernel);
++    EXPECT_EQ(out.range, range);
++    EXPECT_FALSE(out.Compresses());
++  }
++}
++
++TEST(TestRgbRange, HdrHasItsOwnRange)
++{
++  for (const Choice sdr : {AUT, FUL, LIM})
++    for (const HdrChoice choice : {HdrChoice::FULL, HdrChoice::LIMITED})
++    {
++      HdrOutput out;
++      out.sdr = sdr;
++      out.hdrChoice = choice;
++      out.Commit(true);
++      const auto kernel = out.connector.kernel;
++      for (int video = 0; video < 2; ++video)
++      {
++        out.Signal(true);
++        EXPECT_EQ(out.connector.kernel, choice == HdrChoice::FULL ? FULL : LIMITED);
++        // the driver makes the range that it tells the display: Kodi draws full range
++        EXPECT_FALSE(out.Compresses());
++        // nor while a transport has "Full" on the connector meanwhile
++        const auto held = std::exchange(out.connector.kernel, FULL);
++        EXPECT_FALSE(out.Compresses() && choice == HdrChoice::LIMITED && sdr != LIM);
++        out.connector.kernel = held;
++        out.Signal(false);
++        EXPECT_EQ(out.connector.kernel, kernel);
++        EXPECT_FALSE(out.Compresses());
++      }
++      EXPECT_EQ(out.modeSets, 0); // both went with the commits of HDR
++    }
++}
++
++TEST(TestRgbRange, ARefusedRangeOfHdrLeavesThatOfSdr)
++{
++  // the driver takes no "Limited 16:235": HDR goes out as SDR does, and what SDR asks is not touched
++  HdrOutput out;
++  out.sdr = FUL;
++  out.hdrChoice = HdrChoice::LIMITED;
++  out.refused = {LIMITED};
++  out.Commit(true);
++  for (int video = 0; video < 3; ++video)
++  {
++    out.Signal(true);
++    EXPECT_FALSE(out.Compresses());
++    out.Signal(false);
++  }
++  EXPECT_TRUE(out.requests.HdrGivenUp());
++  EXPECT_FALSE(out.requests.GivenUp());
++  EXPECT_EQ(out.connector.kernel, FULL);
++  EXPECT_EQ(CRgbRange::ChoiceNow(true, HdrChoice::LIMITED, FUL, out.connector, out.requests),
++            (CRgbRange::InEffect{FUL, false}));
++  // another choice asks again
++  out.requests.NewSetting();
++  EXPECT_FALSE(out.requests.HdrGivenUp());
++
++  // where Kodi compresses the range of SDR itself, the video opens with that and HDR keeps it
++  HdrOutput own;
++  own.sdr = LIM;
++  own.hdrChoice = HdrChoice::FULL;
++  own.refused = {LIMITED};
++  own.Commit(true);
++  own.Commit(true);
++  own.Commit(true);
++  EXPECT_TRUE(own.Compresses());
++  own.Signal(true);
++  EXPECT_TRUE(own.Compresses());
++  EXPECT_EQ(own.connector.kernel, FULL);
++
++  // and a connector without the property, or without one of its values, has no such setting
++  CRgbRange::Connector none;
++  EXPECT_FALSE(CRgbRange::HdrChoiceMade(none));
++  CRgbRange::Connector noFull{AUTOMATIC, std::nullopt, LIMITED, AUTOMATIC};
++  EXPECT_FALSE(CRgbRange::HdrChoiceMade(noFull));
++  EXPECT_EQ(CRgbRange::ChoiceNow(true, HdrChoice::LIMITED, AUT, noFull, {}),
++            (CRgbRange::InEffect{AUT, false}));
++  EXPECT_EQ(CRgbRange::HdrChoiceOf(7), HdrChoice::SAME);
++}

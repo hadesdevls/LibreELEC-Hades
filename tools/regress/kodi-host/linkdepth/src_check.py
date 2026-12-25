@@ -238,6 +238,7 @@ EXPECTED = sorted([
     (G + "WinSystemGbm.cpp", "QueueLinkDepth", "AddProperty"),               # the depth of the content (sdr8)
     (G + "WinSystemGbm.cpp", "RequeueOutputProperties", "AddProperty"),      # m_linkBpc again (sdr8)
     (G + "WinSystemGbmGLESContext.cpp", "ProbeHdr10DepthAhead", "emplace_back"),  # TEST_ONLY (S3b)
+    (G + "WinSystemGbmGLESContext.cpp", "Hdr10TunnelOrdinaryLink", "emplace_back"),  # TEST_ONLY (S3b, 3.0.1)
     (G + "drm/TransportSpecs.h", "TransportSpecs", "number"),               # the transport, kernel's backends
     (G + "drm/TransportSpecs.h", "TransportSpecs", "number"),               # the transport, nvidia-drm
     (G + "drm/OutputHandover.cpp", "StageDefaults", "put"),                 # the defaults after a lost record
@@ -287,20 +288,24 @@ drmat = open(root + "/" + G + "drm/DRMAtomic.cpp", encoding="utf-8").read()
 nocomm1 = lambda t: re.sub(r"//[^\n]*", "", t)
 given = re.findall(r'"max bpc"', nocomm1(gles))
 read_ = re.findall(r'\bvalue\("max bpc"\)', nocomm1(gles))
-probe_text = body(gles, "void CWinSystemGbmGLESContext::ProbeHdr10DepthAhead()")
-in_probe = re.findall(r'\bproperties\.emplace_back\("max bpc",', nocomm1(probe_text))
-check(len(in_probe) == 1 and len(given) == len(read_) + 1,
-      'S3b the GLES context gives "max bpc" a value only in ProbeHdr10DepthAhead() (%d there, %d read, %d in all)'
-      % (len(in_probe), len(read_), len(given)))
-probe = code(probe_text)
-uses = len(re.findall(r"\bproperties\b", probe))
-tested = len(re.findall(r"\bTestConnectorProperties\(properties\)", probe))
-known = len(re.findall(r"\bproperties\{", probe)) + len(re.findall(r"\bproperties\.emplace_back\(", probe)) + tested
-check(uses == known and tested == 1,
-      "S3b ... its list goes to TestConnectorProperties() once and nowhere else (%d uses, %d known)" % (uses, known))
-check(not COMMITS.findall(probe) and "AddProperty(" not in probe,
-      "S3b ... the probe commits nothing and adds nothing to the pending request (%s)"
-      % (", ".join(COMMITS.findall(probe)) or "none"))
+# (3.0.1: and in Hdr10TunnelOrdinaryLink(), which asks what HDR10 would go out as without the tunnel: the same rules)
+PROBES = {"ProbeHdr10DepthAhead": "void CWinSystemGbmGLESContext::ProbeHdr10DepthAhead()",
+          "Hdr10TunnelOrdinaryLink": "int CWinSystemGbmGLESContext::Hdr10TunnelOrdinaryLink("}
+texts = {name: body(gles, head) for name, head in PROBES.items()}
+in_probe = [len(re.findall(r'\bproperties\.emplace_back\("max bpc",', nocomm1(t))) for t in texts.values()]
+check(in_probe == [1, 1] and len(given) == len(read_) + 2,
+      'S3b the GLES context gives "max bpc" a value only in %s (%s there, %d read, %d in all)'
+      % (" and ".join(PROBES), in_probe, len(read_), len(given)))
+for name, probe_text in texts.items():
+    probe = code(probe_text)
+    uses = len(re.findall(r"\bproperties\b", probe))
+    tested = len(re.findall(r"\bTestConnectorProperties\(properties\)", probe))
+    known = len(re.findall(r"\bproperties\{", probe)) + len(re.findall(r"\bproperties\.emplace_back\(", probe)) + tested
+    check(uses == known and tested == 1,
+          "S3b ... the list of %s() goes to TestConnectorProperties() once and nowhere else (%d uses, %d known)" % (name, uses, known))
+    check(not COMMITS.findall(probe) and "AddProperty(" not in probe,
+          "S3b ... %s() commits nothing and adds nothing to the pending request (%s)"
+          % (name, ", ".join(COMMITS.findall(probe)) or "none"))
 tcp = code(body(drmat, "CDRMAtomic::PropertyTest CDRMAtomic::TestConnectorProperties("))
 check("CDRMAtomicRequest request;" in tcp and "m_req" not in tcp and len(re.findall(r"drmModeAtomicCommit\(", tcp)) == 1
       and re.search(r"drmModeAtomicCommit\(m_fd, request\.Get\(\),\s*DRM_MODE_ATOMIC_TEST_ONLY\b", tcp) is not None,

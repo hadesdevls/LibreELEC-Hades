@@ -66,10 +66,13 @@ need(ordered(present, 'if (!m_pendingListSound.load(', lock, 'FocusedControl(*gu
 for name in ('GUIBaseContainer', 'GUIPanelContainer'):
     source = (tree / ('guilib/' + name + '.cpp')).read_text()
     render = body(source, 'void C' + name + '::Render()')
-    need(ordered(render, 'SetClipRegion(', 'RenderItem(', 'm_heldSound.Pending()',
-                 'm_heldSound.Draw(SoundPosition(), m_scroller.GetValue(), m_layout->Size(m_orientation))',
-                 'RestoreClipRegion()'), name + ' samples a drawn row')
+    need(ordered(render, 'SetClipRegion(', 'RenderItem(', 'enderItems.empty())' if name == 'GUIBaseContainer' else
+                 'renderitems.empty())', 'DrawHeldSound();', 'RestoreClipRegion()'), name + ' samples a drawn row')
     if name == 'GUIBaseContainer':
+        # the row there will be when the click is heard, behind what the audio engine has queued
+        need(ordered(body(source, 'void CGUIBaseContainer::DrawHeldSound()'), 'if (!m_heldSound.Pending())',
+                     'ae->GetSoundDelay()', 'm_heldSound.Draw(SoundPosition(),', 'm_scroller.GetValueAhead(',
+                     'heard * 1000.0', 'm_layout->Size(m_orientation)'), 'the row at the time the click is heard')
         for method in ('Reset', 'SetFocus'):
             need('m_heldSound.Cancel();' in body(source, 'void C' + name + '::' + method + '('),
                  'cancel on ' + method)

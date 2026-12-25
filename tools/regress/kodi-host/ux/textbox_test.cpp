@@ -180,6 +180,18 @@ int main()
     Check("another text has its own end", b.Draw() == "another film|with another plot...");
   }
   {
+    // (3.0.1: the text comes after the controls of this frame have made theirs)
+    Box b("3301MB", 50, true);
+    b.Draw();
+    CGUIMessage message(GUI_MSG_LABEL_SET, 1, 2);
+    message.SetLabel("3288MB");
+    b.box->OnMessage(message);
+    b.font.m_drawn.clear();
+    b.box->Render();
+    Check("a new text leaves no empty frame", b.font.m_drawn.size() == 1);
+    Check("and is there in the next one", b.Draw() == "3288MB");
+  }
+  {
     // (the layout of a list copies its controls before they have a text)
     Box b(plot, 50, true);
     b.box.reset(b.box->Clone());

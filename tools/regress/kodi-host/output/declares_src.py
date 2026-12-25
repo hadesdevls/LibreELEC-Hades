@@ -3,7 +3,7 @@
 # Copyright (C) 2026 LibreELEC Hades
 #
 # declares_src.py <Kodi tree>: what the display declares for skins (hades.tv.*) and the test of a display converter
-# in the source, what dvconverter_test.cpp cannot run (issue #57). The thirteen keys of the display and the two of the
+# in the source, what dvconverter_test.cpp cannot run (issue #57). The thirteen keys of the display, its light (3.0.1) and the two of the
 # converter are published for every skin from PublishDVInfo() before anything of the player information, each one
 # set, empty where it does not apply; again when the count of the window system moved (Kodi's start, each hot-plug
 # event, each new output, a test of the converter kept) or the display information is another one; the player
@@ -48,7 +48,8 @@ def body(text, head):
 G = 'xbmc/windowing/gbm/'
 KEYS = ['hades.tv.hdr', 'hades.tv.dv', 'hades.tv.dvversion', 'hades.tv.vrrmin', 'hades.tv.vrrmax', 'hades.tv.frl',
         'hades.tv.frllanes', 'hades.tv.frlgbps', 'hades.tv.tmdsmhz', 'hades.tv.features', 'hades.tv.path',
-        'hades.tv.address', 'hades.tv.audio', 'hades.tv.converter', 'hades.tv.converterdv']
+        'hades.tv.address', 'hades.tv.audio', 'hades.tv.converter', 'hades.tv.converterdv',
+        'hades.tv.hdrpeak', 'hades.tv.dvpeak', 'hades.tv.dvblack']
 
 # ---- the publication (WinSystemGbmGLESContext.cpp)
 gc = read(G + 'WinSystemGbmGLESContext.cpp')
@@ -61,7 +62,7 @@ need(home >= 0 and call > home and first > call,
 pd = body(gc, 'void CWinSystemGbmGLESContext::PublishDisplayDeclares()')
 m = re.search(r'static constexpr const char\* KEYS\[\] = \{(.*?)\};', pd, re.S)
 need(m is not None and re.findall(r'"([^"]+)"', m.group(1)) == KEYS,
-     'the keys published: the thirteen of the display and the two of the converter, in their order')
+     'the keys published: the thirteen of the display, the two of the converter and its light, in their order')
 need('  if (generation == m_declaresPublishedGen && display == m_declaresPublishedDisplay)\n    return;\n' in pd and
      '  m_declaresPublishedGen = generation;\n  m_declaresPublishedDisplay = std::move(display);\n' in pd,
      'published again when the count moved or the display information is another one, and only then')

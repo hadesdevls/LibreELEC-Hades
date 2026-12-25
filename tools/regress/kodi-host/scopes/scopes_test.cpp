@@ -346,7 +346,9 @@ static void Input()
   expect(red[0] >= 1015 && red[1] <= 8 && red[2] <= 8, "8-bit BT.709 red");
   YcbcrFormat full{8, true, Matrix::BT601};
   expect(RgbCodesOfYcbcr(full, 255, 128, 128)[1] == 1023, "8-bit full white");
-  expect(MaxDensityFor(3840) == 8 && RowsFor(8, 3840, 2160) == 1152, "4K: 2048 x 1152 samples");
+  expect(MaxDensityFor(3840) == 15 && RowsFor(15, 3840, 2160) == 2160 && RowsFor(8, 3840, 2160) == 1152 &&
+             MaxDensityFor(1920) == 7,
+         "4K: every pixel of it (3.0.1)");
   expect(MaxDensityFor(1920) == 7 && RowsFor(7, 1920, 1080) == 1008, "1080p: 1792 x 1008 samples");
   expect(MaxDensityFor(720) == 2 && RowsFor(2, 1920, 800) == 213, "a wide picture keeps its shape");
 }
@@ -517,12 +519,24 @@ static void WhereEachLightGoes()
            "a picture that goes out as it came has the figures of the film, but for what is not the same");
   }
   SteadyVerdict steady;
-  expect(steady.Take({Told::LOWERS_ABOVE, 171.3}).from == 170.0 && steady.Take({Told::LOWERS_ABOVE, 182.0}).from == 170.0 &&
-             steady.Take({Told::LOWERS_ABOVE, 204.0}).from == 200.0,
+  expect(steady.Take({Told::LOWERS_ABOVE, 171.3}, 0.0).from == 170.0 &&
+             steady.Take({Told::LOWERS_ABOVE, 182.0}, 1.0).from == 170.0 &&
+             steady.Take({Told::LOWERS_ABOVE, 204.0}, 2.0).from == 200.0,
          "two figures, and a light that is about the same stays as it was said");
-  expect(steady.Take({Told::SAME, 0.0}).told == Told::LOWERS_ABOVE && steady.Take({Told::SAME, 0.0}).told == Told::LOWERS_ABOVE &&
-             steady.Take({Told::SAME, 0.0}).told == Told::SAME,
-         "another thing is said once it has been so for three passes");
+  // (3.0.1) by the clock, as many passes as there are in it: one of 24 a second is said no sooner than one of 4
+  const auto saidAfter = [](double each, bool flickers)
+  {
+    SteadyVerdict v;
+    double t = 0.0;
+    v.Take({Told::LOWERS_ABOVE, 100.0}, t);
+    for (int i = 0; i < 1000; ++i)
+      if (v.Take({flickers && i % 8 == 7 ? Told::LOWERS_ABOVE : Told::NOTHING, 100.0}, t += each).told == Told::NOTHING)
+        return t;
+    return -1.0;
+  };
+  expect(near(saidAfter(1.0 / 24, false), SteadyVerdict::HOLD_S, 0.09) && near(saidAfter(0.25, false), 1.0, 0.01) &&
+             saidAfter(1.0 / 24, true) < 0.0,
+         "another thing is said once it has been so for a moment, whatever comes between");
   // drawn: from the film's place on the first row to the display's on the last
   Mask moves, stays;
   moves.Reset(1000, 60);
@@ -808,86 +822,309 @@ static void TheWholeFilm()
   expect(channel.Seconds().size() == FilmLight::MOST && channel.Seconds().front().at == 5, "a channel that never ends keeps its last hours");
 }
 
+//! A GPU that draws a film and counts what it is asked for: a pass with its frame, or after it, and what is drawn over it
+struct Gpu
+{
+  double hz = 24000.0 / 1001; //!< of the output
+  int shown = 1; //!< refreshes that each picture stays
+  double filmMs = 5.0;
+  double fullMs = 6.0; //!< a pass of every pixel
+  double leastMs = 0.4; //!< ... and what one takes that has none
+  double withFrame = 0.1; //!< of a pass, that its frame waits for
+  double redrawMs = 0.0; //!< what the graphs of a pass take of the next frame
+  bool timed = true;
+  bool saysFilm = true;
+  bool ahead = false;
+  bool afar = false;
+  double hiccupS = 0.0; //!< a frame that comes late every so often, whatever is measured
+  int64_t t = 0;
+  int64_t start = 0;
+  double debtMs = 0.0; //!< of work before, that this frame waits for
+  double lastHiccup = 0.0;
+  uint64_t picture = 0;
+  int refresh = 0;
+  int passes = 0;
+  int late = 0;
+
+  double PassMs(int density) const { return leastMs + fullMs * density * density / (MAX_DENSITY * MAX_DENSITY); }
+  Cadence::Tick Tick(double periodUs) const
+  {
+    Cadence::Tick k;
+    k.now = t;
+    k.periodUs = periodUs;
+    k.picture = picture;
+    k.afar = afar;
+    k.ahead = ahead;
+    k.filmUs = saysFilm ? filmMs * 1000.0 : -1.0;
+    return k;
+  }
+  //! So many seconds of it
+  void Play(Cadence& c, double seconds)
+  {
+    const double period = 1e6 / hz;
+    passes = late = 0;
+    if (!timed)
+      c.Untimed();
+    double at = static_cast<double>(t);
+    for (const double end = at + seconds * 1e6; at < end;)
+    {
+      if (refresh++ % shown == 0)
+        ++picture;
+      double work = filmMs + debtMs;
+      debtMs = 0.0;
+      if (hiccupS > 0.0 && (at - lastHiccup) / 1e6 >= hiccupS)
+      {
+        lastHiccup = at;
+        work += 1.2 * period / 1000.0;
+      }
+      if (c.Frame(Tick(period)) == Cadence::Skip::NONE)
+      {
+        ++passes;
+        const double pass = PassMs(c.Density());
+        work += withFrame * pass;
+        // (what does not fit in this refresh is taken from the next)
+        debtMs = redrawMs + std::max(0.0, work + (1.0 - withFrame) * pass - period / 1000.0);
+        if (timed)
+          c.Cost(c.Density(), pass * 1000.0, withFrame * pass * 1000.0);
+      }
+      const double takes = std::max(1.0, std::ceil(work / (period / 1000.0) - (ahead ? 1.0 : 0.0) - 1e-9));
+      late += takes > 1.0;
+      at += takes * period;
+      t = static_cast<int64_t>(at);
+    }
+  }
+};
+
+// Every picture once, with as many samples as the film leaves time for (3.0.1)
 static void TheCadence()
 {
   const double period = 1e6 / 60.0;
+  const auto tick = [](int64_t now, double each, uint64_t picture, bool paused = false)
   {
-    Cadence c;
-    int passes = 0;
-    for (int f = 0; f < 600; ++f)
-      passes += c.Frame(static_cast<int64_t>(f * period), period, false, false, true) == Cadence::Skip::NONE;
-    expect(passes >= 40 && passes <= 41, "four passes a second (ten seconds)");
-    Cadence paused;
-    passes = 0;
-    for (int f = 0; f < 600; ++f)
-      passes += paused.Frame(static_cast<int64_t>(f * period), period, true, false, true) == Cadence::Skip::NONE;
-    expect(passes == 10, "one a second in pause");
-  }
+    Cadence::Tick k;
+    k.now = now;
+    k.periodUs = each;
+    k.picture = picture;
+    k.paused = paused;
+    return k;
+  };
   {
-    Cadence c;
-    int64_t t = 0;
-    c.Frame(t, period, false, false, true);
-    t += static_cast<int64_t>(period * 2.0); // late
-    expect(c.Frame(t, period, false, false, true) == Cadence::Skip::LATE, "a late frame: no pass");
-    expect(c.Density() == 4, "a late frame: lighter passes");
-    bool none = true;
-    for (; t < 1000000 - 2 * period; t += static_cast<int64_t>(period))
-      none = none && c.Frame(t, period, false, false, true) != Cadence::Skip::NONE;
-    expect(none, "none for a second after it");
-  }
-  {
-    Cadence c(8);
-    c.Cost(0, 0.2 * period, 0.0, period);
-    expect(c.Density() == 4, "a costly pass: lighter");
-    c.Cost(0, 0.2 * period, 0.0, period);
-    c.Cost(0, 0.2 * period, 0.0, period);
-    c.Cost(0, 0.2 * period, 0.0, period);
-    expect(c.Density() == 1 && c.Interval() == 2 * Cadence::BASE_US, "as light as it gets, then rarer");
-    Cadence cheap(7);
-    cheap.Cost(0, 0.2 * period, 0.0, period);
-    expect(cheap.Density() == 3, "7 halves to 3");
-    int64_t t = 0;
-    for (; t <= Cadence::CLEAN_US + static_cast<int64_t>(period); t += static_cast<int64_t>(period))
-      cheap.Frame(t, period, false, false, true);
-    cheap.Cost(t, 0.01 * period, 0.0, period);
-    cheap.Cost(t, 0.01 * period, 0.0, period);
-    cheap.Cost(t, 0.01 * period, 0.0, period);
-    expect(cheap.Density() == 7, "cheap again: back to the most, never past it");
-  }
-  {
-    Cadence c;
-    int64_t t = 0;
-    bool stopped = false;
-    for (int i = 0; i < 200 && !stopped; ++i)
-    {
-      // a pass, then the next frame late
-      for (int f = 0; f < 600; ++f)
+    // a GPU with time to spare (native Dolby Vision packed as it is drawn; and with the menus over it)
+    for (const double film : {5.0, 18.0, 23.0})
+      for (const bool afar : {false, true})
       {
-        t += static_cast<int64_t>(period);
-        if (c.Frame(t, period, false, false, true) == Cadence::Skip::NONE)
-          break;
+        Gpu g{.filmMs = film, .afar = afar};
+        Cadence c;
+        g.Play(c, 2.0);
+        const int soon = g.passes;
+        g.Play(c, 60.0);
+        expect(soon >= 46 && g.passes >= 1437 && c.Density() == MAX_DENSITY && c.Lates() == 0,
+               "time to spare: every picture, and every pixel of it, from the first moment");
       }
-      t += static_cast<int64_t>(period * 2.5);
-      stopped = c.Frame(t, period, false, false, true) == Cadence::Skip::STOPPED;
+    // the same film on an output of 60 Hz, with each picture shown two or three times; and one of 60 pictures
+    Gpu many{.hz = 60.0, .shown = 3, .filmMs = 3.0};
+    Cadence c;
+    many.Play(c, 30.0);
+    expect(many.passes >= 599 && many.passes <= 601 && c.Lates() == 0, "a picture that stays for three refreshes is measured once");
+    Gpu sixty{.hz = 60.0, .filmMs = 5.0};
+    Cadence s;
+    sixty.Play(s, 30.0);
+    expect(sixty.passes >= 1795 && s.Density() == MAX_DENSITY && s.Lates() == 0, "sixty pictures a second: each of them too");
+  }
+  {
+    // less time: fewer samples of every picture, before a picture is left out
+    int before = MAX_DENSITY;
+    for (const double film : {10.0, 24.0, 30.0, 33.0})
+    {
+      Gpu g{.filmMs = film, .fullMs = 24.0};
+      Cadence c;
+      g.Play(c, 60.0);
+      expect(g.passes >= 1437 && c.Lates() == 0 && c.Density() <= before, "less time: every picture still, of fewer samples");
+      before = c.Density();
     }
-    expect(stopped && c.Stopped() && c.Density() == 1 && c.Interval() == Cadence::MAX_US,
+    expect(before > 0 && before < 8, "... far fewer");
+    Gpu full{.filmMs = 35.2, .fullMs = 24.0, .leastMs = 1.0};
+    Cadence c;
+    full.Play(c, 60.0);
+    expect(full.passes >= 240 && full.passes < 1437 && c.Density() == 1 && c.Lates() == 0,
+           "almost none: the fewest samples, and not of every picture");
+    // a film that fills the period: nobody afar costs it a frame; who opens it on the screen sees something
+    Gpu none{.filmMs = 40.0, .fullMs = 24.0, .afar = true};
+    Cadence far;
+    none.Play(far, 60.0);
+    expect(none.passes == 0 && far.Late(none.t) && !far.Stopped() && far.Skipped(Cadence::Skip::NO_ROOM) > 1400,
+           "no time: nothing for somebody afar, and it is said");
+    none.filmMs = 10.0;
+    none.Play(far, 5.0);
+    expect(none.passes > 100 && !far.Late(none.t), "... until there is");
+    Gpu slow{.filmMs = 45.0, .fullMs = 24.0, .ahead = true};
+    Cadence over;
+    slow.Play(over, 60.0);
+    expect(slow.late == 0 && over.Density() == 1, "a frame ahead has time for one that is slow");
+  }
+  {
+    // one pass that took forty milliseconds, once (its programs were being made): it does not speak for all of them
+    Gpu g{.filmMs = 5.0, .afar = true};
+    Cadence c;
+    g.Play(c, 1.0);
+    for (int density = 1; density <= MAX_DENSITY; ++density)
+      for (int i = 0; i < 40; ++i)
+        c.Cost(density, 40000.0, 40000.0);
+    g.Play(c, 2.0);
+    const int stuck = g.passes;
+    const bool said = c.Late(g.t);
+    g.Play(c, 10.0);
+    expect(stuck == 0 && said, "passes known to take too long: none, and it is said");
+    expect(g.passes >= 160 && !c.Late(g.t) && c.Density() == MAX_DENSITY, "... until one is tried again");
+    // ... and where they do take that long, one is tried less and less
+    Gpu slow{.filmMs = 5.0, .fullMs = 40.0, .leastMs = 60.0, .afar = true};
+    Cadence seldom;
+    slow.Play(seldom, 240.0);
+    expect(slow.passes >= 3 && slow.passes <= 12, "what never fits is tried a few times in four minutes");
+  }
+  {
+    // the video goes on after a pause: no pass at once, and then from the least samples up, a step at a time
+    Cadence c;
+    int64_t t = 0;
+    uint64_t picture = 0;
+    const double film = 1e6 / 24.0;
+    const auto play = [&](double seconds)
+    {
+      std::vector<int> seen;
+      for (const int64_t end = t + static_cast<int64_t>(seconds * 1e6); t < end;)
+        if (c.Frame(tick(t += static_cast<int64_t>(film), film, ++picture)) == Cadence::Skip::NONE)
+        {
+          seen.push_back(c.Density());
+          c.Cost(c.Density(), 2000.0, 2000.0);
+        }
+      return seen;
+    };
+    play(20.0);
+    expect(c.Density() == MAX_DENSITY, "before the pause: all of it");
+    for (int i = 0; i < 100; ++i)
+      c.Frame(tick(t += 100000, film, picture, true));
+    expect(play(0.9).empty(), "after a pause: no pass in the first second");
+    const auto after = play(20.0);
+    int most = 0;
+    for (size_t i = 1; i < after.size(); ++i)
+      most = std::max(most, after[i] - after[i - 1]);
+    expect(!after.empty() && after.front() < MAX_DENSITY / 2 && after.back() == MAX_DENSITY && most < MAX_DENSITY,
+           "... then up from few samples to all of them, never all at once");
+  }
+  {
+    // the film becomes heavier, and lighter again: with no frame late
+    Gpu g{.filmMs = 8.0, .fullMs = 18.0};
+    Cadence c;
+    g.Play(c, 10.0);
+    const int most = c.Density();
+    g.filmMs = 30.0;
+    g.Play(c, 10.0);
+    const int less = c.Density();
+    const int kept = g.passes;
+    g.filmMs = 8.0;
+    g.Play(c, 10.0);
+    expect(most == MAX_DENSITY && less < most && kept >= 235 && c.Density() == most && c.Lates() == 0,
+           "a film that takes more for a while: fewer samples meanwhile, and no frame late");
+  }
+  {
+    // what cannot be known before (the graphs drawn over the film, a GPU that does not say what anything takes): late
+    // frames tell it, a few and rarer each time, and it settles where there are none
+    for (const bool timed : {true, false})
+    {
+      Gpu g{.filmMs = 26.0, .fullMs = 30.0, .redrawMs = 9.0, .timed = timed, .saysFilm = timed};
+      Cadence c;
+      g.Play(c, 60.0);
+      const int first = g.late;
+      g.Play(c, 240.0);
+      expect(first <= 8 && g.late <= 6 && g.passes >= 240 && !c.Stopped(), "what nobody says: a few late frames find it out");
+    }
+  }
+  {
+    // late frames that have nothing to do with it: where there is time to spare they do not take the passes away
+    Gpu g{.filmMs = 5.0, .hiccupS = 15.0};
+    Cadence c;
+    g.Play(c, 300.0);
+    expect(g.late >= 19 && c.Density() == MAX_DENSITY && !c.Stopped() && g.passes >= 6900,
+           "late frames of the film's own: the passes go on");
+    // ... but where each pass is followed by one, they do
+    Cadence guilty;
+    int64_t t = 0;
+    uint64_t picture = 0;
+    int lates = 0;
+    while (!guilty.Stopped() && lates < 100)
+    {
+      Cadence::Tick k = tick(t, period, ++picture);
+      k.filmUs = 1000.0;
+      if (guilty.Frame(k) == Cadence::Skip::NONE)
+      {
+        guilty.Cost(guilty.Density(), 500.0, 50.0);
+        t += static_cast<int64_t>(2.5 * period);
+        ++lates;
+      }
+      else
+        t += static_cast<int64_t>(period);
+    }
+    expect(guilty.Stopped() && lates <= 14, "one after each pass: they stop, whatever the times say");
+  }
+  {
+    Cadence c;
+    int64_t t = 0;
+    c.Frame(tick(t, period, 1));
+    t += static_cast<int64_t>(period * 2.0); // late
+    expect(c.Frame(tick(t, period, 2)) == Cadence::Skip::LATE, "a late frame: no pass");
+    expect(c.StepNow() == Cadence::FIRST + 1, "a late frame after a pass, where nothing is known of the times: a step down");
+    bool none = true;
+    uint64_t picture = 2;
+    for (const int64_t end = t + Cadence::COOL_US - static_cast<int64_t>(period); t < end;)
+      none = c.Frame(tick(t += static_cast<int64_t>(period), period, ++picture)) != Cadence::Skip::NONE && none;
+    expect(none, "none for a moment after it");
+  }
+  {
+    // in pause: the picture that stands, at once with every sample, and once a second
+    Gpu g{.filmMs = 30.0, .fullMs = 24.0};
+    Cadence c;
+    g.Play(c, 10.0);
+    const int playing = c.Density();
+    int passes = 0;
+    const double each = 1e6 / 24.0;
+    for (int f = 0; f < 240; ++f)
+    {
+      passes += c.Frame(tick(g.t += static_cast<int64_t>(each), each, g.picture, true)) == Cadence::Skip::NONE;
+      if (f == 0)
+        expect(passes == 1 && playing < MAX_DENSITY && c.Density() == MAX_DENSITY, "in pause: every pixel, at once");
+    }
+    expect(passes >= 9 && passes <= 11, "... and once a second");
+    const uint64_t lates = c.Lates();
+    c.Frame(tick(g.t += 700000, each, g.picture));
+    expect(c.Lates() == lates, "the first frame after a pause is not a late one");
+  }
+  {
+    Cadence c;
+    int64_t t = 0;
+    uint64_t picture = 0;
+    bool stopped = false;
+    int lates = 0;
+    for (; lates < 200 && !stopped; ++lates)
+    {
+      for (int most = 100000; c.Frame(tick(t += static_cast<int64_t>(period), period, ++picture)) != Cadence::Skip::NONE && --most;)
+        ;
+      stopped = c.Frame(tick(t += static_cast<int64_t>(period * 2.5), period, ++picture)) == Cadence::Skip::STOPPED;
+    }
+    expect(stopped && c.Stopped() && c.StepNow() == Cadence::LAST && lates <= 10,
            "late frames that keep following the lightest, rarest passes stop them");
-    // (3.0) in pause nothing can come late: a pass a second, however far apart the frames are drawn, and none again
-    // once the video goes on
     int passes = 0;
     for (int i = 0; i < 40; ++i)
-      passes += c.Frame(t += 100000, period, true, false, true) == Cadence::Skip::NONE;
-    expect(passes >= 3 && passes <= 4, "stopped, in pause: one a second");
-    expect(c.Frame(t += 100000, period, false, false, true) == Cadence::Skip::STOPPED, "stopped again when it goes on");
-    const uint64_t lates = c.Lates();
-    c.Frame(t += static_cast<int64_t>(period), period, false, false, true);
-    expect(c.Lates() == lates, "the first frame after a pause is not a late one");
-    c.Frame(t += 100000, period, true, false, true);
-    expect(c.Lates() == lates, "nor the first one in pause");
+      passes += c.Frame(tick(t += 100000, period, picture, true)) == Cadence::Skip::NONE;
+    expect(passes >= 3 && passes <= 5, "stopped, in pause: one a second");
+    expect(c.Frame(tick(t += 100000, period, ++picture)) == Cadence::Skip::STOPPED, "stopped again when it goes on");
+    const uint64_t before = c.Lates();
+    c.Frame(tick(t += 100000, period, picture, true));
+    expect(c.Lates() == before, "nor is the first one in pause a late one");
   }
   {
     // (2.0) late frames that hold every pass off for more than a second are said (Late()); one late frame, which
     // holds them off for less, never is; the first pass after them ends it
+    uint64_t picture = 0;
     const auto frames = [&](Cadence& c, int64_t& t, int64_t until, int64_t lateEvery, bool& said)
     {
       int64_t lastLate = t;
@@ -897,7 +1134,7 @@ static void TheCadence()
         t += static_cast<int64_t>(late ? period * 2.0 : period);
         if (late)
           lastLate = t;
-        c.Frame(t, period, false, false, true);
+        c.Frame(tick(t, period, ++picture));
         said = said || c.Late(t);
       }
     };
@@ -906,7 +1143,7 @@ static void TheCadence()
     bool said = false;
     frames(one, t, 2000000, 0, said);
     t += static_cast<int64_t>(period * 2.0);
-    one.Frame(t, period, false, false, true);
+    one.Frame(tick(t, period, ++picture));
     frames(one, t, 6000000, 0, said);
     expect(!said, "one late frame: not said");
     Cadence many;
@@ -915,72 +1152,65 @@ static void TheCadence()
     frames(many, t, 1000000, 0, said);
     const int64_t first = t;
     bool early = false;
-    frames(many, t, first + 900000, 500000, early);
-    frames(many, t, first + 3000000, 500000, said);
-    expect(!early && said && many.Late(t), "late frames every half a second: said after more than a second, not before");
-    t += static_cast<int64_t>(period);
-    many.Frame(t, period, false, false, true);
-    const bool still = many.Late(t);
-    for (const int64_t end = t + 1100000; t < end;)
+    frames(many, t, first + 900000, 200000, early);
+    frames(many, t, first + 3000000, 200000, said);
+    expect(!early && said && many.Late(t), "late frames all the time: said after more than a second, not before");
+    frames(many, t, t + 400000, 0, said);
+    expect(!many.Late(t), "... and no longer once a pass comes back");
+    Cadence idle;
+    t = 0;
+    frames(idle, t, 3000000, 200000, said);
+    const bool held = idle.Late(t) && !idle.Stopped();
+    for (int i = 0; i < 40; ++i)
     {
-      t += static_cast<int64_t>(period);
-      many.Frame(t, period, false, false, true);
+      Cadence::Tick k = tick(t += static_cast<int64_t>(period), period, ++picture);
+      k.wanted = false;
+      idle.Frame(k);
     }
-    expect(still && !many.Late(t), "said while the late frames hold the passes off; no longer once frames are on time "
-                                   "for a second");
+    expect(held && !idle.Stopped() && !idle.Late(t), "... nor while the one who looks has all that they can take");
   }
   {
-    // (3.0) somebody who looks from a phone alone: a pass every 480 ms at most, each frame told to the cadence all the
-    // same. One told only every 480 ms took each of them for a late one, and rested for the film's sake after 10 s
+    // (3.0) somebody who looks from a phone alone: as many as they take, and each frame told to the cadence all the same.
+    // One told only now and then took each of them for a late one, and rested for the film's sake
     for (const double hz : {23.976, 24.0, 25.0, 50.0, 59.94, 60.0})
     {
       const double each = 1e6 / hz;
       Cadence c;
       int passes = 0;
       int64_t last = -1;
-      int64_t nearest = INT64_MAX;
       for (int f = 0; f < static_cast<int>(60 * hz); ++f)
       {
-        const int64_t t = static_cast<int64_t>(f * each);
-        if (c.Frame(t, each, false, false, true, 480000) != Cadence::Skip::NONE)
+        Cadence::Tick k = tick(static_cast<int64_t>(f * each), each, static_cast<uint64_t>(f + 1));
+        k.afar = true;
+        k.wanted = last < 0 || k.now - last >= 480000;
+        if (c.Frame(k) != Cadence::Skip::NONE)
           continue;
         ++passes;
-        if (last >= 0)
-          nearest = std::min(nearest, t - last);
-        last = t;
+        last = k.now;
       }
-      expect(passes >= 115 && passes <= 126 && nearest >= 480000 && c.Lates() == 0 && !c.Stopped(),
-             "from afar: a pass every 480 ms or a little more for a minute, no frame taken for a late one");
+      expect(passes >= 115 && passes <= 126 && c.Lates() == 0 && !c.Stopped(),
+             "from afar, one taken every 480 ms: no frame taken for a late one");
     }
-    Cadence slow;
-    slow.Cost(0, 0.2 * period, 0.0, period);
-    slow.Cost(0, 0.2 * period, 0.0, period);
-    slow.Cost(0, 0.2 * period, 0.0, period);
-    slow.Cost(0, 0.2 * period, 0.0, period);
-    slow.Cost(0, 0.2 * period, 0.0, period);
-    expect(slow.Interval() == 4 * Cadence::BASE_US, "a GPU that has little time: rarer still");
-    int passes = 0;
-    for (int f = 0; f < 300; ++f)
-      passes += slow.Frame(static_cast<int64_t>(f * period), period, false, false, true, 480000) == Cadence::Skip::NONE;
-    expect(passes == 5, "... and what is asked for from afar never makes it more often (one a second)");
-    Cadence paused;
-    passes = 0;
-    for (int f = 0; f < 600; ++f)
-      passes += paused.Frame(static_cast<int64_t>(f * period), period, true, false, true, 480000) == Cadence::Skip::NONE;
-    expect(passes == 10, "from afar in pause: one a second, as before");
   }
   {
-    // (3.0) ... and the film on the screen goes first, on a GPU that has no time for both: the second frame that comes
+    // (3.0) ... and the film on the screen goes first, on a GPU that has no time for both: the third frame that comes
     // late right after a pass is the last one that somebody afar costs, and the first one if they look again
+    uint64_t picture = 0;
+    const auto far = [&](int64_t now, double each)
+    {
+      Cadence::Tick k = tick(now, each, ++picture);
+      k.afar = true;
+      return k;
+    };
     const auto look = [&](Cadence& c, int64_t& t, bool seek)
     {
       // passes, each with the frame after it late; how many before it stops, in 100 of them
       for (int late = 1; late <= 100; ++late)
       {
-        for (int f = 0; f < 600; ++f)
-          if (c.Frame(t += static_cast<int64_t>(period), period, false, false, true, 480000) == Cadence::Skip::NONE)
+        for (int f = 0; f < 6000; ++f)
+          if (c.Frame(far(t += static_cast<int64_t>(period), period)) == Cadence::Skip::NONE)
             break;
-        c.Frame(t += static_cast<int64_t>(period * 2.5), period, false, false, true, 480000);
+        c.Frame(far(t += static_cast<int64_t>(period * 2.5), period));
         if (seek)
         {
           const bool stopped = c.Stopped();
@@ -994,159 +1224,81 @@ static void TheCadence()
     };
     Cadence c;
     int64_t t = 0;
-    expect(look(c, t, false) == 2 && c.StoppedNow(), "from afar: stopped at the second late frame after a pass");
-    expect(c.Frame(t += static_cast<int64_t>(period), period, false, false, true, 480000) == Cadence::Skip::STOPPED &&
-               !c.StoppedNow(),
+    expect(look(c, t, false) == 3 && c.StoppedNow(), "from afar: stopped at the third late frame after a pass");
+    expect(c.Frame(far(t += static_cast<int64_t>(period), period)) == Cadence::Skip::STOPPED && !c.StoppedNow(),
            "... it stays so, and only that frame is the one that stopped it");
     Cadence again;
     again.Wary();
     t = 0;
     expect(look(again, t, false) == 1, "looked at again in the same video: at the first one");
     again.Cut(true, false);
-    expect(!again.Stopped() && look(again, t, false) == 2, "another video begins anew");
+    expect(!again.Stopped() && look(again, t, false) == 3, "another video begins anew");
     Cadence rare;
     t = 0;
     for (int i = 0; i < 20; ++i)
     {
-      while (rare.Frame(t += static_cast<int64_t>(period), period, false, false, true, 480000) != Cadence::Skip::NONE)
+      for (int most = 100000; rare.Frame(far(t += static_cast<int64_t>(period), period)) != Cadence::Skip::NONE && --most;)
         ;
-      rare.Frame(t += static_cast<int64_t>(period * 2.5), period, false, false, true, 480000);
+      rare.Frame(far(t += static_cast<int64_t>(period * 2.5), period));
       for (const int64_t end = t + Cadence::CLEAN_US + 1000000; t < end;)
-        rare.Frame(t += static_cast<int64_t>(period), period, false, false, true, 480000);
+        rare.Frame(far(t += static_cast<int64_t>(period), period));
     }
     expect(!rare.Stopped(), "one now and then, of something else: not stopped");
     Cadence seeks;
     t = 0;
-    expect(look(seeks, t, true) == 0 && look(seeks, t, false) == 2,
+    expect(look(seeks, t, true) == 0 && look(seeks, t, false) == 3,
            "a frame late because of a seek is not a pass's: none of a hundred stops it, nor counts for the next one");
     Cadence before;
     t = 0;
     int stopped = 0;
     for (int i = 0; i < 50; ++i)
     {
-      while (before.Frame(t += static_cast<int64_t>(period), period, false, false, true, 480000) != Cadence::Skip::NONE &&
-             !before.Stopped())
+      for (int most = 100000; before.Frame(far(t += static_cast<int64_t>(period), period)) != Cadence::Skip::NONE && !before.Stopped() && --most;)
         ;
       before.Cut(false, false);
-      before.Frame(t += 700000, period, false, false, true, 480000);
+      before.Frame(far(t += 700000, period));
       stopped += before.Stopped();
     }
     expect(stopped == 0 && before.Lates() == 0, "... nor one whose seek is known before it is told");
-    Cadence dialog;
-    t = 0;
-    int lates = 0;
-    while (!dialog.Stopped() && lates < 100)
-    {
-      while (dialog.Frame(t += static_cast<int64_t>(period), period, false, false, true) != Cadence::Skip::NONE)
-        ;
-      dialog.Frame(t += static_cast<int64_t>(period * 2.5), period, false, false, true);
-      ++lates;
-    }
-    expect(lates == 7, "the dialog, that somebody opened over the film, makes its passes lighter first, as before");
   }
   {
     Cadence c;
-    expect(c.Frame(0, 16667, false, true, true) == Cadence::Skip::BUSY, "busy: no pass");
-    expect(c.Frame(16667, 16667, false, false, false) == Cadence::Skip::NOT_READY, "not ready: no pass");
+    Cadence::Tick k = tick(0, 16667, 1);
+    k.busy = true;
+    expect(c.Frame(k) == Cadence::Skip::BUSY, "busy: no pass");
+    k = tick(16667, 16667, 2);
+    k.ready = false;
+    expect(c.Frame(k) == Cadence::Skip::NOT_READY, "not ready: no pass");
+    k = tick(33334, 16667, 3);
+    k.wanted = false;
+    expect(c.Frame(k) == Cadence::Skip::WAIT, "nobody takes them: none more");
+    // a picture that gives fewer columns than there are of the densest
+    Gpu g{.filmMs = 3.0};
+    Cadence small(7);
+    g.Play(small, 10.0);
+    expect(small.Density() == 7, "never more than the picture has");
   }
 }
 
-// What the film leaves for somebody who looks from a phone (times in ms)
-void TheRoom()
+// What the film takes of the GPU (times in ms)
+static void TheRoom()
 {
-  const double film = 1000.0 / 24, sixty = 1000.0 / 60;
-  struct Took
-  {
-    std::vector<double> direct{}, picture{}, covered{}, pass{};
-    bool ahead = false;
-  };
-  const auto of = [](const Took& t)
-  {
-    FilmRoom r;
-    for (const double ms : t.pass)
-      r.Pass(ms);
-    for (const double ms : t.covered)
-      r.Frame(ms, FilmFrame::COVERED, t.ahead);
-    for (const double ms : t.picture)
-      r.Frame(ms, FilmFrame::PICTURE, t.ahead);
-    for (const double ms : t.direct)
-      r.Frame(ms, FilmFrame::DIRECT, t.ahead);
-    return r;
-  };
-  expect(!FilmRoom().Fits(film, true, true, true) && !FilmRoom().Fits(film, true, false, true),
-         "room: nothing before a frame of the film was timed");
-  expect(FilmRoom().Fits(film, true, true, false) && FilmRoom().Fits(film, false, false, false) &&
-             of({.pass = {8}}).Fits(sixty, false, false, false) && !of({.pass = {9}}).Fits(sixty, false, false, false),
-         "room: frames that are never timed: as before, but no pass of more than half of the time");
-  // an RTX 4080 SUPER at 24 Hz: about 5 ms packed as it is drawn, 23 to 36 as a picture, 6.4 a pass
-  const FilmRoom strong = of({.direct = {4.8, 5.2, 4.8, 7.1}, .picture = {23, 28, 36, 27, 36}, .pass = {6.4, 6.2}});
-  expect(strong.Fits(film, true, true, true), "room: the picture in one frame and the pass in the next fit");
-  expect(!strong.Fits(film, true, false, true), "... and not the two in one");
-  expect(!strong.Fits(sixty, true, true, true), "... nor the picture alone at 60 Hz");
-  expect(of({.direct = {4.8}}).Fits(film, true, true, true) && !of({.direct = {11}}).Fits(film, true, true, true),
-         "room: no picture was seen yet: tried only where the film leaves most of the time");
-  expect(!of({.direct = {4.8}}).Fits(sixty, true, true, true) &&
-             of({.direct = {4.8}, .covered = {9, 10}}).Fits(sixty, true, true, true) &&
-             !of({.direct = {4.8}, .covered = {16, 17}}).Fits(sixty, true, true, true),
-         "... or where one with the menus over it was seen to fit");
-  const std::vector<double> full{30, 31, 30, 32};
-  expect(!of({.direct = full, .pass = {4}}).Fits(film, true, true, true), "room: a GPU that the film fills: nothing is tried");
-  expect(!of({.direct = full, .picture = {39, 40}, .pass = {4}}).Fits(film, true, true, true),
-         "... nor once a picture was seen to take too long");
-  expect(of({.direct = full, .picture = {39, 40}, .pass = {4}, .ahead = true}).Fits(film, true, true, true),
-         "... but presented a frame ahead, one that is slow fits");
-  expect(!of({.direct = full, .picture = {60, 61}, .pass = {4}, .ahead = true}).Fits(film, true, true, true),
-         "... though not any one");
-  expect(!of({.direct = {35, 35}, .picture = {20, 20}, .pass = {4}}).Fits(film, true, true, true),
-         "room: the pass beside the film of the next frame has to fit too");
-  expect(of({.picture = {20, 20}, .pass = {8}}).Fits(film, true, true, true) &&
-             !of({.picture = {30, 30}, .pass = {8}}).Fits(film, true, true, true),
-         "... also where every frame is made as a picture");
-  expect(of({.direct = {5}, .covered = {24, 25}, .pass = {8}}).Fits(film, true, false, true) &&
-             !of({.direct = {5}, .picture = {20}, .covered = {30, 31}, .pass = {8}}).Fits(film, true, false, true),
-         "room: a frame with the menus over it, and the pass, together");
-  // a picture that Hades maps is read as it goes out
-  expect(of({.direct = {20, 21}, .pass = {8}}).Fits(film, false, false, false) &&
-             !of({.direct = {32, 33}, .pass = {8}}).Fits(film, false, false, false),
-         "room: a film that Hades maps, and the pass, together");
-  expect(of({.direct = {30, 30}}).Fits(film, false, false, false) && !of({.direct = {32, 32}}).Fits(film, false, false, false),
-         "room: before a pass came back, one is taken to cost as much as some");
-  FilmRoom one = of({.direct = {5, 5, 5, 5}, .picture = {28, 28, 28, 60}, .pass = {6}});
-  expect(one.Fits(film, true, true, true), "room: a single long frame says little");
-  one.Frame(58, FilmFrame::PICTURE, false);
-  expect(!one.Fits(film, true, true, true), "... two of the last eight do not");
-  for (int i = 0; i < 7; ++i)
-    one.Frame(28, FilmFrame::PICTURE, false);
-  expect(one.Fits(film, true, true, true), "... and they are forgotten");
-  one = of({.direct = {5}, .covered = {39, 39}, .pass = {6}});
-  one.Frame(20, FilmFrame::PICTURE, false);
-  expect(!one.Fits(film, true, false, true), "room: the menus over the film take too much");
-  for (int i = 0; i < 48; ++i)
-    one.Frame(5, FilmFrame::DIRECT, false);
-  expect(one.Fits(film, true, false, true), "... and once they are gone for a while, it no longer counts");
-  one = of({.direct = full, .picture = {39, 40}, .pass = {4}});
-  one.Another();
-  one.Frame(5, FilmFrame::DIRECT, false);
-  expect(one.Fits(film, true, true, true), "room: another film: nothing of the one before it");
-
-  // the cadence with it
-  const double period = film * 1000;
-  Cadence c;
-  int64_t t = 0;
-  bool any = false, said = false;
-  for (int f = 0; f < 240; ++f)
-  {
-    any |= c.Frame(t += static_cast<int64_t>(period), period, false, false, true, 480000, false) == Cadence::Skip::NONE;
-    said |= c.Late(t);
-  }
-  expect(!any && said && !c.Stopped() && c.Lates() == 0 && c.Skipped(Cadence::Skip::NO_ROOM) == 240,
-         "no room: no pass, it is said, and nothing is stopped");
-  expect(c.Frame(t += static_cast<int64_t>(period), period, true, false, true, 480000, false) == Cadence::Skip::NONE,
-         "... in pause there is");
-  expect(!c.Late(t), "... and it is no longer said");
-  for (int f = 0; f < 60 && !any; ++f)
-    any = c.Frame(t += static_cast<int64_t>(period), period, false, false, true, 480000, true) == Cadence::Skip::NONE;
-  expect(any, "... and once there is while it plays, it measures again");
+  FilmRoom r;
+  expect(r.Film() < 0.0 && !r.Ahead(), "room: nothing is known before a frame of the film was timed");
+  for (const double ms : {4.8, 5.2, 4.8, 7.1})
+    r.Frame(ms, FilmFrame::DIRECT, false);
+  expect(near(r.Film(), 5.2, 1e-9), "room: a single long frame says little");
+  r.Frame(23.0, FilmFrame::COVERED, false);
+  expect(near(r.Film(), 23.0, 1e-9), "... and the menus over the film are another matter, from the first frame with them");
+  r.Frame(5.0, FilmFrame::DIRECT, false);
+  expect(near(r.Film(), 5.2, 1e-9), "... which is over once they are gone");
+  r.Frame(9.0, FilmFrame::COVERED, true);
+  expect(near(r.Film(), 9.0, 1e-9) && r.Ahead(), "... and what they took before is not what they take now");
+  for (int i = 0; i < 8; ++i)
+    r.Frame(12.0, FilmFrame::COVERED, true);
+  expect(near(r.Film(), 12.0, 1e-9), "room: the last eight");
+  r.Another();
+  expect(r.Film() < 0.0 && !r.Ahead(), "room: another film: nothing of the one before it");
 }
 
 int main()

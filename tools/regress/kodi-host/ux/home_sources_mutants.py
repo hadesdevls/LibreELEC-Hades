@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
-"""Changes of the code of Home and its search that home_sources and home_video_row must catch.
+"""Changes of the code of Home and its search that home_pins, home_sources, home_rows and home_video_row must catch.
 
 Each mutant is one edit of a copy. A mutant that no longer applies is out of date, and stops the run.
 """
@@ -14,6 +14,8 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import home_pins  # noqa: E402
+import home_rows  # noqa: E402
 import home_sources  # noqa: E402
 import home_video_row  # noqa: E402
 
@@ -21,6 +23,10 @@ TEXT = 'interfaces/generic/ScriptText.cpp'
 NOTES = 'windows/HomeNotes.h'
 SOURCES = 'windows/HomeSources.cpp'
 EDITOR = 'windows/HomeEditor.cpp'
+PINS = 'windows/HomePins.h'
+CATALOGUE = 'windows/HomeCatalogue.h'
+SHELVES = 'windows/HomeShelves.cpp'
+CHOOSER = 'windows/GUIWindowHadesRows.cpp'
 PAGE = 'windows/GUIWindowHadesSearch.cpp'
 PLUGIN = 'filesystem/PluginDirectory.cpp'
 PROVIDER = 'guilib/listproviders/DirectoryProvider.cpp'
@@ -107,31 +113,30 @@ HOME = (
     ('last searches as they were before the add-on', PAGE, '    if (m_words.empty())\n      Refresh();\n    Fill();\n',
      '    if (!m_words.empty())\n      Fill();\n'),
     ('labels with tags', SOURCES, '  CGUITextLayout::Filter(text);\n', ''),
-    ('a name of the skin that is not found', 'windows/HomeSources.cpp', 'CGUIUtils::GetLocalizedString(id)',
-     'CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(id)'),
-    ('a folder that asks taken for a row', EDITOR, '    if (asks)\n      Select(', '    if (false)\n      Select('),
-    ('a folder that asks not found', EDITOR, 'if (asks && search)', 'if (asks && !search)'),
-    ('a favourite that asks made a row', EDITOR, '!CanBeRow(profile, source.url, source.label)', 'false'),
-    ('a shortcut that asks made a row', EDITOR, 'edit == Pins::Edit::ROW && ', 'false && '),
-    ('a folder that asks made a row from its menu', EDITOR, '(row == 0 && !CanBeRow(profile, url, title))', 'false'),
-    ('a folder that fails now refused', EDITOR, 'if (!listing->request->text->Asked())',
-     'if (!listing->request->text->Asked() && listing->listed)'),
     ('a folder of an add-on that is gone', EDITOR,
      'return FindSource(Sources(config.notes), note.url) != nullptr;', 'return true;'),
+    ('a folder that asks not found', EDITOR, 'if (listing && listing->request->text->Asked())', 'if (false)'),
+    ('a folder that asks offered as a row', EDITOR, 'list == (where == Where::SEARCH)', 'false'),
+    ('the place that fits its titles not proposed', EDITOR, 'if (where == proposed)', 'if (false)'),
+    ('an entry of the menu that stays hidden', SOURCES, 'skin->SetBool(setting, false);', ';'),
+    ('titles that were seen and are not kept', EDITOR,
+     '      if (state == Asked::State::READY)\n        KeepTitles(url, titles);\n', ''),
+    ('the same name taken for a change', EDITOR, ' || name == shown)', ')'),
     ('titles offered as searches', EDITOR, 'item.GetVideoInfoTag()->m_type.empty()', 'true'),
-    ('no way to add once it is full', EDITOR, '  if (!sources.empty())\n    entries.push_back(Text(15019));',
-     '  if (pins.Count() < Pins::MAX_PINS && !sources.empty())\n    entries.push_back(Text(15019));'),
     ('a question before there is no room', EDITOR,
-     '    if ((place == Place::HOME || IsAction(item)) && !HasRoom(config.pins, url))\n', '    if (false)\n'),
-    ('no room for what has a place', EDITOR, ' || pins.Find(Key(url)) < pins.Count();', ';'),
-    ('no room taken for a full disk', EDITOR, 'room ? Text(66020) : NoRoom()', 'Text(66020)'),
+     '    if ((place == Place::HOME || IsAction(item)) && !HasRoom(config, url, Where::SEARCH))\n', '    if (false)\n'),
+    ('no room for what has a place', SOURCES, 'if (index == config.pins.Count() && index >= Pins::MAX_PINS)',
+     'if (config.pins.Count() >= Pins::MAX_PINS)'),
+    ('a section without end', SOURCES, 'return rows < MAX_ROWS && (', 'return ('),
+    ('no room taken for a full disk', EDITOR, '      if (room)\n        Notify(', '      if (true)\n        Notify('),
     ('the lock of the settings', EDITOR,
      ' ||\n      !g_passwordManager.CheckMenuLock(WINDOW_SETTINGS_MENU))', ')'),
-    ('no room not said from Home', EDITOR,
-     'return Full(profile, saved) ? std::nullopt : AddFolder(', 'return AddFolder('),
-    ('what is added from Home not shown', SOURCES, 'ShowSource(add && edited->next', 'ShowSource(false'),
-    ('Home asks for another one', SOURCES, 'if (add || !edited->next)', 'if (!edited->next)'),
-    ('a search asked for from Home', EDITOR, 'AddFolder(profile, saved, false)', 'AddFolder(profile, saved, true)'),
+    ('the page of the rows behind no lock', SOURCES,
+     '    if (g_passwordManager.CheckMenuLock(WINDOW_SETTINGS_MENU))\n      if (auto* page', '    if (true)\n      if (auto* page'),
+    ('the page of the rows in a skin without it', CHOOSER, ' || !skin->HasSkinFile(SKIN_FILE) ||', ' ||'),
+    ('what is on screen lost with a change of the order', SOURCES,
+     '  if (!m_sourcePosition || !pins || position > pins->Count())', '  if (true)'),
+    ('a row of a section on the first page', SOURCES, 'std::make_optional(pins->FirstPage())', 'pins'),
     ('every row at once', PAGE, 'MAX_LOADING = 2', 'MAX_LOADING = 12'),
     ('rows far from the user', PAGE, 'ROWS_AHEAD = 2', 'ROWS_AHEAD = 12'),
     ('an add-on asked twice at once', PAGE, 'return other.row.Loading() &&', 'return false &&'),
@@ -151,6 +156,95 @@ HOME = (
      'void CGUIWindowHadesSearch::FrameMove()\n{\n'
      '  if (m_profile >= 0 && ActiveProfile() != m_profile)\n    Clear();\n',
      'void CGUIWindowHadesSearch::FrameMove()\n{\n'),
+)
+
+ORDER = (
+    ('a letter that is no place', PINS, '"srqmtvo"', '"srqmtvoz"'),
+    ('the same folder twice', PINS, ' ||\n        Find(pin.key) != Count())', ')'),
+    ('more than there is room for', PINS, 'if (Count() >= MAX_PINS || ', 'if ('),
+    ('in another place, before the others', PINS, 'm_items.push_back(std::move(pin));',
+     'm_items.insert(m_items.begin(), std::move(pin));'),
+    ('rows of a section on the first page', PINS, '[](const Pin& pin) { return OnFirstPage(pin.where); });',
+     '[](const Pin&) { return true; });'),
+    ('a folder that changes its place with itself', PINS, ' || b >= Count() || a == b)', ' || b >= Count())'),
+    ('sections taken for empty', PINS, 'return !OnFirstPage(pin.where);', 'return false;'),
+)
+
+RISE = (
+    # What a folder is
+    ('what is kept on top taken for a title', CATALOGUE, '    if (entry.apart)\n      return false;\n', ''),
+    ('a menu with a film taken for a list of films', CATALOGUE, 'if (titles == 0 || titles < folders.size())',
+     'if (titles == 0)'),
+    ('a list that one film changes', CATALOGUE, 'told > 0 && count * 10 >= told * 9', 'told > 0 && count == told'),
+    ('episodes as posters', CATALOGUE, 'catalogue.content != Content::EPISODES &&', ''),
+    ('what the list says of itself not heard', CATALOGUE, 'listed == "movies" ||', 'listed == "" ||'),
+    ('what says nothing among titles that do', CATALOGUE, 'return typed * 2 <= looks && (', 'return ('),
+    ('a poster shown lying down', SHELVES, 'IsUpright(*items[static_cast<int>(shown.front())])', 'false'),
+    # The copy
+    ('a copy that runs something else', SHELVES, 'path.size() > MAX_ADDRESS || PluginId(path) != addon', 'false'),
+    ('a key of elsewhere in the copy', SHELVES,
+     'item->GetPath().size() > MAX_ADDRESS || PluginId(item->GetPath()) != addon', 'false'),
+    ('a copy larger than a row', SHELVES, ' || packed["items"].size() > MAX_TILES)', ')'),
+    ('a copy of another version', SHELVES, 'packed["version"].asInteger32() != COPY_VERSION || ', ''),
+    ('a letter cut in two', SHELVES, '(static_cast<unsigned char>(text[size]) & 0xC0) == 0x80', 'false'),
+    ('copies that nobody deletes', SHELVES, ' && !keys.contains(name))', ' && false)'),
+    ('a file of somebody else deleted', SHELVES, 'name.size() == Pins::KEY_SIZE &&\n', ''),
+    ('a copy in the folder of another profile', SHELVES, '{ WriteCopy(folder, url, titles); }',
+     '{ WriteCopy(CopiesFolder(), url, titles); }'),
+    # When an add-on is asked
+    ('files read where there are no rows', SHELVES, 'pins && pins->HasRows() ?', 'pins ?'),
+    ('an add-on asked by passing over a section', SHELVES, 'now - m_opened < SETTLE', 'false'),
+    ('rows loaded while a film plays', SHELVES, ' || Playing())', ')'),
+    ('more add-ons at a time', SHELVES, 'MAX_LOADING = 2', 'MAX_LOADING = 12'),
+    ('rows that nobody is near', SHELVES, 'ROWS_AHEAD = 2', 'ROWS_AHEAD = 12'),
+    ('an add-on asked for two rows at once', SHELVES, 'return other->asked && PluginId(', 'return false && PluginId('),
+    ('an add-on that goes on once Home is left', SHELVES, '    shelf->asked.reset();\n    shelf->pressed = false;\n',
+     '    shelf->pressed = false;\n'),
+    ('a question over Home', TEXT, '  if (!item || !item->m_background)\n    return false;\n  if (asks)',
+     '  if (true)\n    return false;\n  if (asks)'),
+    # What is seen of it
+    ('a failure taken for a question', SHELVES, '  else if (state == Asked::State::FAILED || (', '  else if ((' ),
+    ('nothing believed at once', SHELVES, '(state == Asked::State::EMPTY && had && !shelf.failures)', 'false'),
+    ('asked again without a pause', SHELVES, 'return now >= shelf.retry;', 'return true;'),
+    ('a minute for each row of an add-on that does not answer', SHELVES, 'if (shelf.asked->TimedOut())', 'if (false)'),
+    ('the others still waiting once it answers', SHELVES, 'if (other->failures && PluginId(', 'if (false && PluginId('),
+    ('the same titles shown again', SHELVES, 'if (first || !had || packed.empty()', 'if (true'),
+    ('the titles of a copy that stay without their menu', SHELVES, 'if (first || !had || ', 'if (!had || '),
+    ('a question said to be a failure', SHELVES, 'shelf.calls = state != Asked::State::EMPTY;', 'shelf.calls = false;'),
+    ('marks as they were before the film', SHELVES, '      shelf->renew = true;\n', '      ;\n'),
+    ('asked again after any trip', SHELVES, 'GoesToVideo(nextWindow) ? ', 'true ? '),
+    ('a row with nothing in it among others', SHELVES, 'return alone ? "empty" : "hidden";', 'return "empty";'),
+    ('addresses that do not work any more', SHELVES, ' || packed.empty()', ''),
+    ('rows after two with nothing in them', SHELVES, ' && !IsEmpty(*shelf) && ++ahead', ' && ++ahead'),
+    ('the question answered in one section only', SHELVES, 'else if (left && shelf->titles.items.empty()', 'else if (false && shelf->titles.items.empty()'),
+    ('titles without the marks of Hades', SHELVES, 'database.GetPlayCounts(url, items);', ';'),
+    ('genres that open the same folder', SHELVES, '(!tiles || heard->catalogue.shown.size() > limit)', 'true'),
+    ('all the titles of an add-on', SHELVES, 'if (chosen.Size() < static_cast<int>(limit))', 'if (true)'),
+    # Add-ons that go, places and focus
+    ('an add-on that is back and nobody sees', SHELVES, '(m_away && m_away->Changed())', 'false'),
+    ('a row without a place in the skin', SHELVES, '      m_needsPlaces = true;', '      ;'),
+    ('the rows of a locked profile', SHELVES, '  if (ActiveProfile() != m_profile)\n', '  if (false)\n'),
+    ('focus on a button that is not there', SHELVES, '!m_focus && IsOfRow(focused) &&', 'false &&'),
+    ('focus lost with its row', SHELVES, 'if (m_shelves.empty() || !IsOfRow(control))', 'if (!Find(control))'),
+    # The page where they are chosen
+    ('two folders of an add-on at once', CHOOSER, 'if (busy || !next)', 'if (!next)'),
+    ('half of what was chosen', CHOOSER, '    if (!where)\n      return false;\n', '    if (!where)\n      continue;\n'),
+    ('genres away from their films', CHOOSER, 'if (place && same)', 'if (false)'),
+    ('a place for all that is not of all', CHOOSER, 'same = same && (!place || *place == its);', ';'),
+    ('a question for each list', CHOOSER, 'folder.parent && folder.parent != m_root.get() ? folder.parent : &folder;', '&folder;'),
+    ('a single row without its place first', CHOOSER, 'Guess(*first).value_or(', 'std::optional<Where>{}.value_or('),
+    ('a search among the rows', CHOOSER, 'folder->state == Asked::State::WORDS ? std::make_optional(Where::SEARCH)',
+     'false ? std::make_optional(Where::SEARCH)'),
+    ('a search told as a row', CHOOSER, 'searches ? 66022', 'false ? 66022'),
+    ('changes lost on the way back', CHOOSER, '    if (!Changes().empty())\n    {\n', '    if (false)\n    {\n'),
+    ('asked only to take it off', CHOOSER, 'if (folder.ticked && !folder.state)', 'if (false)'),
+    ('titles seen there and not on Home', CHOOSER, 'KeepTitles(folder->url, folder->titles);', ';'),
+    ('to another section by its order', CHOOSER,
+     '  if (other.where != it->where && !(OnFirstPage(other.where) && OnFirstPage(it->where)))\n', '  if (false)\n'),
+    ('back to the first line once one is taken off', CHOOSER, '      if (m_rows.size() > 1)\n        m_key', '      if (false)\n        m_key'),
+    ('the focus on nothing when an add-on fails', CHOOSER, 'items.IsEmpty() && button ? 3 : 0', 'items.IsEmpty() && button ? 0 : 0'),
+    ('one row past another add-on', CHOOSER, 'if (mine != its)', 'if (false)'),
+    ('the page of another profile', CHOOSER, 'if (m_profile < 0 || m_profile != ActiveProfile())\n', 'if (m_profile < 0)\n'),
 )
 
 ROW = (
@@ -182,7 +276,7 @@ def caught(root, module, folder, mutant):
         except subprocess.TimeoutExpired:
             return name, 'it does not end'
     failed = [line for line in result.stderr.decode(errors='replace').splitlines()
-              if line.startswith(('Home sources: ', 'Home video row: '))]
+              if line.startswith(('Home pins ', 'Home: ', 'Home video row: '))]
     if result.returncode == 0:
         return name, None
     return name, failed[0] if failed else 'it stops with an error'
@@ -190,7 +284,9 @@ def caught(root, module, folder, mutant):
 
 if __name__ == '__main__':
     tree = Path(sys.argv[1]).resolve() / 'xbmc'
-    plan = ([(tree, home_sources, 'windows', mutant) for mutant in HOME] +
+    plan = ([(tree, home_pins, 'windows', mutant) for mutant in ORDER] +
+            [(tree, home_sources, 'windows', mutant) for mutant in HOME] +
+            [(tree, home_rows, 'windows', mutant) for mutant in RISE] +
             [(tree, home_video_row, '', mutant) for mutant in ROW])
     with ThreadPoolExecutor(int(os.environ.get('REGRESS_JOBS', '4'))) as pool:
         results = list(pool.map(lambda task: caught(*task), plan))

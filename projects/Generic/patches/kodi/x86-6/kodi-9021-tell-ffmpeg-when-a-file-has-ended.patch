@@ -1,0 +1,228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kel Modderman <kelvmod@gmail.com>
+Date: Wed, 23 Dec 2026 04:50:48 +1000
+Subject: [PATCH] [music][video] Tell FFmpeg when a file has ended
+
+FFmpeg can ask its read callback again for as long as it returns 0, so a
+file that ends before its format is known is read for good. An empty .m4b
+or .mka in a music folder freezes Kodi when the folder is opened. An empty
+.dsf keeps a music library scan from finishing, and with video tags in use
+an empty .mkv does the same to a video library scan.
+
+Return AVERROR_EOF at the end of the file, as the player's demuxer does.
+
+FFmpeg then opens some short files it hung on before, and a few of them
+have no stream, such as the start of an MPEG-PS file. Check for one before
+reading its tags, as a longer .dsf or .dff file without a stream already
+crashed Kodi.
+
+Assisted-by: Claude Code:claude-opus-5-6 (effort: xhigh)
+Assisted-by: Claude Code:claude-fable-5-2 (effort: xhigh)
+(cherry picked from commit 00d272648457baea9b287cd790ded9b36f0815d9)
+---
+ xbmc/filesystem/FFmpegVfsContext.cpp          |  6 ++-
+ xbmc/music/MusicEmbeddedCoverLoaderFFmpeg.cpp |  5 +-
+ xbmc/music/tags/MusicInfoTagLoaderFFmpeg.cpp  |  7 ++-
+ xbmc/music/tags/test/CMakeLists.txt           |  1 +
+ .../test/TestMusicInfoTagLoaderFFmpeg.cpp     | 50 +++++++++++++++++++
+ .../test/TestMusicInfoTagLoaderMatroska.cpp   | 13 +++++
+ xbmc/video/tags/VideoTagLoaderFFmpeg.cpp      |  5 +-
+ xbmc/video/test/TestVideoTagLoaderFFmpeg.cpp  | 10 ++++
+ 8 files changed, 92 insertions(+), 5 deletions(-)
+ create mode 100644 xbmc/music/tags/test/TestMusicInfoTagLoaderFFmpeg.cpp
+
+diff --git a/xbmc/filesystem/FFmpegVfsContext.cpp b/xbmc/filesystem/FFmpegVfsContext.cpp
+index 66a081d947d07421ac8b3552f8aa2e64e9a98734..fabbf0e937da06aa5c6202fa06d2b371131621d6 100644
+--- a/xbmc/filesystem/FFmpegVfsContext.cpp
++++ b/xbmc/filesystem/FFmpegVfsContext.cpp
+@@ -22,6 +22,7 @@ extern "C"
+ {
+ #include <libavformat/avformat.h>
+ #include <libavformat/avio.h>
++#include <libavutil/error.h>
+ #include <libavutil/mem.h>
+ }
+ 
+@@ -34,7 +35,10 @@ constexpr int FFMPEG_BUFFER_SIZE = 32768;
+ 
+ int VfsRead(void* h, uint8_t* buf, int size)
+ {
+-  return static_cast<CFile*>(h)->Read(buf, size);
++  const int len = static_cast<CFile*>(h)->Read(buf, size);
++  if (len == 0)
++    return AVERROR_EOF;
++  return len;
+ }
+ 
+ int64_t VfsSeek(void* h, int64_t pos, int whence)
+diff --git a/xbmc/music/MusicEmbeddedCoverLoaderFFmpeg.cpp b/xbmc/music/MusicEmbeddedCoverLoaderFFmpeg.cpp
+index fdbdbee63c70e1dccbcf3485a41a74e21d23a105..ac16ffef28a6520c8462879d4c2dcc2042bfde92 100644
+--- a/xbmc/music/MusicEmbeddedCoverLoaderFFmpeg.cpp
++++ b/xbmc/music/MusicEmbeddedCoverLoaderFFmpeg.cpp
+@@ -54,7 +54,10 @@ void CMusicEmbeddedCoverLoaderFFmpeg::GetEmbeddedCover(AVFormatContext* fctx,
+ static int vfs_file_read(void* h, uint8_t* buf, int size)
+ {
+   CFile* pFile = static_cast<CFile*>(h);
+-  return pFile->Read(buf, size);
++  const int len = pFile->Read(buf, size);
++  if (len == 0)
++    return AVERROR_EOF;
++  return len;
+ }
+ 
+ static int64_t vfs_file_seek(void* h, int64_t pos, int whence)
+diff --git a/xbmc/music/tags/MusicInfoTagLoaderFFmpeg.cpp b/xbmc/music/tags/MusicInfoTagLoaderFFmpeg.cpp
+index 0858ab7db856ba01b63e9d23e821768ae786b219..4ba0f75707f76870f6714faee3dc0811063e28b2 100644
+--- a/xbmc/music/tags/MusicInfoTagLoaderFFmpeg.cpp
++++ b/xbmc/music/tags/MusicInfoTagLoaderFFmpeg.cpp
+@@ -19,7 +19,10 @@ using namespace XFILE;
+ static int vfs_file_read(void *h, uint8_t* buf, int size)
+ {
+   CFile* pFile = static_cast<CFile*>(h);
+-  return pFile->Read(buf, size);
++  const int len = pFile->Read(buf, size);
++  if (len == 0)
++    return AVERROR_EOF;
++  return len;
+ }
+ 
+ static int64_t vfs_file_seek(void *h, int64_t pos, int whence)
+@@ -152,7 +155,7 @@ bool CMusicInfoTagLoaderFFmpeg::Load(const std::string& strFileName, CMusicInfoT
+   while ((avtag = av_dict_get(fctx->metadata, "", avtag, AV_DICT_IGNORE_SUFFIX)))
+     ParseTag(avtag);
+ 
+-  const AVStream* st = fctx->streams[0];
++  const AVStream* st = fctx->nb_streams > 0 ? fctx->streams[0] : nullptr;
+   if (st)
+     while ((avtag = av_dict_get(st->metadata, "", avtag, AV_DICT_IGNORE_SUFFIX)))
+       ParseTag(avtag);
+diff --git a/xbmc/music/tags/test/CMakeLists.txt b/xbmc/music/tags/test/CMakeLists.txt
+index 0ee9a1a7d790a254a5ca8b6f11483495c9ab21c7..dcf7583c54a12758eb17f8d12cbd1920601d3bf6 100644
+--- a/xbmc/music/tags/test/CMakeLists.txt
++++ b/xbmc/music/tags/test/CMakeLists.txt
+@@ -1,6 +1,7 @@
+ set(SOURCES TestMatroskaTagChapterRanges.cpp
+             TestMatroskaTagMapping.cpp
+             TestMatroskaTagReaderFFmpeg.cpp
++            TestMusicInfoTagLoaderFFmpeg.cpp
+             TestMusicInfoTagLoaderMatroska.cpp
+             TestTagLoaderTagLib.cpp)
+ 
+diff --git a/xbmc/music/tags/test/TestMusicInfoTagLoaderFFmpeg.cpp b/xbmc/music/tags/test/TestMusicInfoTagLoaderFFmpeg.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..bbbe4496c2da08618c3677fe2e2cdb69e6e538be
+--- /dev/null
++++ b/xbmc/music/tags/test/TestMusicInfoTagLoaderFFmpeg.cpp
+@@ -0,0 +1,50 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "filesystem/File.h"
++#include "music/tags/MusicInfoTag.h"
++#include "music/tags/MusicInfoTagLoaderFFmpeg.h"
++#include "test/TestUtils.h"
++
++#include <string>
++
++#include <gtest/gtest.h>
++
++using namespace MUSIC_INFO;
++
++TEST(TestMusicInfoTagLoaderFFmpeg, GivesUpOnAnEmptyFile)
++{
++  XFILE::CFile* file = XBMC_CREATETEMPFILE(".dsf");
++  ASSERT_NE(nullptr, file);
++  file->Close();
++
++  CMusicInfoTag tag;
++  CMusicInfoTagLoaderFFmpeg loader;
++  EXPECT_FALSE(loader.Load(XBMC_TEMPFILEPATH(file), tag, nullptr));
++  XBMC_DELETETEMPFILE(file);
++}
++
++TEST(TestMusicInfoTagLoaderFFmpeg, FindsNoTagsWithoutAStream)
++{
++  // an MPEG-PS pack header and a video packet, which FFmpeg opens without adding a stream
++  std::string data{"\x00\x00\x01\xba\x44\x00\x04\x00\x04\x01\x01\x89\xc3\xf8"
++                   "\x00\x00\x01\xe0\x00\x22\x80\x00\x00",
++                   23};
++  data.append(31, '\xff');
++
++  XFILE::CFile* file = XBMC_CREATETEMPFILE(".dsf");
++  ASSERT_NE(nullptr, file);
++  ASSERT_EQ(static_cast<ssize_t>(data.size()), file->Write(data.data(), data.size()));
++  file->Close();
++
++  CMusicInfoTag tag;
++  CMusicInfoTagLoaderFFmpeg loader;
++  EXPECT_TRUE(loader.Load(XBMC_TEMPFILEPATH(file), tag, nullptr));
++  EXPECT_FALSE(tag.Loaded());
++  XBMC_DELETETEMPFILE(file);
++}
+diff --git a/xbmc/music/tags/test/TestMusicInfoTagLoaderMatroska.cpp b/xbmc/music/tags/test/TestMusicInfoTagLoaderMatroska.cpp
+index 19338078ea754819941bad134df37353e815160f..a07cadf68c11d9f59973c4d91ba9dadbddc089d9 100644
+--- a/xbmc/music/tags/test/TestMusicInfoTagLoaderMatroska.cpp
++++ b/xbmc/music/tags/test/TestMusicInfoTagLoaderMatroska.cpp
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "URL.h"
++#include "filesystem/File.h"
+ #include "music/Artist.h"
+ #include "music/tags/MatroskaTagReader.h"
+ #include "music/tags/MusicInfoTag.h"
+@@ -121,3 +122,15 @@ TEST(TestMusicInfoTagLoaderMatroska, DoesNotGiveTheOnlyChapterATagNamingAnotherO
+   EXPECT_EQ("TAG Stray Title", fileTitle->second);
+ }
+ #endif
++
++TEST(TestMusicInfoTagLoaderMatroska, GivesUpOnAnEmptyFile)
++{
++  XFILE::CFile* file = XBMC_CREATETEMPFILE(".mkv");
++  ASSERT_NE(nullptr, file);
++  file->Close();
++
++  CMusicInfoTag tag;
++  CMusicInfoTagLoaderMatroska loader;
++  EXPECT_FALSE(loader.Load(XBMC_TEMPFILEPATH(file), tag, nullptr));
++  XBMC_DELETETEMPFILE(file);
++}
+diff --git a/xbmc/video/tags/VideoTagLoaderFFmpeg.cpp b/xbmc/video/tags/VideoTagLoaderFFmpeg.cpp
+index f26353df9cfd474db527795753911f9c955f482a..eb3231bb3b6d77d43b3957d6cdac2cd5831053d7 100644
+--- a/xbmc/video/tags/VideoTagLoaderFFmpeg.cpp
++++ b/xbmc/video/tags/VideoTagLoaderFFmpeg.cpp
+@@ -28,7 +28,10 @@ namespace
+ int vfs_file_read(void* h, uint8_t* buf, int size)
+ {
+   CFile* pFile = static_cast<CFile*>(h);
+-  return pFile->Read(buf, size);
++  const int len = pFile->Read(buf, size);
++  if (len == 0)
++    return AVERROR_EOF;
++  return len;
+ }
+ 
+ int64_t vfs_file_seek(void* h, int64_t pos, int whence)
+diff --git a/xbmc/video/test/TestVideoTagLoaderFFmpeg.cpp b/xbmc/video/test/TestVideoTagLoaderFFmpeg.cpp
+index 128fae5f1b0bf763a3f350df18d32e7513e0259c..a1a483008b1e6b9518d5141b01603cc59fbf46fc 100644
+--- a/xbmc/video/test/TestVideoTagLoaderFFmpeg.cpp
++++ b/xbmc/video/test/TestVideoTagLoaderFFmpeg.cpp
+@@ -373,3 +373,13 @@ TEST_F(TestVideoTagLoaderFFmpeg, ALookupFindingNoImageSaysSoThoughItsArtHoldsOne
+ 
+   EXPECT_FALSE(KODI::VIDEO::CVideoEmbeddedImageFileLoader::GetEmbeddedArt(m_path, "fanart", art));
+ }
++
++// FFmpeg reads an empty file to its end, and has to be told that it is there
++TEST_F(TestVideoTagLoaderFFmpeg, AnEmptyFileHoldsNoInfo)
++{
++  XFILE::CFile file;
++  ASSERT_TRUE(file.OpenForWrite(m_mkv, true));
++  file.Close();
++
++  EXPECT_FALSE(CVideoTagLoaderFFmpeg(CFileItem(m_mkv, false), nullptr, false).HasInfo());
++}

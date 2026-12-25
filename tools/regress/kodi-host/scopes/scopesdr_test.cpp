@@ -330,12 +330,12 @@ void TheFilm()
     return n;
   };
   const auto at=[&](int second, double part) {
-    return std::abs(tall(shown.drawn->displayPeak,second)-part*HEIGHT)<=1.0;
+    return std::abs(tall(shown.drawn->whole->displayPeak,second)-part*HEIGHT)<=1.0;
   };
   draw(512,100,2.4f,1.0);
   const auto waveform=shown.drawn->wave.pixels;
   const auto light=shown.drawn->display.cover;
-  Check(at(1,512./1023) && tall(shown.drawn->displayPeak,2)==0,"SDR: the film in percent of its white");
+  Check(at(1,512./1023) && tall(shown.drawn->whole->displayPeak,2)==0,"SDR: the film in percent of its white");
   draw(300,100,2.4f,2.0);
   Check(at(1,512./1023) && at(2,300./1023),"the film grows by the second");
   draw(512,100,1.8f,3.0);
@@ -351,7 +351,7 @@ void TheFilm()
             Near(shown.outStats.peakNits,mapped) && Near(shown.outStats.averageNits,mapped),
         "an HDR film shown in SDR: the light that goes out on the scale of the film");
   const double source=760./1023/NitsToPq(shown.filmScale.topNits);
-  Check(std::abs(tall(shown.drawn->filmPeak,1)-source*HEIGHT)<=1.0,"the light of the HDR film stays where it is");
+  Check(std::abs(tall(shown.drawn->whole->filmPeak,1)-source*HEIGHT)<=1.0,"the light of the HDR film stays where it is");
   draw(512,600,2.2f,2.0,true,2);
   Check(at(1,NitsToPq(mapped)/NitsToPq(shown.filmScale.topNits)) && at(2,NitsToPq(2*mapped)/NitsToPq(shown.filmScale.topNits)),
         "in light, what went out before a change of white is what it was");

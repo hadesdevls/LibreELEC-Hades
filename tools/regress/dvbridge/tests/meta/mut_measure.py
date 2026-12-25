@@ -38,7 +38,8 @@ MUTANTS = [
     ('bar-luma-257', None,
      [(F, 'uint luma = uint(floor(256.0 + 3504.0 * y + .5));', 'uint luma = uint(floor(256.0 + 3504.0 * y + .5)) + uint(y <= 0.0);'),
       (R, 'uint pk_luma = uint(floor(256.0 + 3504.0 * pk_y + .5));', 'uint pk_luma = uint(floor(256.0 + 3504.0 * pk_y + .5)) + uint(pk_y <= 0.0);'),
-      (R, 'uint sk_luma = 256u + dv_lift;', 'uint sk_luma = 257u + dv_lift;')],
+      (R, 'return vec4(128.0, 16.0, float(sk_bit << 4u), 255.0) / 255.0;',
+       'return vec4(128.0, 16.0, float(((sk_bit ^ 1u) << 4u) | 1u), 255.0) / 255.0;')],
      'oracle-render', 'reader', 'the luma of the bars one code above black'),
     # ------------------------------------------------------------------ the source transport's packer (measured test)
     ('src-parity-no-luma', S,

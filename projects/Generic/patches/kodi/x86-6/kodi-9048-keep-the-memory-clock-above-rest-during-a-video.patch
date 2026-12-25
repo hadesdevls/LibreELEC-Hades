@@ -1,0 +1,383 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:25:56 +0000
+Subject: [PATCH] [Hades][GBM] Keep the memory clock above rest during a video
+
+On NVIDIA graphics the memory clock goes to rest during a film, and any
+window over it raises the clock again. The change takes some tens of
+milliseconds, and a picture that is due then is late.
+
+From the start of a video to its end, the lowest memory clock that the card
+may use is the first one of at least 2000 MHz, through NVML and only on the
+card that drives the display. The driver can still raise it. Cards older
+than RTX 30 do not take it, and nothing changes there. gpuclockfloor in
+advancedsettings.xml turns it off.
+
+The option that keeps the card at full speed for the sound asks for the
+same clock, and the driver keeps one lock: the higher one counts while
+both are wanted, and the one that is left stays when the other ends.
+---
+ xbmc/cores/AudioEngine/Utils/GpuClockHold.h   | 123 +++++++++++++++++-
+ .../Utils/test/TestGpuClockHold.cpp           |  29 +++++
+ xbmc/settings/AdvancedSettings.cpp            |   2 +
+ xbmc/settings/AdvancedSettings.h              |   1 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  25 ++++
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  10 ++
+ 6 files changed, 186 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Utils/GpuClockHold.h b/xbmc/cores/AudioEngine/Utils/GpuClockHold.h
+index ea4b3e0655a510f0de0d893ba83f5246b6d873d9..bfcd6e1428f8ad6e7ed4c6ecd42bcad07865ce56 100644
+--- a/xbmc/cores/AudioEngine/Utils/GpuClockHold.h
++++ b/xbmc/cores/AudioEngine/Utils/GpuClockHold.h
+@@ -32,6 +32,12 @@
+ // next start of Kodi lets it go if a crash left it, on the thread of the hold as every call to
+ // NVML. With the setting off, nothing of this runs but that check of the marker.
+ //
++// The same serves for another thing (3.0.1): a floor for the memory clock while a video plays. A film leaves such a card
++// almost at rest, with its memory at 405 MHz, and anything that gives it more to do for a moment (a window over the film,
++// the video analyser, the film again after a pause) makes the driver raise that clock half a second later, which can hold
++// a frame up for longer than a picture of the film lasts. With a floor that is above the clocks of rest, the clock is
++// there before the first picture and does not move for such things. Nothing is limited: the driver goes higher as ever.
++//
+ // Nothing of Kodi is included: the policy and the sysfs lookups are tested on the host
+ // (TestGpuClockHold.cpp).
+ 
+@@ -43,6 +49,7 @@
+ #include <fstream>
+ #include <functional>
+ #include <limits.h>
++#include <map>
+ #include <memory>
+ #include <mutex>
+ #include <optional>
+@@ -279,6 +286,49 @@ inline std::string Reason(int status)
+ }
+ } // namespace NVML
+ 
++//! What is held of a card: its clocks at the highest, or its memory clock no lower than FloorClock()
++enum class Kind
++{
++  FULL,
++  FLOOR
++};
++
++//! The memory clocks under this one, in MHz, are those of a card at rest (405 and 810 in all that have locked clocks)
++constexpr unsigned int REST_MHZ = 2000;
++
++//! The lowest of these memory clocks that is not one of rest; none where there is nothing between rest and that
++inline std::optional<unsigned int> FloorClock(const std::vector<unsigned int>& clocks)
++{
++  std::optional<unsigned int> floor;
++  for (const unsigned int clock : clocks)
++    if (clock >= REST_MHZ && (!floor || clock < *floor))
++      floor = clock;
++  return floor;
++}
++
++//! The PCI address of the NVIDIA card that a DRM node is of ("/dev/dri/cardN", by its number), if the driver runs it
++inline std::optional<std::string> NvidiaGpuOfNode(const std::string& root,
++                                                  unsigned int major,
++                                                  unsigned int minor)
++{
++  const std::string dir = DETAIL::RealPath(root + "/sys/dev/char/" + std::to_string(major) + ":" +
++                                           std::to_string(minor) + "/device");
++  if (dir.empty() || !DETAIL::IsNvidiaFunction(dir, "0x03") ||
++      DETAIL::LinkBase(dir + "/driver") != "nvidia")
++    return std::nullopt;
++  return DETAIL::Base(dir);
++}
++
++//! The memory clock of a card has one lock in its driver, and two may ask for it: the sound (FULL) and the video (FLOOR)
++struct MemoryHeld
++{
++  bool full{false};
++  unsigned int floor{0}; //!< with most: the range of a video; 0: none
++  unsigned int most{0};
++};
++inline std::mutex memoryHeldLock;
++inline std::map<std::string, MemoryHeld> memoryHeld; //!< by the PCI address of the card
++
+ /*!
+  * \brief The clocks of one NVIDIA card through NVML. Every call that talks to the driver is here,
+  * and only from Lock() and Unlock().
+@@ -288,8 +338,12 @@ class CNvmlClocks : public IClocks
+ public:
+   //! \param pci the PCI address of the display function ("0000:01:00.0")
+   //! \param marker the file in /run that says a lock was made ("" for none)
+-  CNvmlClocks(std::string pci, std::string marker, std::string library = "libnvidia-ml.so.1")
+-    : m_pci(std::move(pci)),
++  CNvmlClocks(std::string pci,
++              std::string marker,
++              Kind kind = Kind::FULL,
++              std::string library = "libnvidia-ml.so.1")
++    : m_kind(kind),
++      m_pci(std::move(pci)),
+       m_marker(std::move(marker)),
+       m_library(std::move(library))
+   {
+@@ -297,6 +351,8 @@ public:
+ 
+   Outcome Lock() override
+   {
++    if (m_kind == Kind::FLOOR)
++      return LockFloor();
+     std::string why;
+     if (!Open(why))
+       return {false, "the graphics card " + m_pci + " was not kept at full speed: " + why};
+@@ -313,9 +369,11 @@ public:
+     if (m_setMemory && !memories.empty())
+     {
+       memoryClock = *std::max_element(memories.begin(), memories.end());
++      std::lock_guard<std::mutex> lock(memoryHeldLock);
+       const int status = m_setMemory(m_device, memoryClock, memoryClock);
+       if (status == NVML::SUCCESS)
+       {
++        memoryHeld[m_pci].full = true;
+         memory = "locked at " + std::to_string(memoryClock) + " MHz";
+         m_memoryLocked = true;
+         any = true;
+@@ -375,12 +433,13 @@ public:
+       std::string why;
+       if (!Open(why)) // a lock that a crash left (RecoverStale)
+         return {false, "the clocks of the graphics card " + m_pci + " could not be let go: " + why};
+-      m_graphicsLocked = m_memoryLocked = true;
++      m_graphicsLocked = m_kind == Kind::FULL;
++      m_memoryLocked = true;
+     }
+     if (m_graphicsLocked && m_resetGraphics)
+       graphics = Reset(m_resetGraphics(m_device));
+     if (m_memoryLocked && m_resetMemory)
+-      memory = Reset(m_resetMemory(m_device));
++      memory = LetMemoryGo();
+     m_graphicsLocked = m_memoryLocked = false;
+     if (!m_marker.empty())
+       std::remove(m_marker.c_str());
+@@ -392,6 +451,61 @@ public:
+ private:
+   static constexpr int ERROR_MISSING = -1;
+ 
++  Outcome LockFloor()
++  {
++    const std::string left = "the memory clock of the graphics card " + m_pci + " is left to its driver: ";
++    std::string why;
++    if (!Open(why))
++      return {false, left + why};
++    const std::vector<unsigned int> clocks = List(
++        [this](unsigned int* count, unsigned int* list)
++        { return m_supportedMemory ? m_supportedMemory(m_device, count, list) : ERROR_MISSING; });
++    const auto floor = FloorClock(clocks);
++    if (!floor)
++    {
++      Close();
++      return {false, left + "it lists none above those of rest"};
++    }
++    const unsigned int most = *std::max_element(clocks.begin(), clocks.end());
++    std::lock_guard<std::mutex> lock(memoryHeldLock);
++    MemoryHeld& held = memoryHeld[m_pci];
++    // (held at the highest for the sound: the range of the video takes over when that ends)
++    if (const int status = held.full ? NVML::SUCCESS : m_setMemory(m_device, *floor, most);
++        status != NVML::SUCCESS)
++    {
++      Close();
++      return {false, left + NVML::Reason(status)};
++    }
++    held.floor = *floor;
++    held.most = most;
++    m_memoryLocked = true;
++    if (!m_marker.empty())
++      std::ofstream(m_marker) << m_pci << '\n';
++    return {true, "the memory clock of the graphics card " + m_pci + " stays from " +
++                      std::to_string(*floor) + " to " + std::to_string(most) +
++                      " MHz while a video plays"};
++  }
++
++  //! The memory clock let go by one of the two that may hold it, and left to the other where it does
++  std::string LetMemoryGo()
++  {
++    std::lock_guard<std::mutex> lock(memoryHeldLock);
++    MemoryHeld& held = memoryHeld[m_pci];
++    if (m_kind == Kind::FLOOR)
++    {
++      held.floor = 0;
++      if (held.full)
++        return "still held for the sound";
++    }
++    else
++    {
++      held.full = false;
++      if (held.floor && m_setMemory(m_device, held.floor, held.most) == NVML::SUCCESS)
++        return "from " + std::to_string(held.floor) + " MHz while the video plays";
++    }
++    return Reset(m_resetMemory(m_device));
++  }
++
+   static std::string Reset(int status)
+   {
+     return status == NVML::SUCCESS ? "back to the driver's"
+@@ -469,6 +583,7 @@ private:
+     m_device = nullptr;
+   }
+ 
++  Kind m_kind;
+   std::string m_pci;
+   std::string m_marker;
+   std::string m_library;
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestGpuClockHold.cpp b/xbmc/cores/AudioEngine/Utils/test/TestGpuClockHold.cpp
+index 2ac84eef051bd89d06aad6643b03276e4d955928..9e94903f2a67c3ce135569ba4e201bbbc38503a7 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestGpuClockHold.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestGpuClockHold.cpp
+@@ -178,6 +178,35 @@ public:
+ };
+ } // namespace
+ 
++TEST(TestGpuClockHold, TheFloorIsAboveTheClocksOfRest)
++{
++  EXPECT_EQ(5001U, FloorClock({11501, 10501, 5001, 810, 405}));
++  EXPECT_EQ(5001U, FloorClock({405, 810, 5001, 11501}));
++  EXPECT_EQ(7001U, FloorClock({7001, 810, 405}));
++  EXPECT_FALSE(FloorClock({810, 405}));
++  EXPECT_FALSE(FloorClock({}));
++}
++
++TEST(TestGpuClockHold, TheCardOfADrmNode)
++{
++  CTree tree;
++  tree.Laptop();
++  tree.Dir("/sys/dev/char");
++  tree.Dir("/sys/class/drm/card0");
++  tree.Link("../../../devices/pci0000:00/0000:00:01.0/0000:01:00.0", "/sys/class/drm/card0/device");
++  tree.Link("../../class/drm/card0", "/sys/dev/char/226:0");
++  EXPECT_EQ("0000:01:00.0", NvidiaGpuOfNode(tree.root, 226, 0));
++  EXPECT_FALSE(NvidiaGpuOfNode(tree.root, 226, 1));
++
++  CTree other;
++  other.Laptop("0x1002", "amdgpu");
++  other.Dir("/sys/dev/char");
++  other.Dir("/sys/class/drm/card0");
++  other.Link("../../../devices/pci0000:00/0000:00:01.0/0000:01:00.0", "/sys/class/drm/card0/device");
++  other.Link("../../class/drm/card0", "/sys/dev/char/226:0");
++  EXPECT_FALSE(NvidiaGpuOfNode(other.root, 226, 0));
++}
++
+ TEST(TestGpuClockHold, OnlyAllFourAsk)
+ {
+   Request all{true, true, true, true};
+diff --git a/xbmc/settings/AdvancedSettings.cpp b/xbmc/settings/AdvancedSettings.cpp
+index 1b4571ab642b1a4899823b881eb0f23e08ab8c8a..2688e1b80aabed34a70b160b2d0c4ef1de2bf663 100644
+--- a/xbmc/settings/AdvancedSettings.cpp
++++ b/xbmc/settings/AdvancedSettings.cpp
+@@ -270,6 +270,7 @@ void CAdvancedSettings::Initialize()
+   m_videoDVReuse = true;
+   m_videoDVGpuProfile = true;
+   m_videoDVGpuForceHigh = false;
++  m_videoGpuClockFloor = true;
+   m_videoDVGuiCacheCheck = false;
+   m_videoDVGuiInPlace = true;
+   m_videoDVGuiReuse = true;
+@@ -827,6 +828,7 @@ void CAdvancedSettings::ParseSettingsFile(const std::string &file)
+     XMLUtils::GetBoolean(pElement, "dvreuse", m_videoDVReuse);
+     XMLUtils::GetBoolean(pElement, "dvgpuprofile", m_videoDVGpuProfile);
+     XMLUtils::GetBoolean(pElement, "dvgpuforcehigh", m_videoDVGpuForceHigh);
++    XMLUtils::GetBoolean(pElement, "gpuclockfloor", m_videoGpuClockFloor);
+     XMLUtils::GetBoolean(pElement, "dvguicachecheck", m_videoDVGuiCacheCheck);
+     XMLUtils::GetBoolean(pElement, "dvguiinplace", m_videoDVGuiInPlace);
+     XMLUtils::GetBoolean(pElement, "dvguireuse", m_videoDVGuiReuse);
+diff --git a/xbmc/settings/AdvancedSettings.h b/xbmc/settings/AdvancedSettings.h
+index bd275c04a4ab03937fc3ff79e4269e285a958f8e..211ba252d3dbb10c7f14c9894129b03eaf451ec2 100644
+--- a/xbmc/settings/AdvancedSettings.h
++++ b/xbmc/settings/AdvancedSettings.h
+@@ -186,6 +186,7 @@ class CAdvancedSettings : public ISettingCallback, public ISettingsHandler
+     //! Hades: amdgpu's performance level "high" while the bridge draws, where the driver has no
+     //! power profiles (video/dvgpuforcehigh; more power used). Off by default
+     bool m_videoDVGpuForceHigh;
++    bool m_videoGpuClockFloor; //!< Hades: of an NVIDIA card, while a video plays (GpuClockHold.h)
+     bool m_videoDVGuiCacheCheck;
+     //! Hades: the GUI over a picture of native Dolby Vision in YCbCr, in a frame presented a frame
+     //! ahead, composited by the packer of the transport from the GUI texture, without the 3840x2160
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index f85a0dcfb7085ccbd725483d8a02f41f268c5c2f..957ba6545bc9604fc9f2d4a231b3e049d1d8da92 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -29,6 +29,7 @@
+ #include "cores/AudioEngine/Interfaces/AE.h"
+ #include "cores/AudioEngine/Utils/AEAudioFormat.h"
+ #include "cores/AudioEngine/Utils/AEChannelInfo.h"
++#include "cores/AudioEngine/Utils/GpuClockHold.h"
+ #include "cores/AudioEngine/Utils/AEUtil.h"
+ #include "cores/DataCacheCore.h"
+ #include "cores/IPlayer.h"
+@@ -362,6 +363,7 @@ float GuiToneGamma()
+ // Hades: how long the flip of the frame before is waited for on the ordinary path. It comes with
+ // the next refresh once the GPU has finished that frame, in tens of milliseconds; one that has
+ // not come by then does not come (FlipStalled()).
++constexpr const char* GPU_FLOOR_MARKER = "/run/hades-gpu-clock-floor"; //!< GpuClockHold.h
+ constexpr std::chrono::milliseconds FLIP_STALL_WAIT{2000};
+ // (Hades: stalls that are one failure, and when the output is turned off and on again for them:
+ // CFlipStallRecovery)
+@@ -505,6 +507,17 @@ bool CWinSystemGbmGLESContext::InitWindowSystem()
+       CLog::Log(warning ? LOGWARNING : LOGINFO, "{}", line);
+     };
+     m_gpuPower = std::make_unique<GPUPOWER::CGPUPowerProfile>(std::move(config), node.st_rdev);
++    // Hades: (and what an earlier Kodi left held of an NVIDIA card is let go now)
++    if (const auto card = AE::GPUHOLD::NvidiaGpuOfNode("", major(node.st_rdev), minor(node.st_rdev)))
++    {
++      m_gpuClockCard = *card;
++      m_gpuClock = std::make_unique<AE::GPUHOLD::CAsyncHold>(
++          [](const std::string& pci) -> std::unique_ptr<AE::GPUHOLD::IClocks>
++          { return std::make_unique<AE::GPUHOLD::CNvmlClocks>(pci, GPU_FLOOR_MARKER, AE::GPUHOLD::Kind::FLOOR); },
++          [](const std::string& said) { CLog::Log(LOGINFO, "GPU clock hold: {}", said); });
++      if (AE::GPUHOLD::StaleLockMarked(GPU_FLOOR_MARKER))
++        m_gpuClock->Recover(GPU_FLOOR_MARKER);
++    }
+   }
+ 
+   return true;
+@@ -10881,8 +10894,20 @@ void CWinSystemGbmGLESContext::DVLearnBegin()
+   m_dvStep.Begin(!m_dvEngine.StepKept());
+ }
+ 
++void CWinSystemGbmGLESContext::HoldGpuClock(bool video)
++{
++  if (!m_gpuClock)
++    return;
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const bool wanted = video && component && component->GetAdvancedSettings()->m_videoGpuClockFloor;
++  if (wanted || m_gpuClockHeld)
++    m_gpuClock->Set(m_gpuClockCard, wanted);
++  m_gpuClockHeld = wanted;
++}
++
+ bool CWinSystemGbmGLESContext::SetVideoOutput(const VideoPicture* picture)
+ {
++  HoldGpuClock(picture != nullptr);
+   SdrMenusEnd();
+   CLog::Log(LOGDEBUG, "DVBridge: output transition picture={} dv_requested={} state_captured={}",
+             picture != nullptr, DVBridgeRequested(picture), m_outputHandover.HoldsOutput());
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index da902d37d0de7211b0f0fa19de1cc85c7e9a8b96..b5607131a61ccacf80699a6c80c072d4697434af 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -114,6 +114,11 @@ class CGuiCompositeShaderGLES;
+ 
+ class CVaapiProxy;
+ 
++namespace AE::GPUHOLD
++{
++class CAsyncHold;
++}
++
+ namespace KODI
+ {
+ namespace UTILS::PLAYERINFO
+@@ -1283,6 +1288,11 @@ private:
+   //! Hades: amdgpu's power profile while the Dolby Vision bridge draws, and its clock for the log
+   //! (GPUPOWER::CGPUPowerProfile: made with the window system, for the GPU that Kodi draws with)
+   std::unique_ptr<GPUPOWER::CGPUPowerProfile> m_gpuPower;
++  //! Hades: the memory clock of an NVIDIA card kept above those of rest while a video plays (GpuClockHold.h)
++  void HoldGpuClock(bool video);
++  std::unique_ptr<AE::GPUHOLD::CAsyncHold> m_gpuClock;
++  bool m_gpuClockHeld{false};
++  std::string m_gpuClockCard; //!< its PCI address; empty: Kodi does not draw with one
+   unsigned int m_gpuPowerSerial{0}; //!< the last converted picture told to it as drawn
+ #ifdef HAVE_DVBRIDGE
+   //! Hades: how the pictures of the video keep up, second by second (VideoPictureChosen())

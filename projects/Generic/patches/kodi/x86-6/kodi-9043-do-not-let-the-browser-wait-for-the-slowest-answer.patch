@@ -1,0 +1,1365 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:25:54 +0000
+Subject: [PATCH] [Hades][Web] Do not let the browser wait for the slowest
+ answer
+
+The remote, what the page shows and the video analyser went one after
+another over the same connection: a cover that took long to come held the
+pause key, and the first touch after the phone slept was lost.
+
+Each has its own way now, the numbers of the analyser are sent as they
+come, and the page gets the chapters and what the film is about.
+---
+ xbmc/network/hadesweb/CMakeLists.txt |   2 +
+ xbmc/network/hadesweb/Channel.cpp    |  53 ++++--
+ xbmc/network/hadesweb/Channel.h      |  15 +-
+ xbmc/network/hadesweb/HadesWeb.cpp   |  20 +-
+ xbmc/network/hadesweb/Live.cpp       | 143 ++++++++++++++
+ xbmc/network/hadesweb/Live.h         | 116 ++++++++++++
+ xbmc/network/hadesweb/Orders.h       |  54 +++++-
+ xbmc/network/hadesweb/Parts.h        |   3 +
+ xbmc/network/hadesweb/Service.cpp    |   9 +-
+ xbmc/network/hadesweb/WebFilm.cpp    |  28 ++-
+ xbmc/network/hadesweb/WebLibrary.cpp |  94 +++++++++-
+ xbmc/network/hadesweb/WebPc.cpp      |  34 +++-
+ xbmc/network/hadesweb/WebPicture.cpp | 267 +++++++++++++++++++++++----
+ 13 files changed, 748 insertions(+), 90 deletions(-)
+ create mode 100644 xbmc/network/hadesweb/Live.cpp
+ create mode 100644 xbmc/network/hadesweb/Live.h
+
+diff --git a/xbmc/network/hadesweb/CMakeLists.txt b/xbmc/network/hadesweb/CMakeLists.txt
+index 0af7200adf1c838c959868842221fcce1c4b30ed..fd7879d5e0ba348a42a9b50f4798e80b5d43f224 100644
+--- a/xbmc/network/hadesweb/CMakeLists.txt
++++ b/xbmc/network/hadesweb/CMakeLists.txt
+@@ -1,5 +1,6 @@
+ set(SOURCES Channel.cpp
+             HadesWeb.cpp
++            Live.cpp
+             Noise.cpp
+             Parts.cpp
+             Phones.cpp
+@@ -27,6 +28,7 @@ set(HEADERS Actions.h
+             HadesWeb.h
+             History.h
+             InputLevel.h
++            Live.h
+             Moments.h
+             NextUp.h
+             Noise.h
+diff --git a/xbmc/network/hadesweb/Channel.cpp b/xbmc/network/hadesweb/Channel.cpp
+index 052ef42546e0607a61c0ed6c6b8347e5c95aa776..4fc8715ee79e5c532d3bf94b81e7ecaa2c57fc30 100644
+--- a/xbmc/network/hadesweb/Channel.cpp
++++ b/xbmc/network/hadesweb/Channel.cpp
+@@ -404,8 +404,15 @@ void CChannel::Ordered(uint32_t exchange, View box, int64_t now)
+   const Phone* phone = m_phones.Find(session->phone);
+   if (!phone || !May(phone->level, order->op))
+     return result(Result::LEVEL);
+-  if (order->op == Op::MORE)
+-    return session->rest.empty() ? result(Result::NOTHING) : AnswerWithRest(*session, exchange, n);
++  if (order->op == Op::MORE || order->op == Op::MORE_OF)
++  {
++    // (the first four bytes of the number are enough to tell the few that there are; without one, it is the last)
++    auto& rests = session->rests;
++    const auto rest = order->op == Op::MORE ? rests.end() - (rests.empty() ? 0 : 1)
++                                            : std::ranges::find_if(rests, [&order](const Rest& one)
++                                                                   { return static_cast<int32_t>(one.of & INT32_MAX) == order->number; });
++    return rest == rests.end() ? result(Result::NOTHING) : AnswerWithRest(*session, exchange, n, rest);
++  }
+   if (order->op == Op::UPLOAD && !m_host.TakesFiles())
+     return result(Result::NOTHING);
+   if (order->op == Op::UPLOAD)
+@@ -425,7 +432,11 @@ void CChannel::Ordered(uint32_t exchange, View box, int64_t now)
+     session->upload.insert(session->upload.end(), order->piece.begin(), order->piece.end());
+     return result(Result::DONE);
+   }
+-  if (session->waiting >= MOST_WAITING)
++  const bool live = order->op == Op::LIVE;
++  // (of those that wait for something new there is one: another one is of a page that shows something else now)
++  if (live && session->live)
++    Done(session->live, Result::NOTHING);
++  if (!live && session->waiting >= MOST_WAITING)
+     return result(Result::BUSY);
+   if (const uint32_t most = FindRule(static_cast<uint8_t>(order->op))->takes)
+   {
+@@ -436,8 +447,11 @@ void CChannel::Ordered(uint32_t exchange, View box, int64_t now)
+   order->level = phone->level;
+   order->from = phone->id;
+   order->by = phone->name;
+-  ++session->waiting;
+   const uint64_t ticket = ++m_ticket;
++  if (live)
++    session->live = ticket;
++  else
++    ++session->waiting;
+   m_waiting[ticket] = {session->sid, exchange, n};
+   m_host.Carry(ticket, phone->level, *order);
+ }
+@@ -448,21 +462,20 @@ void CChannel::AnswerWith(Session& session, uint32_t exchange, uint64_t n, Resul
+ }
+ 
+ //! The next piece of what this phone asked for
+-void CChannel::AnswerWithRest(Session& session, uint32_t exchange, uint64_t n)
++void CChannel::AnswerWithRest(Session& session, uint32_t exchange, uint64_t n, std::vector<Rest>::iterator rest)
+ {
+-  const size_t size = std::min(session.rest.size() - session.restAt, MOST_PACKET - 64);
+-  const bool more = session.restAt + size < session.rest.size();
++  const size_t size = std::min(rest->data.size() - rest->at, MOST_PACKET - 64);
++  const bool more = rest->at + size < rest->data.size();
+   Bytes plain{'d'};
++  plain.reserve(10 + size);
+   Put(plain, n);
+   plain.push_back(more ? 1 : 0);
+-  const auto from = session.rest.begin() + static_cast<std::ptrdiff_t>(session.restAt);
++  const auto from = rest->data.begin() + static_cast<std::ptrdiff_t>(rest->at);
+   plain.insert(plain.end(), from, from + static_cast<std::ptrdiff_t>(size));
+-  session.restAt += size;
++  rest->at += size;
++  rest->since = m_now;
+   if (!more)
+-  {
+-    session.rest = Bytes();
+-    session.restAt = 0;
+-  }
++    session.rests.erase(rest);
+   Answer(session, exchange, plain);
+ }
+ 
+@@ -478,12 +491,17 @@ void CChannel::Done(uint64_t ticket, Result result, Bytes&& given, What what)
+   Session* session = Find(order.sid);
+   if (!session)
+     return Refuse(order.exchange, Refusal::SESSION);
+-  --session->waiting;
++  if (session->live == ticket)
++    session->live = 0;
++  else
++    --session->waiting;
+   if (result == Result::DONE && what == What::DATA && given.size() <= MOST_DATA)
+   {
+-    session->rest = std::move(given);
+-    session->restAt = 0;
+-    return AnswerWithRest(*session, order.exchange, order.n);
++    // (one that a page did not ask for to its end, as it does when it is cut, leaves its place)
++    if (session->rests.size() >= MOST_RESTS)
++      session->rests.erase(session->rests.begin());
++    session->rests.push_back({order.n, std::move(given), 0, m_now});
++    return AnswerWithRest(*session, order.exchange, order.n, session->rests.end() - 1);
+   }
+   if (result == Result::DONE && !given.empty() && given.size() <= MOST_PACKET - 64)
+   {
+@@ -961,6 +979,7 @@ void CChannel::Tick(int64_t now)
+     // (a file that did not go on, and that no order took)
+     if (!s->upload.empty() && now - s->uploadAt >= UNUSED_MS)
+       s->upload = Bytes();
++    std::erase_if(s->rests, [now](const Rest& rest) { return now - rest.since >= REST_MS; });
+     if (now - s->said >= PULSE_MS)
+       s->stranger ? Say(*s, "{}", now) : Update(*s, now);
+   }
+diff --git a/xbmc/network/hadesweb/Channel.h b/xbmc/network/hadesweb/Channel.h
+index ed5570b87292ff6114644d9793916c72667c5087..30bd80e721bfd9fee6e2722276d867dbc63947dc 100644
+--- a/xbmc/network/hadesweb/Channel.h
++++ b/xbmc/network/hadesweb/Channel.h
+@@ -113,6 +113,8 @@ public:
+   static constexpr int64_t WINDOW_MS = 120 * 1000; //!< to let a phone in
+   static constexpr int64_t HANDSHAKE_MS = 10 * 1000;
+   static constexpr int64_t UNUSED_MS = 60 * 1000; //!< a session that nobody listens to
++  static constexpr int64_t REST_MS = 20 * 1000; //!< the rest of a long answer that nobody asks for
++  static constexpr size_t MOST_RESTS = 3; //!< long answers of a session on the way at once
+   static constexpr int64_t PULSE_MS = 10 * 1000; //!< something is said to who listens at least this often
+ 
+   CChannel(IHost& host, CPhones& phones) : m_host(host), m_phones(phones) {}
+@@ -170,6 +172,13 @@ public:
+ private:
+   static constexpr uint32_t NO_EXCHANGE = 0;
+ 
++  struct Rest
++  {
++    uint64_t of{0}; //!< the n of the order
++    Bytes data;
++    size_t at{0}; //!< what was given already
++    int64_t since{0}; //!< ... and when
++  };
+   struct Session
+   {
+     SessionId sid{};
+@@ -182,10 +191,10 @@ private:
+     uint32_t stream{NO_EXCHANGE};
+     int64_t said{0};
+     int waiting{0}; //!< orders that are being carried out
++    uint64_t live{0}; //!< ... but that of Op::LIVE, that waits for something new: its ticket
+     std::map<std::string, uint64_t, std::less<>> told; //!< the revision of each section, twice, and one where it was more
+     std::string me;
+-    Bytes rest; //!< of an answer that did not go in one packet, from restAt on
+-    size_t restAt{0};
++    std::vector<Rest> rests; //!< of the answers that did not go in one packet, the last one at the end
+     Bytes upload; //!< a file that came in pieces, for the order that takes it
+     int64_t uploadAt{0}; //!< ... when its last one did
+     // of a phone that asks to be let in
+@@ -240,7 +249,7 @@ private:
+   bool Seal(Session& session, uint8_t type, uint8_t way, View plain, Bytes& box);
+   void Answer(Session& session, uint32_t exchange, View plain);
+   void AnswerWith(Session& session, uint32_t exchange, uint64_t n, Result result);
+-  void AnswerWithRest(Session& session, uint32_t exchange, uint64_t n);
++  void AnswerWithRest(Session& session, uint32_t exchange, uint64_t n, std::vector<Rest>::iterator rest);
+   void Say(Session& session, std::string json, int64_t now);
+   void Update(Session& session, int64_t now);
+   Session* Opened(View box, uint8_t type, Bytes& plain, int64_t now);
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index e66b89df83db61e0ec70482d33ea5fd5eb2a8217..dc266802a86b5f83a7feb21a9d4f7feec915476e 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -609,6 +609,11 @@ void CHadesWeb::Carry(uint64_t ticket, Level level, const Order& order)
+     const bool clean = order.op == Op::START_CLEAN && order.number;
+     return Done(ticket, HELPER::Do(clean ? HELPER::CLEAN : HELPER::RESTART_KODI) ? Result::DONE : Result::NOTHING);
+   }
++  // (it waits for a picture, and it comes many times a second: neither is for the thread that draws the film. Who may ask
++  // for it was seen already, and no window counts for it: Check())
++  if (order.op == Op::LIVE)
++    return PARTS::Live(LiveAsk(order.number), PARTS::CAnswer([this, ticket](Result result, Bytes&& given, CChannel::What what)
++                                                             { Done(ticket, result, std::move(given), what); }));
+   OnApplication([this, ticket, level, order] { Perform(ticket, level, order); });
+ }
+ 
+@@ -738,10 +743,17 @@ void CHadesWeb::Perform(uint64_t ticket, Level level, const Order& order)
+       gui->GetWindowManager().ActivateWindow(WINDOW_HOME);
+       return;
+     case Op::PLAY_PAUSE:
+-      // (a key for home automation asks for one of the two: it is so already)
+-      if (plays && order.number && (order.number == HADESWEB::ONLY_PAUSE) == player->IsPaused())
++    case Op::PAUSE_TO:
++    {
++      if (!plays || (order.op == Op::PLAY_PAUSE && !order.number))
++        return act(plays, CAction(ACTION_PLAYER_PLAYPAUSE));
++      // A page, and a key for home automation, ask for one of the two: where it is so already there is nothing to do. What
++      // goes fast forward is not paused, nor playing: the one action for both would only bring it back to its speed
++      const bool pause = order.number == (order.op == Op::PAUSE_TO ? 1 : HADESWEB::ONLY_PAUSE), paused = player->IsPaused();
++      if (pause ? paused : !paused && player->GetPlaySpeed() == 1.0f)
+         return Done(ticket, Result::DONE);
+-      return act(plays, CAction(ACTION_PLAYER_PLAYPAUSE));
++      return act(true, CAction(pause ? ACTION_PAUSE : ACTION_PLAYER_PLAY));
++    }
+     case Op::STOP:
+       return act(plays, CAction(ACTION_STOP));
+     case Op::CHAPTER:
+@@ -865,6 +877,8 @@ void CHadesWeb::Gather()
+       }
+       else if (tag.HasYear())
+         more = std::to_string(tag.GetYear());
++      if (!tag.m_strPlot.empty() || !tag.m_strPlotOutline.empty())
++        now["about"] = true;
+     }
+     else if (item.HasMusicInfoTag())
+     {
+diff --git a/xbmc/network/hadesweb/Live.cpp b/xbmc/network/hadesweb/Live.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d0690d698bbd9b7b6133c503da2793091f7cc453
+--- /dev/null
++++ b/xbmc/network/hadesweb/Live.cpp
+@@ -0,0 +1,143 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "Live.h"
++
++#include <algorithm>
++#include <chrono>
++#include <iterator>
++#include <utility>
++
++#include <pthread.h>
++#include <sys/resource.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++using namespace std::chrono_literals;
++
++namespace HADESWEB
++{
++namespace
++{
++constexpr auto LOOK_EVERY = 6ms; //!< a picture of a film lasts 42
++constexpr auto ALONE = 2000ms; //!< the thread stays for this long with nobody there
++constexpr int64_t KEEP_MS = 500;
++
++int64_t Clock()
++{
++  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++} // namespace
++
++void CLive::Ask(const LiveAsk& ask, Answer answer)
++{
++  const std::lock_guard lock(m_lock);
++  if (m_stop)
++    return;
++  m_came.push_back({ask, std::move(answer), Clock()});
++  if (!m_runs)
++  {
++    if (m_thread.joinable())
++      m_thread.join(); // (it ended already: it does nothing after it says that it does not run)
++    m_runs = true;
++    m_thread = std::thread(&CLive::Process, this);
++  }
++  m_wake.notify_one();
++}
++
++void CLive::Stop()
++{
++  {
++    const std::lock_guard lock(m_lock);
++    m_stop = true;
++  }
++  m_wake.notify_one();
++  if (m_thread.joinable())
++    m_thread.join();
++  const std::lock_guard lock(m_lock);
++  m_came.clear();
++  m_stop = m_runs = false;
++}
++
++void CLive::Process()
++{
++  pthread_setname_np(pthread_self(), "HadesLive");
++  // (what plays goes before, on a PC that is short of time)
++  setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
++  m_source.Begin();
++  int64_t kept = 0;
++  std::vector<Phone> phones;
++  for (;;)
++  {
++    size_t anew = phones.size();
++    {
++      std::unique_lock lock(m_lock);
++      m_wake.wait_for(lock, phones.empty() ? ALONE : LOOK_EVERY, [this] { return m_stop || !m_came.empty(); });
++      if (m_stop || (phones.empty() && m_came.empty()))
++      {
++        m_runs = false;
++        return;
++      }
++      std::ranges::move(m_came, std::back_inserter(phones));
++      m_came.clear();
++    }
++    const int64_t clock = Clock();
++    if (clock - kept >= KEEP_MS)
++    {
++      kept = clock;
++      m_source.Keep();
++    }
++    for (; anew < phones.size(); ++anew)
++      if (phones[anew].ask.picture)
++        m_source.Want(phones[anew].ask.size);
++    const auto now = m_source.Take(std::ranges::any_of(phones, [](const Phone& phone) { return phone.ask.picture; }));
++    std::erase_if(phones, [&](const Phone& phone) { return Give(phone, now, clock); });
++  }
++}
++
++//! \return this phone has its answer
++bool CLive::Give(const Phone& phone, const ILiveSource::Now& now, int64_t clock)
++{
++  const LiveAsk& ask = phone.ask;
++  const auto plays = m_source.Is();
++  const bool video = plays == ILiveSource::Plays::VIDEO, newer = video && now.numbers && LiveAsk::Told(now.numbers) != ask.has;
++  if (!newer && clock - phone.since < HOLD_MS)
++    return false;
++  ILiveSource::Told told;
++  if (newer)
++    told = m_source.Tell(ask, true, ask.picture && now.picture > ask.Has(now.numbers));
++  else if (video && ask.graphs & LiveAsk::LAST)
++    told = m_source.Tell(ask, false, false);
++  else if (plays == ILiveSource::Plays::NOTHING)
++    told.said = R"({"state":"none"})";
++  if (!newer && told.parts.empty() && told.said == "{}")
++  {
++    phone.answer(Result::NOTHING, {});
++    return true;
++  }
++  std::string said = "{\"g\":" + std::to_string(newer ? LiveAsk::Told(now.numbers) : ask.has) + ",\"held\":" +
++                     std::to_string(Clock() - phone.since) + ",\"with\":[";
++  size_t size = 4;
++  for (const auto& part : told.parts)
++  {
++    said += (&part == told.parts.data() ? "[\"" : ",[\"") + part.name + "\"," + std::to_string(part.bytes.size()) + "]";
++    size += part.bytes.size();
++  }
++  said += told.said.size() > 2 ? "]," + told.said.substr(1) : "]}";
++  size += said.size();
++  Bytes all;
++  all.reserve(size);
++  for (int i = 0; i < 4; ++i)
++    all.push_back(static_cast<uint8_t>(said.size() >> 8 * i));
++  all.insert(all.end(), said.begin(), said.end());
++  for (const auto& part : told.parts)
++    all.insert(all.end(), part.bytes.begin(), part.bytes.end());
++  phone.answer(Result::DONE, std::move(all));
++  return true;
++}
++} // namespace HADESWEB
+diff --git a/xbmc/network/hadesweb/Live.h b/xbmc/network/hadesweb/Live.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a1b871c90d79e7051b76e8496c26e846dafc26e
+--- /dev/null
++++ b/xbmc/network/hadesweb/Live.h
+@@ -0,0 +1,116 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "Noise.h"
++#include "Orders.h"
++
++#include <condition_variable>
++#include <cstdint>
++#include <functional>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace HADESWEB
++{
++/*!
++ * \brief What the phones look at with Op::LIVE: the video analyser (WebPicture.cpp), or what a test has in its place. All
++ *        of it is called by the thread of CLive
++ */
++class ILiveSource
++{
++public:
++  //! What there is now, by its numbers: each one is more than the last, but for one that begins again; 0: nothing
++  struct Now
++  {
++    uint64_t numbers{0};
++    uint64_t picture{0}; //!< that of the numbers that its picture is of
++  };
++  struct Told
++  {
++    struct Part
++    {
++      std::string name;
++      View bytes; //!< they are there until the next one is told
++    };
++    std::string said{"{}"}; //!< an object, in JSON
++    std::vector<Part> parts;
++  };
++  enum class Plays
++  {
++    NOT_KNOWN, //!< yet
++    NOTHING, //!< that has a picture
++    VIDEO
++  };
++
++  virtual ~ILiveSource() = default;
++  //! Somebody looks, after a while with nobody
++  virtual void Begin() = 0;
++  //! ... and still does: said twice a second
++  virtual void Keep() = 0;
++  //! ... at a picture of this size (LiveAsk)
++  virtual void Want(int size) = 0;
++  virtual Plays Is() = 0;
++  //! \param picture somebody waits for one too
++  virtual Now Take(bool picture) = 0;
++  /*!
++   * \param newer what was taken last goes in it, and else only what does not come with a picture (LiveAsk::LAST)
++   * \param picture ... and its picture
++   */
++  virtual Told Tell(const LiveAsk& ask, bool newer, bool picture) = 0;
++};
++
++/*!
++ * \brief Who gives the phones what the analyser sees while they look at it: its numbers and its picture, of the same moment
++ *        and in one answer, as soon as there is something newer than what each one has. After HOLD_MS with nothing newer it
++ *        says so, and the page asks again: a phone that went away is not waited for
++ *
++ * A thread of its own, that is there only while somebody looks: the picture is made into a JPEG in it, once for all the
++ * phones that want it in that size. Neither the thread that draws the film nor that of the orders does it, or waits for it.
++ * Who is slow asks for the next one later, and gets the newest that there is then: there is no queue.
++ *
++ * An answer is what is said, in JSON, after its size (4 bytes, little endian), and then the bytes that it names in "with":
++ * [[name, size], ...]. "g" is the number to ask with the next time, and "held" for how many ms the phone waited here, which
++ * tells it what the way took.
++ */
++class CLive
++{
++public:
++  using Answer = std::function<void(Result, Bytes&&)>;
++  static constexpr int64_t HOLD_MS = 500;
++
++  explicit CLive(ILiveSource& source) : m_source(source) {}
++  ~CLive() { Stop(); }
++
++  //! Any thread
++  void Ask(const LiveAsk& ask, Answer answer);
++  //! Until somebody asks again. Not from an answer
++  void Stop();
++
++private:
++  struct Phone
++  {
++    LiveAsk ask;
++    Answer answer;
++    int64_t since;
++  };
++  void Process();
++  bool Give(const Phone& phone, const ILiveSource::Now& now, int64_t clock);
++
++  ILiveSource& m_source;
++  std::mutex m_lock;
++  std::condition_variable m_wake;
++  std::vector<Phone> m_came;
++  std::thread m_thread;
++  bool m_runs{false};
++  bool m_stop{false};
++};
++} // namespace HADESWEB
+diff --git a/xbmc/network/hadesweb/Orders.h b/xbmc/network/hadesweb/Orders.h
+index 28fc140c7d47e55cecd1157069d2e9146b9b8166..4ed5ad3afa7489d881926008c413924be0916e96 100644
+--- a/xbmc/network/hadesweb/Orders.h
++++ b/xbmc/network/hadesweb/Orders.h
+@@ -63,6 +63,7 @@ enum class Op : uint8_t
+   SEEK_BY = 18, //!< seconds, signed
+   SEEK_TO = 19, //!< the second
+   CHAPTER = 20, //!< 1: the next one; -1: the one before
++  PAUSE_TO = 21, //!< 1 paused, 0 playing: what the button of the page said, which is as good twice as once
+   VOLUME_BY = 32, //!< steps, signed
+   VOLUME_TO = 33, //!< in hundredths
+   MUTE = 34,
+@@ -71,6 +72,7 @@ enum class Op : uint8_t
+   COVER = 64, //!< the picture of what plays
+   MORE = 65, //!< the rest of an answer that was too long for one packet (CChannel keeps it)
+   UPLOAD = 66, //!< a piece of a file, for the order that takes it (CChannel keeps it)
++  MORE_OF = 67, //!< as MORE, of the order with that number: a page may have two long answers on the way
+ 
+   // the settings of the picture, the sound and the subtitles (SettingsList.h)
+   SETTINGS = 80, //!< those of a category, with their texts and values
+@@ -143,7 +145,7 @@ enum class Op : uint8_t
+ 
+   // the PC
+   PC = 160,
+-  LOG = 161, //!< 0 what went wrong, 1 all
++  LOG = 161, //!< 0 what went wrong, 1 all; and to follow it, 2 more for each of LogMark: that of what the page has
+   REPORT = 162, //!< made, without what is private
+   REPORT_PART = 163,
+   PHONES = 164,
+@@ -201,6 +203,9 @@ enum class Op : uint8_t
+ 
+   // what there is to watch, after Op::CARD_ART
+   QUEUE_MOVE = 215, //!< "title place after place": a title of what comes next goes after another one (NextUp.h)
++
++  // the analyser as it goes, after Op::LOOK
++  LIVE = 216, //!< what it has that is newer than what the page has, as soon as there is: LiveAsk
+ };
+ 
+ enum class Arg : uint8_t
+@@ -259,6 +264,7 @@ inline constexpr std::array RULES{
+     Rule{Op::SEEK_BY, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, -DAY, DAY},
+     Rule{Op::SEEK_TO, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, 0, 7 * DAY},
+     Rule{Op::CHAPTER, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, -1, 1},
++    Rule{Op::PAUSE_TO, Level::GUEST, Arg::NUMBER, Needs::NOTHING, 0, 1},
+     Rule{Op::VOLUME_BY, Level::GUEST, Arg::NUMBER, Needs::NOTHING, -20, 20},
+     Rule{Op::VOLUME_TO, Level::GUEST, Arg::NUMBER, Needs::NOTHING, 0, 100},
+     Rule{Op::MUTE, Level::GUEST, Arg::NONE, Needs::NOTHING},
+@@ -266,6 +272,7 @@ inline constexpr std::array RULES{
+     Rule{Op::TEXT_DONE, Level::REMOTE, Arg::WORDS, Needs::KEYBOARD},
+     Rule{Op::COVER, Level::GUEST, Arg::NONE, Needs::NOTHING},
+     Rule{Op::MORE, Level::GUEST, Arg::NONE, Needs::NOTHING},
++    Rule{Op::MORE_OF, Level::GUEST, Arg::NUMBER, Needs::NOTHING, 0, INT32_MAX},
+     Rule{Op::UPLOAD, Level::PICTURE, Arg::PIECE, Needs::NOTHING},
+ 
+     Rule{Op::SETTINGS, Level::PICTURE, Arg::NAMED, Needs::NOTHING},
+@@ -290,7 +297,7 @@ inline constexpr std::array RULES{
+ 
+     Rule{Op::ROWS, Level::GUEST, Arg::NONE, Needs::NOTHING},
+     Rule{Op::ART, Level::GUEST, Arg::NUMBER, Needs::NOTHING, 1, INT32_MAX},
+-    Rule{Op::CARD, Level::GUEST, Arg::NUMBER, Needs::NOTHING, 1, INT32_MAX},
++    Rule{Op::CARD, Level::GUEST, Arg::NUMBER, Needs::NOTHING, 0, INT32_MAX}, // (0: what plays)
+     Rule{Op::PLAY, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, 1, INT32_MAX},
+     Rule{Op::PLAY_ANEW, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, 1, INT32_MAX},
+     Rule{Op::NEXT, Level::GUEST, Arg::NUMBER, Needs::NOTHING, 1, INT32_MAX},
+@@ -299,10 +306,11 @@ inline constexpr std::array RULES{
+     Rule{Op::PROPOSAL, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, -INT32_MAX, INT32_MAX},
+     Rule{Op::FIND, Level::GUEST, Arg::WORDS, Needs::NOTHING},
+     Rule{Op::FIND_THERE, Level::REMOTE, Arg::WORDS, Needs::PLACE},
+-    Rule{Op::CARD_ART, Level::GUEST, Arg::NUMBER, Needs::NOTHING, 1, INT32_MAX},
++    Rule{Op::CARD_ART, Level::GUEST, Arg::NUMBER, Needs::NOTHING, 0, INT32_MAX}, // (0: what plays)
+ 
+     Rule{Op::METERS, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 0, INT32_MAX},
+     Rule{Op::LOOK, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 0, INT32_MAX},
++    Rule{Op::LIVE, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 0, INT32_MAX},
+     Rule{Op::TRY, Level::PICTURE, Arg::NAMED, Needs::NOTHING},
+     Rule{Op::TRY_SAVE, Level::PICTURE, Arg::NAMED, Needs::NOTHING},
+     Rule{Op::TRY_DROP, Level::PICTURE, Arg::NONE, Needs::NOTHING},
+@@ -333,7 +341,7 @@ inline constexpr std::array RULES{
+     Rule{Op::SPEAKERS_DO, Level::PICTURE, Arg::NAMED, Needs::NOTHING},
+ 
+     Rule{Op::PC, Level::ADMINISTER, Arg::NONE, Needs::NOTHING},
+-    Rule{Op::LOG, Level::ADMINISTER, Arg::NUMBER, Needs::NOTHING, 0, 1},
++    Rule{Op::LOG, Level::ADMINISTER, Arg::NUMBER, Needs::NOTHING, 0, INT32_MAX},
+     Rule{Op::REPORT, Level::ADMINISTER, Arg::NONE, Needs::NOTHING},
+     Rule{Op::REPORT_PART, Level::ADMINISTER, Arg::NUMBER, Needs::NOTHING, 0, 4096},
+     Rule{Op::PHONES, Level::ADMINISTER, Arg::NONE, Needs::NOTHING},
+@@ -515,6 +523,39 @@ inline std::optional<Order> ParseOrder(View message)
+   return order;
+ }
+ 
++//! What Op::LIVE asks for, in its number
++struct LiveAsk
++{
++  static constexpr int HISTOGRAM = 1, WAVE = 2, CHART = 4, COLOURS = 8, LAST = 16; //!< the graphs, as in Op::METERS
++  static constexpr uint32_t NUMBERS = (1u << 21) - 1; //!< those of what was measured, as a page has them: 1 to this
++  int graphs{0};
++  int size{0}; //!< of the picture: SMALL_WIDTHS, or HALF of the first one, for a line that is slow
++  static constexpr int HALF = 3;
++  bool before{false}; //!< that one too, without what is being tried
++  bool picture{false};
++  bool limits{false}; //!< and where it is at its limit
++  uint32_t has{0}; //!< the one that the page has; 0: none, or not all of this of it
++
++  explicit constexpr LiveAsk(int32_t number)
++    : graphs(number & 31),
++      size(number >> 5 & 3),
++      before(number & 1 << 7),
++      picture(number & 1 << 8),
++      limits(number & 1 << 9),
++      has(static_cast<uint32_t>(number) >> 10)
++  {
++  }
++  static constexpr uint32_t Told(uint64_t generation) { return generation ? static_cast<uint32_t>((generation - 1) % NUMBERS) + 1 : 0; }
++  /*!
++   * \brief The generation that the page has, when there is \p now; 0: none that can be told
++   */
++  constexpr uint64_t Has(uint64_t now) const
++  {
++    const uint64_t since = (Told(now) + uint64_t{NUMBERS} - has) % NUMBERS;
++    return has && since < now ? now - since : 0;
++  }
++};
++
+ //! What only asks how things are, or says again that a page looks at them: one that is left open does not keep the TV
+ //! awake
+ inline bool OnlyLooks(Op op)
+@@ -524,12 +565,13 @@ inline bool OnlyLooks(Op op)
+                              Op::SIGNAL, Op::PAST,   Op::PROFILES_OUT, Op::EQUALIZER,     Op::PC,   Op::LOG,
+                              Op::REPORT, Op::PHONES, Op::REPORT_PART,  Op::MOMENTS,
+                              Op::KEYS,   Op::PROJECTOR, Op::CALIBRATION, Op::CALIBRATION_HALF, Op::SCREEN,
+-                             Op::ROOM,   Op::HAND,   Op::HAND_LINES,   Op::METER,         Op::METER_REPORT};
++                             Op::ROOM,   Op::HAND,   Op::HAND_LINES,   Op::METER,         Op::METER_REPORT,
++                             Op::MORE_OF, Op::LIVE};
+   return std::ranges::find(LOOKS, op) != LOOKS.end();
+ }
+ 
+ //! All that a phone that came with a key may ask for (Level::RESCUE). What the order may say is still that of RULES
+-inline constexpr std::array BY_KEY{Op::SCREEN, Op::PICTURE_SAFE, Op::REPORT, Op::REPORT_PART, Op::MORE};
++inline constexpr std::array BY_KEY{Op::SCREEN, Op::PICTURE_SAFE, Op::REPORT, Op::REPORT_PART, Op::MORE, Op::MORE_OF};
+ 
+ inline bool May(Level level, Op op)
+ {
+diff --git a/xbmc/network/hadesweb/Parts.h b/xbmc/network/hadesweb/Parts.h
+index e86ce69591e9d31ff8339c20f2c5871b3df9a368..51155cb4fa4c4e8018adb4f9c40cb48ac8b57541 100644
+--- a/xbmc/network/hadesweb/Parts.h
++++ b/xbmc/network/hadesweb/Parts.h
+@@ -126,6 +126,9 @@ std::string CoverName(const CFileItem& item);
+ void Picture(const Order& order, const CAnswer& answer);
+ void TellPicture(const Tell& tell);
+ void StopPicture();
++//! What the analyser sees, once there is something newer than what the page has; or that there is nothing new, soon. Any
++//! thread, and none of them waits
++void Live(const LiveAsk& ask, const CAnswer& answer);
+ //! What was tried and undone, or the other way round
+ Result TryAgain(const std::string& id, const std::string& value);
+ //! Whether one of the two tries beside each other has that value, also the one that is not on now
+diff --git a/xbmc/network/hadesweb/Service.cpp b/xbmc/network/hadesweb/Service.cpp
+index 27ab69ee6672794cd84391f2b7721a735b1d35e3..c137f2c7388d00b03be89f88bdbdae129f0c957f 100644
+--- a/xbmc/network/hadesweb/Service.cpp
++++ b/xbmc/network/hadesweb/Service.cpp
+@@ -188,9 +188,12 @@ void CService::Looked(std::function<void(CChannel&, int64_t)> what)
+ 
+ void CService::Carry(uint64_t ticket, Level level, const Order& order)
+ {
+-  // (what an order changes is seen at once)
+-  m_busyUntil = Now() + BUSY_FOR_MS;
+-  m_lookAt = std::min(m_lookAt, Now() + LOOK_BUSY_MS / 2);
++  // (what an order changes is seen at once; what only looks changes nothing, and a page that is open looks all the time)
++  if (!OnlyLooks(order.op))
++  {
++    m_busyUntil = Now() + BUSY_FOR_MS;
++    m_lookAt = std::min(m_lookAt, Now() + LOOK_BUSY_MS / 2);
++  }
+   m_app.Carry(ticket, level, order);
+ }
+ 
+diff --git a/xbmc/network/hadesweb/WebFilm.cpp b/xbmc/network/hadesweb/WebFilm.cpp
+index a9ff83bacf98d92b6f7f0e108fdae6ea5fd16a37..045fd5e7bf0cc654bf42deb7ddb5ba30d08be18c 100644
+--- a/xbmc/network/hadesweb/WebFilm.cpp
++++ b/xbmc/network/hadesweb/WebFilm.cpp
+@@ -166,6 +166,8 @@ struct Search
+   bool none{false}; //!< there is no add-on for it
+   std::vector<Found> found;
+   int taking{-1};
++  int took{-1}; //!< the last one that was taken, and whether it is in the film now
++  bool good{false};
+ };
+ Search g_search;
+ 
+@@ -177,7 +179,7 @@ void SearchSubtitles(const CAnswer& answer)
+   // (each one asks every add-on again, and they ask the Internet: one at a time)
+   if (g_search.waiting > 0 && g_search.film == film && Clock() - g_search.since < SEARCH_MS)
+     return answer(Result::BUSY);
+-  g_search = {g_search.serial + 1, Clock(), film, 0, false, {}, -1};
++  g_search = {.serial = g_search.serial + 1, .since = Clock(), .film = film, .found = {}};
+   ADDON::VECADDONS services;
+   CServiceBroker::GetAddonMgr().GetAddons(services, ADDON::AddonType::SUBTITLE_MODULE);
+   g_search.none = services.empty();
+@@ -209,8 +211,12 @@ void TakeSubtitle(int which, const CAnswer& answer)
+       g_search.film != g_application.CurrentFileItem().GetPath())
+     return answer(Result::NOTHING);
+   g_search.taking = which;
++  g_search.took = -1;
++  // (it is asked of a site in the Internet, and that can take longer than a page waits for an answer: how it ended is said
++  // in what the phones are told, TellFilm())
++  answer(Result::DONE);
+   CServiceBroker::GetJobManager()->Submit(
+-      [item = g_search.found[which].item, answer, serial = g_search.serial, film = g_search.film]
++      [item = g_search.found[which].item, which, serial = g_search.serial, film = g_search.film]
+       {
+         CURL url(item->GetURL());
+         if (url.GetOption("action").empty())
+@@ -219,13 +225,16 @@ void TakeSubtitle(int which, const CAnswer& answer)
+         XFILE::CDirectory::GetDirectory(url.Get(), *items, "", XFILE::DIR_FLAG_DEFAULTS);
+         // (what plays is of the application: it may change while another thread reads what it is)
+         OnApplication(
+-            [serial, items, item, answer, film]
++            [serial, items, item, which, film]
+             {
+-              const auto done = [serial, answer](bool good)
++              const auto done = [serial, which](bool good)
+               {
+-                answer(good ? Result::DONE : Result::NOTHING);
+-                if (g_search.serial == serial)
+-                  g_search.taking = -1;
++                // (another one was taken meanwhile, or another search began)
++                if (g_search.serial != serial || g_search.taking != which)
++                  return;
++                g_search.taking = -1;
++                g_search.took = which;
++                g_search.good = good;
+               };
+               // (not for the next film, if this one ended meanwhile)
+               if (items->IsEmpty() || film != g_application.CurrentFileItem().GetPath())
+@@ -441,6 +450,11 @@ void TellFilm(const Tell& tell)
+       subs["none"] = true;
+     if (g_search.taking >= 0)
+       subs["taking"] = g_search.taking;
++    if (g_search.took >= 0)
++    {
++      subs["took"] = g_search.took;
++      subs["good"] = g_search.good;
++    }
+     CVariant found(CVariant::VariantTypeArray);
+     for (const Found& one : g_search.found)
+     {
+diff --git a/xbmc/network/hadesweb/WebLibrary.cpp b/xbmc/network/hadesweb/WebLibrary.cpp
+index b2b669fc5655d064ddc354359327233fcdc705d3..1d1009ecb99175dfb9b278cc90c63c94de8573ff 100644
+--- a/xbmc/network/hadesweb/WebLibrary.cpp
++++ b/xbmc/network/hadesweb/WebLibrary.cpp
+@@ -23,6 +23,7 @@
+ #include "favourites/FavouritesService.h"
+ #include "favourites/FavouritesURL.h"
+ #include "filesystem/Directory.h"
++#include "filesystem/File.h"
+ #include "guilib/GUIBaseContainer.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIControlGroup.h"
+@@ -53,6 +54,7 @@
+ #include <algorithm>
+ #include <map>
+ #include <memory>
++#include <mutex>
+ #include <set>
+ #include <string>
+ #include <unordered_map>
+@@ -111,6 +113,12 @@ int Number(const Item& item)
+   return g_last;
+ }
+ 
++//! What is being watched. It is told without a number: with one it would take the place of the same film in the lists
++Item Playing()
++{
++  return Player()->IsPlaying() ? std::make_shared<CFileItem>(g_application.CurrentFileItem()) : nullptr;
++}
++
+ Item Of(int number)
+ {
+   const auto it = g_items.find(number);
+@@ -156,6 +164,62 @@ Bytes Jpeg(CTexture& texture, uint32_t width)
+   return made ? Bytes(data, data + size) : Bytes();
+ }
+ 
++/*!
++ * \brief The file that Kodi keeps of a picture, on a thread that may wait for the disk
++ *
++ * One that it does not have yet comes from wherever it is, which can take as long as a server in the Internet wants: that is
++ * done apart, once for all who ask, and whoever asks is told to come back (Result::BUSY).
++ * \return the file; or none, and why
++ */
++std::mutex g_artLock;
++std::set<std::string> g_coming;
++std::map<std::string, int64_t> g_missing; //!< those that could not be had, and when that was
++constexpr int64_t MISSING_MS = 5 * 60 * 1000; //!< before another try
++constexpr size_t MOST_MISSING = 500;
++
++std::string Kept(const std::string& art, Result& why)
++{
++  why = Result::NOTHING;
++  if (art.empty())
++    return "";
++  const auto cache = CServiceBroker::GetTextureCache();
++  bool mayBeOld = false;
++  const std::string kept = cache->CheckCachedImage(art, mayBeOld);
++  if (!kept.empty() && XFILE::CFile::Exists(kept))
++  {
++    // (as Kodi does with its own: this one now, and if the file that it is of has changed, the new one the next time)
++    if (mayBeOld)
++      cache->BackgroundCacheImage(art);
++    return kept;
++  }
++  {
++    const std::lock_guard lock(g_artLock);
++    if (const auto it = g_missing.find(art); it != g_missing.end())
++    {
++      if (Clock() - it->second < MISSING_MS)
++        return "";
++      g_missing.erase(it);
++    }
++    why = Result::BUSY;
++    if (!g_coming.insert(art).second)
++      return "";
++  }
++  CServiceBroker::GetJobManager()->Submit(
++      [art, cache]
++      {
++        const bool good = !cache->CacheImage(art).empty();
++        const std::lock_guard lock(g_artLock);
++        g_coming.erase(art);
++        if (good)
++          return;
++        if (g_missing.size() >= MOST_MISSING)
++          g_missing.clear();
++        g_missing[art] = Clock();
++      },
++      CJob::PRIORITY_FETCH);
++  return "";
++}
++
+ //! A large one goes in parts
+ void Say(Bytes&& image, const CAnswer& answer)
+ {
+@@ -188,10 +252,9 @@ std::string Story(std::string text)
+   return text;
+ }
+ 
+-CVariant Brief(const Item& item)
++CVariant About(const Item& item)
+ {
+   CVariant out(CVariant::VariantTypeObject);
+-  out["id"] = Number(item);
+   out["t"] = Title(*item);
+   if (item->IsFolder())
+     out["dir"] = true;
+@@ -219,9 +282,16 @@ CVariant Brief(const Item& item)
+   return out;
+ }
+ 
+-CVariant Card(const Item& item)
++CVariant Brief(const Item& item)
++{
++  CVariant out = About(item);
++  out["id"] = Number(item);
++  return out;
++}
++
++CVariant Card(const Item& item, bool numbered)
+ {
+-  CVariant out = Brief(item);
++  CVariant out = numbered ? Brief(item) : About(item);
+   if (item->HasVideoInfoTag())
+   {
+     const CVideoInfoTag& tag = *item->GetVideoInfoTag();
+@@ -636,10 +706,13 @@ void GivePicture(const CFileItem& item, bool wide, uint32_t most, const CAnswer&
+         // (a list of the library comes without its pictures: whoever draws one looks for them)
+         if (Art(*one, wide).empty() && one->HasVideoInfoTag() && one->GetVideoInfoTag()->m_iDbId > 0)
+           CVideoThumbLoader().FillLibraryArt(*one);
+-        const std::string art = Art(*one, wide);
+-        const std::string cached = art.empty() ? "" : CServiceBroker::GetTextureCache()->CacheImage(art);
+-        const auto texture = cached.empty() ? nullptr : CTexture::LoadFromFile(cached, most, most * 3 / 2, CAspectRatio::KEEP);
+-        Say(texture ? Jpeg(*texture, most) : Bytes(), answer);
++        Result why = Result::NOTHING;
++        const std::string kept = Kept(Art(*one, wide), why);
++        if (kept.empty())
++          return answer(why);
++        const auto texture = CTexture::LoadFromFile(kept, most, most * 3 / 2, CAspectRatio::KEEP);
++        Bytes image = texture ? Jpeg(*texture, most) : Bytes();
++        image.empty() ? answer(Result::NOTHING) : Say(std::move(image), answer);
+       },
+       CJob::PRIORITY_NORMAL);
+ }
+@@ -723,7 +796,8 @@ void Library(const Order& order, const CAnswer& answer)
+     default:
+       break;
+   }
+-  const Item item = Of(order.number);
++  // (the rule of each order says which ones may be of what plays)
++  const Item item = order.number ? Of(order.number) : Playing();
+   if (!item)
+     return answer(Result::NOTHING);
+   switch (order.op)
+@@ -731,7 +805,7 @@ void Library(const Order& order, const CAnswer& answer)
+     case Op::ART:
+       return GivePicture(*item, true, 720, answer);
+     case Op::CARD:
+-      return answer(Card(item));
++      return answer(Card(item, order.number != 0));
+     case Op::CARD_ART:
+       return GivePicture(*item, true, 1080, answer);
+     case Op::PLAY:
+diff --git a/xbmc/network/hadesweb/WebPc.cpp b/xbmc/network/hadesweb/WebPc.cpp
+index 46e69d925852ecfb9fa9c4758000dc1e5295ca21..51cac3b18a918ad8090557ec06278440e7e6554b 100644
+--- a/xbmc/network/hadesweb/WebPc.cpp
++++ b/xbmc/network/hadesweb/WebPc.cpp
+@@ -278,12 +278,32 @@ void State(const CAnswer& answer)
+ 
+ // ---------------------------------------------------------------------------------- the log and the report
+ 
+-void Log(bool all, const CAnswer& answer)
++//! What tells one state of the log from another: 2 to 2^30 - 1 (1: a page that has none of it yet)
++int LogMark(const std::string& log)
++{
++  struct stat now{};
++  if (stat(log.c_str(), &now) != 0)
++    return 2;
++  const uint64_t mark = static_cast<uint64_t>(now.st_size) * 31 + static_cast<uint64_t>(now.st_ino);
++  return static_cast<int>(mark % ((1u << 30) - 2)) + 2;
++}
++
++/*!
++ * \brief The log. \p has 0: as it is now; else a page follows it, and has the one with that mark: Result::NOTHING while it is
++ *        the same, and then the mark of the new one, in a line of its own before it
++ *
++ * All of it goes through the filter each time, and not only what is new: the filter takes out names that it learns from
++ * what was said before.
++ */
++void Log(bool all, int has, const CAnswer& answer)
+ {
+   InBackground(
+-      [all, answer]
++      [all, has, answer]
+       {
+         const std::string log = CSpecialProtocol::TranslatePath("special://logpath/kodi.log");
++        const int mark = has ? LogMark(log) : 0;
++        if (has && mark == has)
++          return answer(Result::NOTHING);
+         // (Kodi's own folder: it has no quotes, and nothing else goes in the command)
+         if (access(FILTER, R_OK) != 0 || log.find('\'') != std::string::npos)
+           return answer(Result::NOTHING);
+@@ -292,12 +312,14 @@ void Log(bool all, const CAnswer& answer)
+                                   "'^[^ ]+ [^ ]+ T:[0-9]+ +(error|critical|fatal|warning) <' '" +
+                                   log + "' | tail -n 600; }";
+         std::string text;
+-        const int status = Run((all ? kodi : wrong) + " 2>/dev/null | /bin/sh " + FILTER + " 2>/dev/null", text,
+-                               CChannel::MOST_DATA);
++        // (what plays goes before who reads it as it is written)
++        const int status = Run((all ? kodi : wrong) + " 2>/dev/null | " + (has ? "nice -n 15 " : "") + "/bin/sh " + FILTER +
++                                   " 2>/dev/null",
++                               text, CChannel::MOST_DATA - 16);
+         // (cut short: the filter failed, and what it left is not whole)
+         if (status != 0)
+           return answer(Result::NOTHING);
+-        answer.Data(std::move(text));
++        answer.Data(has ? std::to_string(mark) + "\n" + text : std::move(text));
+       });
+ }
+ 
+@@ -559,7 +581,7 @@ void Pc(const Order& order, const CAnswer& answer)
+     case Op::PC:
+       return State(answer);
+     case Op::LOG:
+-      return Log(order.number != 0, answer);
++      return Log(order.number & 1, order.number >> 1, answer);
+     case Op::REPORT:
+       return MakeReport(answer);
+     case Op::REPORT_PART:
+diff --git a/xbmc/network/hadesweb/WebPicture.cpp b/xbmc/network/hadesweb/WebPicture.cpp
+index 00c654e53c61131e2943600b5fa37bdeca7341dc..903700f3fcd15dcea712c1f2ed8f2c0d384df5b4 100644
+--- a/xbmc/network/hadesweb/WebPicture.cpp
++++ b/xbmc/network/hadesweb/WebPicture.cpp
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "FileItem.h"
++#include "Live.h"
+ #include "Parts.h"
+ #include "ServiceBroker.h"
+ #include "application/Application.h"
+@@ -40,12 +41,15 @@
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
+ #endif
+ #ifdef HAVE_GBM
++#include "utils/DisplayInfo.h"
+ #include "windowing/gbm/WinSystemGbm.h"
+ #endif
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <cmath>
++#include <functional>
+ #include <map>
+ #include <memory>
+ #include <mutex>
+@@ -686,12 +690,12 @@ CVariant Past(int from)
+   return out;
+ }
+ 
+-std::string Coded(const std::vector<uint8_t>& bytes, size_t from = 0, size_t count = std::string::npos)
++std::string Coded(View bytes)
+ {
+-  from = std::min(from, bytes.size());
+-  count = std::min(count, bytes.size() - from);
+-  return Base64::Encode(reinterpret_cast<const char*>(bytes.data()) + from, static_cast<unsigned int>(count));
++  return Base64::Encode(reinterpret_cast<const char*>(bytes.data()), static_cast<unsigned int>(bytes.size()));
+ }
++//! Where the bytes of a graph go: in what is told, as text (Meters()), or after it (CLive)
++using PutGraph = std::function<void(CVariant& in, const char* name, View bytes)>;
+ 
+ CVariant Numbers(const HADES_SCOPES::Signal& signal, const HADES_SCOPES::Stats& s)
+ {
+@@ -719,32 +723,24 @@ CVariant Numbers(const HADES_SCOPES::Signal& signal, const HADES_SCOPES::Stats&
+   return out;
+ }
+ 
+-CVariant Meters(int which)
++//! The light of the last pictures costs the film nothing, so it goes on while the analyser rests; one that has none of
++//! them yet gets all that there are, and then only those since the time before
++void LastOnes(CVariant& out, bool all, const PutGraph& put)
++{
++  HADES_SCOPES::AskLastPictures();
++  double from = 0.0;
++  std::vector<uint8_t> last;
++  if (!HADES_SCOPES::TakeLastPictures(all ? HADES_SCOPES::CLastPictures::SECONDS : 1.5, from, last))
++    return;
++  out["last"]["s"] = from;
++  put(out["last"], "f", last);
++}
++
++//! What was measured, and the graphs that are wanted
++void Figures(CVariant& out, const HADES_SCOPES::Afar& afar, int which, const PutGraph& put)
+ {
+   using namespace HADES_SCOPES;
+-  Afar afar;
+-  CVariant out(CVariant::VariantTypeObject);
+-  const auto has = static_cast<uint64_t>(which >> 8);
+-  // (the light of the last pictures costs the film nothing, so it goes on while the analyser rests; one that has none of
+-  // them yet gets all that there are, and then only those since the time before)
+-  if (which & 16)
+-  {
+-    AskLastPictures();
+-    double from = 0.0;
+-    std::vector<uint8_t> last;
+-    if (TakeLastPictures(has ? 1.5 : CLastPictures::SECONDS, from, last))
+-    {
+-      out["last"]["s"] = from;
+-      out["last"]["f"] = Coded(last);
+-    }
+-  }
+-  if (!TakeAfar(afar, has))
+-  {
+-    out["g"] = static_cast<int64_t>(has);
+-    return out;
+-  }
+   const Shown& s = afar.shown;
+-  out["g"] = static_cast<int64_t>(afar.generation & 0x7FFFFF);
+   out["state"] = s.state == State::MEASURED     ? "on"
+                  : s.state == State::NO_COMPUTE ? "nogl"
+                  : s.state == State::OWN_PLANE  ? "plane"
+@@ -756,7 +752,7 @@ CVariant Meters(int which)
+   const auto& cache = CServiceBroker::GetDataCacheCore();
+   out["lost"] = cache.GetVideoDropped() + cache.GetVideoSkipped();
+   if (s.state != State::MEASURED)
+-    return out;
++    return;
+   out["out"] = Numbers(s.output, s.outStats);
+   // (of the picture, what the film has detail in that goes out as one light: only where the film was measured)
+   if (s.lostPercent >= 0.0)
+@@ -804,9 +800,9 @@ CVariant Meters(int which)
+   out["at"] = std::move(place);
+   if (which & 1)
+   {
+-    out["hist"] = Coded(afar.numbers.histogram);
++    put(out, "hist", afar.numbers.histogram);
+     if (!afar.numbers.histogramIn.empty())
+-      out["histin"] = Coded(afar.numbers.histogramIn);
++      put(out, "histin", afar.numbers.histogramIn);
+     CVariant curve(CVariant::VariantTypeArray);
+     for (const auto& [in, to] : afar.numbers.curve)
+     {
+@@ -818,13 +814,32 @@ CVariant Meters(int which)
+     if (!curve.empty())
+       out["curve"] = std::move(curve);
+   }
+-  constexpr size_t PLANE = static_cast<size_t>(NUMBER_COLUMNS) * NUMBER_LEVELS / 2;
++  const View wave(afar.numbers.wave);
++  const size_t plane = std::min(wave.size(), static_cast<size_t>(NUMBER_COLUMNS) * NUMBER_LEVELS / 2);
+   if (which & 8)
+-    out["rgb"] = Coded(afar.numbers.wave, PLANE);
+-  else if (which & 2)
+-    out["wave"] = Coded(afar.numbers.wave, 0, PLANE);
++    put(out, "rgb", wave.subspan(plane));
++  if (which & 2)
++    put(out, "wave", wave.first(plane));
+   if (which & 4)
+-    out["chart"] = Coded(afar.numbers.chart);
++    put(out, "chart", afar.numbers.chart);
++}
++
++/*!
++ * \brief The same twice a second, and only when it is asked for: what the pages of 3.0 do, of which there may be one open while
++ *        Kodi starts with this (Op::METERS, and Op::LOOK below). A page of now asks for Op::LIVE
++ */
++CVariant Meters(int which)
++{
++  const PutGraph put = [](CVariant& in, const char* name, View bytes) { in[name] = Coded(bytes); };
++  CVariant out(CVariant::VariantTypeObject);
++  const auto has = static_cast<uint64_t>(which >> 8);
++  if (which & 16)
++    LastOnes(out, !has, put);
++  HADES_SCOPES::Afar afar;
++  const bool newer = HADES_SCOPES::TakeAfar(afar, has);
++  out["g"] = static_cast<int64_t>(newer ? afar.generation & 0x7FFFFF : has);
++  if (newer)
++    Figures(out, afar, which, put);
+   return out;
+ }
+ 
+@@ -917,6 +932,48 @@ void Look(int which, const CAnswer& answer)
+ 
+ // ---------------------------------------------------------------------------------- the signal
+ 
++#ifdef HAVE_GBM
++//! Each format of HDR, whether the display says that it takes it, and what there is to say of it: a code that the page has in
++//! words (f.dv.*, format.*), or none
++CVariant FormatsTaken(const KODI::UTILS::CDisplayInfo& display)
++{
++  CVariant out(CVariant::VariantTypeArray);
++  const auto add = [&out](const char* format, bool takes, const char* why = "")
++  {
++    CVariant one(CVariant::VariantTypeArray);
++    one.push_back(format);
++    one.push_back(takes);
++    one.push_back(why);
++    out.push_back(std::move(one));
++  };
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  const bool standard = display.SupportsStandardDolbyVision(), low = display.SupportsLowLatencyDolbyVision();
++  const char* none = display.DolbyVisionBlockInvalid() ? "invalid"
++                     : display.SupportsDolbyVision()   ? ""
++                     : display.EdidMissingBlocks() || display.BaseBlockCopy() ? "edidpart"
++                                                                              : "nodv";
++  add("dv.std", standard,
++      standard                                  ? display.SupportsStandardDolbyVision2160p60() ? "" : "rate"
++      : display.SupportsLegacyDolbyVisionOnly() ? "legacy"
++                                                : none);
++  add("dv.ll", low,
++      !low                                                                        ? none
++      : !settings->GetBool(CSettings::SETTING_VIDEOSCREEN_HADESDVLOWLATENCY)      ? "off"
++      : standard && !settings->GetBool(CSettings::SETTING_VIDEOSCREEN_HADESDVLLALWAYS) ? "std"
++      : display.SupportsLowLatencyDolbyVision2160p60()                            ? ""
++                                                                                  : "rate");
++  if (display.SupportsHdmi14bDolbyVision())
++    add("dv.old", true,
++        !settings->GetBool(CSettings::SETTING_VIDEOSCREEN_HADESDVHDMI14B) ? "off"
++        : display.SupportsHdmi14bDolbyVision2160p60()                     ? ""
++                                                                          : "rate");
++  add("hdr10plus", display.SupportsHDR10Plus());
++  add("hdr10", display.SupportsHDRStaticMetadataType1() && display.SupportsEOTF(KODI::UTILS::Eotf::PQ));
++  add("hlg", display.SupportsHDRStaticMetadataType1() && display.SupportsEOTF(KODI::UTILS::Eotf::HLG));
++  return out;
++}
++#endif
++
+ CVariant Signal()
+ {
+   using namespace KODI::UTILS::PLAYERINFO;
+@@ -950,8 +1007,11 @@ CVariant Signal()
+ #ifdef HAVE_GBM
+   if (const auto* gbm = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbm*>(CServiceBroker::GetWinSystem()))
+     if (const auto display = gbm->DeclaredDisplay())
++    {
+       out["edid"] = StringUtils::ToHexadecimal(
+           std::string_view(reinterpret_cast<const char*>(display->Edid().data()), display->Edid().size()));
++      out["formats"] = FormatsTaken(*display);
++    }
+ #endif
+   return out;
+ }
+@@ -1035,8 +1095,143 @@ bool Measure()
+   Watch();
+   return true;
+ }
++
++// ---------------------------------------------------------------------------------- the analyser as it goes
++
++//! Half as wide and as high: a fourth of its size, for a line where the other one takes long
++HADES_SCOPES::SmallPicture Half(const HADES_SCOPES::SmallPicture& whole)
++{
++  HADES_SCOPES::SmallPicture out{whole.width / 2, whole.height / 2, {}};
++  out.pixels.resize(static_cast<size_t>(out.width) * out.height);
++  for (int y = 0; y < out.height; ++y)
++  {
++    const uint32_t* above = whole.pixels.data() + static_cast<size_t>(2 * y) * whole.width;
++    const uint32_t* below = above + whole.width;
++    uint32_t* to = out.pixels.data() + static_cast<size_t>(y) * out.width;
++    for (int x = 0; x < out.width; ++x, above += 2, below += 2)
++      for (int shift = 0; shift < 32; shift += 8)
++      {
++        const auto part = [shift](uint32_t p) { return p >> shift & 0xFF; };
++        to[x] |= (part(above[0]) + part(above[1]) + part(below[0]) + part(below[1]) + 2) / 4 << shift;
++      }
++  }
++  return out;
++}
++
++//! What the analyser of the player sees, for who follows it (Live.h): its thread, but for Off()
++class CAnalyser : public ILiveSource
++{
++public:
++  void Begin() override
++  {
++    m_afar = {};
++    m_picture = {};
++    m_images = {};
++    m_is = Plays::NOT_KNOWN;
++    m_on = true;
++  }
++  void Keep() override
++  {
++    // (whether a video plays, and the analyser itself, are of that thread; nobody waits for it)
++    OnApplication(
++        [this]
++        {
++          if (m_on)
++            m_is = Measure() ? Plays::VIDEO : Plays::NOTHING;
++        });
++  }
++  //! The application thread: what it asked of it and has not been done yet, is not
++  void Off() { m_on = false; }
++  void Want(int size) override { HADES_SCOPES::AskPicture(size == LiveAsk::HALF ? 0 : static_cast<size_t>(size)); }
++  Plays Is() override { return m_is; }
++  Now Take(bool picture) override
++  {
++    const uint64_t before = m_afar.generation;
++    HADES_SCOPES::TakeAfar(m_afar, before);
++    // (it was closed, and began again)
++    if (m_afar.generation < before)
++      m_picture = {};
++    if (picture && HADES_SCOPES::TakePicture(m_picture, m_picture.generation))
++    {
++      m_images = {};
++      // (there was another one between the two: the numbers are those of the picture)
++      if (m_picture.generation != m_afar.generation)
++        HADES_SCOPES::TakeAfar(m_afar, m_afar.generation);
++    }
++    return {m_afar.generation, m_picture.generation};
++  }
++  Told Tell(const LiveAsk& ask, bool newer, bool picture) override
++  {
++    Told told;
++    CVariant out(CVariant::VariantTypeObject);
++    if (ask.graphs & LiveAsk::LAST)
++      LastOnes(out, !ask.has,
++               [this, &told](CVariant&, const char*, View bytes)
++               {
++                 m_last.assign(bytes.begin(), bytes.end()); // (they are nobody's when it returns)
++                 told.parts.push_back({"last", m_last});
++               });
++    if (newer)
++    {
++      Figures(out, m_afar, ask.graphs, [&told](CVariant&, const char* name, View bytes) { told.parts.push_back({name, bytes}); });
++      if (picture && m_afar.shown.state == HADES_SCOPES::State::MEASURED)
++        AddPicture(out, ask, told);
++    }
++    told.said = Json(out);
++    return told;
++  }
++
++private:
++  const Bytes& Image(bool before, bool half)
++  {
++    Bytes& image = m_images[before][half];
++    if (const auto& small = before ? m_picture.before : m_picture.now; image.empty() && !small.pixels.empty())
++      image = half ? Jpeg(Half(small)) : Jpeg(small);
++    return image;
++  }
++  void AddPicture(CVariant& out, const LiveAsk& ask, Told& told)
++  {
++    const bool half = ask.size == LiveAsk::HALF;
++    const Bytes& image = Image(false, half);
++    if (image.empty())
++      return;
++    told.parts.push_back({"look", image});
++    if (ask.before)
++      if (const Bytes& was = Image(true, half); !was.empty())
++        told.parts.push_back({"was", was});
++    if (!ask.limits || m_picture.clipped.empty())
++      return;
++    // (where it is at its limit, and from which row to which, in parts of its height: ClipNumbers())
++    CVariant rows(CVariant::VariantTypeArray);
++    for (const float row : m_picture.rows)
++      rows.push_back(std::round(static_cast<double>(row) * 65535.0) / 65535.0);
++    out["rows"] = std::move(rows);
++    told.parts.push_back({"cells", m_picture.clipped});
++  }
++
++  std::atomic<Plays> m_is{Plays::NOT_KNOWN};
++  std::atomic<bool> m_on{false};
++  HADES_SCOPES::Afar m_afar;
++  HADES_SCOPES::AfarPicture m_picture;
++  std::array<std::array<Bytes, 2>, 2> m_images; //!< made of it: [before][half]
++  std::vector<uint8_t> m_last;
++};
++CAnalyser g_analyser;
++CLive g_live(g_analyser);
+ } // namespace
+ 
++void Live(const LiveAsk& ask, const CAnswer& answer)
++{
++  g_live.Ask(ask,
++             [answer](Result result, Bytes&& given)
++             {
++               if (result == Result::DONE)
++                 answer.Data(std::string(given.begin(), given.end()));
++               else
++                 answer(result);
++             });
++}
++
+ Result TryAgain(const std::string& id, const std::string& value)
+ {
+   const auto number = Whole(value);
+@@ -1159,6 +1354,8 @@ void StopPicture()
+   if (g_held)
+     TRIAL::Hold(false);
+   EndTrial("Hades in the browser is off");
++  g_live.Stop(); // (before what it looks at)
++  g_analyser.Off();
+   HADES_SCOPES::CloseAfar();
+   if (g_watch)
+     g_watch->Stop(true);

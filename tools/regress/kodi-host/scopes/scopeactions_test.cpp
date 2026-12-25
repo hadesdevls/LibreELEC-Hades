@@ -178,11 +178,15 @@ struct Drawer
   void Stop() { ++env.stops; }
 };
 struct Cadence {};
+//! (3.0.1: that the analyser was used once is noted in a file)
+constexpr const char* USED_FILE = "used";
 struct Service
 {
+  std::atomic<bool> used{false};
   bool open = false, saidLate = false, failed = false;
   std::string why, contexts;
-  int gpuSum = 0, cpuSum = 0, timed = 0, back = 0;
+  int gpuSum = 0, withFrameSum = 0, cpuSum = 0, timed = 0, back = 0;
+  int64_t passAt = 0;
   Cadence cadence;
   Drawer drawer;
 };
@@ -201,6 +205,15 @@ bool Take(Shown& shown, uint64_t generation)
 const int LOGINFO = 0;
 struct CLog { template <typename... Args> static void Log(int, const char*, Args...) {} };
 } // namespace HADES_SCOPES
+namespace XFILE
+{
+struct CFile
+{
+  static bool Exists(const std::string&) { return false; }
+  bool OpenForWrite(const std::string&, bool) { return true; }
+  void Close() {}
+};
+} // namespace XFILE
 using namespace HADES_SCOPES;
 
 Services* Settings() { return &services; }
@@ -253,6 +266,7 @@ public:
   struct Picture { struct { void reset() {} } texture; } m_film, m_display, m_moved, m_stay, m_wave, m_cells, m_frame,
       m_filmPeak, m_displayPeak, m_average, m_marks, m_arrow, m_dot;
   std::pair<int, int> m_frameSize;
+  uint64_t m_wholeSerial = 0;
   Shown m_shown;
   std::map<std::string, std::string> props;
   struct Value

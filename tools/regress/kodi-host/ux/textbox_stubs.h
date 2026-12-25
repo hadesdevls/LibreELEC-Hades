@@ -44,7 +44,9 @@ public:
   int GetSenderId() const { return m_sender; }
   int GetControlId() const { return m_control; }
   int GetParam1() const { return m_param1; }
-  std::string GetLabel() const { return {}; }
+  void SetLabel(const std::string& label) { m_label = label; }
+  std::string GetLabel() const { return m_label; }
+  std::string m_label;
   int m_message, m_sender, m_control, m_param1, m_param2;
 };
 
@@ -145,7 +147,11 @@ class CGUITextLayout
 public:
   CGUITextLayout(CGUIFont* font, bool) : m_font(font) {}
   bool Update(const std::string& text, float);
-  void Reset() { m_last = "\x01"; }
+  void Reset()
+  {
+    m_lines.clear();
+    m_last = "\x01";
+  }
   void SetMonoFont(CGUIFont*) {}
   void UseMonoFont(bool) {}
   std::string GetText() const { return m_last; }

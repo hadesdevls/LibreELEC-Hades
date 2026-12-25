@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Sun, 20 Dec 2026 22:01:31 +0000
+Subject: [PATCH] [video] Remove episode unique IDs that JSON-RPC sets to null
+
+VideoLibrary.SetEpisodeDetails accepts {"uniqueid": {"imdb": null}} and
+returns OK, but the ID stays: SetDetailsForEpisode only adds or updates
+unique IDs. That is on purpose since #19527 (for #17444), as the thumb
+extractor saves back an episode loaded for a listing, which holds only
+its default ID.
+
+Replace an episode's unique IDs only when the edit changed them, as
+UpdateDetailsForMovie does.
+
+Fixes #31475
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 9cb5dd31e88dea2fa88f20ffd85abaf2cd33dbec)
+---
+ xbmc/interfaces/json-rpc/VideoLibrary.cpp |  2 +-
+ xbmc/video/VideoDatabase.cpp              | 10 +++--
+ xbmc/video/VideoDatabase.h                |  3 +-
+ xbmc/video/test/TestVideoDatabase.cpp     | 49 +++++++++++++++++++++++
+ 4 files changed, 59 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/interfaces/json-rpc/VideoLibrary.cpp b/xbmc/interfaces/json-rpc/VideoLibrary.cpp
+index 88e14c8b0901040b7389ed6172c206f408426c12..c82878605ecb550153c1b5d8d61863137dce3d7a 100644
+--- a/xbmc/interfaces/json-rpc/VideoLibrary.cpp
++++ b/xbmc/interfaces/json-rpc/VideoLibrary.cpp
+@@ -824,7 +824,7 @@ JSONRPC_STATUS CVideoLibrary::SetEpisodeDetails(const std::string &method, ITran
+   std::set<std::string, std::less<>> updatedDetails;
+   UpdateVideoTag(parameterObject, infos, artwork, removedArtwork, updatedDetails);
+ 
+-  if (videodatabase.SetDetailsForEpisode(infos, artwork, tvshowid, id) <= 0)
++  if (videodatabase.SetDetailsForEpisode(infos, artwork, tvshowid, id, updatedDetails) <= 0)
+     return InternalError;
+ 
+   if (!videodatabase.RemoveArtForItem(infos.m_iDbId, MediaTypeEpisode, removedArtwork))
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index 0f3845d615c25beaa31a222754214013dbf196e3..f7a312f1a448b5f528ad43d00fe32c08ba488416 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -3299,7 +3299,8 @@ bool CVideoDatabase::DeleteFile(int idFile)
+ int CVideoDatabase::SetDetailsForEpisode(CVideoInfoTag& details,
+                                          const KODI::ART::Artwork& artwork,
+                                          int idShow,
+-                                         int idEpisode /* = -1 */)
++                                         int idEpisode /* = -1 */,
++                                         const std::set<std::string, std::less<>>& updatedDetails)
+ {
+   const auto filePath = details.GetPath();
+   const bool inTransaction{m_pDB->in_transaction()};
+@@ -3339,8 +3340,11 @@ int CVideoDatabase::SetDetailsForEpisode(CVideoInfoTag& details,
+     // add ratings
+     details.m_iIdRating = AddRatings(idEpisode, MediaTypeEpisode, details.m_ratings, details.GetDefaultRating());
+ 
+-    // add unique ids
+-    details.m_iIdUniqueID = AddUniqueIDs(idEpisode, MediaTypeEpisode, details);
++    // add unique ids; other callers may hold a tag loaded with only the default one
++    if (updatedDetails.contains("uniqueid"))
++      details.m_iIdUniqueID = UpdateUniqueIDs(idEpisode, MediaTypeEpisode, details);
++    else
++      details.m_iIdUniqueID = AddUniqueIDs(idEpisode, MediaTypeEpisode, details);
+ 
+     if (details.HasStreamDetails() &&
+         !SetStreamDetailsForFileId(details.m_streamDetails, GetAndFillFileId(details)))
+diff --git a/xbmc/video/VideoDatabase.h b/xbmc/video/VideoDatabase.h
+index ab27454d1ea5438c3ee0104c9b793c2522388662..828262a677f9dabb02529c339b71d2a7c78946f0 100644
+--- a/xbmc/video/VideoDatabase.h
++++ b/xbmc/video/VideoDatabase.h
+@@ -366,7 +366,8 @@ public:
+   int SetDetailsForEpisode(CVideoInfoTag& details,
+                            const KODI::ART::Artwork& artwork,
+                            int idShow,
+-                           int idEpisode = -1);
++                           int idEpisode = -1,
++                           const std::set<std::string, std::less<>>& updatedDetails = {});
+ 
+   /*!
+    * @brief The FileInfo structure represents a DB record of the files table.
+diff --git a/xbmc/video/test/TestVideoDatabase.cpp b/xbmc/video/test/TestVideoDatabase.cpp
+index 59349417de5bc727fbe262c4fef4e7b8d9ca8bfd..c795c2a835212c28344a40562e176305b79ddd31 100644
+--- a/xbmc/video/test/TestVideoDatabase.cpp
++++ b/xbmc/video/test/TestVideoDatabase.cpp
+@@ -2485,6 +2485,55 @@ TEST_F(TestVideoDatabase, ARefreshAddsTheExtrasOfAnUnchangedFolder)
+   XFILE::CDirectory::RemoveRecursive(elsewhere);
+ }
+ 
++TEST_F(TestVideoDatabase, SavingAnEpisodeLoadedWithoutItsUniqueIdsKeepsThem)
++{
++  const int idShow{AddTvShow("/shows/Show/")};
++  ASSERT_GT(idShow, 0);
++  CVideoInfoTag tag{Tag("/shows/Show/Show S01E01.mkv")};
++  tag.m_iSeason = 1;
++  tag.m_iEpisode = 1;
++  tag.SetUniqueID("100", "tmdb", true);
++  tag.SetUniqueID("tt1", "imdb");
++  const int idEpisode{m_db.SetDetailsForEpisode(tag, KODI::ART::Artwork{}, idShow)};
++  ASSERT_GT(idEpisode, 0);
++
++  // Loaded as for a listing, which the thumb extractor saves back
++  CVideoInfoTag listed;
++  ASSERT_TRUE(m_db.GetEpisodeInfo("", listed, idEpisode, VideoDbDetailsNone));
++  ASSERT_EQ(1u, listed.GetUniqueIDs().size());
++  ASSERT_GT(m_db.SetDetailsForEpisode(listed, KODI::ART::Artwork{}, idShow, idEpisode), 0);
++
++  CVideoInfoTag stored;
++  ASSERT_TRUE(m_db.GetEpisodeInfo("", stored, idEpisode));
++  EXPECT_EQ("tt1", stored.GetUniqueID("imdb"));
++  EXPECT_EQ("100", stored.GetUniqueID());
++}
++
++TEST_F(TestVideoDatabase, AUniqueIdTakenOutOfAnEpisodeIsRemoved)
++{
++  const int idShow{AddTvShow("/shows/Show/")};
++  ASSERT_GT(idShow, 0);
++  CVideoInfoTag tag{Tag("/shows/Show/Show S01E01.mkv")};
++  tag.m_iSeason = 1;
++  tag.m_iEpisode = 1;
++  tag.SetUniqueID("100", "tmdb", true);
++  tag.SetUniqueID("tt1", "imdb");
++  const int idEpisode{m_db.SetDetailsForEpisode(tag, KODI::ART::Artwork{}, idShow)};
++  ASSERT_GT(idEpisode, 0);
++
++  // As VideoLibrary.SetEpisodeDetails does with an id of null
++  CVideoInfoTag changed;
++  ASSERT_TRUE(m_db.GetEpisodeInfo("", changed, idEpisode));
++  changed.RemoveUniqueID("imdb");
++  ASSERT_GT(m_db.SetDetailsForEpisode(changed, KODI::ART::Artwork{}, idShow, idEpisode, {"uniqueid"}),
++            0);
++
++  CVideoInfoTag stored;
++  ASSERT_TRUE(m_db.GetEpisodeInfo("", stored, idEpisode));
++  EXPECT_EQ("", stored.GetUniqueID("imdb"));
++  EXPECT_EQ("100", stored.GetUniqueID());
++}
++
+ TEST_F(TestVideoDatabase, AMusicVideoAlbumListingIsNotDuplicatedWhenRepeated)
+ {
+   CVideoInfoTag tag{Tag("/musicvideos/Song.mkv")};

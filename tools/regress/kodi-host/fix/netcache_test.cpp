@@ -531,7 +531,7 @@ Layout MakeLayout(const std::vector<TrackSpec>& specs, double duration, bool moo
       const int64_t size = std::max<int64_t>(64, static_cast<int64_t>(unit * scale) + static_cast<int64_t>(i % 7) * 97);
       const double dts = static_cast<double>(i) * s.frame;
       l.tracks[k].push_back({0, size, dts, s.frame});
-      placed.push_back({s.block > 0 ? std::floor(dts / s.block) * s.block : dts + s.lag, k, i});
+      placed.push_back({s.block > 0 ? std::floor(dts / s.block) * s.block + s.lag : dts + s.lag, k, i});
     }
   }
   std::stable_sort(placed.begin(), placed.end(), [](const Placed& a, const Placed& b)
@@ -683,7 +683,8 @@ private:
   {
     double low = std::numeric_limits<double>::infinity();
     for (size_t k = 0; k < m_l.tracks.size(); ++k)
-      low = std::min(low, m_next[k] < m_l.tracks[k].size() ? m_demuxed[k] : std::numeric_limits<double>::infinity());
+      if (m_l.tracks[k].front().dur < 0.5) // (Kodi waits for no subtitles)
+        low = std::min(low, m_next[k] < m_l.tracks[k].size() ? m_demuxed[k] : std::numeric_limits<double>::infinity());
     return low;
   }
   // the clock against what is demuxed: a stall where it caught up, playback again 3 s ahead
@@ -697,6 +698,8 @@ private:
     double queue[2] = {m_queue, m_queue}; // the video, the audio
     for (size_t k = 0; k < m_l.tracks.size(); ++k)
     {
+      if (m_l.tracks[k].front().dur >= 0.5) // (subtitles)
+        continue;
       double& q = queue[m_l.tracks[k].front().dur > 0.035 ? 0 : 1];
       q = std::min(q, m_demuxed[k] - m_clockAt);
     }
@@ -1171,6 +1174,14 @@ std::vector<Scenario> Scenarios()
   s.push_back({"jumps-smb-edge", false, 1024, true, usual, 7200, false,
                {play(20), edge, play(12), edge, play(12), edge, play(12), edge, play(25)}, 200, 0, 0.0008, 6.2e6, true, 7, 1.5});
   s.push_back({"jumps-smb-slow", false, 1024, true, usual, 7200, false, jumps, 200, 0, 0.0008, 6.5e6, true, 7, 1.5});
+  // (3.0.1) the file of the next report of #51: three places, of the video, the sound and the subtitles (a sample a
+  // second), in blocks of half a second and a second; three jumps close together, on a network 1.5 times as fast as
+  // the film. With 3.0 it stopped four times in 15 s
+  const std::vector<TrackSpec> words = {{5.8e6, 1.0 / 24, 0, true, 0.5},
+                                        {96000, 0.032, 9, false, 0.5},
+                                        {100, 1.0, 15, false, 1}};
+  s.push_back({"jumps-smb-words-ff", false, 1024, true, words, 1800, false,
+               {play(4), seek(64), play(3), seek(367), play(1), seek(547), play(30)}, 120, FF_LARGEST, 0.005, 9e6, true});
   // one reader
   s.push_back({"one-http-linear", true, 64, true, Tracks(inter, false), 30, false, {play(30), settle}, 120});
   s.push_back({"one-smb-linear", false, 64, true, Tracks(inter, false), 30, false, {play(30), settle}, 120});

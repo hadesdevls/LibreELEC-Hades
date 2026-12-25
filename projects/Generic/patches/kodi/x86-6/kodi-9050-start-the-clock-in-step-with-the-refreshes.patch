@@ -1,0 +1,803 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 06:18:06 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Start the clock in step with the
+ refreshes
+
+The clock of a video started at any moment between two refreshes of the
+output. The render manager then moved it to the middle of a refresh, by
+up to half a period, and sound passed through as a bitstream cannot
+follow such a move: the clock jumped a whole picture to it. One picture
+was lost at the start of most films, and the sound could be up to 33 ms
+away from the picture, more or less each time.
+
+The clock now starts, and goes on after a pause, at the point of the
+refresh where the render manager would have taken it. The refreshes are
+known from the flips: their out-fence, or the return of one that waits,
+since nvidia-drm has no vblank ioctl. Where no refresh is known yet, the
+clock starts as before.
+
+The log says what the clock was moved by, and no longer counts as late
+the pictures of a clock that its sound moved ahead.
+---
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        | 38 ++++++++
+ xbmc/cores/VideoPlayer/VideoPlayer.h          |  4 +
+ .../VideoPlayer/VideoRenderers/CMakeLists.txt |  1 +
+ .../VideoPlayer/VideoRenderers/ClockAlign.h   | 58 ++++++++++++
+ .../VideoRenderers/RenderManager.cpp          | 92 ++++++++++++++++---
+ .../VideoRenderers/RenderManager.h            | 15 ++-
+ .../VideoPlayer/VideoRenderers/StartSkips.h   | 33 ++++++-
+ xbmc/windowing/gbm/CMakeLists.txt             |  1 +
+ xbmc/windowing/gbm/RefreshGrid.h              | 76 +++++++++++++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 42 +++++++++
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  7 ++
+ xbmc/windowing/gbm/drm/DRMAtomic.cpp          | 55 +++++++++++
+ xbmc/windowing/gbm/drm/DRMAtomic.h            | 14 ++-
+ 13 files changed, 416 insertions(+), 20 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/ClockAlign.h
+ create mode 100644 xbmc/windowing/gbm/RefreshGrid.h
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index bdf83ee220d3f48b921c938d9231c39c96957d9e..4f4145767498c751b62d8e01f3706ed2bc458820 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -3588,6 +3588,23 @@ bool CVideoPlayer::ShouldDeferSync(bool ready, std::chrono::steady_clock::time_p
+   return true;
+ }
+ 
++void CVideoPlayer::AlignResume(int speed)
++{
++  if (m_clockAligned || speed != DVD_PLAYSPEED_NORMAL || !m_clock.IsPaused() || m_CurrentVideo.id < 0 ||
++      (m_pInputStream && m_pInputStream->IsRealtime()))
++    return;
++  // The sound that resumes is placed by the clock: it waits as long as the picture does.
++  const auto back = m_renderManager.AlignClock(m_clock.GetClock(), std::nullopt, false);
++  if (back && *back > 0.0)
++  {
++    m_clock.Advance(-*back);
++    CLog::Log(LOGDEBUG,
++              "VideoPlayer: the clock goes on {:.1f} ms back, in step with the refreshes of the "
++              "output",
++              *back / 1000.0);
++  }
++}
++
+ bool CVideoPlayer::ShouldWaitForSync(std::chrono::steady_clock::time_point now)
+ {
+   // a resync that HandlePlaySpeed deferred ends within its own bound
+@@ -4073,6 +4090,23 @@ void CVideoPlayer::HandlePlaySpeed()
+       }
+ 
+       m_syncStartPtsWait.reset();
++      // Hades (3.0.1): in step with the refreshes of the output, before any sound is placed by it
++      if (m_playSpeed == DVD_PLAYSPEED_NORMAL && !m_pInputStream->IsRealtime() &&
++          m_CurrentVideo.id >= 0 && m_CurrentVideo.packets > 0 &&
++          m_CurrentVideo.starttime != DVD_NOPTS_VALUE)
++      {
++        if (const auto back = m_renderManager.AlignClock(clock, m_CurrentVideo.starttime, true))
++        {
++          clock -= *back;
++          CLog::Log(LOGINFO,
++                    "VideoPlayer: the clock starts {:.1f} ms back, in step with the refreshes of "
++                    "the output",
++                    *back / 1000.0);
++        }
++        else
++          CLog::Log(LOGINFO, "VideoPlayer: the clock starts as it comes: the pictures are not shown "
++                             "for whole refreshes of this mode, or no refresh of it is known yet");
++      }
+       m_clock.Discontinuity(clock);
+       m_CurrentAudio.syncState = IDVDStreamPlayer::SYNC_INSYNC;
+       m_CurrentAudio.avsync = CCurrentStream::AV_SYNC_NONE;
+@@ -4083,7 +4117,9 @@ void CVideoPlayer::HandlePlaySpeed()
+           std::make_shared<CDVDMsgDouble>(CDVDMsg::GENERAL_RESYNC, clock), 1);
+       m_VideoPlayerVideo->SendMessage(
+           std::make_shared<CDVDMsgDouble>(CDVDMsg::GENERAL_RESYNC, clock), 1);
++      m_clockAligned = true; // (Hades: what was told is not changed by the end of the wait for data)
+       SetCaching(CACHESTATE_DONE);
++      m_clockAligned = false;
+       UpdatePlayState(0);
+ 
+       m_syncTimer.Set(3000ms);
+@@ -5930,6 +5966,7 @@ void CVideoPlayer::HandleMessages()
+       m_playSpeed = speed;
+ 
+       m_caching = CACHESTATE_DONE;
++      AlignResume(speed); // (Hades)
+       m_clock.SetSpeed(speed);
+       m_VideoPlayerAudio->SetSpeed(speed);
+       m_VideoPlayerVideo->SetSpeed(speed);
+@@ -6092,6 +6129,7 @@ void CVideoPlayer::SetCaching(ECacheState state)
+   if (state == CACHESTATE_PLAY ||
+      (state == CACHESTATE_DONE && m_caching != CACHESTATE_PLAY))
+   {
++    AlignResume(m_playSpeed); // (Hades)
+     m_clock.SetSpeed(m_playSpeed);
+     m_VideoPlayerAudio->SetSpeed(m_playSpeed);
+     m_VideoPlayerVideo->SetSpeed(m_playSpeed);
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 909ac8f69095dc89ae90ab3221f8c540336f5717..0948c8200c05eedd44908c2c0887b01ca1eeffaf 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -482,6 +482,10 @@ protected:
+ 
+   void Prepare();
+   bool ShouldDeferSync(bool ready, std::chrono::steady_clock::time_point now);
++  //! Hades: a clock that stands is about to run at this speed: in step with the refreshes of the
++  //! output again (CRenderManager::AlignClock())
++  void AlignResume(int speed);
++  bool m_clockAligned{false}; //!< Hades: the clock was put in step a moment ago, and told to the players
+   bool ShouldWaitForSync(std::chrono::steady_clock::time_point now);
+   bool OpenStream(CCurrentStream& current, int64_t demuxerId, int iStream, int source, bool reset = true);
+   bool OpenAudioStream(CDVDStreamInfo& hint, bool reset = true);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+index d3bee3e94b3fd5ef422f8f516da90dd1e5b26e0f..a52a9c0ea168c67851473290f52804e5767cb7eb 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+@@ -26,6 +26,7 @@ set(HEADERS ActiveAreaZoom.h
+             RenderFlags.h
+             RenderQueueOrder.h
+             SceneAhead.h
++            ClockAlign.h
+             StartSkips.h
+             SubtitleBars.h
+             SubtitleKeptPosition.h
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/ClockAlign.h b/xbmc/cores/VideoPlayer/VideoRenderers/ClockAlign.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8140aeb6a64b5fcabde4b10a6e6931e11075cc50
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/ClockAlign.h
+@@ -0,0 +1,58 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++
++namespace KODI::RENDERQUEUE
++{
++
++/*!
++ * \brief Hades: how far back the player's clock is set as a video starts, goes on after a seek or
++ *        resumes, so that its pictures come due with the refreshes of the output
++ *
++ * Kodi starts the clock when the first picture and the first sound are ready, at any point between
++ * two refreshes. With the clock sync on, the render manager measures that offset over 31 refreshes
++ * (CVsyncPhase) and only then moves the clock that the sound follows by it: up to half a refresh
++ * period, 21 ms at 23.976 Hz. The sound, placed where the clock was, is off by that much from then
++ * on. Decoded sound is resampled into place; a bitstream cannot be, and past 20 ms (27 the other
++ * way) the clock jumps a whole picture (CDVDClock::ErrorAdjust()): a picture is lost in the first
++ * seconds, and the sound of each start sits at another distance from its picture.
++ *
++ * With the time of a refresh known before the clock starts, the offset is taken out there: the
++ * clock is set back by less than one refresh period, once, before any sound is placed.
++ *
++ * All in the unit of the player's clock (microseconds).
++ * \param clock what the clock would be set to now
++ * \param sinceRefresh how long ago a refresh of the output was
++ * \param latency the display latency that the pictures are chosen with
++ * \param pts the time of any picture of the video (they are whole refresh periods apart)
++ * \param offset the offset that the clock sync holds now (0 where it starts again)
++ * \param period the refresh period
++ * \return how far to set the clock back: 0 to less than period
++ */
++inline double ClockBackBy(
++    double clock, double sinceRefresh, double latency, double pts, double offset, double period)
++{
++  // the render manager chooses a picture this long after the refresh of the one before
++  constexpr double CHOSEN_AFTER = 1000.0;
++  // a clock that is in step already is not set back by nearly a whole period
++  constexpr double IN_STEP = 2000.0;
++
++  if (!(period > 0.0))
++    return 0.0;
++  const double phase = clock - sinceRefresh + CHOSEN_AFTER + latency - pts - offset;
++  if (!std::isfinite(phase))
++    return 0.0;
++  const double back = phase - period * std::floor(phase / period);
++  return back >= period - std::min(IN_STEP, period / 4) ? 0.0 : back;
++}
++
++} // namespace KODI::RENDERQUEUE
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 758e9cfd2952bed5e76c4fcc1ec0a65a860f26b2..5e23cdad124da7b83f384f69da5acf6332465a7a 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include "RenderManager.h"
+ 
++#include "ClockAlign.h"
++
+ /* to use the same as player */
+ #include "../VideoPlayer/DVDClock.h"
+ #include "FileModeChoice.h"
+@@ -2286,7 +2288,7 @@ void CRenderManager::PrepareNextRender()
+               : nowNs + static_cast<int64_t>(dvWindow->LagLatencyMs() * 1e6);
+       // (Hades: ... with the settings of the user that the A/V offset has in it, the model not)
+       dvWindow->VideoFrameChosen(dueNs, soundNs, modelNs,
+-                                 {static_cast<double>(m_videoDelay), m_latencyTweak});
++                                 {static_cast<double>(m_videoDelay), m_latencyTweak.load()});
+     }
+   };
+ #endif
+@@ -2347,7 +2349,8 @@ void CRenderManager::PrepareNextRender()
+     if (const auto told = m_skipsTold.Chosen(std::chrono::steady_clock::now(),
+                                              m_QueueSkip - skippedBefore,
+                                              renderPts - m_Queue[idx].pts, frametime / 1000.0,
+-                                             m_QueueSkip);
++                                             m_fps > 0.0f ? 1000.0 / static_cast<double>(m_fps) : 0.0, m_QueueSkip,
++                                             frameOnScreen, m_dvdClock.GetClockSpeed());
+         !told.empty())
+       CLog::Log(LOGINFO, "CRenderManager: {}", told);
+     m_presentstep = PRESENT_FLIP;
+@@ -2370,7 +2373,9 @@ void CRenderManager::PrepareNextRender()
+     m_presentstep = PRESENT_FLIP;
+     if (const auto said = m_startSkips.Shown(renderPts - m_Queue[m_queued.front()].pts); !said.empty())
+       CLog::Log(LOGINFO, "CRenderManager: {}", said);
+-    m_skipsTold.Chosen(std::chrono::steady_clock::now(), 0, 0.0, frametime / 1000.0, m_QueueSkip);
++    m_skipsTold.Chosen(std::chrono::steady_clock::now(), 0, 0.0, frametime / 1000.0,
++                       m_fps > 0.0f ? 1000.0 / static_cast<double>(m_fps) : 0.0, m_QueueSkip, frameOnScreen,
++                       m_dvdClock.GetClockSpeed());
+     m_presentsourcePast = m_presentsource;
+     m_presentsource = m_queued.front();
+     SideDataChosen(m_presentsource);
+@@ -2429,7 +2434,76 @@ bool CRenderManager::GetStats(int &lateframes, double &pts, int &queued, int &di
+   return true;
+ }
+ 
++std::optional<double> CRenderManager::AlignClock(double clock,
++                                                 std::optional<double> pts,
++                                                 bool again)
++{
++#ifdef HAVE_DVBRIDGE
++  const auto* window =
++      dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
++  if (!window || !ClockSyncFits())
++    return std::nullopt;
++  const auto refresh = window->LastRefresh();
++  if (!refresh)
++    return std::nullopt;
++  const auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
++  const double period = DVD_TIME_BASE / static_cast<double>(gfx.GetFPS());
++  // (the mode on the output is not the one that the pictures are paced by)
++  if (std::abs(static_cast<double>(refresh->period) / 1000.0 - period) > 0.01 * period)
++    return std::nullopt;
++  // (a video faster than its mode: two of its pictures are less than a refresh apart)
++  if (static_cast<double>(m_fps) > 1.01 * static_cast<double>(gfx.GetFPS()))
++    return std::nullopt;
++
++  std::unique_lock lock(m_presentlock);
++  if (!pts)
++  {
++    // (any picture of the video tells it: they are whole periods apart)
++    if (m_queued.empty() && !m_startSkips.FirstShown())
++      return std::nullopt;
++    pts = m_Queue[m_queued.empty() ? m_presentsource : m_queued.front()].pts;
++  }
++  if (*pts == DVD_NOPTS_VALUE)
++    return std::nullopt;
++  if (again)
++  {
++    m_clockSync.m_phase.Reset();
++    m_clockSync.m_syncOffset = 0;
++    m_dvdClock.SetVsyncAdjust(0);
++  }
++  // (as PrepareNextRender(), without what is always whole periods: the way of presenting native
++  // output and what was measured of the latency)
++  const double latency = DVD_MSEC_TO_TIME(
++      m_latencyTweak + static_cast<double>(gfx.GetDisplayLatency()) - m_videoDelay);
++  const double sinceRefresh =
++      static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                              std::chrono::steady_clock::now().time_since_epoch())
++                              .count() -
++                          refresh->ns) /
++      1000.0;
++  return KODI::RENDERQUEUE::ClockBackBy(clock, sinceRefresh, latency, *pts,
++                                        m_clockSync.m_syncOffset, period);
++#else
++  return std::nullopt;
++#endif
++}
++
+ void CRenderManager::CheckEnableClockSync()
++{
++  if (ClockSyncFits())
++  {
++    m_clockSync.m_enabled = true;
++  }
++  else
++  {
++    m_clockSync.m_enabled = false;
++    m_dvdClock.SetVsyncAdjust(0);
++  }
++
++  m_playerPort->UpdateClockSync(m_clockSync.m_enabled);
++}
++
++bool CRenderManager::ClockSyncFits()
+ {
+   // refresh rate can be a multiple of video fps
+   double diff = 1.0;
+@@ -2452,15 +2526,5 @@ void CRenderManager::CheckEnableClockSync()
+     diff = std::abs(std::round(diff) - diff);
+   }
+ 
+-  if (diff < 0.0005)
+-  {
+-    m_clockSync.m_enabled = true;
+-  }
+-  else
+-  {
+-    m_clockSync.m_enabled = false;
+-    m_dvdClock.SetVsyncAdjust(0);
+-  }
+-
+-  m_playerPort->UpdateClockSync(m_clockSync.m_enabled);
++  return diff < 0.0005;
+ }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+index f051597b9ab0ad4e5d68b0643a5d3d15453f09c8..b6ba06cd43adf9fd120675c2049f81ca6da5ad1b 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+@@ -199,6 +199,16 @@ public:
+    */
+   void SetDiscMenuWithoutPicture(std::shared_ptr<CDVDOverlay> group);
+   void ShowVideo(bool enable);
++  /*!
++   * \brief Hades: how far to set the player's clock back so that the pictures come due with the
++   *        refreshes of the output (ClockAlign.h). Called by the player just before the clock runs
++   * \param clock what the clock is to be
++   * \param pts the time of a picture; none: of one that the renderer holds
++   * \param again the clock starts again (a start, a seek), and its offset from the refreshes with
++   *        it; else it goes on (a pause), with the offset it had
++   * \return none where it is left as it is: the rates do not fit, or no refresh is known
++   */
++  std::optional<double> AlignClock(double clock, std::optional<double> pts, bool again);
+ 
+   /*!
+    * \brief True if any subtitle/overlay is visible on the current presented
+@@ -283,6 +293,8 @@ protected:
+   //! ms (KODI::UTILS::ChooseLipSync()), with the display latency of advancedsettings.xml
+   int LipSyncMs(float manualMs);
+   void CheckEnableClockSync();
++  //! Hades: whether the refresh rate is a whole multiple of the frame rate, or the other way round
++  bool ClockSyncFits();
+ 
+   CBaseRenderer *m_pRenderer = nullptr;
+   //! Owns the video tap's private FBO; render-thread only, reset in UnInit
+@@ -358,7 +370,8 @@ protected:
+ 
+   /// Display latency tweak value from AdvancedSettings for the current refresh rate
+   /// in milliseconds
+-  double m_latencyTweak = 0.0;
++  //! (Hades: atomic: the player's thread reads it, AlignClock())
++  std::atomic<double> m_latencyTweak = 0.0;
+   /// Display latency updated in PrepareNextRender in DVD clock units, includes m_latencyTweak
+   std::atomic<double> m_displayLatency = 0.0;
+   std::atomic_int m_videoDelay = {};
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/StartSkips.h b/xbmc/cores/VideoPlayer/VideoRenderers/StartSkips.h
+index 1d3449479219f177ddfc013ccea25ced5b878f36..c65c1c7f82235ccf92f66f7f7a1161141cc1c765 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/StartSkips.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/StartSkips.h
+@@ -13,6 +13,7 @@
+ #include <cmath>
+ #include <cstdio>
+ #include <string>
++#include <utility>
+ 
+ /*!
+  * \file
+@@ -117,7 +118,9 @@ private:
+  * renderer's rule). That has two causes, which kodi.log tells apart: the output showed no new
+  * picture for longer than a refresh and a half before this choice (a pass of the interface, a
+  * change of mode, a seek, the render thread held up: the time since the picture before was chosen
+- * says it), or the pictures were already late when they came (the decoder, the player). Up to 1.2.3 the
++ * says it), or the pictures were already late when they came (the decoder, the player). A third since
++ * 3.0.1: the clock itself was moved ahead between the two choices, to follow its sound
++ * (CDVDClock::ErrorAdjust()), and the pictures were in time. Up to 1.2.3 the
+  * player information counted them without a word in kodi.log. MOST lines a video, then one that
+  * says the rest are counted only.
+  */
+@@ -133,6 +136,7 @@ public:
+     m_told = 0;
+     m_chosen = {};
+     m_first = {};
++    m_clock = 0.0;
+   }
+ 
+   /*!
+@@ -141,13 +145,24 @@ public:
+    * \param skipped the pictures this choice counted as skipped (0: none)
+    * \param lateUs how late the picture chosen is by the clock (DVD_TIME_BASE)
+    * \param periodMs the refresh period
++   * \param pictureMs the time between two pictures of the video, where it is longer
+    * \param total the pictures counted as skipped in this video, these included
++   * \param clockUs the player's clock at this choice (DVD_TIME_BASE)
++   * \param speed how fast that clock runs (1: as the video is)
+    * \return the line of kodi.log, empty where nothing is told
+    */
+-  std::string Chosen(Clock::time_point now, int skipped, double lateUs, double periodMs, int total)
++  std::string Chosen(Clock::time_point now,
++                     int skipped,
++                     double lateUs,
++                     double periodMs,
++                     double pictureMs,
++                     int total,
++                     double clockUs,
++                     double speed)
+   {
+     const Clock::time_point before = m_chosen;
+     m_chosen = now;
++    const double clockMs = (clockUs - std::exchange(m_clock, clockUs)) / 1000.0;
+     if (m_first == Clock::time_point{})
+       m_first = now;
+     if (skipped <= 0 || m_told > MOST)
+@@ -161,8 +176,15 @@ public:
+             : std::chrono::duration<double, std::milli>(now - before).count();
+     const double sinceFirstS = std::chrono::duration<double>(now - m_first).count();
+     const double lateMs = std::max(lateUs, 0.0) / 1000.0;
+-    const bool stalled = sinceMs >= 0 && periodMs > 0 && sinceMs > 1.5 * periodMs;
+-    char text[512];
++    const bool stalled = sinceMs >= 0 && periodMs > 0 && sinceMs > 1.5 * std::max(periodMs, pictureMs);
++    // (half a period: the clock is moved by whole pictures, and runs a little unevenly otherwise)
++    const double movedMs = clockMs - sinceMs * speed;
++    char moved[160];
++    std::snprintf(moved, sizeof(moved),
++                  "the clock was moved %.1f ms ahead meanwhile, to follow its sound; the pictures "
++                  "came in time",
++                  movedMs);
++    char text[640];
+     std::snprintf(
+         text, sizeof(text),
+         "%d picture%s skipped as late while the video plays (%d in this video, %.1f s after its "
+@@ -172,6 +194,8 @@ public:
+         periodMs > 0 ? std::max(sinceMs, 0.0) / periodMs : 0.0,
+         stalled ? "the output showed no new picture meanwhile (a pass of the interface, a change "
+                   "of mode, a seek, the render thread held up)"
++        : sinceMs >= 0 && periodMs > 0 && movedMs > 0.5 * periodMs
++            ? moved
+                 : "the pictures were late when they came (the decoder, the player)");
+     return text;
+   }
+@@ -180,6 +204,7 @@ private:
+   int m_told = 0;
+   Clock::time_point m_chosen{};
+   Clock::time_point m_first{};
++  double m_clock = 0.0;
+ };
+ 
+ } // namespace KODI::RENDERQUEUE
+diff --git a/xbmc/windowing/gbm/CMakeLists.txt b/xbmc/windowing/gbm/CMakeLists.txt
+index aabbcd38b0c3341633fba2d8a79c9d7eab7567a2..eb39f695061e2ab803a6ea4776f636c6486121c8 100644
+--- a/xbmc/windowing/gbm/CMakeLists.txt
++++ b/xbmc/windowing/gbm/CMakeLists.txt
+@@ -20,6 +20,7 @@ set(HEADERS OptionalsReg.h
+             GBMUtils.h
+             WinSystemGbmEGLContext.h
+             GBMDPMSSupport.h
++            RefreshGrid.h
+             StereoLines.h
+             FramePackedOwn.h
+             FramePackingCheck.h
+diff --git a/xbmc/windowing/gbm/RefreshGrid.h b/xbmc/windowing/gbm/RefreshGrid.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9cf68df215dd6b96689fc3c64f7c343d1db6fd7f
+--- /dev/null
++++ b/xbmc/windowing/gbm/RefreshGrid.h
+@@ -0,0 +1,76 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <mutex>
++#include <optional>
++
++namespace KODI
++{
++namespace WINDOWING
++{
++namespace GBM
++{
++
++/*!
++ * \brief Hades: when the output refreshed last, for the player to start its clock in step with it
++ *        (RENDERQUEUE::ClockBackBy())
++ *
++ * The main thread tells each refresh that it knows the time of: the last vblank where the driver
++ * has vblanks, else the flip of a frame (nvidia-drm has none with its defaults): the return of a
++ * commit that waits for its flip, or the out-fence of one that does not. A change of mode starts
++ * the refreshes at another point: nothing before it counts. The player reads it from its thread.
++ */
++class CRefreshGrid
++{
++public:
++  struct Refresh
++  {
++    int64_t ns; //!< CLOCK_MONOTONIC
++    int64_t period; //!< ns
++  };
++
++  //! The clock of the display and the one of the system drift apart, by less than 0.1 ms a second
++  static constexpr int64_t MAX_AGE = 10'000'000'000;
++
++  void Refreshed(int64_t ns, int64_t period)
++  {
++    if (ns <= 0 || period <= 0)
++      return;
++    std::unique_lock lock(m_section);
++    // (the fence of an older flip read late; the same refresh again, a little before, is its own time, where the one
++    // known is that of the thread that waited for it)
++    if (m_last && m_last->period == period && ns < m_last->ns - period / 2)
++      return;
++    m_last = Refresh{ns, period};
++  }
++
++  void Lost()
++  {
++    std::unique_lock lock(m_section);
++    m_last.reset();
++  }
++
++  std::optional<Refresh> Last(int64_t now) const
++  {
++    std::unique_lock lock(m_section);
++    if (!m_last || m_last->ns > now || now - m_last->ns > MAX_AGE)
++      return std::nullopt;
++    return m_last;
++  }
++
++private:
++  mutable std::mutex m_section;
++  std::optional<Refresh> m_last;
++};
++
++} // namespace GBM
++} // namespace WINDOWING
++} // namespace KODI
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 957ba6545bc9604fc9f2d4a231b3e049d1d8da92..4ac3e684327b0753e287ecde1d7011e5169ac455 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -756,6 +756,33 @@ bool PlayerInfoPageVisible(const CGUIWindowManager& windows)
+ }
+ } // namespace
+ 
++#ifdef HAVE_DVBRIDGE
++void CWinSystemGbmGLESContext::NoteRefresh()
++{
++  const auto atomic = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++  if (!atomic)
++    return;
++  if (!m_refreshNoVBlank)
++  {
++    if (const int64_t ns = DVPlusLastVBlankNs(); ns > 0)
++    {
++      atomic->RefreshGrid().Refreshed(ns, atomic->RefreshPeriodNs());
++      return;
++    }
++    // (none with this driver, for good; other errors pass, as while the mode changes)
++    m_refreshNoVBlank =
++        m_dvPlusVBlankSeqError == EOPNOTSUPP && m_dvPlusVBlankLegacyError == EOPNOTSUPP;
++  }
++  atomic->ReadRefreshFence();
++}
++
++std::optional<CRefreshGrid::Refresh> CWinSystemGbmGLESContext::LastRefresh() const
++{
++  const auto atomic = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++  return atomic ? atomic->RefreshGrid().Last(SteadyNowNs()) : std::nullopt;
++}
++#endif
++
+ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+ {
+   if (!m_bRenderCreated)
+@@ -767,6 +794,12 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+   {
+     ~CCount() { HADES_SCOPES::Delivered(); }
+   } count;
++  // Hades (3.0.1): ... and when the output refreshed last, for the player's clock (RefreshGrid.h)
++  struct CRefreshed
++  {
++    CWinSystemGbmGLESContext& window;
++    ~CRefreshed() { window.NoteRefresh(); }
++  } refreshed{*this};
+ #endif
+   // Hades: GL_GPU_DISJOINT_EXT is read again by the first reader of GPU times after this (CGpuDisjoint)
+   m_gpuDisjoint.Frame();
+@@ -1317,6 +1350,14 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+             }
+             m_dvRestoreRetry = now;
+           }
++          // Hades (3.0.1): nothing is drawn until the video takes the output, and no frame tells when
++          // it refreshes: the picture on the screen is committed once more, and its flip tells it,
++          // for the player's clock to start in step (RefreshGrid.h)
++          else if (!m_dvStartRefreshAsked && !LastRefresh())
++          {
++            m_dvStartRefreshAsked = true;
++            FlipDVBridgeAgain(m_outputHandover);
++          }
+         }
+         // Hades: the output kept, in the mode it moved into, for a video whose renderer is not
+         // configured yet (CDVModeMove): if none takes it in time, the ordinary output is restored
+@@ -12452,6 +12493,7 @@ bool CWinSystemGbmGLESContext::DVStartSignal(const RESOLUTION_INFO& res)
+   }
+   m_dvStart.Sent(NowMs());
+   m_dvStartWaits = true;
++  m_dvStartRefreshAsked = false;
+   m_dvStartAt = sent;
+   m_dvStartFirstFrame = true;
+   m_dvStartReset = true;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index b5607131a61ccacf80699a6c80c072d4697434af..2f75ff828ce5bfb159ed48db33be7e69eb565620 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -68,6 +68,7 @@
+ #include "HDR10Adapt.h"
+ #include "MeasuredLatency.h"
+ #include "PresentLag.h"
++#include "RefreshGrid.h"
+ #include "cores/VideoPlayer/Interface/TimingConstants.h"
+ #include "cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h"
+ #include "cores/VideoPlayer/VideoRenderers/HadesScopesFrames.h"
+@@ -867,6 +868,8 @@ public:
+   //! the clock sync, half a period less (CMeasuredLatency::Later()). Nothing where nothing was
+   //! measured. Told in the log once a video, and when it changes. Main thread.
+   double MeasuredLatencyMs(bool clockSync);
++  //! Hades (3.0.1): when the output refreshed last, where it is known (RefreshGrid.h). Any thread
++  std::optional<CRefreshGrid::Refresh> LastRefresh() const;
+   /*!
+    * \brief Hades: the render manager chose a picture of a video that plays at its own speed: how
+    * many it skipped for it, and how many wait after it. Where the drawing does not keep up and the
+@@ -1812,6 +1815,10 @@ private:
+   //! where the vblanks are: the vblank ioctl, else the last flip (PresentRender() gives it the
+   //! flips, while Dolby Vision goes out as HDR10+)
+   CDVPlusClock m_dvPlusClock;
++  //! Hades (3.0.1): when the output refreshed last, told after each pass (RefreshGrid.h)
++  void NoteRefresh();
++  bool m_refreshNoVBlank{false}; //!< the driver has no vblanks
++  bool m_dvStartRefreshAsked{false}; //!< a commit was made for it since m_dvStartWaits
+   //! the period of the mode now, ns (0: not known)
+   int64_t DVPlusPeriodNs() const;
+   //! Hades: the values that go out, for the log
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.cpp b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+index 00ee0069f6de0991cd61619ea62469901c0fbc9b..191897b96b2a42ac2d437cb15285a739c72b1dd8 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.cpp
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+@@ -43,6 +43,9 @@
+ #include <drm_fourcc.h>
+ #include <drm_mode.h>
+ #include <fcntl.h>
++#include <linux/sync_file.h>
++#include <poll.h>
++#include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
+ 
+@@ -798,6 +801,7 @@ bool CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
+   // Hades: when a change of mode went out (FRL_MODE_CHANGE::Fallback())
+   if (modeset && !fellBack)
+     m_lastModesetAt = std::chrono::steady_clock::now();
++  NoteRefresh(flags, rendered);
+   m_dvFrameTest.Accepted(strict, modeset);
+   // Hades: a colour tag went out: a later refusal of the BT.2020 one is told again
+   if (!fellBack && m_req->Value(m_connector, "Colorspace"))
+@@ -806,6 +810,57 @@ bool CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
+   return true;
+ }
+ 
++CDRMAtomic::~CDRMAtomic()
++{
++  if (m_refreshFence >= 0)
++    close(m_refreshFence);
++}
++
++void CDRMAtomic::NoteRefresh(int flags, bool rendered)
++{
++  if (m_refreshFence >= 0)
++  {
++    ReadRefreshFence();
++    if (m_refreshFence >= 0)
++      close(std::exchange(m_refreshFence, -1));
++  }
++  if (flags & DRM_MODE_ATOMIC_ALLOW_MODESET)
++    m_refreshGrid.Lost();
++  else if (rendered && !(flags & DRM_MODE_ATOMIC_NONBLOCK))
++    m_refreshGrid.Refreshed(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                std::chrono::steady_clock::now().time_since_epoch())
++                                .count(),
++                            RefreshPeriodNs());
++  else if (rendered && m_outFenceFd >= 0)
++    m_refreshFence = fcntl(m_outFenceFd, F_DUPFD_CLOEXEC, 0);
++}
++
++void CDRMAtomic::ReadRefreshFence()
++{
++  if (m_refreshFence < 0)
++    return;
++  struct pollfd waited = {m_refreshFence, POLLIN, 0};
++  if (poll(&waited, 1, 0) <= 0)
++    return;
++  struct sync_fence_info fence = {};
++  struct sync_file_info info = {};
++  info.num_fences = 1;
++  info.sync_fence_info = static_cast<__u64>(reinterpret_cast<uintptr_t>(&fence));
++  // (status 1: signalled; an error is below 0)
++  if ((waited.revents & POLLIN) && ioctl(m_refreshFence, SYNC_IOC_FILE_INFO, &info) == 0 &&
++      info.num_fences == 1 && fence.status == 1)
++    m_refreshGrid.Refreshed(static_cast<int64_t>(fence.timestamp_ns), RefreshPeriodNs());
++  close(std::exchange(m_refreshFence, -1));
++}
++
++int64_t CDRMAtomic::RefreshPeriodNs() const
++{
++  return m_mode && m_mode->clock && m_mode->htotal && m_mode->vtotal
++             ? static_cast<int64_t>(1e9 * m_mode->htotal * m_mode->vtotal /
++                                    (m_mode->clock * 1000.0))
++             : 0;
++}
++
+ void CDRMAtomic::TellBt2020Refused(int refused, int flags)
+ {
+   if (!m_connector || m_bt2020RefusalSaid)
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.h b/xbmc/windowing/gbm/drm/DRMAtomic.h
+index cbd1cd895ebff0f78993856d76d842cd36045f99..24277ac14e59f7e94ddb36c6af937a33be125feb 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.h
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.h
+@@ -15,6 +15,7 @@
+ #include "DVFrameTest.h"
+ #include "utils/log.h"
+ #include "utils/DVBridgeDiagnosticState.h"
++#include "windowing/gbm/RefreshGrid.h"
+ 
+ #include <chrono>
+ #include <cstdint>
+@@ -39,7 +40,7 @@ class CDRMAtomic : public CDRMUtils
+ {
+ public:
+   CDRMAtomic() = default;
+-  ~CDRMAtomic() override = default;
++  ~CDRMAtomic() override;
+   void FlipPage(struct gbm_bo* bo, bool rendered, bool videoLayer, bool async) override;
+   bool SetVideoMode(const RESOLUTION_INFO& res, struct gbm_bo* bo) override;
+   bool SetActive(bool active) override;
+@@ -158,6 +159,12 @@ public:
+   {
+     return m_lastModesetAt;
+   }
++  //! Hades: when the output refreshed last (RefreshGrid.h). Read from any thread
++  CRefreshGrid& RefreshGrid() { return m_refreshGrid; }
++  //! Hades: ... with the flip of the last commit that did not wait, once it came. Main thread
++  void ReadRefreshFence();
++  //! Hades: the refresh period of the mode in ns (0: no mode)
++  int64_t RefreshPeriodNs() const;
+   //! Hades: the error (an errno) of the last test that the driver refused while the request
+   //! carried an HDR10+ InfoFrame, which was then tested again without it; nothing since it was
+   //! asked last
+@@ -346,6 +353,11 @@ private:
+   bool m_flipDropped = false; //!< see TakeFlipDropped(); kept until it is asked
+   bool m_lastCommitRefused = false; //!< Hades: see LastCommitRefused()
+   std::optional<std::chrono::steady_clock::time_point> m_lastModesetAt; //!< Hades: LastModesetAt()
++  //! Hades: the refresh that a commit taken by the driver went out with (RefreshGrid.h): the flip
++  //! of one that waits, now; of one that does not, when its fence (a copy) tells it
++  void NoteRefresh(int flags, bool rendered);
++  KODI::WINDOWING::GBM::CRefreshGrid m_refreshGrid;
++  int m_refreshFence{-1};
+   bool m_bufferTaken = true; //!< Hades: see LastBufferTaken()
+   std::optional<int> m_hdr10PlusTestError; //!< Hades: see TakeHDR10PlusTestError()
+   //! Hades: a request that changes the colour tag of the output to BT.2020 (Colorspace

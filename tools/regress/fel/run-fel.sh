@@ -459,8 +459,8 @@ stage_order() {
 
 # two clips one after the other (fel_tracks_test joined), with the base layer decoded by several threads and by one; the
 # mutants of what pairs the pictures across the join, with the failed checks of each
-JOIN_CHECKS=19
-JOIN_MUTANTS="join-run:12 join-resend:2"
+JOIN_CHECKS=22
+JOIN_MUTANTS="join-run:12 join-resend:2 join-time:3"
 
 stage_join() {
   local m want v built=""

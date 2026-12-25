@@ -1,0 +1,517 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:25:40 +0000
+Subject: [PATCH] [Hades] Keep what SDR and HLG have above white with an
+ upscaler
+
+In limited range a video can have values above its white and below its
+black, and Kodi's own shaders send them. With an upscaler, or when the
+picture was drawn by the engine, they were cut at white.
+
+The picture goes through the same steps as before, bit for bit, and what
+was outside of the range is put beside it at the end.
+
+The fault was found by CroqueMr in their build.
+---
+ tools/dvbridge/dvbridge_gl_pack.c             |  22 +-
+ tools/dvbridge/dvbridge_gl_pack.h             |   7 +
+ tools/dvbridge/dvbridge_render.c              | 232 ++++++++++++++++--
+ tools/dvbridge/dvbridge_render.h              |   9 +
+ .../VideoRenderers/DVBridgeGLES.cpp           |   4 +
+ 5 files changed, 253 insertions(+), 21 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_gl_pack.c b/tools/dvbridge/dvbridge_gl_pack.c
+index 0ce4850e8eb1755817a52c518463b3c5be46a693..8b2e7069a03d81cf03fc7793fff57f18d52265c9 100644
+--- a/tools/dvbridge/dvbridge_gl_pack.c
++++ b/tools/dvbridge/dvbridge_gl_pack.c
+@@ -271,9 +271,10 @@ struct dvbridge_gl_copier {
+      * picture that asks for it, so that a copy without it is the one there was */
+     struct copy_program {
+         GLuint program;
+-        GLint picture, flip_height, levels, limited, shift, noise_unit, dither, sharpen, bounds;
++        GLint picture, flip_height, levels, limited, shift, noise_unit, dither, sharpen, bounds, range;
+     } plain, sharp;
+     bool sharp_failed;
++    bool headroom;    /* dvbridge_gl_copier_headroom() */
+     float sharpen[4]; /* its strength and the weights of the luma */
+     float levels;     /* dvbridge_gl_copier_levels() */
+     unsigned reader; /* Hades: the framebuffer that a picture kept in the form of the output is read by */
+@@ -382,6 +383,7 @@ static const char COPY_FRAGMENT[] =
+     "uniform highp sampler2D noise;\n"
+     "uniform int dither;\n"
+     "uniform ivec2 shift;\n"
++    "uniform vec2 range;\n"  /* the least and the most of a value (dvbridge_gl_copier_headroom()) */
+     "out vec4 color;\n"
+     DVBRIDGE_GL_COPY_FORM_GLSL
+     "#ifdef SHARPEN\n"
+@@ -389,7 +391,7 @@ static const char COPY_FRAGMENT[] =
+     "uniform ivec4 bounds;\n"  /* the first and the last column and row of the picture */
+     "vec3 at(ivec2 p)\n"
+     "{\n"
+-    "    return clamp(texelFetch(picture, clamp(p, bounds.xy, bounds.zw), 0).rgb, 0.0, 1.0);\n"
++    "    return clamp(texelFetch(picture, clamp(p, bounds.xy, bounds.zw), 0).rgb, range.x, range.y);\n"
+     "}\n"
+     /* The luma of the pixel taken away from the mean of the 3 x 3 around it (a Gaussian of sigma 1), by the
+      * strength; under the level of grain (NOISE) less and less, and never out of what those nine pixels have,
+@@ -411,7 +413,7 @@ static const char COPY_FRAGMENT[] =
+     "        }\n"
+     "    float d = y - mean / 4.8976400;\n"
+     "    d *= clamp((abs(d) - 0.5 * NOISE) / (1.5 * NOISE), 0.0, 1.0);\n"
+-    "    return clamp(c + (clamp(y + sharpen.x * d, low, high) - y), 0.0, 1.0);\n"
++    "    return clamp(c + (clamp(y + sharpen.x * d, low, high) - y), range.x, range.y);\n"
+     "}\n"
+     "#endif\n"
+     "void main()\n"
+@@ -420,7 +422,7 @@ static const char COPY_FRAGMENT[] =
+     "    if (flip_height > 0)\n"
+     "        p.y = flip_height - 1 - p.y;\n"
+     "    p -= shift;\n"
+-    "    vec3 c = clamp(texelFetch(picture, p, 0).rgb, 0.0, 1.0);\n"
++    "    vec3 c = clamp(texelFetch(picture, p, 0).rgb, range.x, range.y);\n"
+     "#ifdef SHARPEN\n"
+     "    c = sharpened(p, c);\n"
+     "#endif\n"
+@@ -436,6 +438,12 @@ void dvbridge_gl_copier_code_bits(struct dvbridge_gl_copier *c, int bits)
+         c->code_bits = bits == 8 || bits == 12 ? bits : 0;
+ }
+ 
++void dvbridge_gl_copier_headroom(struct dvbridge_gl_copier *c, bool on)
++{
++    if (c)
++        c->headroom = on;
++}
++
+ void dvbridge_gl_copier_levels(struct dvbridge_gl_copier *c, float levels)
+ {
+     if (c)
+@@ -484,8 +492,9 @@ static bool make_copy_program(struct copy_program *p, bool sharp)
+     p->shift = glGetUniformLocation(p->program, "shift");
+     p->sharpen = glGetUniformLocation(p->program, "sharpen");
+     p->bounds = glGetUniformLocation(p->program, "bounds");
++    p->range = glGetUniformLocation(p->program, "range");
+     if (linked && p->picture >= 0 && p->flip_height >= 0 && p->levels >= 0 && p->limited >= 0 &&
+-        p->noise_unit >= 0 && p->dither >= 0 && p->shift >= 0 &&
++        p->noise_unit >= 0 && p->dither >= 0 && p->shift >= 0 && p->range >= 0 &&
+         (!sharp || (p->sharpen >= 0 && p->bounds >= 0)))
+         return true;
+     glDeleteProgram(p->program);
+@@ -819,6 +828,9 @@ static bool copy_into(struct dvbridge_gl_copier *c, unsigned texture, unsigned f
+         glUniform1i(program->flip_height, flip ? height : 0);
+         glUniform1f(program->levels, form.levels);
+         glUniform1i(program->limited, form.range);
++        /* Hades: above white and below black, where the range has a place for them */
++        const bool beyond = c->headroom && form.range;
++        glUniform2f(program->range, beyond ? DVBRIDGE_HEADROOM_LOW : 0.0f, beyond ? DVBRIDGE_HEADROOM_HIGH : 1.0f);
+         /* Hades: the texel of each pixel, from where the picture was moved (from the top left: down
+          * is up in a flipped framebuffer, as the picture's rows are read there) */
+         glUniform2i(program->shift, dx, dy);
+diff --git a/tools/dvbridge/dvbridge_gl_pack.h b/tools/dvbridge/dvbridge_gl_pack.h
+index 964e8712a5b7d48ddde8fe8911d22e0ef8eb2336..c10da9b70f62e3143b7d4932b4f933529aba10dc 100644
+--- a/tools/dvbridge/dvbridge_gl_pack.h
++++ b/tools/dvbridge/dvbridge_gl_pack.h
+@@ -278,6 +278,13 @@ void dvbridge_gl_copier_destroy(struct dvbridge_gl_copier *copier);
+  * limited range of the copies that follow: 8, 10 (without this call) or 12. A fixed-point one has
+  * the codes of its own depth. */
+ void dvbridge_gl_copier_code_bits(struct dvbridge_gl_copier *copier, int bits);
++/* Hades: the copies that follow into a limited range keep what the texture has above its white and below its black, which
++ * that range has a place for (dvbridge_render_set_headroom()); without it, or in full range, held within [0, 1] */
++void dvbridge_gl_copier_headroom(struct dvbridge_gl_copier *copier, bool on);
++/* the least and the most of a signal that limited range has a code for: 0 and 1023 of the 10 bits whose black is 64 and
++ * whose white is 940 (at 8 bits, a hair further than 0 and 255, which the framebuffer holds) */
++#define DVBRIDGE_HEADROOM_LOW (-64.0f / 876.0f)
++#define DVBRIDGE_HEADROOM_HIGH (959.0f / 876.0f)
+ /* Hades: the copies that follow sharpen the picture, by strength (0: not, and the copy is the one without it,
+  * shader and all; 1 at most), its luma as luma[] weighs red, green and blue. Each pixel is taken away from the mean of
+  * the 3 x 3 around it, and stays within the lightest and the darkest of those: no line appears beside an edge. What is
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 375ab0ea5227e4bf15055be7e962a0d1905f534a..fa93c7553450207601ed90989e8412e5a237f892 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -146,7 +146,7 @@ struct reuse_key {
+ struct hdr10_held {
+     struct reuse_key key;
+     uint64_t picture;
+-    bool codes, upscale_failed;
++    bool codes, upscale_failed, headroom;
+     /* (dvbridge_render_hdr10_form(); 0 where it is not in that form) */
+     bool formed, flip;
+     struct dvbridge_gl_copy_form form;
+@@ -429,6 +429,9 @@ struct dvbridge_renderer {
+     struct dvbridge_lut_chain_state lut_state;
+     bool lut_tried, lut_applied, lut_failed;
+     bool lut_half; /* the left half of the picture without it (dvbridge_render_set_lut_half()) */
++    /* Hades: what an SDR or HLG picture has above white and below black (dvbridge_render_set_headroom()): put beside a
++     * picture that libplacebo scales, as the last one was found to be; and this one is drawn again, found otherwise */
++    bool headroom, headroom_beside, headroom_again;
+     /* Hades: the edges of the chroma cleaned (dvbridge_render_set_chroma_edges()), and the filter that does it */
+     bool chroma_edges;
+     struct pl_filter_config chroma_filter;
+@@ -3161,8 +3164,129 @@ static bool write_form(struct form_write *d, const struct pl_hook_params *p)
+     return pl_shader_custom(p->sh, &shader);
+ }
+ 
++/* Hades: what an SDR or HLG picture has above its white and below its black, for an output of limited range
++ * (dvbridge_render_set_headroom()). All that is done to a plain picture is made for a signal within [0, 1] (libplacebo's
++ * scaling in sigmoidal light, the conversion of the primaries, the 3D LUT): that signal goes through it as before, bit
++ * for bit, and what is outside is put beside it at the end. Where libplacebo does not scale the picture, all of it is one
++ * program, which keeps the signal as it was in a variable; where it does, it is read again from the picture before the
++ * scaling (tex, which libplacebo keeps until the end of the frame), between its samples as they lie. An upscaler's
++ * shaders go over white and under black by themselves beside the edges of a picture that has neither: what they drew is
++ * taken no further than the four samples of its luma around that place (luma, the plane before them). */
++struct headroom {
++    bool beside; /* read again from tex; or kept in a variable */
++    bool scaled; /* found so while it is drawn */
++    struct dvbridge_view view;
++    pl_tex tex, luma;
++    pl_rect2df rect, luma_rect;
++    float luma_of[2];  /* from a sample of the plane to the luma: scale and offset */
++    float weights[3];  /* of red, green and blue in the luma */
++    float at[4], luma_at[4]; /* from the pixels of the output, or the samples of tex, to samples: scale and offset */
++};
++#define HEADROOM_RANGE "vec3(-64.0 / 876.0), vec3(959.0 / 876.0)" /* DVBRIDGE_HEADROOM_LOW, DVBRIDGE_HEADROOM_HIGH */
++
++/* the luma of the picture before the upscaler's shaders, on the scale of the decoded signal (black 0, white 1) */
++static struct pl_hook_res headroom_luma(void *priv, const struct pl_hook_params *p)
++{
++    struct headroom *h = priv;
++    struct pl_color_repr repr = p->repr;
++    const float scale = pl_color_repr_normalize(&repr);
++    const int bits = repr.bits.color_depth ? repr.bits.color_depth : 8;
++    const float most = (float)((1u << bits) - 1), unit = (float)(1u << bits) / 256.0f;
++    const bool limited = pl_color_levels_guess(&repr) == PL_COLOR_LEVELS_LIMITED;
++    h->luma = p->tex;
++    h->luma_rect = p->rect;
++    h->luma_of[0] = limited ? scale * most / (219.0f * unit) : scale;
++    h->luma_of[1] = limited ? -16.0f / 219.0f : 0.0f;
++    return (struct pl_hook_res){.output = PL_HOOK_SIG_NONE};
++}
++
++/* one sample (c, of a weight of part, at that place of the luma) of what is outside [0, 1], added to beyond */
++#define HEADROOM_OVER \
++    "vec3 over = c - clamp(c, 0.0, 1.0);\n"
++#define HEADROOM_OVER_LUMA \
++    "vec3 over = vec3(0.0);\n" \
++    "if (c != clamp(c, 0.0, 1.0)) {\n" \
++    "    ivec2 from = ivec2(floor(at)), last = textureSize(dvbridge_luma, 0) - 1;\n" \
++    "    float low = 9.0, high = -9.0;\n" \
++    "    for (int k = 0; k < 4; ++k) {\n" \
++    "        float v = texelFetch(dvbridge_luma, clamp(from + ivec2(k & 1, k >> 1), ivec2(0), last), 0).r;\n" \
++    "        v = v * dvbridge_luma_of.x + dvbridge_luma_of.y;\n" \
++    "        low = min(low, v);\n" \
++    "        high = max(high, v);\n" \
++    "    }\n" \
++    "    float y = dot(c, dvbridge_luma_weights);\n" \
++    "    over = max(min(c, c + (high - y)) - 1.0, 0.0) + min(max(c, c + (low - y)), 0.0);\n" \
++    "}\n"
++#define HEADROOM_KEPT(over) \
++    "vec3 c = dvbridge_beyond_kept;\n" \
++    "vec2 at = gl_FragCoord.xy * dvbridge_luma_at.xy + dvbridge_luma_at.zw;\n" \
++    over \
++    "color.rgb = clamp(color.rgb + over, " HEADROOM_RANGE ");\n"
++#define HEADROOM_BESIDE(over) \
++    "vec2 beyond_at = gl_FragCoord.xy * dvbridge_beyond_at.xy + dvbridge_beyond_at.zw;\n" \
++    "ivec2 beyond_from = ivec2(floor(beyond_at)), beyond_last = textureSize(dvbridge_beyond, 0) - 1;\n" \
++    "vec2 beyond_part = beyond_at - floor(beyond_at);\n" \
++    "for (int j = 0; j < 2; ++j)\n" \
++    "    for (int i = 0; i < 2; ++i) {\n" \
++    "        ivec2 q = clamp(beyond_from + ivec2(i, j), ivec2(0), beyond_last);\n" \
++    "        vec3 c = texelFetch(dvbridge_beyond, q, 0).rgb;\n" \
++    "        vec2 at = (vec2(q) + 0.5) * dvbridge_luma_at.xy + dvbridge_luma_at.zw;\n" \
++             over \
++    "        color.rgb += over * (i == 0 ? 1.0 - beyond_part.x : beyond_part.x) *\n" \
++    "                     (j == 0 ? 1.0 - beyond_part.y : beyond_part.y);\n" \
++    "    }\n" \
++    "color.rgb = clamp(color.rgb, " HEADROOM_RANGE ");\n"
++
++/* at: from the places of a picture whose part from is drawn at (x, y, w, h), to its samples */
++static void headroom_places(float at[4], pl_rect2df from, float x, float y, float w, float h)
++{
++    at[0] = pl_rect_w(from) / w;
++    at[1] = pl_rect_h(from) / h;
++    at[2] = from.x0 - x * at[0] - 0.5f;
++    at[3] = from.y0 - y * at[1] - 0.5f;
++}
++
++static bool put_beside(struct headroom *h, const struct pl_hook_params *p)
++{
++    /* (not the way of this picture: it is drawn again) */
++    if (h->scaled != h->beside)
++        return true;
++    if (h->beside && !h->tex)
++        return false;
++    const struct dvbridge_view *v = &h->view;
++    if (h->beside)
++        headroom_places(h->at, h->rect, v->dst_x, v->dst_y, v->dst_width, v->dst_height);
++    if (h->luma && h->beside)
++        headroom_places(h->luma_at, h->luma_rect, h->rect.x0, h->rect.y0, pl_rect_w(h->rect), pl_rect_h(h->rect));
++    else if (h->luma)
++        headroom_places(h->luma_at, h->luma_rect, v->dst_x, v->dst_y, v->dst_width, v->dst_height);
++    const struct pl_shader_var vars[] = {
++        {.var = pl_var_vec4("dvbridge_luma_at"), .data = h->luma_at, .dynamic = true},
++        {.var = pl_var_vec2("dvbridge_luma_of"), .data = h->luma_of, .dynamic = true},
++        {.var = pl_var_vec3("dvbridge_luma_weights"), .data = h->weights, .dynamic = true},
++        {.var = pl_var_vec4("dvbridge_beyond_at"), .data = h->at, .dynamic = true}};
++    struct pl_shader_desc textures[2];
++    int count = 0;
++    if (h->beside)
++        textures[count++] = (struct pl_shader_desc){
++            .desc = {.name = "dvbridge_beyond", .type = PL_DESC_SAMPLED_TEX},
++            .binding = {.object = h->tex, .sample_mode = PL_TEX_SAMPLE_NEAREST}};
++    if (h->luma)
++        textures[count++] = (struct pl_shader_desc){
++            .desc = {.name = "dvbridge_luma", .type = PL_DESC_SAMPLED_TEX},
++            .binding = {.object = h->luma, .sample_mode = PL_TEX_SAMPLE_NEAREST}};
++    const struct pl_custom_shader shader = {
++        .input = PL_SHADER_SIG_COLOR, .output = PL_SHADER_SIG_COLOR,
++        .body = h->beside ? (h->luma ? HEADROOM_BESIDE(HEADROOM_OVER_LUMA) : HEADROOM_BESIDE(HEADROOM_OVER))
++                          : (h->luma ? HEADROOM_KEPT(HEADROOM_OVER_LUMA) : HEADROOM_KEPT(HEADROOM_OVER)),
++        .variables = vars, .num_variables = 4, .descriptors = textures, .num_descriptors = count,
++        .description = "what a plain picture has above white and below black, beside it"};
++    return pl_shader_custom(p->sh, &shader);
++}
++
+ struct picture_clamp {
+     bool called;
++    struct headroom *headroom; /* Hades: kept, for an output of limited range (NULL: not) */
+     struct form_write *form; /* Hades: written in the form of the framebuffer (NULL: as values or codes) */
+     bool codes;   /* quantized to the codes of 10 bits */
+     float levels; /* 1023 */
+@@ -3200,6 +3324,7 @@ static struct pl_hook_res clamp_picture(void *priv, const struct pl_hook_params
+                                 : "DV picture within the range of an HDR10 output"};
+     c->called = p->stage == PL_HOOK_OUTPUT && pl_shader_custom(p->sh, &shader) &&
+                 (!c->lut || lut_then_codes(p, c->lut, c->lut_state, c->codes)) &&
++                (!c->headroom || put_beside(c->headroom, p)) &&
+                 (!c->form || write_form(c->form, p));
+     return (struct pl_hook_res){.failed = !c->called, .output = PL_HOOK_SIG_NONE};
+ }
+@@ -4153,6 +4278,12 @@ void dvbridge_render_set_smaller(struct dvbridge_renderer *r, bool smaller)
+         r->smaller = smaller;
+ }
+ 
++void dvbridge_render_set_headroom(struct dvbridge_renderer *r, bool on)
++{
++    if (r)
++        r->headroom = on;
++}
++
+ void dvbridge_render_set_lut_half(struct dvbridge_renderer *r, bool half)
+ {
+     if (r)
+@@ -4281,6 +4412,7 @@ static bool hdr10_held_key(const struct dvbridge_renderer *r, const struct pl_fr
+     k->form.range = r->form.range;
+     k->form.noise = r->form.noise;
+     k->upscale_failed = r->upscale_failed;
++    k->headroom = r->headroom;
+     return true;
+ }
+ 
+@@ -4321,15 +4453,49 @@ static void hdr10_hold(struct dvbridge_renderer *r, int i, const struct hdr10_he
+  * values between them (and the lobes of the upscaler) fall outside it, up to PQ beyond 10000 cd/m2.
+  * The picture as it is (the output for HDR10) is clamped there anyway, at its output; the mapping
+  * now maps that same signal. */
++struct signal_clamp {
++    bool called;
++    struct headroom *headroom; /* Hades: what is outside, kept (NULL: not) */
++};
++
+ static struct pl_hook_res clamp_signal(void *priv, const struct pl_hook_params *p)
+ {
+-    bool *called = priv;
++    struct signal_clamp *s = priv;
++    struct headroom *h = s->headroom;
++    const bool beside = h && h->beside;
++    if (h) {
++        const float w = fabsf(pl_rect_w(p->rect)), high = fabsf(pl_rect_h(p->rect));
++        h->scaled = fabsf(w - h->view.dst_width) > 1e-3f || fabsf(high - h->view.dst_height) > 1e-3f;
++        /* (no upscaler's shader ran, their conditions: nothing of theirs to hold; and one program takes a texture once) */
++        if (h->luma && fabsf(w - fabsf(pl_rect_w(h->luma_rect))) < 1e-3f &&
++            fabsf(high - fabsf(pl_rect_h(h->luma_rect))) < 1e-3f)
++            h->luma = NULL;
++    }
++    const bool kept = h && !beside;
+     const struct pl_custom_shader shader = {
+         .input = PL_SHADER_SIG_COLOR, .output = PL_SHADER_SIG_COLOR,
+-        .body = "color.rgb = clamp(color.rgb, 0.0, 1.0);\n",
++        /* (the nearest sample of a texture has no size of its own: that of the texture) */
++        .output_w = beside ? p->tex->params.w : 0, .output_h = beside ? p->tex->params.h : 0,
++        .header = kept ? "vec3 dvbridge_beyond_kept;\n" : NULL,
++        .body = kept ? "dvbridge_beyond_kept = color.rgb;\n"
++                       "color.rgb = clamp(color.rgb, 0.0, 1.0);\n"
++                     : "color.rgb = clamp(color.rgb, 0.0, 1.0);\n",
+         .description = "the signal of a plain picture within [0, 1]"};
+-    *called = p->stage == PL_HOOK_RGB && pl_shader_custom(p->sh, &shader);
+-    return (struct pl_hook_res){.failed = !*called, .output = PL_HOOK_SIG_NONE};
++    if (!beside) {
++        s->called = p->stage == PL_HOOK_RGB && pl_shader_custom(p->sh, &shader);
++        return (struct pl_hook_res){.failed = !s->called, .output = PL_HOOK_SIG_NONE};
++    }
++    pl_shader sh = pl_dispatch_begin(p->dispatch);
++    h->tex = p->tex;
++    h->rect = p->rect;
++    s->called = p->stage == PL_HOOK_RGB && pl_shader_sample_nearest(sh, pl_sample_src(.tex = p->tex)) &&
++                pl_shader_custom(sh, &shader);
++    if (!s->called) {
++        pl_dispatch_abort(p->dispatch, &sh);
++        return (struct pl_hook_res){.failed = true};
++    }
++    return (struct pl_hook_res){.output = PL_HOOK_SIG_COLOR, .sh = sh, .repr = p->repr, .color = p->color,
++                                .components = p->components, .rect = p->rect};
+ }
+ 
+ static bool plain_color(struct dvbridge_color *out, const struct dvbridge_plain *p)
+@@ -4713,18 +4879,30 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+     const uint64_t write_sig = !formed ? 0 : write.noise ? 0x0000000000d20000ULL : 0x0000000000d30000ULL;
+     struct picture_clamp clamped = {.codes = codes, .levels = 1023.0f, .lut = lut, .lut_state = &r->lut_state,
+                                     .form = formed ? &write : NULL};
++    /* Hades: what it has above white and below black, for an output of limited range (struct headroom) */
++    const bool roomy = r->headroom && plain && (sdr || plain->hlg) && !r->hdr10_mapping.enabled && !tunnel && !formed &&
++                       !codes && pl_color_system_is_linear(image.repr.sys);
++    struct headroom headroom = {.beside = r->headroom_beside, .view = view};
++    if (roomy) {
++        clamped.headroom = &headroom;
++        struct pl_color_repr full = {.sys = image.repr.sys, .levels = PL_COLOR_LEVELS_FULL};
++        pl_matrix3x3 luma = pl_color_repr_decode(&full, NULL).mat;
++        pl_matrix3x3_invert(&luma);
++        memcpy(headroom.weights, luma.m[0], sizeof headroom.weights);
++    }
++    const uint64_t room_sig = !roomy ? 0 : headroom.beside ? 0x0000000000e20000ULL : 0x0000000000e10000ULL;
+     const struct pl_hook hook = {
+         .stages = PL_HOOK_OUTPUT, .input = PL_HOOK_SIG_COLOR, .priv = &clamped,
+         .hook = clamp_picture,
+-        .signature = (codes ? 0x4456424844523132ULL : 0x4456424844523130ULL) ^ lut_sig ^ write_sig};
++        .signature = (codes ? 0x4456424844523132ULL : 0x4456424844523130ULL) ^ lut_sig ^ write_sig ^ room_sig};
+     const struct pl_hook *hooks[] = {&hook};
+     params.hooks = hooks;
+     params.num_hooks = 1;
+     /* Hades: a plain picture's signal held within [0, 1] first (clamp_signal()) */
+-    bool signal_clamped = false;
++    struct signal_clamp signal = {.headroom = clamped.headroom};
+     const struct pl_hook signal_hook = {
+-        .stages = PL_HOOK_RGB, .input = PL_HOOK_SIG_COLOR, .priv = &signal_clamped,
+-        .hook = clamp_signal, .signature = 0x4456424844525347ULL};
++        .stages = PL_HOOK_RGB, .input = roomy && headroom.beside ? PL_HOOK_SIG_TEX : PL_HOOK_SIG_COLOR,
++        .priv = &signal, .hook = clamp_signal, .signature = 0x4456424844525347ULL ^ room_sig};
+     /* Hades: or mapped to the display, where that is asked for (dvbridge_render_hdr10_mapping()),
+      * and then held within its peak (in an SDR signal the peak is 1.0, which the clamp to [0, 1]
+      * holds it within) */
+@@ -4896,10 +5074,15 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+     const bool upscale = up && up->method != DVBRIDGE_UPSCALE_OFF && up->num_hooks > 0 && !tunnel &&
+                          !r->upscale_failed &&
+                          (plain || (!r->legacy_composer && dvbridge_upscale_for_dolby_vision(up->method)));
+-    const struct pl_hook *with_upscaler[4 + DVBRIDGE_UPSCALE_HOOKS];
++    const struct pl_hook *with_upscaler[5 + DVBRIDGE_UPSCALE_HOOKS];
++    /* (the luma as it is before them, for what the picture has above white and below black: struct headroom) */
++    const struct pl_hook luma_hook = {.stages = PL_HOOK_LUMA_INPUT, .input = PL_HOOK_SIG_TEX, .priv = &headroom,
++                                      .hook = headroom_luma, .signature = 0x445642484c554d41ULL};
+     if (upscale && params.num_hooks <= 4) {
+         for (int i = 0; i < params.num_hooks; ++i)
+             with_upscaler[i] = params.hooks[i];
++        if (roomy)
++            with_upscaler[params.num_hooks++] = &luma_hook;
+         for (int i = 0; i < up->num_hooks; ++i)
+             with_upscaler[params.num_hooks + i] = up->hooks[i];
+         params.hooks = with_upscaler;
+@@ -4936,7 +5119,7 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+         rendered = true;
+         ccm_composed = kept >= 0 ? r->hdr10_held_ccm[kept] : r->reuse_ccm;
+         to_display.called = clamped.called = true;
+-        signal_clamped = plain != NULL;
++        signal.called = plain != NULL;
+         trim.called = trim.on;
+     } else {
+         rendered = render_image(r, &image, &target, &params);
+@@ -4948,8 +5131,12 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+     const bool uncomposed = r->upscale_tried && !plain && !reused && rendered && !ccm_composed;
+     if (uncomposed)
+         r->upscale_uncomposed = true;
++    /* Hades: the picture is scaled after its signal was held within the range, or no longer is: drawn again as such */
++    r->headroom_again = roomy && !reused && rendered && signal.called && headroom.scaled != r->headroom_beside;
++    if (r->headroom_again)
++        r->headroom_beside = headroom.scaled;
+     bool ok = rendered && !uncomposed && (peak_hook ? to_display.called : clamped.called) &&
+-              (!plain || signal_clamped) && (!trim.on || trim.called) &&
++              (!plain || signal.called) && (!trim.on || trim.called) && !r->headroom_again &&
+               (!at_once || (packing.called && !packing.failed));
+     struct pl_render_errors errors = pl_renderer_get_errors(r->renderer);
+     /* (Hades: a picture that a texture holds was drawn without any: those are of another render) */
+@@ -5106,6 +5293,19 @@ bool dvbridge_render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *s
+     }
+ }
+ 
++static bool render_plain(struct dvbridge_renderer *r, const struct pl_frame *source, const struct dvbridge_plain *plain,
++                         struct dvbridge_view view, int width, int height)
++{
++    r->headroom_again = false;
++    const bool ok = render_hdr10(r, source, NULL, 0, 0.0, NAN, view, width, height, plain);
++    /* Hades: what it has above white and below black goes on otherwise where libplacebo scales the picture, which is known
++     * once it is drawn: one more render when that changes */
++    if (!r->headroom_again)
++        return ok;
++    r->headroom_again = false;
++    return render_hdr10(r, source, NULL, 0, 0.0, NAN, view, width, height, plain);
++}
++
+ bool dvbridge_render_plain(struct dvbridge_renderer *r, const struct pl_frame *source,
+                           const struct dvbridge_plain *plain, struct dvbridge_view view,
+                           int width, int height)
+@@ -5121,19 +5321,19 @@ bool dvbridge_render_plain(struct dvbridge_renderer *r, const struct pl_frame *s
+     const bool fine = fine_gamut_table(r, false);
+     r->lut_tried = false;
+     r->lut_applied = false;
+-    r->hdr10_ready = render_hdr10(r, source, NULL, 0, 0.0, NAN, view, width, height, plain);
++    r->hdr10_ready = render_plain(r, source, plain, view, width, height);
+     /* Hades: without the 3D LUT where a render with it failed (first: a failure of the upscaler's shaders is then
+      * found by the render without the LUT, which fails too, and the LUT is kept) */
+     if (lut_retry(r, r->hdr10_ready)) {
+-        r->hdr10_ready = render_hdr10(r, source, NULL, 0, 0.0, NAN, view, width, height, plain);
++        r->hdr10_ready = render_plain(r, source, plain, view, width, height);
+         lut_kept(r, r->hdr10_ready);
+     }
+     /* Hades: without the upscaler's shaders where a render with them failed */
+     if (upscale_retry(r, r->hdr10_ready))
+-        r->hdr10_ready = render_hdr10(r, source, NULL, 0, 0.0, NAN, view, width, height, plain);
++        r->hdr10_ready = render_plain(r, source, plain, view, width, height);
+     /* Hades: with the standard gamut table where the finer one could not be made */
+     if (gamut_table_retry(r, fine, r->hdr10_ready)) {
+-        r->hdr10_ready = render_hdr10(r, source, NULL, 0, 0.0, NAN, view, width, height, plain);
++        r->hdr10_ready = render_plain(r, source, plain, view, width, height);
+         gamut_table_kept(r, r->hdr10_ready);
+     }
+     r->hdr10_ready = direct_clean(r, r->hdr10_ready);
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 91a98e9206708a3700da3853e119d713ab3358c6..d491296e7b13706e874dd8609c2506b3c1531511 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -355,6 +355,15 @@ void dvbridge_render_set_picture(struct dvbridge_renderer *renderer, uint64_t pi
+  * True when the pictures are kept as codes. */
+ #define DVBRIDGE_RENDER_HDR10_STORE 1
+ bool dvbridge_render_hdr10_store(struct dvbridge_renderer *renderer, int levels, bool limited);
++/* Hades: for an output of limited range: the SDR and HLG pictures of dvbridge_render_plain() that follow keep what they
++ * have above their white and below their black (the codes of 10 bits over 940 and under 64, down to 0 and up to 1023), as
++ * Kodi's own shaders do: that range has a place for them, and it is the display that shows or cuts them. Everything within
++ * the range is drawn as without it, bit for bit, the 3D LUT of the display included, and what is outside goes on beside it.
++ * For a picture kept as values (dvbridge_render_hdr10_store() in limited range), whose copy must keep them too
++ * (dvbridge_gl_copier_headroom()). HDR10, whose white is 10000 cd/m2, a picture that is mapped to a display, and one
++ * drawn in the form of the framebuffer or into the tunnel are held within the range as before. */
++#define DVBRIDGE_RENDER_HEADROOM 1
++void dvbridge_render_set_headroom(struct dvbridge_renderer *renderer, bool on);
+ /* Hades: or as the pixels that the copy writes into the framebuffer (form: dvbridge_gl_copier_form()), in the order of
+  * its rows (flip: the first one the last of the picture), dithered there too: the picture is put with
+  * dvbridge_gl_copier_put(), the same bytes as its copy, or drawn at once into the framebuffer
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index a1b9c32ed6865b218d63292fd114debdded20243..db65998fd163c843735a019274d52f4175268c83 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -3696,8 +3696,12 @@ void CDVBridgeGLES::LogConversion() const
+ void CDVBridgeGLES::SetConversionTarget(unsigned int framebuffer, bool limited, int codeBits, bool form)
+ {
+   dvbridge_gl_copier_code_bits(m_copier, codeBits);
++  // Hades: limited range has a place for what an SDR or HLG picture has above white and below black: Kodi's own
++  // shaders send it, and so do the pictures drawn as they are with an upscaler
++  dvbridge_gl_copier_headroom(m_copier, limited);
+   if (!m_renderer)
+     return;
++  dvbridge_render_set_headroom(m_renderer, limited);
+   const int levels = dvbridge_gl_copy_levels(framebuffer);
+   m_convertFramebuffer = framebuffer;
+   // Hades: as the pixels of the window, where nothing needs their values (the sharpness, set before this, does), nor

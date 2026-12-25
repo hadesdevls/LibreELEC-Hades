@@ -3,7 +3,8 @@
 #
 # lost_frames_src.py <Kodi tree>: in the source, what the host test of CLostFrames (verdict_test.cpp) cannot run: the
 # window system samples Kodi's own counters of the frames that its video player dropped and its renderer skipped, with
-# whether the player buffers, and starts the counting again (Restart()) at every new output of a video, at every
+# whether the player buffers, for as long as a video plays (3.0.1: not from when the player information opens: who opens
+# it because the picture stutters is told so at once), and starts the counting again (Restart()) at every new output of a video, at every
 # emptying of the renderer's queue (a seek, a chapter, a change of stream: DVBridgeDiscarded()), and whenever the
 # player is paused, at another speed or seeking; the sentence takes what CLostFrames says, and how busy the graphics
 # are. Prints FAIL lines and LOST-FRAMES-SRC PASSED or FAILED (n) last.
@@ -44,24 +45,39 @@ def body(text, signature):
 cpp = read('xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp')
 h = read('xbmc/windowing/gbm/WinSystemGbmGLESContext.h')
 pub = body(cpp, 'void CWinSystemGbmGLESContext::PublishPlayerInfo(')
-m = re.search(r'if \(([^{;]*?)\)\s*\{[^{}]*?m_lostFrames\.Restart\(', pub, re.S)
+watch = body(cpp, 'void CWinSystemGbmGLESContext::WatchPlayback(')
+need(re.search(r'\n  if \(!force\)\s+WatchPlayback\(info, now\);', body(cpp, 'void CWinSystemGbmGLESContext::PublishDVInfo(')) and
+     'm_playerInfoPage' not in watch[:watch.find('m_lostFrames.Sample(')],
+     'nothing watches the playback while the player information is closed')
+need('m_lostFrames.Sample(' not in pub and 'm_lostFrames.Restart(' not in pub,
+     'the lost frames are counted from when the player information opens, not from the start of the video')
+new = re.search(r'if \(facts\.video != m_lostFramesVideo\)\s*\{((?:[^{}]|\{\})*)\}', watch)
+need(new and 'm_lostFrames = {};' in new.group(1) and 'm_lostFrames.Restart(t);' in new.group(1) and
+     'm_lostFramesVideo = facts.video;' in new.group(1), 'the counting does not begin again with a new video')
+m = re.search(r'if \((outputs [^{;]*?)\)\s*\{[^{}]*?m_lostFrames\.Restart\(', watch, re.S)
 cond = m.group(1) if m else ''
-need(m, 'PublishPlayerInfo() never starts the counting of lost frames again (m_lostFrames.Restart())')
-for part, what in ((r'outputs != m_lostFramesOutputs', 'a new output of a video'),
-                   (r'seeks != m_lostFramesSeeks', 'an emptying of the renderer\'s queue (a seek, a chapter, a stream)'),
-                   (r'player->IsPaused\(\)', 'a pause'),
-                   (r'player->GetPlaySpeed\(\) != 1\.0f', 'another speed'),
-                   (r'cache\.IsSeeking\(\)', 'a seek in progress')):
-    need(re.search(part, cond), f'the counting of lost frames does not start again at {what}')
-need(re.search(r'const unsigned int outputs = m_videoOutputs\.load\(', pub) and
-     re.search(r'const unsigned int seeks = m_dvStepSeeks\.load\(', pub),
+steady = re.search(r'const bool steady = ([^;]*);', watch)
+steady = steady.group(1) if steady and '!steady' in cond else ''
+need(m, 'WatchPlayback() never starts the counting of lost frames again (m_lostFrames.Restart())')
+for where, part, what in ((cond, r'outputs != m_lostFramesOutputs', 'a new output of a video'),
+                          (cond, r'facts\.seeks != m_lostFramesSeeks',
+                           'an emptying of the renderer\'s queue (a seek, a chapter, a stream)'),
+                          (steady, r'!player->IsPaused\(\)', 'a pause'),
+                          (steady, r'player->GetPlaySpeed\(\) == 1\.0f', 'another speed'),
+                          (steady, r'!CServiceBroker::GetDataCacheCore\(\)\.IsSeeking\(\)', 'a seek in progress')):
+    need(re.search(part, where), f'the counting of lost frames does not start again at {what}')
+need(re.search(r'const unsigned int outputs = m_videoOutputs\.load\(', watch) and
+     re.search(r'facts\.seeks = m_dvStepSeeks\.load\(', watch),
      'the outputs and the seeks that the counting compares are not those of the window system')
-need(re.search(r'm_lostFramesOutputs = outputs;', pub) and re.search(r'm_lostFramesSeeks = seeks;', pub),
+need(re.search(r'm_lostFramesOutputs = outputs;', watch) and re.search(r'm_lostFramesSeeks = facts\.seeks;', watch),
      'the outputs and the seeks it restarted with are not kept')
 need(re.search(r'm_lostFrames\.Sample\(t, cache\.GetVideoDropped\(\), cache\.GetVideoSkipped\(\), player->IsCaching\(\)\)',
-               pub), 'the counting does not sample Kodi\'s dropped and skipped frames with whether the player buffers')
-need(pub.find('m_lostFrames.Restart(') < pub.find('m_lostFrames.Sample(') < pub.find('m_lostFrames.Window('),
-     'the counting is not restarted, sampled and read in that order')
+               watch), 'the counting does not sample Kodi\'s dropped and skipped frames with whether the player buffers')
+need(watch.rfind('m_lostFrames.Restart(') < watch.find('m_lostFrames.Sample('),
+     'the counting is not restarted and sampled in that order')
+need(re.search(r'if \(publishing\.values && m_lostFramesVideo == DVBRIDGE::VideoNumber\(\)\)\s*\{\s*'
+               r'const CLostFrames::Lost lost =\s*m_lostFrames\.Window\(', pub),
+     'the page does not take the frames lost by this video, or takes those of another')
 for field, src in (('input.dropped', 'lost.dropped'), ('input.skipped', 'lost.skipped'),
                    ('input.lostSustained', 'lost.sustained'), ('input.bufferingLost', 'lost.bufferingSustained')):
     need(f'{field} = {src};' in pub, f'the sentence does not take {src}')

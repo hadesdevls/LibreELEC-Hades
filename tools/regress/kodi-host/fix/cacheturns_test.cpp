@@ -48,6 +48,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -288,7 +289,16 @@ public:
   // while the cache thread fills, and seeks again; then (where it says no) the cache thread
   bool Seek(int64_t pos)
   {
+    const auto start = std::chrono::steady_clock::now();
     int64_t at = m_cache.Seek(pos);
+    // (a zone waits up to 5 s for what lies just past its data, and nothing fills it here: each such seek would
+    // make the test five seconds longer, so the first one ends it)
+    if (std::chrono::steady_clock::now() - start > std::chrono::seconds(4))
+    {
+      Need(false, "a seek just past the data of its zone waited in the zone, not for the cache thread");
+      std::printf("FAILED: %d of %d\n", g_failed, g_checks);
+      std::exit(1);
+    }
     if (at == CACHE_RC_WOULD_BLOCK)
     {
       ++waits;
@@ -868,6 +878,82 @@ void Runs()
 
 // a reader that reads ahead: FFmpeg's buffer for an MP4 whose tracks lie up to 8 MiB apart, read over the network
 // (ff_configure_buffers_for_index()), asks for up to 16 MiB at once and takes all that its zone holds
+// (3.0.1, #51) the subtitles of an MP4 whose tracks lie apart: the video and the sound are read by turns, and every
+// few of their visits a sample of the subtitles, far from both and each time 6 MiB on, where no zone was. With two
+// zones it takes the one of the video or of the sound: the reads of the subtitles do not end the count of what misses
+// because of it, and the memory goes to four; then nothing of the video or of the sound misses any more
+void Subtitles()
+{
+  constexpr int64_t USED = 170 << 10;
+  Driver d(true, 256 * MIB);
+  d.cache().FreeMoves(true);
+  d.cache().SetStreamRate(5 * MIB);
+  int64_t video = 0, sound = 100 * MIB, words = 180 * MIB;
+  const auto visit = [&d](int64_t& at, int64_t on)
+  {
+    d.Seek(at);
+    if (d.cache().InTurns())
+      d.Step();
+    else
+      d.Write(MIB);
+    d.Take(at, 16 * MIB);
+    at += on;
+  };
+  const auto rounds = [&](int n)
+  {
+    int misses = 0;
+    for (int i = 0; i < n; ++i)
+    {
+      for (int k = 0; k < 5; ++k)
+      {
+        const int before = d.handshakes;
+        visit(video, USED);
+        visit(sound, USED);
+        misses += d.handshakes - before;
+      }
+      visit(words, 6 * MIB);
+    }
+    return misses;
+  };
+  rounds(2);
+  Need(d.cache().InTurns() && d.cache().Zones() == 2, "subtitles far on each time: by turns between two zones at first");
+  rounds(3);
+  Need(d.cache().Zones() > 2, "subtitles far on each time: a third zone within a few of them");
+  rounds(1);
+  const int misses = rounds(6);
+  Need(misses == 0, "subtitles far on each time: with four zones the video and the sound keep theirs (" +
+                        std::to_string(misses) + " misses in 60 visits)");
+  Need(d.dataOk, "subtitles far on each time: the bytes are the file's");
+}
+
+// (3.0.1, #51) where a move of the source is free, what a zone gets before the source goes where the reader waits is
+// what the source sends in 25 ms, up to 2 MiB: of a slow network, not 2 MiB for a sample of a few KB
+int64_t BeforeTheMove(double sourceRate)
+{
+  Driver d(true, 256 * MIB);
+  d.cache().FreeMoves(true);
+  d.cache().SetStreamRate(6 * MIB);
+  std::vector<int64_t> at(3, -1);
+  Rounds(d, 6, 256 << 10, 2 * MIB, at, {A, B, C});
+  d.cache().SetSourceRate(sourceRate);
+  int64_t a = A + 24 * MIB, b = B + 24 * MIB;
+  d.ReadOn(a, 64 << 10); // both new places, empty
+  d.ReadOn(b, 64 << 10);
+  const int64_t before = d.written;
+  d.ReadOn(a + (64 << 10), 4 * MIB); // the reader waits in the first
+  return d.written - before;
+}
+
+void Worth()
+{
+  const int64_t slow = BeforeTheMove(10e6), fast = BeforeTheMove(200e6), unknown = BeforeTheMove(0);
+  const std::string what = std::to_string(slow >> 10) + " KiB at 10 MB/s, " + std::to_string(fast >> 10) +
+                           " at 200, " + std::to_string(unknown >> 10) + " not known";
+  Need(slow + MIB <= fast, "a move of the source: a slow one goes at once where the reader waits (" + what + ")");
+  Need(fast == unknown, "a move of the source: a fast one, or one not known, once a zone got 2 MiB (" + what + ")");
+  std::printf("a move: %s\n", what.c_str());
+}
+
 void Takes()
 {
   constexpr int64_t ASK = 16 * MIB;
@@ -1132,6 +1218,8 @@ int main()
   Plans();
   Jumps();
   JumpAhead();
+  Subtitles();
+  Worth();
   ReadSizes();
   Holds();
   Turns();

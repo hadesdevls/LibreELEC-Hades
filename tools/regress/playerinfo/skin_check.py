@@ -188,6 +188,11 @@ SAMPLES = {
     # (W DeclaresOf(), EdidHdmiPath.h: the HDMI address, four digits of the inputs of each device (8 is more than any TV
     # or receiver has), and the sound formats of the EDID, all of them the longest)
     "hades.tv.address": ["2.2.0.0", "8.8.8.8"],
+    # (W DeclaresOf(): the brightest that its HDR block and its Dolby Vision block declare, "{:.0f}", and the darkest of the
+    # second, "{:.4g}")
+    "hades.tv.hdrpeak": ["1015", "10000"],
+    "hades.tv.dvpeak": ["1000", "10000"],
+    "hades.tv.dvblack": ["0.0001", "0.005129"],
     "hades.tv.audio": ["TrueHD, DD+, DTS-HD, DTS, PCM 8 ch", "none"],
     "hades.tv.features": ["ALLM, QMS, FreeSync", "none"],
     "hades.dv.composemaps": ["Y poly+MMR, Cb MMR, Cr poly+MMR, NLQ", "Y poly, Cb/Cr MMR, NLQ", "Y/Cb/Cr poly"],
@@ -198,6 +203,8 @@ SAMPLES = {
     "hades.dv.fel": "600 / 600",
     "hades.dv.gpu": "45.3",  # "{:.1f}" ms (a GPU that cannot keep up at all, 3 digits, is not measured)
     "hades.dv.headroom": "-28.6",
+    "hades.dv.gpufilm": "45.3",  # the same of the pictures of the film alone, without the panel over it
+    "hades.dv.headroomfilm": "-28.6",
     "hades.dv.step": ["0", "3"],
     "hades.dv.guistep": "3",
     "hades.dv.passes": "horizontal scaling 12.3" + D + "output 9.8 ms",  # DVPassTimes.h Compact(): at most 36 + " ms"
@@ -217,6 +224,8 @@ SAMPLES = {
     "hades.audio.bitrate": "18432",
     "hades.audio.bits": ["24", "float"],
     "hades.audio.format": ["truehd", "dtshd_ma", "eac3"],  # BitstreamName()
+    # W AvOffsetMs(): how far the picture goes out from its sound, "{:.0f}" ms
+    "hades.av.offset": ["42", "1200"],
     # the plan of the speakers and its rows (G SpeakerPlanInfo(), utils/SpeakerPlan.h): the layout declared (the most
     # places of the plan: 12 floor, 1 LFE, 9 heights), the name of the display (DisplayModel(): the monitor name of the
     # EDID, up to 13 characters), the layout of the channels sent,
@@ -292,6 +301,9 @@ SAMPLES = {
     "hades.play.skipped": "9999",
     # the video
     "hades.video.size": "3840x2160",
+    # what each eye has of a 3D video, and of the output (W EyeOfOutput())
+    "hades.video.eye": ["3840x2160", "1920x1080"],
+    "hades.out.eye": ["1920x2160", "3840x1080", "1920x1080"],
     "hades.video.bitrate": "130.5",  # "{:.1f}" Mb/s
     "hades.video.avgbitrate": "130.5",  # W (1.3) the average of the whole file, "{:.1f}" Mb/s
     # (1.3) the brightness of a whole Dolby Vision film (xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp): the
@@ -399,6 +411,7 @@ SAMPLES = {
     "System.ScreenResolution": ["3840x2160 @ 119.88 Hz - $LOCALIZE[244]", "1920x1080 - $LOCALIZE[242]"],  # SystemGUIInfo.cpp
     "VideoPlayer.AudioBitrate": "18432",
     "VideoPlayer.AudioChannels": "8",
+    "VideoPlayer.AudioChannels(DefaultLayout)": ["7.1", "2.0"],  # StreamUtils::GetDefaultLayout()
     "VideoPlayer.AudioLanguage": "Portuguese (Brazil)",
     "VideoPlayer.AudioLanguageEx": "Portuguese (Brazil)",  # in the language of the interface
     "VideoPlayer.AudioCodec": ["truehd_atmos", "eac3_ddp_atmos", "dtshd_ma_x_imax", "dtshd_ma", "pcm_bluray", "aac_latm"],
@@ -1121,6 +1134,29 @@ for c in labels:
                               else "; ".join("%s %s" % (l, bad[l]) for l in langs))
         over_msgs.add(msg)
         fail(msg)
+# the heading over the pages, in its two widths (beside the tab of Dolby Vision, that of a Dolby Vision video, and without
+# it): the first thing that is read, so it does not scroll in any language that the image has the letters of. What says
+# that the display is not told of the HDR of a video is a sentence, and may
+HEADS = {re.search(r"sum\.head\),(\w+)\)", cond).group(1): val for cond, val in VARS["HadesSumHeadVar"] if cond}
+if not {"dv", "dv_hdr10", "dv_sdr", "hdr10", "sdr"} <= set(HEADS):
+    fail("the headings of HadesSumHeadVar are not known to this check: %s" % " ".join(sorted(HEADS)))
+headed = 0
+for c in labels:
+    if (c.findtext("label") or "").strip() != "$VAR[HadesSumHeadVar]":
+        continue
+    headed += 1
+    beside = "!Control.IsVisible(5555)" not in "".join(v.text or "" for v in c.findall("visible"))
+    for code, val in HEADS.items():
+        if code in ("hdr_lost", "hdr_as_sdr") or beside != code.startswith("dv"):
+            continue
+        for lang in LANGS:
+            if any(int(n) not in SKINPO[lang] for n in re.findall(r"\$ADDON\[skin\.estuary (\d+)\]", val)):
+                continue  # (said below)
+            w = max(measure(clean(s), default(c, "font", "font13")) for s in texts(val, lang, default(c, "font", "font13")))
+            if w > width_of(c):
+                fail("the heading %s scrolls in %s: %.0f px in %.0f: %s" % (code, lang, w, width_of(c), clean(texts(val, lang, default(c, "font", "font13"))[0])))
+if headed != 2:
+    fail("the heading over the pages has %d labels, not two" % headed)
 print("labels measured: %d (%d languages, every text each can show); wider than their label: %d; not measured: %s" % (
     measured, len(LANGS), len(over_msgs), ", ".join("%d %s" % (skipped.count(k), k) for k in sorted(set(skipped))) or "none"))
 print("labels that scroll where their text is wider (read in full): %d" % len(scrolling))
@@ -1254,6 +1290,9 @@ FACTS = [
     ("how a 3D output goes is said where its mode is (W PublishPlayerInfo: both of GetSelectedMode())",
      ("hades.out.stereo", "hades.out.mode"),
      lambda s: not s.get("hades.out.stereo") or bool(s.get("hades.out.mode"))),
+    ("what each eye gets is said of a 3D output (H EyeOfOutput(): empty for one in 2D)",
+     ("hades.out.eye", "hades.out.stereo"),
+     lambda s: not s.get("hades.out.eye") or bool(s.get("hades.out.stereo"))),
     ("native Dolby Vision carries no 3D (KODI::UTILS::STEREO3D::NativeOutputTakes())",
      ("hades.out.stereo", "hades.out.signal"),
      lambda s: not s.get("hades.out.stereo") or s.get("hades.out.signal") != "dv"),

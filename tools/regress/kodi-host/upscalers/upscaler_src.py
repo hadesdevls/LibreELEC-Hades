@@ -70,6 +70,13 @@ need('PROFILES::Override(id, DVBRIDGE::VideoNumber()))\n    return *profile;' in
                    r'\s*m_scalingMethodGui = VS_SCALINGMETHOD_MAX;', ex) is not None,
      "from how much larger on Kodi's good scalers work: that of the picture profile first, and the scaler chosen again "
      'when it changes')
+# (3.0.1) "Auto" compared with the scaler it had chosen loaded the shaders again at each change of zoom
+vf = body(lr, 'void CLinuxRendererGLES::UpdateVideoFilter(')
+need(vf.count('m_reloadShaders = true;') == 1 and
+     -1 < vf.find('  const ESCALINGMETHOD previousMethod = m_scalingMethod;\n') <
+     vf.find('      m_scalingMethod = VS_SCALINGMETHOD_LINEAR;\n  }\n\n'
+             '  if (m_scalingMethod != previousMethod)\n    m_reloadShaders = true;\n'),
+     'the shaders are loaded again where the scaler that is used changes, which is known once "Auto" has chosen it')
 ma = body(lr, 'void CLinuxRendererGLES::ManageRenderArea(')
 need(re.search(r'm_upscaleDrawn\.Drawn\(m_destRect\.Width\(\), m_destRect\.Height\(\),\s*std::chrono::duration_cast<std::chrono::milliseconds>\(\s*'
                r'std::chrono::steady_clock::now\(\)\.time_since_epoch\(\)\)\s*\.count\(\)\);\s*'

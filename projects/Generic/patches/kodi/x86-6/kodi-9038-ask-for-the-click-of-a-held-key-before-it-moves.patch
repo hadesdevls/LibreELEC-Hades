@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:25:49 +0000
+Subject: [PATCH] [Hades][GUI] Ask for the click of a held key before it moves
+
+With a key held down in a list, the click was asked for as the focus
+moved, and it left the device after what was queued before it: always
+late (issue #49).
+
+The list says how far it will be in that time, and the click is asked for
+then, so that it sounds as the focus arrives.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 11 ++++++++
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  1 +
+ xbmc/cores/AudioEngine/Interfaces/AE.h        |  6 +++++
+ xbmc/guilib/GUIBaseContainer.cpp              | 25 +++++++++++++++++--
+ xbmc/guilib/GUIBaseContainer.h                |  2 ++
+ xbmc/guilib/GUIPanelContainer.cpp             |  4 +--
+ xbmc/guilib/VisibleEffect.cpp                 | 14 ++++++++++-
+ xbmc/guilib/VisibleEffect.h                   |  8 +++++-
+ 8 files changed, 65 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index fce8448acce459e85bea4ea41c3ae843d9a54148..da479415af4aa231f1066dfc29b8f24cc3f5b4b1 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -7851,6 +7851,17 @@ bool CActiveAE::GetCurrentSinkFormat(AEAudioFormat &SinkFormat)
+   return true;
+ }
+ 
++// Hades: a GUI sound is mixed into the next packet of the engine, behind what is queued
++// (MixSounds()): of the program that plays, or the silence that the device is kept open with
++double CActiveAE::GetSoundDelay()
++{
++  if (m_stats.IsSuspended())
++    return 0.0;
++  AEDelayStatus status;
++  m_stats.GetDelay(status);
++  return std::max(status.GetDelay(), 0.0);
++}
++
+ void CActiveAE::OnLostDisplay()
+ {
+   Message *reply;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index c28662fb5ccf61ed30480077f21b978455fccab6..ad8a4411959a64dc00642357b511f05d69f42c38 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -422,6 +422,7 @@ public:
+   void DefaultDeviceChange() override;
+   void DeviceCountChange(const std::string& driver) override;
+   bool GetCurrentSinkFormat(AEAudioFormat &SinkFormat) override;
++  double GetSoundDelay() override;
+ 
+   void RegisterAudioCallback(IAudioCallback* pCallback) override;
+   void UnregisterAudioCallback(IAudioCallback* pCallback) override;
+diff --git a/xbmc/cores/AudioEngine/Interfaces/AE.h b/xbmc/cores/AudioEngine/Interfaces/AE.h
+index 5895def905c628a7fc76a6f20fed5f390cf570ee..197d9de37c01e2e3402613fa4a4ec4671fc027f4 100644
+--- a/xbmc/cores/AudioEngine/Interfaces/AE.h
++++ b/xbmc/cores/AudioEngine/Interfaces/AE.h
+@@ -328,6 +328,12 @@ public:
+    */
+   virtual bool GetCurrentSinkFormat(AEAudioFormat &SinkFormat) { return false; }
+ 
++  /*!
++   * \brief Hades: how long after it is asked for a GUI sound leaves for the device, in seconds: what
++   *        is queued before it. 0 where it is not known.
++   */
++  virtual double GetSoundDelay() { return 0.0; }
++
+ private:
+   friend class IAEStreamDeleter;
+   friend class IAESoundDeleter;
+diff --git a/xbmc/guilib/GUIBaseContainer.cpp b/xbmc/guilib/GUIBaseContainer.cpp
+index ca76af68edf304e4d1227c7cea60c5efde51641c..5d82d99c5b6520cb26815557d494808f20d9b3dc 100644
+--- a/xbmc/guilib/GUIBaseContainer.cpp
++++ b/xbmc/guilib/GUIBaseContainer.cpp
+@@ -14,6 +14,7 @@
+ #include "GUIListItemLayout.h"
+ #include "GUIMessage.h"
+ #include "ServiceBroker.h"
++#include "cores/AudioEngine/Interfaces/AE.h"
+ #include "guilib/GUIListItem.h"
+ #include "guilib/guiinfo/GUIInfoLabels.h"
+ #include "guilib/listproviders/IListProvider.h"
+@@ -44,6 +45,12 @@ using namespace KODI;
+ #define SCROLLING_GAP   200U
+ #define SCROLLING_THRESHOLD 300U
+ 
++namespace
++{
++// Hades: how far ahead the click of a held key is asked for, at most (s)
++constexpr double HELD_SOUND_AHEAD = 0.5;
++} // namespace
++
+ CGUIBaseContainer::RENDERITEM::RENDERITEM(float newPosX,
+                                           float newPosY,
+                                           std::shared_ptr<CGUIListItem> newItem,
+@@ -394,8 +401,8 @@ void CGUIBaseContainer::Render()
+       }
+     }
+ 
+-    if (m_heldSound.Pending() && !m_renderItems.empty())
+-      m_heldSound.Draw(SoundPosition(), m_scroller.GetValue(), m_layout->Size(m_orientation));
++    if (!m_renderItems.empty())
++      DrawHeldSound();
+ 
+     CServiceBroker::GetWinSystem()->GetGfxContext().RestoreClipRegion();
+   }
+@@ -1369,6 +1376,20 @@ void CGUIBaseContainer::SetContainerMoving(int direction)
+     CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetGUIControlsInfoProvider().SetContainerMoving(GetID(), direction > 0, m_scroller.IsScrolling());
+ }
+ 
++void CGUIBaseContainer::DrawHeldSound()
++{
++  if (!m_heldSound.Pending())
++    return;
++  // A sound is heard after what the audio engine has queued, some 200 ms: asked for as the row
++  // crosses, it came when the row was gone, and after the list had stopped. The row that will be
++  // there when it is heard is the one that it is asked for.
++  IAE* ae = CServiceBroker::GetActiveAE();
++  const double heard = ae ? std::clamp(ae->GetSoundDelay(), 0.0, HELD_SOUND_AHEAD) : 0.0;
++  m_heldSound.Draw(SoundPosition(),
++                   m_scroller.GetValueAhead(static_cast<unsigned int>(heard * 1000.0)),
++                   m_layout->Size(m_orientation));
++}
++
+ void CGUIBaseContainer::UpdateScrollOffset(unsigned int currentTime)
+ {
+   if (m_scroller.Update(currentTime))
+diff --git a/xbmc/guilib/GUIBaseContainer.h b/xbmc/guilib/GUIBaseContainer.h
+index 4d0ddfebe790de8d0b571fdd25721e7b9e4f53ae..4b55816f6d378224d2699dcdd8f57ba2792e1529 100644
+--- a/xbmc/guilib/GUIBaseContainer.h
++++ b/xbmc/guilib/GUIBaseContainer.h
+@@ -203,6 +203,8 @@ protected:
+   virtual void ScrollToOffset(int offset);
+   void SetContainerMoving(int direction);
+   void UpdateScrollOffset(unsigned int currentTime);
++  //! Hades: tells the click of a held key where the list is drawn (KODI::INPUT::HeldListSound)
++  void DrawHeldSound();
+ 
+   CScroller m_scroller;
+   KODI::INPUT::HeldListSound m_heldSound;
+diff --git a/xbmc/guilib/GUIPanelContainer.cpp b/xbmc/guilib/GUIPanelContainer.cpp
+index 8b9d81a40a36357d7ce464d706b4f88d5d08e268..782ba99f9304179fe813962d8d376ff6aa9c7072 100644
+--- a/xbmc/guilib/GUIPanelContainer.cpp
++++ b/xbmc/guilib/GUIPanelContainer.cpp
+@@ -176,8 +176,8 @@ void CGUIPanelContainer::Render()
+       }
+     }
+ 
+-    if (m_heldSound.Pending() && !renderitems.empty())
+-      m_heldSound.Draw(SoundPosition(), m_scroller.GetValue(), m_layout->Size(m_orientation));
++    if (!renderitems.empty())
++      DrawHeldSound();
+ 
+     CServiceBroker::GetWinSystem()->GetGfxContext().RestoreClipRegion();
+   }
+diff --git a/xbmc/guilib/VisibleEffect.cpp b/xbmc/guilib/VisibleEffect.cpp
+index c6c9fbf9bfa20a8b9d33869c78392370e17fad52..0128176805a69b10691fc61617ce00e0273dfc8d 100644
+--- a/xbmc/guilib/VisibleEffect.cpp
++++ b/xbmc/guilib/VisibleEffect.cpp
+@@ -777,6 +777,7 @@ CScroller& CScroller::operator=(const CScroller &right)
+   m_scrollValue = right.m_scrollValue;
+   m_delta = right.m_delta;
+   m_startTime = right.m_startTime;
++  m_updateTime = right.m_updateTime;
+   m_startPosition = right.m_startPosition;
+   m_hasResumePoint = right.m_hasResumePoint;
+   m_duration = right.m_duration;
+@@ -797,7 +798,7 @@ void CScroller::ScrollTo(float endPos)
+   m_startTime = 0;
+ }
+ 
+-float CScroller::Tween(float progress)
++float CScroller::Tween(float progress) const
+ {
+   if (m_pTweener)
+   {
+@@ -824,8 +825,19 @@ float CScroller::Tween(float progress)
+     return progress;
+ }
+ 
++float CScroller::GetValueAhead(unsigned int ahead) const
++{
++  if (m_delta == 0)
++    return m_scrollValue;
++  // (a scroll asked for since the last update begins with the next one)
++  const unsigned int gone = (m_startTime ? m_updateTime - m_startTime : 0) + ahead;
++  return m_startPosition +
++         (gone >= m_duration ? 1.0f : Tween(static_cast<float>(gone) / m_duration)) * m_delta;
++}
++
+ bool CScroller::Update(unsigned int time)
+ {
++  m_updateTime = time;
+   if (!m_startTime)
+     m_startTime = time;
+   if (m_delta != 0)
+diff --git a/xbmc/guilib/VisibleEffect.h b/xbmc/guilib/VisibleEffect.h
+index 4cb92ae1bfe7c0d5311309b40c82e75d434660a6..8337d34baf75cf32234c91feb1c25ee559dad441 100644
+--- a/xbmc/guilib/VisibleEffect.h
++++ b/xbmc/guilib/VisibleEffect.h
+@@ -257,6 +257,11 @@ public:
+     return m_delta != 0 ? m_startPosition + m_delta : m_scrollValue;
+   }
+   void SetValue(float scrollValue) { m_scrollValue = scrollValue; }
++  /*!
++   * \brief Hades: where the scroll in progress will be, as Update() would leave it, without moving it
++   * \param ahead ms after the time of the last Update()
++   */
++  float GetValueAhead(unsigned int ahead) const;
+ 
+   bool IsScrolling() const { return m_delta != 0; }
+   bool IsScrollingUp() const { return m_delta < 0; }
+@@ -265,13 +270,14 @@ public:
+   unsigned int GetDuration() const { return m_duration; }
+ 
+ private:
+-  float Tween(float progress);
++  float Tween(float progress) const;
+ 
+   float        m_scrollValue;
+   float        m_delta;                   //!< Brief distance that we have to travel during scroll
+   float        m_startPosition;           //!< Brief starting position of scroll
+   bool         m_hasResumePoint;          //!< Brief check if we should tween from middle of the tween
+   unsigned int m_startTime;               //!< Brief starting time of scroll
++  unsigned int m_updateTime{0}; //!< Hades: the time of the last Update()
+ 
+   unsigned int m_duration;                //!< Brief duration of scroll
+   std::shared_ptr<Tweener> m_pTweener;

@@ -9,7 +9,10 @@
 //  - a start, a seek, a pause, a new mode, a one-off burst, losses a minute apart, a gap while the page was closed, and
 //    a new video never change it; what is lost while the stream buffers is a note of its own, not a fault;
 //  - a display rate that does not fit the video keeps its own sentence (its cadence skips frames);
-//  - with no frame lost, the sentence is what it was (the other causes, in their order).
+//  - with no frame lost, the sentence is what it was (the other causes, in their order);
+//  - (3.0.1) a picture or two of native Dolby Vision not shown, once, is not said; the heading of an SDR video in HDR10
+//    and of an HDR10 one whose light is fitted to the display do not say that it goes out as it was made; what each eye
+//    gets of a 3D output.
 // Prints a line per failed check and PASSED or FAILED (n) last.
 #include "utils/HadesPlayerInfo.h"
 
@@ -210,6 +213,48 @@ int main()
     in.stepLevel = 0;
     in.dropped = 3; // counted, but not sustained
     expect(Decide(in).code == "ok", "frames lost but not sustained: the sentence stays OK");
+    // Hades (3.0.1): one picture not shown, in a film of two hours, is no fault to announce; one after another is
+    in.failed = 1;
+    expect(Decide(in).code == "ok" && Notes(in).empty(), "one picture of native Dolby Vision not shown, once: nothing said");
+    in.failed = 2;
+    expect(Notes(in).empty(), "... nor two");
+    in.failedBefore = 1;
+    in.failed = 1;
+    expect(Decide(in).code == "frames_failed" && Decide(in).state == Severity::WARN,
+           "one now and one in the 10 s before: said");
+    in.failed = 0;
+    in.failedBefore = 5;
+    expect(Notes(in).empty(), "none now: nothing said any more");
+  }
+  {
+    // Hades (3.0.1): the heading says "as the film was made" only of what goes out so
+    SummaryInput in;
+    in.video = true;
+    in.rateFit = "exact";
+    in.signal = "pq";
+    in.source = "sdr";
+    expect(HeadCode(in) == "sdr_as_hdr10", "an SDR video in HDR10 (" + HeadCode(in) + ")");
+    in.source = "hdr10";
+    expect(HeadCode(in) == "hdr10", "an HDR10 video as it is (" + HeadCode(in) + ")");
+    in.hdr10Adapted = true;
+    expect(HeadCode(in) == "hdr10_adapted", "... and with its light fitted to the display (" + HeadCode(in) + ")");
+    in.source = "hdr10plus";
+    in.hdr10PlusNotSent = "display";
+    expect(HeadCode(in) == "hdr10plus_hdr10", "an HDR10+ video as HDR10, adapted or not (" + HeadCode(in) + ")");
+    in.source = "sdr";
+    in.signal = "sdr";
+    expect(HeadCode(in) == "sdr", "an SDR video as SDR (" + HeadCode(in) + ")");
+  }
+  {
+    // Hades (3.0.1): what each eye gets of a 3D output
+    expect(EyeOfOutput("fp", 1920, 1080) == "1920x1080", "frame packing: the whole picture");
+    expect(EyeOfOutput("sbs", 3840, 2160) == "1920x2160" && EyeOfOutput("sidebyside", 1920, 1080) == "960x1080",
+           "side by side, told to the display or not: half the columns");
+    expect(EyeOfOutput("tab", 3840, 2160) == "3840x1080" && EyeOfOutput("overunder", 1920, 1080) == "1920x540",
+           "top and bottom, told to the display or not: half the lines");
+    expect(EyeOfOutput("", 3840, 2160).empty() && EyeOfOutput("other", 3840, 2160).empty() &&
+               EyeOfOutput("fp", 0, 0).empty(),
+           "nothing in 2D, for another layout, or without a mode");
   }
   {
     // Hades: an HDR10+ video that "Play HDR10+ videos as Dolby Vision", on, did not send as Dolby Vision: the note of each

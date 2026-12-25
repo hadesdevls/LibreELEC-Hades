@@ -1,0 +1,243 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:25:50 +0000
+Subject: [PATCH] [Hades] Make the thumbnails of the chapters one at a time
+
+Opening the chapters of a film asked for all of its thumbnails at once,
+and each one opens the file and decodes it: the film that was playing
+could stop.
+
+They are made one after another while something plays, and one that is no
+longer on the screen is not begun.
+
+Adapted from the pull requests 31600 and 31601 of Kodi, by 78andyp.
+---
+ xbmc/GUILargeTextureManager.cpp | 74 ++++++++++++++++++++++++++++++---
+ xbmc/GUILargeTextureManager.h   | 36 +++++++++++++++-
+ 2 files changed, 103 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/GUILargeTextureManager.cpp b/xbmc/GUILargeTextureManager.cpp
+index 99e45f7df36a769f1f9416049789cbac0bbf84e5..712cbe92e17df9e1918a767d82c3c6860b205f37 100644
+--- a/xbmc/GUILargeTextureManager.cpp
++++ b/xbmc/GUILargeTextureManager.cpp
+@@ -13,6 +13,7 @@
+ #include "commons/ilog.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/Texture.h"
++#include "imagefiles/ImageFileURL.h"
+ #include "jobs/JobManager.h"
+ #include "settings/AdvancedSettings.h"
+ #include "settings/SettingsComponent.h"
+@@ -23,10 +24,13 @@
+ #include "windowing/WinSystem.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cassert>
+ #include <chrono>
+ #include <exception>
++#include <memory>
+ #include <mutex>
++#include <utility>
+ 
+ namespace
+ {
+@@ -102,8 +106,23 @@ std::unique_ptr<CImageLoader> CImageLoader::FetchJob() const
+   return job;
+ }
+ 
++std::unique_ptr<CImageLoader> CImageLoader::VideoJob(const std::string& path,
++                                                     unsigned int targetWidth,
++                                                     unsigned int targetHeight,
++                                                     CAspectRatio::AspectRatio aspectRatio,
++                                                     std::shared_ptr<const std::atomic<bool>> wanted)
++{
++  auto job = std::make_unique<CImageLoader>(path, targetWidth, targetHeight, aspectRatio, true);
++  job->m_fetch = true;
++  job->m_wanted = std::move(wanted);
++  return job;
++}
++
+ bool CImageLoader::DoWork()
+ {
++  if (m_wanted && !*m_wanted)
++    return false;
++
+   bool needsChecking = false;
+   std::string loadPath;
+ 
+@@ -113,11 +132,15 @@ bool CImageLoader::DoWork()
+   if (texturePath.empty())
+     return false;
+ 
++  // Hades: (an image out of a video goes through the cache always, as its video is decoded for it)
++  m_isVideo = IMAGE_FILES::CImageFileURL(texturePath).GetSpecialType() == "video";
++  const bool useCache = m_use_cache || m_isVideo;
++
+   // Hades: (a fetch of an image whose copy in the cache did not load goes on to fetch it at once, as
+   // this job did before it was split in two)
+-  if (m_use_cache && !m_cachedFailed)
++  if (useCache && !m_cachedFailed)
+     loadPath = CServiceBroker::GetTextureCache()->CheckCachedImage(texturePath, needsChecking);
+-  else if (!m_use_cache)
++  else if (!useCache)
+   {
+     // Hades: a file that is neither cached nor local is fetched by a job of its own
+     if (!m_fetch && URIUtils::IsRemote(texturePath))
+@@ -155,7 +178,7 @@ bool CImageLoader::DoWork()
+     CLog::Log(LOGERROR, "{} - Direct texture file loading failed for {}", __FUNCTION__, loadPath);
+   }
+ 
+-  if (!m_use_cache)
++  if (!useCache)
+     return false; // We're done
+ 
+   // Hades: not in our texture cache, or it failed to load from it: fetched by a job of its own, so
+@@ -372,8 +395,12 @@ void CGUILargeTextureManager::ReleaseImage(const std::string& path,
+         image->GetTargetHeight() == height && image->GetAspectRatio() == aspectRatio &&
+         image->DecrRef(true))
+     {
+-      // cancel this job
+-      CServiceBroker::GetJobManager()->CancelJob(id);
++      // cancel this job (Hades: but the one of a video, which cannot be stopped once it decodes: the next
++      // one waits until it ends, which a cancelled job does not tell)
++      if (const auto video = m_videoJobs.find(id); video != m_videoJobs.end())
++        *video->second = false;
++      else
++        CServiceBroker::GetJobManager()->CancelJob(id);
+       m_queued.erase(it);
+       return;
+     }
+@@ -409,10 +436,39 @@ void CGUILargeTextureManager::QueueImage(const std::string& path,
+   m_queued.emplace_back(jobID, image);
+ }
+ 
++void CGUILargeTextureManager::StartVideoJobs()
++{
++  // (the job manager is told of the playback: PauseJobs())
++  const auto jobs = CServiceBroker::GetJobManager();
++  const size_t most = jobs->ArePausableJobsPaused() ? 1 : CJobManager::GetMaxFetchWorkers();
++  while (m_videoJobs.size() < most)
++  {
++    const auto it =
++        std::ranges::find_if(m_queued, [](const auto& queued) { return queued.first == 0; });
++    if (it == m_queued.end())
++      return;
++    const CLargeTexture* image = it->second;
++    auto wanted = std::make_shared<std::atomic<bool>>(true);
++    const unsigned int id = jobs->AddJob(
++        CImageLoader::VideoJob(image->GetPath(), image->GetTargetWidth(), image->GetTargetHeight(),
++                               image->GetAspectRatio(), wanted)
++            .release(),
++        this, CJob::PRIORITY_FETCH);
++    if (!id)
++      return; // (the job manager has stopped)
++    it->first = id;
++    m_videoJobs.emplace(id, std::move(wanted));
++  }
++}
++
+ void CGUILargeTextureManager::OnJobComplete(unsigned int jobID, bool success, CJob *job)
+ {
+-  // see if we still have this job id
+   std::unique_lock lock(m_listSection);
++  // Hades: an image that was being taken out of its video, wanted still or not: the next one
++  if (m_videoJobs.erase(jobID))
++    StartVideoJobs();
++
++  // see if we still have this job id
+   for (queueIterator it = m_queued.begin(); it != m_queued.end(); ++it)
+   {
+     if (it->first == jobID)
+@@ -420,6 +476,12 @@ void CGUILargeTextureManager::OnJobComplete(unsigned int jobID, bool success, CJ
+       CImageLoader *loader = static_cast<CImageLoader*>(job);
+       // Hades: not cached: fetched by a job of its own, which stands for this one from now on (a
+       // release cancels it). Only where the job manager has stopped is the image left empty.
++      if (loader->NeedsFetch() && loader->IsVideo())
++      {
++        it->first = 0;
++        StartVideoJobs();
++        return;
++      }
+       if (loader->NeedsFetch())
+       {
+         const unsigned int fetchID = CServiceBroker::GetJobManager()->AddJob(
+diff --git a/xbmc/GUILargeTextureManager.h b/xbmc/GUILargeTextureManager.h
+index 56eeb53407ee6ca78215dc1a6801308df870695d..7f0672de4a20935ab7a065757dd9fa4167dac38b 100644
+--- a/xbmc/GUILargeTextureManager.h
++++ b/xbmc/GUILargeTextureManager.h
+@@ -14,6 +14,8 @@
+ #include "jobs/Job.h"
+ #include "threads/CriticalSection.h"
+ 
++#include <atomic>
++#include <map>
+ #include <memory>
+ #include <string>
+ #include <utility>
+@@ -31,7 +33,10 @@ class CTexture;
+  texture cache, or, without the cache, from a file that is not remote; where it would have to fetch
+  it (from where it is, into the cache), it does not, and says so (NeedsFetch()). The second
+  (FetchJob(), at CJob::PRIORITY_FETCH, which has an allowance of its own) fetches it. So a cached
+- image never waits behind a fetch, and no more images are fetched at once than before.
++ image never waits behind a fetch, and no more images are fetched at once than before. An image that
++ is taken out of a video, which is decoded for it (VideoJob()), waits for the one before it while
++ something plays, after 78andyp's change for Kodi (xbmc/xbmc pull request 31601): the bookmarks window
++ opened over a film decoded that film up to four times at once.
+ 
+  \sa CGUILargeTextureManager and CJob
+  */
+@@ -62,6 +67,23 @@ public:
+    */
+   std::unique_ptr<CImageLoader> FetchJob() const;
+ 
++  /*!
++   \brief Hades: whether the image that is to be fetched (NeedsFetch()) is taken out of a video
++   */
++  bool IsVideo() const { return m_isVideo; }
++
++  /*!
++   \brief Hades: the job that takes an image out of a video, to be given to the job manager at
++          CJob::PRIORITY_FETCH
++   \param wanted whether the image is still wanted: a decode that has not begun when it no longer is
++          ends at once
++   */
++  static std::unique_ptr<CImageLoader> VideoJob(const std::string& path,
++                                                unsigned int targetWidth,
++                                                unsigned int targetHeight,
++                                                CAspectRatio::AspectRatio aspectRatio,
++                                                std::shared_ptr<const std::atomic<bool>> wanted);
++
+   bool          m_use_cache; ///< Whether or not to use any caching with this image
+   std::string    m_path; ///< path of image to load
+   std::unique_ptr<CTexture> m_texture; ///< Texture object to load the image into \sa CTexture.
+@@ -78,6 +100,9 @@ private:
+   std::string m_texturePath;
+   //! Hades: this job would have had to fetch the image, and did not (NeedsFetch())
+   bool m_needsFetch{false};
++  bool m_isVideo{false}; //!< Hades: IsVideo()
++  //! Hades: VideoJob(): whether the image is still wanted
++  std::shared_ptr<const std::atomic<bool>> m_wanted;
+ };
+ 
+ /*!
+@@ -210,11 +235,20 @@ private:
+                   CAspectRatio::AspectRatio aspectRatio,
+                   bool useCache = true);
+ 
++  //! Hades: takes the next images out of their videos: one at a time while something plays, otherwise as many
++  //! as are fetched at once
++  void StartVideoJobs();
++
++  //! (by the id of the job that loads it; Hades: 0 while it waits for its turn to be taken out of a video)
+   std::vector< std::pair<unsigned int, CLargeTexture *> > m_queued;
+   std::vector<CLargeTexture *> m_allocated;
+   typedef std::vector<CLargeTexture *>::iterator listIterator;
+   typedef std::vector< std::pair<unsigned int, CLargeTexture *> >::iterator queueIterator;
+ 
++  //! Hades: the jobs that take an image out of a video now, until they end, and whether that image is
++  //! still wanted
++  std::map<unsigned int, std::shared_ptr<std::atomic<bool>>> m_videoJobs;
++
+   CCriticalSection m_listSection;
+ };

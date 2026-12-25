@@ -82,9 +82,9 @@ cb = block(mon, mon.index('int CALSAHControlMonitor::HCTLCallback('))
 check('eld-event-says-whether-as-listed', cb is not None and
       re.search(r'const bool read = ReadEld\(elem, bytes\);\s+const bool asListed = monitor->EldNow\(EldKey\(elem\), '
                 r'read, bytes\);', cb) is not None and
-      'CServiceBroker::GetActiveAE()->EldChange(asListed);' in cb,
+      'engine->EldChange(asListed, !asListed && read && bytes.empty());' in cb,
       'an ELD event does not say whether every ELD is as it was listed')
-check('other-controls-a-device-change', cb is not None and 'CServiceBroker::GetActiveAE()->DeviceChange();' in cb,
+check('other-controls-a-device-change', cb is not None and 'engine->DeviceChange();' in cb,
       'a control that is not an ELD is no longer a device change event')
 now = block(mon, mon.index('bool CALSAHControlMonitor::EldNow('))
 check('every-eld-compared', now is not None and 'return false; // (an ELD that the listing did not read' in now and
@@ -98,7 +98,8 @@ susp = ae.index('    case AE_TOP_CONFIGURED_SUSPEND:')
 reset = ae[susp:ae.index('    case AE_TOP_CONFIGURED_PLAY:', susp) if '    case AE_TOP_CONFIGURED_PLAY:' in ae[susp:] else len(ae)]
 check('suspended-eld-kept-as-said', re.search(
       r'if \(signal == CActiveAEControlProtocol::DEVICECHANGE && msg->data &&\s+\(msg->data\[0\] == '
-      r'DEVICE_CHANGE_ELD_AS_LISTED \|\|\s+msg->data\[0\] == DEVICE_CHANGE_ELD_CHANGED\)\)\s+'
+      r'DEVICE_CHANGE_ELD_AS_LISTED \|\|\s+msg->data\[0\] == DEVICE_CHANGE_ELD_CHANGED \|\|\s+'
+      r'msg->data\[0\] == DEVICE_CHANGE_ELD_AWAY\)\)\s+'
       r'm_extSuspendedChanges\.Eld\(msg->data\[0\] == DEVICE_CHANGE_ELD_AS_LISTED\);\s+else\s+'
       r'm_extSuspendedChanges\.Device\(\);', reset) is not None,
       'while suspended, an ELD event is not kept with whether it is as listed, or another change not as a device change')
@@ -106,9 +107,30 @@ check('reset-lists-again-only-where-changed', re.search(
       r'if \(!displayReset \|\| m_extSuspendedChanges\.ListAgain\(\)\)\s+\{\s+m_controlPort\.PurgeOut\(CActiveAEControl'
       r'Protocol::DEVICECHANGE\);', reset) is not None and 'm_extSuspendedChanges.Reset();' in reset,
       'the display back does not list the outputs exactly where something changed')
-check('eld-event-elsewhere-a-device-change', 'void CActiveAE::EldChange(bool asListed)' in ae and re.search(
+check('eld-event-elsewhere-a-device-change', 'void CActiveAE::EldChange(bool asListed, bool away)' in ae and re.search(
       r'm_controlPort\.SendOutMessage\(CActiveAEControlProtocol::DEVICECHANGE, &mark, sizeof\(mark\)\);', ae) is not None,
       'an ELD event is not sent as a device change event (every other state acts on it as one)')
+
+# ---- Hades (3.0.1): an ELD away with no word of a lost display (CEldAway), and the monitors while Kodi stops
+dev = open('%s/xbmc/cores/AudioEngine/Sinks/alsa/ALSADeviceMonitor.cpp' % K, encoding='utf-8').read()
+check('no-engine-no-event', 'GetActiveAE()->' not in mon + dev and
+      (mon + dev).count('if (IAE* engine = CServiceBroker::GetActiveAE())') == 3,
+      'an event of ALSA calls the engine without looking whether there is one: none while Kodi stops')
+play = ae[:susp]
+check('eld-back-as-listed-opens-alone', re.search(
+      r'const auto then = EldThen\(\*msg, changeStart\);\s+if \(then != INTERNAL::CEldAway::Then::LIST_AGAIN &&\s+then != '
+      r'INTERNAL::CEldAway::Then::OPEN_AGAIN\)\s+return;', play) is not None and re.search(
+      r'UnconfigureSink\(\);\s+if \(list\)\s+\{\s+m_controlPort\.PurgeOut\(CActiveAEControlProtocol::DEVICECHANGE\);\s+'
+      r'm_sink\.EnumerateSinkList\(true, ""\);\s+LoadSettings\(\);\s+ValidateOutputDevices\(false\);\s+\}', play) is not None,
+      'an ELD that is away is not waited for, or one back as it was listed has every output listed again')
+check('kept-events-listed-all-the-same', re.search(
+      r'const bool list =\s+then == INTERNAL::CEldAway::Then::LIST_AGAIN \|\| m_extDeviceChangePace\.Due\(\);\s+'
+      r'switch \(m_extDeviceChangePace\.Event', play) is not None,
+      'an output opened again alone covers the events that were kept for a listing')
+check('waited-eld-told-to-the-loss', re.search(
+      r'if \(m_extEldAway\.Waiting\(\)\)\s+m_extSuspendedChanges\.Eld\(false\);\s+m_extEldAway\.End\(\);', play) is not None and
+      re.search(r'msg->data\[0\] == DEVICE_CHANGE_ELD_WAIT_OVER\)\s+return;', reset) is not None,
+      'a display lost during the wait for an ELD forgets that it is away, or the end of the wait is taken for a change')
 
 print('DEVCHANGE-SRC PASSED' if fails == 0 else 'DEVCHANGE-SRC FAILED')
 sys.exit(1 if fails else 0)

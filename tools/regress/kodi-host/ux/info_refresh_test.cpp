@@ -2,8 +2,9 @@
 // Copyright (C) 2026 LibreELEC Hades
 //
 // info_refresh_test.cpp: how often the controls of the player information are processed while it is open
-// (xbmc/dialogs/PlayerInfoRefresh.h of the Kodi tree): its first frame, at most four times a second while
-// nothing is asked of it and nothing moves, at once for a key, in every frame while something of it moves, and
+// (xbmc/dialogs/PlayerInfoRefresh.h of the Kodi tree): its first two frames, at most four times a second while
+// nothing is asked of it and nothing moves, at once for a key and in the frame after it (what a tab
+// does as it takes the focus runs in the next one), in every frame while something of it moves, and
 // what it saves in a film at 24 and at 60 frames a second whose panel changes in every frame (the frames whose GUI
 // pass can be left out: CDVGuiReuse). Hades: and whether a control of the panel animates or is about to
 // (CPlayerInfoRefresh::Animates(), on a tree of controls of the test's own): an animation of any type running at any
@@ -119,7 +120,7 @@ static void TestAnimates()
   CPlayerInfoRefresh r;
   unsigned int t = 1000, processed = 0, frames = 0;
   r.Due(t, Busy(window));
-  for (int i = 0; i < 60; ++i) // a second without anything moving
+  for (int i = 0; i < 64; ++i) // a second without anything moving, that ends between two of the frames processed
     r.Due(t += 17, Busy(window));
   label.changed = true; // its visibility changes: processed at once
   processed += r.Due(t += 17, Busy(window));
@@ -143,17 +144,22 @@ int main()
   {
     CPlayerInfoRefresh r;
     expect(r.Due(5000, false), "the first frame is processed");
-    expect(!r.Due(5042, false) && !r.Due(5200, false) && !r.Due(5249, false),
+    expect(r.Due(5008, false), "and the second, in which what followed from the first is seen");
+    expect(!r.Due(5042, false) && !r.Due(5200, false) && !r.Due(5257, false),
            "then not again before 250 ms, while nothing is asked and nothing moves");
-    expect(r.Due(5250, false), "at 250 ms it is");
+    expect(r.Due(5258, false), "at 250 ms it is");
     expect(!r.Due(5260, false), "and not just after");
     r.Now();
     expect(r.Due(5270, false), "a key: processed in the next frame");
-    expect(!r.Due(5280, false), "once");
-    expect(r.Due(5290, true) && r.Due(5300, true) && r.Due(5310, true), "something moves: every frame");
-    expect(!r.Due(5320, false), "it stopped moving: 250 ms again from the last frame processed");
+    expect(r.Due(5280, false), "and in the one after it");
+    expect(!r.Due(5290, false), "and no more");
+    r.Now();
+    r.Now();
+    expect(r.Due(5291, false) && r.Due(5292, false) && !r.Due(5293, false), "asked twice in a frame: the same two");
+    expect(r.Due(5300, true) && r.Due(5310, true) && r.Due(5320, true), "something moves: every frame");
+    expect(!r.Due(5330, false), "it stopped moving: 250 ms again from the last frame processed");
     expect(r.Due(100, false), "the time went back (a new clock): processed");
-    expect(r.Frames() == 13 && r.Processed() == 7, "the frames counted, and those processed");
+    expect(r.Frames() == 18 && r.Processed() == 11, "the frames counted, and those processed");
     r.Reset();
     expect(r.Frames() == 0 && r.Processed() == 0 && r.Due(100, false), "opened again: counted again, processed at once");
   }
@@ -162,13 +168,13 @@ int main()
     CPlayerInfoRefresh r;
     const unsigned int n = Film(r, 24000.0 / 1001.0, 10.0, 1000);
     std::printf("24 fps, 10 s: processed in %u of 240 frames (before: 240)\n", n);
-    expect(n >= 38 && n <= 41, "24 fps: about 4 times a second");
+    expect(n >= 39 && n <= 42, "24 fps: about 4 times a second");
   }
   {
     CPlayerInfoRefresh r;
     const unsigned int n = Film(r, 60.0, 10.0, 1000);
     std::printf("60 fps, 10 s: processed in %u of 600 frames (before: 600)\n", n);
-    expect(n >= 38 && n <= 41, "60 fps: about 4 times a second");
+    expect(n >= 39 && n <= 42, "60 fps: about 4 times a second");
   }
   {
     CPlayerInfoRefresh r;

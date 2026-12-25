@@ -5,7 +5,9 @@
  * (xbmc/windowing/gbm/HDR10Tunnel.h, Decide()), with "in every mode" (Input::everyMode, the setting
  * videoscreen.hadeshdr10tunnelall) in both directions:
  *  - off: the rule is the one before it (copied below as 2.0-int3pre has it), in every combination
- *    of its fourteen booleans, sizes, rates and links;
+ *    of its fifteen booleans, sizes, rates and links, and (3.0.1) where that one said "mode", the tunnel
+ *    too in any known mode that would send HDR as RGB at 8 bits, unless the user chose 8 bits, or as
+ *    YCbCr 4:2:0;
  *  - on: the tunnel also where the ordinary output is RGB at 10 bits or more, in any known mode,
  *    against the rule written the other way round (a list of what has to hold, in order);
  *  - "on" never takes the tunnel away where "off" uses it;
@@ -75,6 +77,23 @@ static W DecideBefore(const T::Input& in)
   return W::USE;
 }
 
+// (3.0.1) The rule now without "in every mode": the one before, and what it left out
+static W DecideOff(const T::Input& in)
+{
+  const W before = DecideBefore(in);
+  if (before != W::MODE || in.width <= 0 || in.height <= 0 || in.refresh <= 0.0)
+    return before;
+  switch (in.ordinary)
+  {
+    case L::RGB8:
+      return in.eightBitsChosen ? W::CHOICE : W::USE;
+    case L::YCBCR420:
+      return W::USE;
+    default:
+      return W::ORDINARY;
+  }
+}
+
 // With "in every mode", the other way round: what has to hold, in order, each with the reason given
 // when it is the first that does not
 static W DecideEveryMode(const T::Input& in)
@@ -110,9 +129,9 @@ static std::string Describe(const T::Input& in)
 {
   char text[256];
   std::snprintf(text, sizeof(text),
-                "every=%d set=%d dis=%d slow=%d chosen=%d kb=%d prop=%d notexact=%d hdmi=%d 422=%d "
+                "every=%d set=%d dis=%d slow=%d chosen=%d eight=%d kb=%d prop=%d notexact=%d hdmi=%d 422=%d "
                 "hdr=%d pic=%d taken=%d dv=%d %dx%d@%.3f link=%d",
-                in.everyMode, in.setting, in.disabled, in.tooSlow, in.formatChosen,
+                in.everyMode, in.setting, in.disabled, in.tooSlow, in.formatChosen, in.eightBitsChosen,
                 in.kernelBackend, in.hasProperty, in.checkNotExact, in.hdmiTmds,
                 in.displayYcbcr422, in.displayHdr, in.hdrPicture, in.pictureTaken,
                 in.nativeDolbyVision, in.width, in.height, in.refresh,
@@ -133,7 +152,7 @@ static void Exhaustive()
   const L links[] = {L::UNKNOWN, L::RGB8, L::RGB_DEEP, L::YCBCR420, L::YCBCR422};
   long combos = 0, wrongOff = 0, wrongOn = 0, takenAway = 0, added = 0;
   std::string firstOff, firstOn, firstTaken;
-  for (unsigned bits = 0; bits < (1u << 14); ++bits)
+  for (unsigned bits = 0; bits < (1u << 15); ++bits)
   {
     T::Input in;
     in.everyMode = bits & (1u << 0);
@@ -150,6 +169,7 @@ static void Exhaustive()
     in.hdrPicture = bits & (1u << 11);
     in.pictureTaken = bits & (1u << 12);
     in.nativeDolbyVision = bits & (1u << 13);
+    in.eightBitsChosen = bits & (1u << 14);
     for (const Size& size : sizes)
       for (const double rate : rates)
         for (const L link : links)
@@ -162,7 +182,7 @@ static void Exhaustive()
           const W got = T::Decide(in);
           if (!in.everyMode)
           {
-            if (got != DecideBefore(in) && wrongOff++ == 0)
+            if (got != DecideOff(in) && wrongOff++ == 0)
               firstOff = Describe(in);
           }
           else
@@ -179,7 +199,7 @@ static void Exhaustive()
           }
         }
   }
-  Check(wrongOff == 0, "off: the rule before, in every combination (" + std::to_string(wrongOff) +
+  Check(wrongOff == 0, "off: the rule before and what it left out, in every combination (" + std::to_string(wrongOff) +
                            " of " + std::to_string(combos / 2) + " differ; first: " + firstOff +
                            ")");
   Check(wrongOn == 0, "on: the rule written the other way round, in every combination (" +
@@ -216,8 +236,23 @@ static void Named()
 {
   Check(!T::Input{}.everyMode, "a new Input is not in every mode");
   // off: as before
-  Check(T::Decide(Board(3840, 2160, 23.976, L::RGB_DEEP, false)) == W::MODE,
-        "off: 2160p23.976 with RGB at 10 bits goes out as before (mode)");
+  Check(T::Decide(Board(3840, 2160, 23.976, L::RGB_DEEP, false)) == W::ORDINARY,
+        "off: 2160p23.976 with RGB at 10 bits goes out as before (ordinary)");
+  // (3.0.1) Intel HD and UHD 6xx: a port of 300 MHz does not carry RGB at 10 bits at 2160p24
+  Check(T::Decide(Board(3840, 2160, 23.976, L::RGB8, false)) == W::USE,
+        "off: 2160p23.976 with RGB at 8 bits goes over the tunnel");
+  Check(T::Decide(Board(1920, 1080, 120.0, L::RGB8, false)) == W::USE,
+        "off: 1080p120 with RGB at 8 bits goes over the tunnel");
+  Check(T::Decide(Board(3840, 2160, 24.0, L::YCBCR422, false)) == W::ORDINARY,
+        "off: 2160p24 with the driver's own 4:2:2 is not replaced");
+  Check(T::Decide(Board(0, 0, 0.0, L::RGB8, false)) == W::MODE, "off: no mode, no tunnel");
+  {
+    T::Input in = Board(3840, 2160, 23.976, L::RGB8, false);
+    in.eightBitsChosen = true;
+    Check(T::Decide(in) == W::CHOICE, "off: 2160p23.976 at the 8 bits that the user chose is theirs");
+    in.refresh = 59.94;
+    Check(T::Decide(in) == W::USE, "off: ... and 2160p59.94 goes over the tunnel as before");
+  }
   Check(T::Decide(Board(3840, 2160, 59.94, L::YCBCR420, false)) == W::USE,
         "off: 2160p59.94 with 4:2:0 goes over the tunnel");
   Check(T::Decide(Board(3840, 2160, 60.0, L::RGB_DEEP, false)) == W::ORDINARY,
@@ -355,6 +390,26 @@ static void Tree()
   Check(fedSetting != std::string::npos && fedEvery != std::string::npos &&
             without != std::string::npos && fedSetting < fedEvery && fedEvery < without,
         "Hdr10TunnelWanted(): the rule is fed the setting, off without it, before it is asked");
+  // (3.0.1) the driver is asked with the depth that HDR goes out at, not with the 8 bits of the menus
+  Check(ctx.find("  in.eightBitsChosen = settings && settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESMAXBPC) &&\n"
+                 "                       settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESMAXBPC) == 8;\n") !=
+            std::string::npos,
+        "Hdr10TunnelWanted(): the rule is fed the 8 bits of the user");
+  const std::string asked =
+      Between(ctx, "int CWinSystemGbmGLESContext::Hdr10TunnelOrdinaryLink(", "\n}\n");
+  Check(asked.find("  const auto maxBpc = HdrMaxBpc();\n") != std::string::npos &&
+            asked.find("                             maxBpc);\n") != std::string::npos &&
+            asked.find("    if (maxBpc)\n      properties.emplace_back(\"max bpc\", *maxBpc);\n") !=
+                std::string::npos,
+        "Hdr10TunnelOrdinaryLink(): asked, and remembered, with the depth of HDR");
+  const std::string gbm = Read("xbmc/windowing/gbm/WinSystemGbm.cpp");
+  const std::string depth =
+      Between(gbm, "std::optional<uint64_t> CWinSystemGbm::HdrMaxBpc() const", "\n}\n");
+  const size_t chosen = depth.find("SETTING_VIDEOSCREEN_HADESMAXBPC");
+  const size_t given = depth.find("LinkDepthWanted(m_linkDepth, LinkContent::HDR,");
+  Check(chosen != std::string::npos && given != std::string::npos && chosen < given &&
+            depth.find("  if (!m_linkDepth.managed)\n    return std::nullopt;\n") < given,
+        "HdrMaxBpc(): the choice of the user first, then the depth that Kodi gives HDR, if it gives one");
   Check(ctx.find("\"RGB at 10 bits or more (HDR at 12 bits in every mode)\"") != std::string::npos,
         "Hdr10TunnelWanted(): kodi.log says when RGB at 10 bits or more is replaced");
   Check(Read("xbmc/settings/Settings.h")
@@ -422,7 +477,7 @@ void AtOnce()
   const std::string ctx = Read("xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp");
   const std::string bridge = Read("xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp");
   Check(ctx.find("const bool alone = PictureAlone(FrameCaptured());") != std::string::npos &&
-            ctx.find("m_hdr10TunnelAtOnce.Takes(serial, alone && !analysed, m_hdr10TunnelGuard.KeepsUp());") !=
+            ctx.find("m_hdr10TunnelAtOnce.Takes(serial, alone, m_hdr10TunnelGuard.KeepsUp());") !=
                 std::string::npos &&
             ctx.find("m_dvBridge->PrepareTunnel(layer, plain, view, serial, atOnce);") != std::string::npos,
         "RenderHdr10Tunnel(): asked for the picture, what is over it and the guard");

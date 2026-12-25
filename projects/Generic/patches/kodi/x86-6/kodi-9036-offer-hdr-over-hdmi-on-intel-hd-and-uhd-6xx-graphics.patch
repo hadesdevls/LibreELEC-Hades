@@ -1,0 +1,574 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:25:47 +0000
+Subject: [PATCH] [Hades] Offer HDR over HDMI on Intel HD and UHD 6xx graphics
+
+These graphics need i915.hdmi_hdr_gmp=1 to tell the TV that a picture is
+HDR, and nobody knew about the setting: HDR videos went out in SDR.
+
+After an HDR video of 30 seconds or more that went out in SDR for this
+alone, Hades offers to turn it on. After the first one that goes out as
+HDR, it says how to go back if the colours looked washed out. Each
+question is asked once for each display.
+
+codyrocco (issue #55) and ivankc (LibreELEC forum) tried it by hand.
+---
+ .../resources/strings.po                      |  14 +-
+ .../resource.language.en_gb/strings.po        |  12 +-
+ system/settings/settings.xml                  |  11 +-
+ xbmc/settings/DisplaySettings.cpp             |   2 +
+ xbmc/settings/Settings.h                      |   2 +
+ xbmc/windowing/gbm/BootOptions.cpp            | 107 ++++++++++++++-
+ xbmc/windowing/gbm/BootOptions.h              |   9 ++
+ xbmc/windowing/gbm/WinSystemGbm.cpp           |  33 +++++
+ xbmc/windowing/gbm/WinSystemGbm.h             |   7 +
+ xbmc/windowing/gbm/drm/BootOption.h           |   3 +-
+ xbmc/windowing/gbm/drm/CMakeLists.txt         |   1 +
+ xbmc/windowing/gbm/drm/HdrPacketAsk.h         | 123 ++++++++++++++++++
+ 12 files changed, 318 insertions(+), 6 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/drm/HdrPacketAsk.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 6ed6a5e408284b0c7e2affdb5b2975daf1614f9b..7ed08ed17065744c968332d8f74caaa9716e59d9 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -28178,7 +28178,7 @@ msgstr ""
+ #. Hades: help of setting "videoscreen.hadeshdrgmp"; translated in Estuary (#52971)
+ #: system/settings/settings.xml
+ msgctxt "#61091"
+-msgid "For experts. The HDMI port of this Intel graphics (HD and UHD 6xx) has no packet of its own to tell the TV that a picture is HDR, so Hades sends HDR10 and HLG videos as Dolby Vision to a TV that has Dolby Vision, and in SDR to one that does not. On: they go to the TV as HDR10 and HLG, with the HDR information in another packet of the graphics chip. It has been tried on one TV (an LG OLED, from an HD 630 through a passive DisplayPort to HDMI adapter), where it worked: if HDR videos then look washed out or pale, your TV does not take it, and you turn this off again. Off by default. Takes effect from the next start: Hades asks whether to restart now."
++msgid "The HDMI port of this Intel graphics (HD and UHD 6xx) has no packet of its own to tell the TV that a picture is HDR. On: that information goes in another packet of the graphics chip, and HDR10 and HLG videos reach the TV as HDR. It has worked on the TVs and receivers tried so far. Off: Hades sends them as Dolby Vision to a TV that has Dolby Vision, and in SDR to one that does not. If HDR videos look washed out or pale, turn it off. On by default in a new installation; an installation of before 3.0.1 keeps what it had. Takes effect from the next start: Hades asks whether to restart now."
+ msgstr ""
+ 
+ #. Hades: label of setting "videoscreen.hadesdvdce"; translated in Estuary (#52972)
+@@ -30799,6 +30799,18 @@ msgctxt "#64906"
+ msgid "Turns the output off for half a second and on again, as if the cable had been unplugged and plugged back. For a TV, a projector or an AV receiver that shows no picture, or a wrong one, after a change of mode. The video waits and goes on where it was. Without a picture to read this on: Ctrl+Shift+L on a keyboard, or hold the green key of the remote while a video plays full screen."
+ msgstr ""
+ 
++#. Hades: question after an HDR video that went out in SDR for want of "HDR over HDMI on this Intel graphics" translated in Estuary (#56907)
++#: xbmc/windowing/gbm/BootOptions.cpp
++msgctxt "#64907"
++msgid "Your TV can show HDR, and this video went to it in SDR. Hades can send HDR videos as HDR from this PC. Turn it on? You can turn it off again in Settings > System > HDR."
++msgstr ""
++
++#. Hades: question after the first video that went out as HDR with it translated in Estuary (#56908)
++#: xbmc/windowing/gbm/BootOptions.cpp
++msgctxt "#64908"
++msgid "This video went to your TV as HDR. If it looked good, there is nothing to do. If its colours looked washed out or pale, HDR can be turned off for this PC, and videos go in SDR again. Turn it off?"
++msgstr ""
++
+ #. Hades: label of setting "audiooutput.hadeswakereceiver"; translated in Estuary (#57000)
+ #: system/settings/settings.xml
+ msgctxt "#65000"
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 278fd857aa313d1628b3ffcb1b3a3d3391df5469..7ae9d6ef98480bc87daeeb4c49cdc7a552013dd3 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -4443,7 +4443,7 @@ msgstr ""
+ #: system/settings/settings.xml
+ #. Hades: help of setting "videoscreen.hadeshdrgmp" (core #61091)
+ msgctxt "#52971"
+-msgid "For experts. The HDMI port of this Intel graphics (HD and UHD 6xx) has no packet of its own to tell the TV that a picture is HDR, so Hades sends HDR10 and HLG videos as Dolby Vision to a TV that has Dolby Vision, and in SDR to one that does not. On: they go to the TV as HDR10 and HLG, with the HDR information in another packet of the graphics chip. It has been tried on one TV (an LG OLED, from an HD 630 through a passive DisplayPort to HDMI adapter), where it worked: if HDR videos then look washed out or pale, your TV does not take it, and you turn this off again. Off by default. Takes effect from the next start: Hades asks whether to restart now."
++msgid "The HDMI port of this Intel graphics (HD and UHD 6xx) has no packet of its own to tell the TV that a picture is HDR. On: that information goes in another packet of the graphics chip, and HDR10 and HLG videos reach the TV as HDR. It has worked on the TVs and receivers tried so far. Off: Hades sends them as Dolby Vision to a TV that has Dolby Vision, and in SDR to one that does not. If HDR videos look washed out or pale, turn it off. On by default in a new installation; an installation of before 3.0.1 keeps what it had. Takes effect from the next start: Hades asks whether to restart now."
+ msgstr ""
+ 
+ #: system/settings/settings.xml
+@@ -8535,6 +8535,16 @@ msgctxt "#56906"
+ msgid "Turns the output off for half a second and on again, as if the cable had been unplugged and plugged back. For a TV, a projector or an AV receiver that shows no picture, or a wrong one, after a change of mode. The video waits and goes on where it was. Without a picture to read this on: Ctrl+Shift+L on a keyboard, or hold the green key of the remote while a video plays full screen."
+ msgstr ""
+ 
++#. Hades: question after an HDR video that went out in SDR for want of "HDR over HDMI on this Intel graphics" (core #64907)
++msgctxt "#56907"
++msgid "Your TV can show HDR, and this video went to it in SDR. Hades can send HDR videos as HDR from this PC. Turn it on? You can turn it off again in Settings > System > HDR."
++msgstr ""
++
++#. Hades: question after the first video that went out as HDR with it (core #64908)
++msgctxt "#56908"
++msgid "This video went to your TV as HDR. If it looked good, there is nothing to do. If its colours looked washed out or pale, HDR can be turned off for this PC, and videos go in SDR again. Turn it off?"
++msgstr ""
++
+ #: system/settings/settings.xml
+ #. Hades: label of setting "audiooutput.hadeswakereceiver" (core #65000)
+ msgctxt "#57000"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 9f6ac8b273b5d709dc6131b4111a95ff234f89c9..82924e8a370de7bd901541e246cb2e45fb2c46d5 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -6442,10 +6442,19 @@
+         <dependencies>
+           <dependency type="visible" on="property" name="offershdrgmp"/>
+         </dependencies>
+-        <level>3</level>
++        <level>2</level>
+         <default>false</default>
+         <control type="toggle" />
+       </setting>
++      <!-- Hades: the displays that the questions about it were answered for (never shown) -->
++      <setting id="videoscreen.hadeshdrgmpasked" type="string">
++        <requirement>HAVE_GBM</requirement>
++        <level>4</level>
++        <default></default>
++        <constraints>
++          <allowempty>true</allowempty>
++        </constraints>
++      </setting>
+       </group>
+     </category>
+     <category id="projector" label="63704" help="63705">
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 76a94f2dc15a38725b2aaa83c7974fd441282b60..cd564a492ed1f76e6c4fb993b5fda560d5ecf680 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -615,6 +615,8 @@ constexpr std::string_view HADES_RESET_KEPT[] = {
+     "videoscreen.hadesprojectoraddress",
+     "videoscreen.hadesprojectorpassword",
+     "videoscreen.hadesprojectorconfirmed",
++    // the displays that the questions about HDR on Intel graphics were answered for
++    "videoscreen.hadeshdrgmpasked",
+     // files of the user: the 3D LUTs
+     "videoscreen.hadeslut3dsdr",
+     "videoscreen.hadeslut3dhdr",
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 66d62b5ca3f59bd84243dc9633900d20adf35358..088f3b27c96cde9bbb4eb15147bc30a9a676ddc1 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -602,6 +602,8 @@ public:
+   static constexpr auto SETTING_VIDEOSCREEN_HADESTRY48HZ = "videoscreen.hadestry48hz";
+   //! Hades: the kernel options of the boot menus (windowing/gbm/drm/BootOption.h)
+   static constexpr auto SETTING_VIDEOSCREEN_HADESHDRGMP = "videoscreen.hadeshdrgmp";
++  //! Hades: ... and the displays that its questions were answered for (never shown)
++  static constexpr auto SETTING_VIDEOSCREEN_HADESHDRGMPASKED = "videoscreen.hadeshdrgmpasked";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVDCE = "videoscreen.hadesdvdce";
+   static constexpr auto SETTING_AUDIOOUTPUT_HADESPCONAUDIO = "audiooutput.hadespconaudio";
+   //! Hades: native output as Dolby Vision Low-Latency where the display offers no other (its game
+diff --git a/xbmc/windowing/gbm/BootOptions.cpp b/xbmc/windowing/gbm/BootOptions.cpp
+index 4b35a42f8792c303bdc1006afc2dd978d4879441..5308c7c55d86fd1090a6017dd4ff3079942ac04e 100644
+--- a/xbmc/windowing/gbm/BootOptions.cpp
++++ b/xbmc/windowing/gbm/BootOptions.cpp
+@@ -8,9 +8,15 @@
+ 
+ #include "BootOptions.h"
+ 
++#include "GUIPassword.h"
+ #include "ServiceBroker.h"
++#include "application/Application.h"
++#include "application/ApplicationComponents.h"
++#include "application/ApplicationPlayer.h"
+ #include "dialogs/GUIDialogBusy.h"
++#include "guilib/GUIComponent.h"
+ #include "guilib/GUIUtils.h"
++#include "guilib/GUIWindowManager.h"
+ #include "messaging/ApplicationMessenger.h"
+ #include "messaging/helpers/DialogHelper.h"
+ #include "messaging/helpers/DialogOKHelper.h"
+@@ -21,6 +27,7 @@
+ #include "threads/IRunnable.h"
+ #include "utils/StringUtils.h"
+ #include "utils/log.h"
++#include "windowing/gbm/WinSystemGbm.h"
+ #include "windowing/gbm/drm/DRMConnector.h"
+ #include "windowing/gbm/drm/DVDualMode.h"
+ 
+@@ -56,6 +63,29 @@ std::string Text(uint32_t core)
+   return CGUIUtils::GetHadesString(core, 52970 + (core - 61090));
+ }
+ 
++// The question about HDR over the HDMI port of Intel graphics, and what was answered (never shown)
++constexpr auto SETTING_HDR = CSettings::SETTING_VIDEOSCREEN_HADESHDRGMP;
++constexpr auto SETTING_HDR_ASKED = CSettings::SETTING_VIDEOSCREEN_HADESHDRGMPASKED;
++
++std::shared_ptr<CSettings> Settings()
++{
++  const auto component = CServiceBroker::GetSettingsComponent();
++  return component ? component->GetSettings() : nullptr;
++}
++
++void Remember(HDR_PACKET::Ask ask, const std::string& display)
++{
++  const auto settings = Settings();
++  if (!settings)
++    return;
++  const std::string before = settings->GetString(SETTING_HDR_ASKED);
++  const std::string now = HDR_PACKET::WithAnswer(before, ask, display);
++  if (now == before)
++    return;
++  settings->SetString(SETTING_HDR_ASKED, now);
++  settings->Save();
++}
++
+ // What the running kernel has: /sys/module/<module>/parameters/<parameter>
+ const char* Running(const BO::Option& option)
+ {
+@@ -216,7 +246,7 @@ void CBootOptions::Read(CDRMConnector& connector)
+     if (const auto enumName = connector.GetPropertyEnumName(BO::DEFAULT_PROPERTY, *value))
+       byItself = *enumName;
+   m_byItself = BO::ByItself(byItself);
+-  Show(*named, BO::ShownOn(state, m_byItself), m_byItself);
++  Show(*named, BO::ShownOn(state, m_byItself), m_byItself || named->fresh);
+   m_offered = named;
+   CLog::Log(LOGINFO,
+             "BootOption: {} names {} ({}): the setting \"{}\" is offered; the boot menus start the "
+@@ -253,6 +283,9 @@ void CBootOptions::OnSettingChanged(const std::shared_ptr<const CSetting>& setti
+   const std::string heading = Text(option->label);
+   if (outcome == BO::Outcome::DONE)
+   {
++    // (set by hand, or by a yes to the question: it is not offered again for this display)
++    if (setting->GetId() == SETTING_HDR)
++      Remember(HDR_PACKET::Ask::OFFER, m_display);
+     CLog::Log(LOGINFO, "BootOption: {} applies from the next start (the running kernel has it {})",
+               option->kernel, Running(*option));
+     if (HELPERS::ShowYesNoDialogText(heading, Text(BO::MessageOf(outcome))) ==
+@@ -269,7 +302,77 @@ void CBootOptions::OnSettingChanged(const std::shared_ptr<const CSetting>& setti
+   const BO::State state = Ask(*option, said);
+   CLog::Log(LOGINFO, "BootOption: the boot menus now have {} {} ({})", option->kernel,
+             BO::NameOf(state), said);
+-  Show(*option, BO::ShownOn(state, m_byItself), m_byItself);
++  Show(*option, BO::ShownOn(state, m_byItself), m_byItself || option->fresh);
++}
++
++void CBootOptions::VideoEnded(const HDR_PACKET::Film& film, const std::string& display)
++{
++  m_display = display;
++  const BO::Option* option = BO::OfSetting(SETTING_HDR);
++  const auto settings = Settings();
++  if (!option || !settings || !Offers(SETTING_HDR) ||
++      settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESHDRASSDR) != 0) // (SDR by choice)
++    return;
++  const HDR_PACKET::Option now{true, settings->GetBool(SETTING_HDR),
++                               std::string_view(Running(*option)) == "on"};
++  const HDR_PACKET::Ask ask =
++      HDR_PACKET::AskAfter(film, now, settings->GetString(SETTING_HDR_ASKED), display);
++  if (ask == HDR_PACKET::Ask::NOTHING)
++    return;
++  const auto messenger = CServiceBroker::GetAppMessenger();
++  if (!messenger)
++    return;
++  // (posted: the question blocks, and the end of a renderer is not the place for it; freed if Kodi
++  // stops before it is run)
++  struct Call
++  {
++    KODI::MESSAGING::ThreadMessageCallback message;
++    CBootOptions* options;
++    HDR_PACKET::Ask ask;
++    std::string display;
++  };
++  auto* call = new Call{{}, this, ask, display};
++  call->message.userptr = call;
++  call->message.discard = [](void* data) { delete static_cast<Call*>(data); };
++  call->message.callback = [](void* data)
++  {
++    const std::unique_ptr<Call> owned(static_cast<Call*>(data));
++    // (the window system of then may be another one)
++    const auto* gbm = dynamic_cast<CWinSystemGbm*>(CServiceBroker::GetWinSystem());
++    if (gbm && gbm->IsBootOptions(owned->options))
++      owned->options->AskHdr(owned->ask, owned->display);
++  };
++  messenger->PostMsg(TMSG_CALLBACK, -1, -1, &call->message);
++}
++
++void CBootOptions::AskHdr(HDR_PACKET::Ask ask, const std::string& display)
++{
++  const auto& components = CServiceBroker::GetAppComponents();
++  const auto player = components.GetComponent<CApplicationPlayer>();
++  const auto gui = CServiceBroker::GetGUI();
++  const auto settings = Settings();
++  // (another video already, or something else on the screen that waits for an answer: the end of the
++  // next HDR video asks)
++  if (g_application.IsStopping() || !settings || !gui || !player || player->IsPlaying() ||
++      gui->GetWindowManager().HasModalDialog(true))
++    return;
++  const bool offer = ask == HDR_PACKET::Ask::OFFER;
++  CLog::Log(LOGINFO, "BootOption: the user is asked whether to turn {} {} (display {})",
++            offer ? "on" : "off", SETTING_HDR, display);
++  // (the default button is "No", which changes nothing)
++  const auto answer = HELPERS::ShowYesNoDialogText(
++      Text(61090), CGUIUtils::GetHadesString(offer ? 64907 : 64908, offer ? 56907 : 56908));
++  if (g_application.IsStopping() || answer == HELPERS::DialogResponse::CHOICE_CANCELLED)
++    return;
++  Remember(ask, display);
++  const bool yes = answer == HELPERS::DialogResponse::CHOICE_YES;
++  CLog::Log(LOGINFO, "BootOption: the user said {}", yes ? "yes" : "no");
++  const auto setting = settings->GetSetting(SETTING_HDR);
++  if (!yes || !setting || !g_passwordManager.CheckSettingLevelLock(setting->GetLevel(), true))
++    return;
++  // (OnSettingChanged() writes the boot menus, and asks whether to restart)
++  settings->SetBool(SETTING_HDR, offer);
++  settings->Save();
+ }
+ 
+ int CBootOptions::Run(const std::vector<std::string>& arguments,
+diff --git a/xbmc/windowing/gbm/BootOptions.h b/xbmc/windowing/gbm/BootOptions.h
+index 6004f641ec534f6e12ebb4af728d6f2961228dd7..aed6e5b1130e7d9cf963be8ced259b23e6ac6277 100644
+--- a/xbmc/windowing/gbm/BootOptions.h
++++ b/xbmc/windowing/gbm/BootOptions.h
+@@ -10,6 +10,7 @@
+ 
+ #include "settings/lib/ISettingCallback.h"
+ #include "windowing/gbm/drm/BootOption.h"
++#include "windowing/gbm/drm/HdrPacketAsk.h"
+ 
+ #include <atomic>
+ #include <memory>
+@@ -52,6 +53,13 @@ public:
+ 
+   void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
+ 
++  //! A video of the ordinary output ended: where there is something to ask about HDR over the HDMI
++  //! port of this Intel graphics (drm/HdrPacketAsk.h), the question is posted, for the menus
++  //! \param display the display, by its EDID; empty: not known
++  void VideoEnded(const HDR_PACKET::Film& film, const std::string& display);
++  //! ... and asked there (the application thread, between two frames)
++  void AskHdr(HDR_PACKET::Ask ask, const std::string& display);
++
+   //! Runs a program of the system without a shell, in the C locale and with only its own PATH; its
+   //! exit status (-1: it could not be run or did not end normally), and what it wrote on its output
+   //! and on its errors
+@@ -68,6 +76,7 @@ private:
+ 
+   std::atomic<const BOOT_OPTION::Option*> m_offered{nullptr};
+   std::atomic<bool> m_byItself{false};
++  std::string m_display; //!< the last display that VideoEnded() was told
+   bool m_registered{false};
+ };
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 883642a6bba05898d7859c915536610fc1c9ecee..971c1ff663fab390a975d7f79c3136c289deab0a 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -9131,6 +9131,9 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
+   m_frameLight = {};
+   NoteOutputHdrMetadata(nullptr, false);
+   VideoSeen();
++  // Hades: a video that ends, before what it said of itself goes (GetSourceColour())
++  if (!videoPicture)
++    HdrFilmEnded();
+   // Hades: what the video says of itself, for the player information
+   NoteSourceColour(videoPicture);
+   // Hades: HDR10+ starts again with what this asks for (SetHDR10Plus() sends it with each frame)
+@@ -9347,6 +9350,19 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
+   QueuePictureLinkDepth(videoPicture, outcome.Sent(), signalledBefore,
+                         m_queuedHdrMetadata.value_or(0) != 0 && !SdrSignalQueued());
+ 
++  // Hades: ... and for the question at the end of it (HdrFilmEnded()). An HDR picture that is mapped
++  // to SDR is given here as the SDR one that it is by then: what the display declares is read for PQ
++  if (videoPicture)
++  {
++    const auto info = DisplayInfo();
++    m_hdrFilm.missing = !display.property;
++    m_hdrFilm.sent = outcome.Sent();
++    m_hdrFilm.declared = info && info->SupportsHDRStaticMetadataType1() &&
++                         info->SupportsEOTF(KODI::UTILS::Eotf::PQ);
++    if (!m_hdrFilmSince)
++      m_hdrFilmSince = std::chrono::steady_clock::now();
++  }
++
+   // Hades: the metadata of the picture whose HDR this signals, for a capture mapped to SDR
+   NoteOutputHdrMetadata(videoPicture, outcome.Sent());
+   if (outcome.Sent())
+@@ -9361,6 +9377,23 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
+   return outcome.Sent();
+ }
+ 
++void CWinSystemGbm::HdrFilmEnded()
++{
++  if (!m_hdrFilmSince)
++    return;
++  m_hdrFilm.lasted = std::chrono::duration_cast<std::chrono::milliseconds>(
++      std::chrono::steady_clock::now() - *m_hdrFilmSince);
++  m_hdrFilmSince.reset();
++  const int transfer = GetSourceColour().transfer;
++  m_hdrFilm.hdr = transfer == AVCOL_TRC_SMPTE2084 || transfer == AVCOL_TRC_ARIB_STD_B67;
++  if (!m_hdrFilm.hdr || !m_bootOptions.Offers(CSettings::SETTING_VIDEOSCREEN_HADESHDRGMP))
++    return;
++  const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++  const auto connector = drm ? drm->GetConnector() : nullptr;
++  if (connector)
++    m_bootOptions.VideoEnded(m_hdrFilm, DVConverterDisplayKey(connector->GetEDID()));
++}
++
+ void CWinSystemGbm::SetHDRFrame(const KODI::WINDOWING::HDRFrame& frame)
+ {
+   // Send the dynamic packet first. A change of the levels alone is optional, tried with
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index dd8cbd0c8204211246f6bd0c947396160e5f5478..c0129f9972443d1305f3cb3b01c533801b137c7a 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -443,6 +443,8 @@ public:
+   {
+     return m_bootOptions.Offers(setting);
+   }
++  //! Hades: these are the boot options of this window system (a question posted for them)
++  bool IsBootOptions(const CBootOptions* options) const { return options == &m_bootOptions; }
+   //! Hades: the setting of Dolby Vision for the menus is shown: the display takes Dolby Vision Standard
+   //! (as the Dolby Vision decisions read it) and the resolution of the GUI is 3840x2160
+   bool SupportsDVMenusChoice() const override;
+@@ -1740,6 +1742,11 @@ private:
+   //! plus 1, or HDR_NOT_SENT_SETTING
+   std::atomic<int> m_hdrNotSent{0};
+   static constexpr int HDR_NOT_SENT_SETTING = 100;
++  //! Hades: the HDR of the video on the ordinary output, for the questions about the HDMI port of
++  //! Intel graphics (CBootOptions::VideoEnded()): since SetHDR() was first given a picture of it
++  void HdrFilmEnded();
++  HDR_PACKET::Film m_hdrFilm;
++  std::optional<std::chrono::steady_clock::time_point> m_hdrFilmSince;
+   //! Hades: GetSourceColour()
+   mutable std::mutex m_sourceColourLock;
+   SourceColour m_sourceColour;
+diff --git a/xbmc/windowing/gbm/drm/BootOption.h b/xbmc/windowing/gbm/drm/BootOption.h
+index 9b49b73f80338770f2dfb09c8750c9acaf5d0311..0faac910dfc8ee2eefcb0036148872eede07997a 100644
+--- a/xbmc/windowing/gbm/drm/BootOption.h
++++ b/xbmc/windowing/gbm/drm/BootOption.h
+@@ -52,10 +52,11 @@ struct Option
+   const char* module; //!< /sys/module/<module>/parameters/<parameter>
+   const char* parameter;
+   uint32_t label; //!< core strings: label, then help
++  bool fresh = false; //!< a new installation has it on from its first start (fs-resize)
+ };
+ 
+ inline constexpr std::array<Option, 3> OPTIONS{{
+-    {"i915.hdmi_hdr_gmp", "videoscreen.hadeshdrgmp", "i915", "hdmi_hdr_gmp", 61090},
++    {"i915.hdmi_hdr_gmp", "videoscreen.hadeshdrgmp", "i915", "hdmi_hdr_gmp", 61090, true},
+     {"amdgpu.dvbridge_dce", "videoscreen.hadesdvdce", "amdgpu", "dvbridge_dce", 61092},
+     // (named on a DisplayPort connector only where a DisplayPort to HDMI converter is behind it,
+     // linux-9892; xe names xe.pcon_hd_audio, which has no setting: xe is not built into the kernel)
+diff --git a/xbmc/windowing/gbm/drm/CMakeLists.txt b/xbmc/windowing/gbm/drm/CMakeLists.txt
+index 0800f5d9e5cdddd7481b0cb5a568c9ee982420e7..fa6c42e3de495293a901201ceb99870a4fda3e74 100644
+--- a/xbmc/windowing/gbm/drm/CMakeLists.txt
++++ b/xbmc/windowing/gbm/drm/CMakeLists.txt
+@@ -26,6 +26,7 @@ set(HEADERS BootOption.h
+             DRMUtils.h
+             DetectedProperty.h
+             FallbackFrame.h
++            HdrPacketAsk.h
+             LinkStatus.h
+             OffScreenModeSetting.h)
+ 
+diff --git a/xbmc/windowing/gbm/drm/HdrPacketAsk.h b/xbmc/windowing/gbm/drm/HdrPacketAsk.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a23af9ed0b8795c7e55e8f06f4407e51758f2a1
+--- /dev/null
++++ b/xbmc/windowing/gbm/drm/HdrPacketAsk.h
+@@ -0,0 +1,123 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++/*
++ * Hades: the questions about HDR over the HDMI port of Intel HD and UHD 6xx graphics (the kernel
++ * option i915.hdmi_hdr_gmp, "HDR over HDMI on this Intel graphics": BootOption.h). A new
++ * installation has it on, from its first start (fs-resize); an installation of before keeps what it
++ * had, off, as nobody was asked. So, after an HDR video:
++ *  - one that went out in SDR only for want of that option, to a display that says it takes HDR: the
++ *    user is offered to turn it on;
++ *  - the first one that went out as HDR by that option: the user is told how to go back if its
++ *    colours were pale, as few displays have been tried with it.
++ * Each is asked once for each display, and neither again where the user has set the option by hand.
++ * This file holds what decides, with nothing of Kodi in it, so that it can be tested on the host.
++ */
++
++#include <chrono>
++#include <cstddef>
++#include <string>
++#include <string_view>
++
++namespace KODI::WINDOWING::GBM::HDR_PACKET
++{
++
++enum class Ask
++{
++  NOTHING,
++  OFFER, //!< turn it on?
++  CHECK, //!< it is on, and this was the first HDR on this display: turn it off?
++};
++
++//! The video that ended, as it went out on the ordinary output (native Dolby Vision is none of this)
++struct Film
++{
++  bool hdr = false; //!< the video itself is PQ or HLG
++  bool declared = false; //!< the display declares HDR static metadata and PQ
++  bool missing = false; //!< the connector has no property for the HDR metadata
++  bool sent = false; //!< its HDR was signalled
++  std::chrono::milliseconds lasted{0};
++};
++
++//! The option on this output
++struct Option
++{
++  bool offered = false; //!< the connector names it, and the boot menus can be changed
++  bool menus = false; //!< the boot menus start the system with it
++  bool running = false; //!< the running kernel has it
++};
++
++//! A video looked into for a moment is not asked about
++inline constexpr std::chrono::milliseconds LEAST{30000};
++//! The answers of this many displays are kept
++inline constexpr std::size_t KEPT = 16;
++
++//! The word of an answer: "o:" and the display (offered, or the option set by hand), "c:" (checked)
++inline std::string WordOf(Ask ask, std::string_view display)
++{
++  return std::string(ask == Ask::OFFER ? "o:" : "c:") + std::string(display);
++}
++
++inline bool Answered(std::string_view answers, Ask ask, std::string_view display)
++{
++  const std::string word = WordOf(ask, display);
++  while (!answers.empty())
++  {
++    const std::size_t end = answers.find(' ');
++    if (answers.substr(0, end) == word)
++      return true;
++    if (end == std::string_view::npos)
++      break;
++    answers.remove_prefix(end + 1);
++  }
++  return false;
++}
++
++//! The answers with this one, the oldest ones let go
++inline std::string WithAnswer(std::string_view answers, Ask ask, std::string_view display)
++{
++  if (display.empty() || ask == Ask::NOTHING || Answered(answers, ask, display))
++    return std::string(answers);
++  std::string all(answers);
++  if (!all.empty())
++    all += ' ';
++  all += WordOf(ask, display);
++  std::size_t words = 1;
++  for (const char c : all)
++    words += c == ' ';
++  for (; words > 2 * KEPT; --words)
++    all.erase(0, all.find(' ') + 1);
++  return all;
++}
++
++/*!
++ * \brief What to ask after a video
++ * \param answers what was answered before (videoscreen.hadeshdrgmpasked)
++ * \param display the display, by its EDID; empty: not known, and nothing is asked
++ */
++inline Ask AskAfter(const Film& film,
++                    const Option& option,
++                    std::string_view answers,
++                    std::string_view display)
++{
++  if (!option.offered || !film.hdr || film.lasted < LEAST || display.empty())
++    return Ask::NOTHING;
++  // (on in the menus and not in the kernel, or the other way round: a change waits for the next start)
++  if (option.menus != option.running)
++    return Ask::NOTHING;
++  if (!option.running)
++    return film.missing && film.declared && !film.sent &&
++                   !Answered(answers, Ask::OFFER, display) && !Answered(answers, Ask::CHECK, display)
++               ? Ask::OFFER
++               : Ask::NOTHING;
++  return film.sent && !Answered(answers, Ask::CHECK, display) ? Ask::CHECK : Ask::NOTHING;
++}
++
++} // namespace KODI::WINDOWING::GBM::HDR_PACKET

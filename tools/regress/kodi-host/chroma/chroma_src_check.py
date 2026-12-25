@@ -85,7 +85,7 @@ need(re.search(r'bool flips = m_chroma\.HowMeasured\(\) == [\w:]*MISSED_REFRESHE
      'flips on a GPU without a timer')
 # the window system: the flips of those commits
 pr = body(ws, 'void CWinSystemGbmGLESContext::PresentRender(')
-need('const int kodiDrawn = std::exchange(m_kodiFlipDrawn, -1);' in pr[:700], 'PresentRender() does not take the '
+need(0 <= pr.find('const int kodiDrawn = std::exchange(m_kodiFlipDrawn, -1);') < pr.find('NotifyLimitedInput();'), 'PresentRender() does not take the '
      'picture of the pass at its start')
 need(re.search(r'm_kodiFlips\.WantsFlips\(kodiDrawn >= 0\)\)\s*lagFd = dup\(fd\);', pr),
      'the flips are not read for the pictures of Kodi\'s renderer')

@@ -10,18 +10,19 @@
 # HDMI YCbCr 4:2:2: luma y = G << 4 | B & 15, chroma c = R << 4 | B >> 4 (ETSI GS CCM 001 V1.1.1 clause 6.4).
 # For every pixel, with y0, c0 the codes without the lift and y1, c1 those with it:
 #   - y1 is the curve of dvbridge_black_lift_code() (dvbridge_gl_pack.h) of y0, written here again from its
-#     definition: y0 + lift below black, y0 + round((4 lift - d)^2 / (16 lift)) at d = y0 - black from 0 to 4 lift,
-#     y0 from there on;
+#     definition: y0 at black and below it, y0 + round((4 lift - d)^2 / (16 lift)) at d = y0 - black up to 4 lift (a
+#     quarter of that a code in the first four), y0 from there on;
 #   - chroma bits 11..1 are those of c0;
 #   - the metadata bit is the same: where a pixel carries one (the first pixels of the raster, 3072 a packet, at
 #     least one packet, at most 16), its descrambled value bit = c & 1 ^ parity(c bits 11..1) ^ parity(y bits 11..0)
 #     (clause 6.4.2) is that of the transport without the lift; where it carries none, c & 1 is c0 & 1. Where the
 #     lift changes the parity of a luma, the two cases tell apart: the pixels whose chroma bit 0 changed have to come
 #     before every pixel whose descrambled bit changed, with the end of a whole packet between them. At least one
-#     file has to have a luma of the first packet whose parity the lift changes (a GUI drawn over the top of the
-#     picture can leave none in a file): else the order of the lift and the metadata bit is not tested.
-# The curve itself is checked too, for every code of 12 bits: never lower, never decreasing, at most one code a
-# step above black, the code of black raised by lift, and every code from black + 4 lift on as it is.
+#     file has to have a luma of the first packet whose parity the lift changes (black bars, or a GUI drawn
+#     over the top of the picture, can leave none in a file): else the order of the lift and the metadata bit is not tested.
+# The curve itself is checked too, for every code of 12 bits and every lift there is: never lower, never decreasing,
+# at most one code a step from the fourth code above black on, black and below it and every code from black + 4 lift on
+# as they are, and the fourth code above black, the first step of a picture of 10 bits, raised by at least lift - 2.
 # Prints a line a file and "PASSED: 0 failed" or "FAILED: <n> failed".
 # Usage: blacklift_check.py <lift> <black> <without> <with> [<without> <with> ...]
 import sys
@@ -35,11 +36,11 @@ def lift_code(y, black, lift):
     y = np.asarray(y, np.int64)
     if lift == 0:
         return y.copy()
-    span = 4 * lift
-    d = np.clip(y - black, 0, span)
-    r = span - d
+    d = y - black
+    r = np.maximum(4 * lift - np.maximum(d, 0), 0)
     up = (r * r + 8 * lift) // (16 * lift)
-    return np.where(y < black, y + lift, y + up)
+    up = np.where(d < 4, (up * np.maximum(d, 0) + 2) // 4, up)
+    return np.where(d <= 0, y, y + up)
 
 
 def parity(v):
@@ -76,21 +77,24 @@ def main():
 
     # the curve, for every code
     codes = np.arange(4096, dtype=np.int64)
+    for some in range(1, 257):
+        out = lift_code(codes, black, some)
+        steps = np.diff(out)
+        if (out < codes).any():
+            fail('lift %d: the curve lowers a code' % some)
+        if (steps < 0).any():
+            fail('lift %d: the curve decreases somewhere' % some)
+        if (steps[codes[1:] > black + 4] > 1).any():
+            fail('lift %d: a step of the curve is more than one code' % some)
+        if (out[:black + 1] != codes[:black + 1]).any():
+            fail('lift %d: black or what is below it is changed' % some)
+        if (out[black + 4 * some:] != codes[black + 4 * some:]).any():
+            fail('lift %d: a code from black + 4 lift on is changed' % some)
+        if some > 2 and out[black + 4] < black + 4 + some - 2:
+            fail('lift %d: the fourth code above black goes to %d' % (some, out[black + 4]))
     out = lift_code(codes, black, lift)
-    steps = np.diff(out)
-    above = codes[1:] > black
-    if (out < codes).any():
-        fail('the curve lowers a code')
-    if (steps < 0).any():
-        fail('the curve decreases somewhere')
-    if (steps[above] > 1).any():
-        fail('a step of the curve above black is more than one code')
-    if out[black] != black + lift:
-        fail('black goes to %d, not %d' % (out[black], black + lift))
-    if (out[black + 4 * lift:] != codes[black + 4 * lift:]).any():
-        fail('a code from black + 4 lift on is changed')
-    print('curve: lift %d, black %d: black to %d, the codes from %d on as they are, %d codes changed' %
-          (lift, black, out[black], black + 4 * lift, int((out != codes).sum())))
+    print('curve: lift %d, black %d: black stays, the fourth code above it to %d, the codes from %d on as they are, '
+          '%d codes changed' % (lift, black, out[black + 4], black + 4 * lift, int((out != codes).sum())))
 
     for k in range(0, len(files), 2):
         y0, c0 = tunnel(files[k])
@@ -133,7 +137,7 @@ def main():
         if (flips[:3072]).any():
             ordered += 1
         else:
-            print('%s: no luma of the first packet changes its parity (the GUI covers it): the order of the lift and '
+            print('%s: no luma of the first packet changes its parity (black bars or the GUI cover it): the order of the lift and '
                   'the metadata bit is not tested on this one' % name)
     if not ordered:
         fail('no transport with a luma of the first packet whose parity changes: the order of the lift and the '

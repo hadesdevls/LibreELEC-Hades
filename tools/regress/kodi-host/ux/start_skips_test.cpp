@@ -350,10 +350,10 @@ int main()
     { return t0 + std::chrono::microseconds(static_cast<long long>(ms * 1000.0)); };
     CSkipsTold told;
     told.Start();
-    expect(told.Chosen(at(0), 0, 0.0, period, 0).empty(), "the first picture, nothing skipped: nothing said");
-    expect(told.Chosen(at(period), 0, 0.0, period, 0).empty(), "a picture in time: nothing said");
+    expect(told.Chosen(at(0), 0, 0.0, period, period, 0, 0.0, 1.0).empty(), "the first picture, nothing skipped: nothing said");
+    expect(told.Chosen(at(period), 0, 0.0, period, period, 0, period * 1000, 1.0).empty(), "a picture in time: nothing said");
     // the output showed nothing for 268 ms (the longest gap of the owner's first windows): two pictures skipped
-    const std::string stall = told.Chosen(at(period + 268.0), 2, 60000.0, period, 2);
+    const std::string stall = told.Chosen(at(period + 268.0), 2, 60000.0, period, period, 2, (period + 268.0) * 1000, 1.0);
     expect(stall.find("2 pictures skipped as late while the video plays (2 in this video, ") == 0,
            "a stall: how many, and in this video: " + stall);
     expect(stall.find("chosen 268.0 ms earlier (6.4 refresh periods): the output showed no new picture meanwhile") !=
@@ -362,17 +362,34 @@ int main()
     expect(stall.find("the one shown instead was 60.0 ms after its time by the clock") != std::string::npos,
            "a stall: how late the picture shown was: " + stall);
     // pictures that came late, with a frame at every refresh
-    const std::string late = told.Chosen(at(period * 2 + 268.0), 1, 45000.0, period, 3);
+    const std::string late = told.Chosen(at(period * 2 + 268.0), 1, 45000.0, period, period, 3, (period * 2 + 268.0) * 1000, 1.0);
     expect(late.find("1 picture skipped") == 0 &&
                late.find("the pictures were late when they came (the decoder, the player)") != std::string::npos,
            "late pictures: said as late when they came: " + late);
+    // (3.0.1) the clock moved ahead by a picture between two choices, to follow its sound
+    const std::string moved = told.Chosen(at(period * 3 + 268.0), 1, 13600.0, period, period, 4, (period * 4 + 268.0) * 1000, 1.0);
+    expect(moved.find("the clock was moved 41.7 ms ahead meanwhile, to follow its sound; the pictures came in time") !=
+               std::string::npos,
+           "the clock moved: said so: " + moved);
+    const std::string after = told.Chosen(at(period * 4 + 268.0), 1, 45000.0, period, period, 5, (period * 5 + 268.0) * 1000, 1.0);
+    expect(after.find("the pictures were late when they came") != std::string::npos,
+           "after it: late pictures again: " + after);
+    // (3.0.1) a film on a faster mode: a picture is due every few refreshes, and none of it is a stall; fast forward: its
+    // clock runs ahead by itself
+    CSkipsTold slow;
+    slow.Start();
+    slow.Chosen(at(0), 0, 0.0, period / 5, period, 0, 0.0, 1.0);
+    const std::string five = slow.Chosen(at(period), 1, 13600.0, period / 5, period, 1, period * 2000, 1.0);
+    expect(five.find("the clock was moved 41.7 ms ahead") != std::string::npos, "24 at 120 Hz, the clock moved: " + five);
+    const std::string fast = slow.Chosen(at(period * 2), 1, 45000.0, period, period, 2, period * 4000, 2.0);
+    expect(fast.find("the pictures were late when they came") != std::string::npos, "twice as fast: " + fast);
     // ten a video, then once that the rest are counted only, then nothing
     CSkipsTold many;
     many.Start();
     int lines = 0, rest = 0;
     for (int i = 0; i < 30; ++i)
     {
-      const std::string line = many.Chosen(at(i * period), 1, 0.0, period, i + 1);
+      const std::string line = many.Chosen(at(i * period), 1, 0.0, period, period, i + 1, i * period * 1000, 1.0);
       if (line.find("further pictures skipped in this video are counted only") == 0)
         ++rest;
       else if (!line.empty())
@@ -381,7 +398,7 @@ int main()
     expect(lines == CSkipsTold::MOST && rest == 1,
            "ten lines a video and one for the rest (" + std::to_string(lines) + ", " + std::to_string(rest) + ")");
     many.Start();
-    expect(!many.Chosen(at(1000.0), 1, 0.0, period, 1).empty(), "the next video: told again");
+    expect(!many.Chosen(at(1000.0), 1, 0.0, period, period, 1, 1e6, 1.0).empty(), "the next video: told again");
   }
   // Each queue entry is a whole picture, even when it carries two eyes.
   for (double fps : {24000.0 / 1001.0, 24.0, 48000.0 / 1001.0, 48.0, 60.0})

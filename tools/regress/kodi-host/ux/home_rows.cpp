@@ -1,0 +1,1334 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 LibreELEC Hades
+// The rows of video add-ons in the sections of Home: what a folder is taken for, the copy of a row, when
+// an add-on is asked and what the user sees of it, and the page where the rows are chosen.
+#include "home_services.h"
+
+namespace
+{
+Checks kinds, copies, asking, answers, away, focus, chooser, places;
+
+using KODI::HOME::Content;
+using KODI::HOME::Entry;
+using KODI::HOME::Id;
+using KODI::HOME::Look;
+using KODI::HOME::Titles;
+
+const std::string mix = "plugin://plugin.video.mix/";
+const std::string recent = alpha + "?go=recent";
+const std::string popular = alpha + "?go=popular";
+const std::string series = alpha + "?go=series";
+const std::string genres = alpha + "?go=genres";
+const std::string best = mix + "?go=best";
+
+CFileItem Film(const std::string& path, const std::string& label, const std::string& type = "movie")
+{
+  auto item = Item(path, label, type == "tvshow");
+  item.GetVideoInfoTag()->m_type = type;
+  item.SetArt("poster", "https://example.invalid/" + label + ".jpg");
+  if (type != "tvshow")
+    item.SetProperty("IsPlayable", true);
+  return item;
+}
+Page Films(const std::string& of, int count, const std::string& type = "movie")
+{
+  Page page;
+  for (int i = 1; i <= count; ++i)
+    page.items.push_back(Film(of + "&play=" + std::to_string(i), "Film " + std::to_string(i), type));
+  return page;
+}
+Page Folders(const std::string& of, const Strings& labels)
+{
+  Page page;
+  for (const auto& label : labels)
+    page.items.push_back(Item(of + "&in=" + label, label));
+  return page;
+}
+Note Folder(const std::string& url, const std::string& name)
+{
+  return {Note::Kind::FOLDER, url, {}, name, {}};
+}
+
+// The add-ons that are being asked, and nobody left them.
+Strings Asking()
+{
+  Strings urls;
+  for (const auto& [url, request] : CDirectoryProvider::asking)
+    if (request->wanted && request->state == CPluginRequest::State::LOADING)
+      urls.push_back(url);
+  return urls;
+}
+std::shared_ptr<CPluginRequest> RequestOf(const std::string& url)
+{
+  for (const auto& pending : CDirectoryProvider::asking)
+    if (pending.url == url && pending.request->wanted && pending.request->state == CPluginRequest::State::LOADING)
+      return pending.request;
+  std::fprintf(stderr, "Home: nobody asked for %s\n", url.c_str());
+  STOP();
+}
+void Reply(const std::string& url) { CDirectoryProvider::Reply(url, RequestOf(url)); }
+
+// Home with the skin around its rows: the places are those that there were when its file was loaded, and
+// what a state shows or hides is there on the next frame.
+struct Rows : Home
+{
+  int loaded{};
+
+  Rows()
+  {
+    CDirectoryProvider::held = true;
+    Section("movies");
+  }
+  void Section(const std::string& id)
+  {
+    auto item = std::make_shared<CFileItem>(id);
+    item->SetProperty("id", id);
+    menu.items = {item};
+  }
+  bool Row(const std::string& url, const std::string& name, Where where)
+  {
+    return Change([&](Config& config) { return KODI::HOME::Put(config, Folder(url, name), where); });
+  }
+  void Open(const std::string& section = "movies")
+  {
+    Section(section);
+    if (loaded == inits)
+      Init(WINDOW_INVALID, WINDOW_INVALID);
+    Frame();
+    Frame(500ms);
+  }
+  void Frame(std::chrono::milliseconds time = 20ms)
+  {
+    if (loaded != inits)
+      places.clear();
+    for (const char* section : {"movies", "tvshows", "videos", "own1", "own2", "own3"})
+    {
+      const auto slots = Prop(std::string(section) + ".Slots");
+      for (int slot = 1; slot <= (slots.empty() ? 0 : std::stoi(slots)); ++slot)
+      {
+        const auto state = Prop(std::string(section) + "." + std::to_string(slot) + ".State");
+        if (loaded != inits)
+          for (int part = 1; part < 4; ++part)
+            places.insert(Id(section, slot, part));
+        if (!state.empty() && state != "ready" && state != "hidden")
+          visible.insert(Id(section, slot, 4));
+        else
+          visible.erase(Id(section, slot, 4));
+      }
+    }
+    loaded = inits;
+    TestClock::Pass(time);
+    FrameMove();
+  }
+  std::string States(const std::string& section = "movies")
+  {
+    std::string all;
+    for (int slot = 1; slot <= 12; ++slot)
+      if (const auto state = Prop(section + "." + std::to_string(slot) + ".State"); !state.empty())
+        all += (all.empty() ? "" : " ") + state;
+    return all;
+  }
+  void Press(int control)
+  {
+    CGUIMessage msg(GUI_MSG_CLICKED, control, GetID());
+    OnMessage(msg);
+  }
+  Strings Cards(int list)
+  {
+    Strings labels;
+    for (const auto& item : lists[list].items)
+      labels.push_back(item->label);
+    return labels;
+  }
+  // Leaves for the player or a folder, and comes back.
+  void Trip(int window = WINDOW_FULLSCREEN_VIDEO)
+  {
+    Leave(window);
+    Back();
+    Frame();
+    Frame(500ms);
+  }
+};
+
+// What a list is and which of its entries are titles
+void Kinds()
+{
+  const Entry film{false, true, "movie", true, true, false};
+  const Entry show{true, false, "tvshow", true, true, false};
+  const Entry episode{false, true, "episode", true, false, false};
+  const Entry plain{true, false, "", false, false, false}; // "Next page", "Search", a genre
+  const auto judge = [](std::vector<Entry> entries, std::string_view listed = "")
+  { return KODI::HOME::Judge(listed, entries); };
+  const auto is = [](const KODI::HOME::Catalogue& found, Content content, Look look, std::vector<size_t> shown)
+  { return found.content == content && found.look == look && found.shown == shown; };
+
+  kinds("films", is(judge({film, film, film}), Content::MOVIES, Look::POSTER, {0, 1, 2}));
+  kinds("the next page is no title", is(judge({film, film, plain}), Content::MOVIES, Look::POSTER, {0, 1}));
+  kinds("series", is(judge({plain, show, show}), Content::TVSHOWS, Look::POSTER, {1, 2}));
+  kinds("episodes have a picture of their own", is(judge({episode, episode}), Content::EPISODES, Look::LANDSCAPE, {0, 1}));
+  kinds("series and episodes", judge({show, episode}).content == Content::TVSHOWS);
+  kinds("films and series", is(judge({film, show, episode}), Content::MIXED, Look::POSTER, {0, 1, 2}));
+  std::vector<Entry> most(18, show);
+  most.push_back(film);
+  most.push_back(film);
+  kinds("two of twenty do not change it", judge(most).content == Content::TVSHOWS);
+  most.push_back(film);
+  most.push_back(film);
+  kinds("four of them do", judge(most).content == Content::MIXED);
+  kinds("sets and seasons", judge({{true, false, "set", false, false, false}}).content == Content::MOVIES &&
+        judge({{true, false, "season", false, false, false}}).content == Content::TVSHOWS);
+
+  kinds("genres", is(judge({plain, plain, plain}), Content::FOLDERS, Look::TILES, {0, 1, 2}));
+  kinds("a few titles on top of a menu", is(judge({film, plain, plain, plain}), Content::FOLDERS, Look::TILES, {1, 2, 3}));
+  kinds("nothing", is(judge({}), Content::NOTHING, Look::TILES, {}) &&
+        judge({{false, false, "", false, false, false}}).content == Content::NOTHING);
+  Entry on = film;
+  on.apart = true;
+  Entry off = plain;
+  off.apart = true;
+  kinds("what is kept on top or at the end", is(judge({on, film, film, off}), Content::MOVIES, Look::POSTER, {1, 2}) &&
+        is(judge({plain, plain, off}), Content::FOLDERS, Look::TILES, {0, 1}));
+
+  // An add-on that says little
+  Entry bare{false, true, "", false, false, false};
+  kinds("only that it plays", is(judge({bare, bare, plain}), Content::UNKNOWN, Look::LANDSCAPE, {0, 1}));
+  kinds("what the whole list says", is(judge({bare, bare}, "movies"), Content::MOVIES, Look::POSTER, {0, 1}) &&
+        judge({bare}, "tvshows").content == Content::TVSHOWS && judge({bare}, "episodes").content == Content::EPISODES &&
+        judge({bare}, "files").content == Content::UNKNOWN);
+  kinds("the entries know better than the list", judge({show, show}, "movies").content == Content::TVSHOWS);
+  bare.poster = true;
+  kinds("with posters", is(judge({bare, bare}), Content::UNKNOWN, Look::POSTER, {0, 1}));
+  Entry folder{true, false, "", true, false, false}; // it has a year, and does not say what it is
+  kinds("folders that are titles", judge({folder, folder, plain}).shown == std::vector<size_t>{0, 1});
+  kinds("among titles that say what they are, one that does not", judge({film, film, film, bare}).shown ==
+        std::vector<size_t>{0, 1, 2});
+  kinds("where most do not say it", judge({film, bare, bare, bare}).shown.size() == 4);
+}
+
+void Copies()
+{
+  auto film = Film(recent + "&play=1", "Film ñ");
+  film.SetArt("fanart", "https://example.invalid/fan.jpg");
+  film.SetArt("banner", "https://example.invalid/banner.jpg");
+  film.SetProperty("Token", "secret");
+  auto& tag = *film.GetVideoInfoTag();
+  tag.m_strTitle = "Film ñ";
+  tag.m_strPlot = std::string(1199, 'x') + "ñ and more";
+  tag.m_genre = {"Drama", "Comedy"};
+  tag.year = 1999;
+  tag.rating.rating = 7.5f;
+  tag.seconds = 5400;
+  tag.plays = 0;
+  tag.resume = {600, 5400};
+  auto episode = Film(recent + "&play=2", "Pilot", "episode");
+  episode.GetVideoInfoTag()->m_strShowTitle = "Show";
+  episode.GetVideoInfoTag()->m_iSeason = 0;
+  episode.GetVideoInfoTag()->m_iEpisode = 3;
+  auto more = CFileItem(recent, "See all");
+  more.SetProperty("node.type", "target_folder");
+  const auto share = [](const CFileItem& item) { return std::make_shared<const CFileItem>(item); };
+  const Titles titles{Content::MIXED, Look::LANDSCAPE, {share(film), share(episode), share(more)}};
+
+  const auto text = KODI::HOME::PackTitles(titles, recent);
+  const auto back = KODI::HOME::UnpackTitles(text, recent);
+  copies("what a row shows", back && back->content == Content::MIXED && back->look == Look::LANDSCAPE &&
+         back->items.size() == 3);
+  const auto& one = *back->items[0];
+  const auto& info = *one.GetVideoInfoTag();
+  copies("a film", one.path == film.path && one.label == film.label && !one.folder && one.Get("isplayable") == "true" &&
+         info.m_type == "movie" && info.m_strTitle == "Film ñ" && info.year == 1999 && info.rating.rating == 7.5f &&
+         info.seconds == 5400 && info.m_genre == Strings{"Drama", "Comedy"});
+  copies("seen, and how far", info.IsPlayCountSet() && info.plays == 0 && info.resume.timeInSeconds == 600 &&
+         info.resume.totalTimeInSeconds == 5400);
+  copies("a long text is cut between two letters", info.m_strPlot == std::string(1199, 'x'));
+  copies("only the pictures of a card", one.art.size() == 2 && one.HasArt("poster") && one.HasArt("fanart"));
+  copies("and nothing else that the add-on wrote", one.Get("token").empty());
+  const auto& two = *back->items[1]->GetVideoInfoTag();
+  copies("an episode", two.m_strShowTitle == "Show" && two.m_iSeason == 0 && two.m_iEpisode == 3 && !two.IsPlayCountSet());
+  copies("the card that opens all of it", back->items[2]->path == recent && back->items[2]->folder &&
+         back->items[2]->label == "66014" && back->items[2]->Get("node.type") == "target_folder" &&
+         back->items[2]->Get("node.target") == "videos");
+
+  // An address of elsewhere can hold a key, and is not written. Nor taken, whoever wrote it.
+  auto direct = film;
+  direct.path = "https://example.invalid/film.mkv?key=1";
+  copies("an address of elsewhere is not kept", KODI::HOME::PackTitles({Content::MOVIES, Look::POSTER, {share(film), share(direct)}}, recent).empty());
+  const auto pack = [&](const std::function<void(CVariant&)>& change)
+  {
+    CVariant packed;
+    CJSONVariantParser::Parse(text, packed);
+    change(packed);
+    return KODI::HOME::UnpackTitles(Written::Add(packed), recent);
+  };
+  for (const char* path : {"plugin://plugin.video.mix/?play=1", "RunScript(x)", "/etc/passwd", "", "https://example.invalid/x"})
+  {
+    const auto read = pack([path](CVariant& packed) { packed["items"][0]["path"] = path; });
+    copies("nor read", read && read->items.size() == 2 && read->items[0]->label == "Pilot");
+  }
+  copies("another version", !pack([](CVariant& packed) { packed["version"] = 2; }));
+  copies("no list", !pack([](CVariant& packed) { packed["items"] = "x"; }));
+  copies("a kind that does not exist", !pack([](CVariant& packed) { packed["content"] = 99; }) &&
+         !pack([](CVariant& packed) { packed["look"] = 3; }) && !pack([](CVariant& packed) { packed["look"] = -1; }));
+  copies("more than a row has", !pack([](CVariant& packed)
+         {
+           for (int i = 0; i < 40; ++i)
+             packed["items"].push_back(CVariant(packed["items"][0]));
+         }));
+  copies("values of another type", pack([](CVariant& packed)
+         {
+           packed["items"][0]["art"] = 5;
+           packed["items"][0]["video"] = "x";
+           packed["items"][0]["label"] = CVariant(CVariant::VariantTypeArray);
+         })->items.size() == 3);
+  copies("no text", !KODI::HOME::UnpackTitles("", recent) && !KODI::HOME::UnpackTitles("{", recent));
+  copies("a row that was empty", KODI::HOME::UnpackTitles(KODI::HOME::PackTitles({}, recent), recent)->items.empty());
+}
+
+// When an add-on is asked
+void WhenAsked()
+{
+  {
+    Rows h;
+    Saved() = "v1:r" + Key(alpha) + "s" + Key(folder);
+    h.Open();
+    h.Frame(10s);
+    asking("only what 3.0 had: as before", CDirectoryProvider::asking.empty() && trace.extensions == 0 &&
+           trace.files == 0 && jobs.waiting.empty() && h.States().empty() && h.Prop("movies.Count").empty() &&
+           h.Prop("Count") == "2");
+  }
+  {
+    Rows h;
+    h.Row(recent, "Alpha / Recent", Where::MOVIES);
+    h.Row(popular, "Alpha / Popular", Where::MOVIES);
+    h.Row(best, "Mix / Best", Where::MOVIES);
+    h.Row(series, "Alpha / Series", Where::TVSHOWS);
+    h.Section("home");
+    h.Init(WINDOW_INVALID, WINDOW_INVALID);
+    jobs.Run();
+    h.Frame();
+    h.Frame(5s);
+    asking("Home opens without asking", Asking().empty() && h.States() == "waiting waiting waiting");
+    asking("what the skin is told", h.Prop("movies.Count") == "3" && h.Prop("movies.Slots") == "5" &&
+           h.Prop("movies.1.Label") == "Recent" && h.Prop("movies.1.AddOn") == "Alpha" &&
+           h.Prop("movies.1.Icon") == "special://skin/icon.png" && h.Prop("movies.3.AddOn") == "Mix" &&
+           h.Prop("tvshows.1.Label") == "Series" && h.Prop("movies.1.Look") == "poster" && h.Prop("videos.Count").empty());
+    h.Section("movies");
+    h.Frame();
+    h.Frame(300ms);
+    asking("nor passing over a section", Asking().empty());
+    h.Frame(200ms);
+    asking("those of the open section, one for each add-on", Asking() == Strings{recent, best} &&
+           h.States() == "loading waiting loading");
+    addons.pages[recent] = Films(recent, 3);
+    Reply(recent);
+    h.Frame();
+    asking("then its next one", Asking() == Strings{best, popular} && h.States() == "ready loading loading");
+    asking("with the titles, and what opens all of them", h.Cards(Id("movies", 1, 1)) == Strings{"Film 1", "Film 2", "Film 3", "66014"});
+    // The words that an add-on asks for, or its keyboard, do not open over Home.
+    std::string typed;
+    CScriptText::Starting("plugin.video.alpha", RequestOf(popular)->text);
+    RequestOf(popular)->text->Started(9);
+    asking("nothing opens over Home", CScriptText::Answer("plugin.video.alpha", 9, false, typed) == CScriptText::Reply::DECLINED &&
+           CScriptText::IsQuiet("plugin.video.alpha", 9, false));
+    const auto left = RequestOf(popular);
+    h.Leave(WINDOW_MUSIC_NAV);
+    asking("nobody waits once Home is left", !left->wanted && Asking().empty());
+    h.Back();
+    h.Frame();
+    h.Frame(500ms);
+    asking("what is there is not asked for again", Asking() == Strings{popular, best} && h.States() == "ready loading loading");
+    h.Leave(WINDOW_MUSIC_NAV);
+    TestClock::Pass(11min);
+    h.Back();
+    h.Frame();
+    h.Frame(500ms);
+    asking("until it is old", Asking() == Strings{recent, best} && h.States() == "ready waiting loading");
+  }
+  {
+    // Two add-ons at a time, and only the rows near the user.
+    Rows h;
+    state.extensions.Install("plugin.video.third", "Third", "", true, false);
+    const std::string third = "plugin://plugin.video.third/?go=x";
+    const std::string fourth = "plugin://plugin.video.fourth/?go=x";
+    state.extensions.Install("plugin.video.fourth", "Fourth", "", true, false);
+    h.Row(recent, "Alpha / Recent", Where::MOVIES);
+    h.Row(best, "Mix / Best", Where::MOVIES);
+    h.Row(third, "Third / X", Where::MOVIES);
+    h.Row(fourth, "Fourth / X", Where::MOVIES);
+    h.Open();
+    jobs.Run();
+    h.Frame();
+    asking("two at a time", Asking() == Strings{recent, best});
+    addons.pages[recent] = Films(recent, 2);
+    addons.pages[best] = Films(best, 2);
+    Reply(recent);
+    Reply(best);
+    h.Frame();
+    asking("not those far below", Asking() == Strings{third});
+    h.Focus(Id("movies", 2, 1));
+    h.Frame();
+    asking("until the user comes near", Asking() == Strings{third, fourth});
+  }
+  {
+    // Rows with nothing in them take no place: those after them are the next ones.
+    Rows h;
+    const Strings all{recent, popular, series, genres, alpha + "?go=five"};
+    for (const auto& url : all)
+      h.Row(url, "Alpha / " + url, Where::MOVIES);
+    h.Open();
+    jobs.Run();
+    h.Frame();
+    addons.pages[recent] = Films(recent, 2);
+    Reply(recent);
+    h.Frame();
+    for (const auto& url : {popular, series})
+    {
+      addons.pages[url] = {};
+      Reply(url);
+      h.Frame();
+    }
+    asking("the next ones that can be seen", Asking() == Strings{genres} && h.States() == "ready hidden hidden loading waiting");
+  }
+  {
+    // Nothing is loaded while a film plays.
+    Rows h;
+    h.Row(recent, "Alpha / Recent", Where::MOVIES);
+    CApplicationPlayer::playing = true;
+    h.Open();
+    jobs.Run();
+    h.Frame(20s);
+    asking("not while a film plays", Asking().empty() && h.States() == "waiting");
+    CApplicationPlayer::playing = false;
+    h.Frame();
+    asking("when it is over", Asking() == Strings{recent});
+  }
+  {
+    // The first one waits for the copies, that can say that there is something to show.
+    Rows h;
+    h.Row(recent, "Alpha / Recent", Where::MOVIES);
+    h.Open();
+    h.Frame(1s);
+    asking("the copies first", Asking().empty() && jobs.waiting.size() == 1);
+    jobs.Run();
+    h.Frame();
+    asking("then the add-on", Asking() == Strings{recent});
+  }
+}
+
+// What the user sees of an answer
+void WhatIsSeen()
+{
+  const int posters = Id("movies", 1, 1);
+  const int button = Id("movies", 1, 4);
+  {
+    Rows h;
+    h.Row(recent, "Alpha / Recent", Where::MOVIES);
+    h.Open();
+    jobs.Run();
+    h.Frame();
+    h.Frame(9s);
+    answers("slow", h.States() == "slow" && h.Prop("movies.1.Message") == "66009" && h.Prop("movies.1.Action").empty());
+    addons.pages[recent].ok = false;
+    Reply(recent);
+    h.Frame();
+    answers("failed, with a way to try again", h.States() == "failed" && h.Prop("movies.1.Message") == "65950" &&
+            h.Prop("movies.1.Action") == "66015");
+    h.Frame(10s);
+    answers("not asked again at once", Asking().empty());
+    h.Frame(6s);
+    answers("asked again on its own", Asking() == Strings{recent} && h.States() == "failed");
+    Reply(recent);
+    h.Frame();
+    h.Frame(20s);
+    answers("later each time", Asking().empty());
+    h.Frame(41s);
+    answers("but it is", Asking() == Strings{recent});
+    Reply(recent);
+    h.Frame();
+    h.Press(button);
+    answers("the user does not wait", h.States() == "again" && h.Prop("movies.1.Action") == "65951" &&
+            h.Prop("movies.1.Message") == "65950");
+    addons.pages[recent] = Films(recent, 30);
+    h.Frame();
+    Reply(recent);
+    h.Frame();
+    answers("loaded", h.States() == "ready" && h.Prop("movies.1.Message").empty() && h.Prop("movies.1.Action").empty() &&
+            h.lists[posters].items.size() == 21);
+    h.Press(button);
+    answers("nothing behind a button that went", h.States() == "ready" && trace.opened.empty());
+
+    // It is renewed quietly: the same stays as it is, and what is new takes its place.
+    const int attached = trace.attached;
+    h.Focus(posters);
+    h.lists[posters].selected = 4;
+    h.Trip();
+    answers("asked again after a trip", Asking() == Strings{recent} && h.States() == "ready");
+    Reply(recent);
+    h.Frame();
+    answers("with the menus of the add-on, once", trace.attached == attached + 1 && h.lists[posters].selected == 4);
+    addons.pages[recent].items[0].GetVideoInfoTag()->plays = 1;
+    h.Trip();
+    Reply(recent);
+    h.Frame();
+    answers("what changed is there", h.lists[posters].items[0]->tag->plays == 1);
+    addons.pages[recent].ok = false;
+    h.Trip();
+    Reply(recent);
+    h.Frame();
+    answers("an earlier answer is better than none", h.States() == "ready" && h.lists[posters].items.size() == 21);
+    addons.pages[recent] = {};
+    h.Frame(16s);
+    Reply(recent);
+    h.Frame();
+    answers("nothing at all is believed", h.States() == "empty" && h.lists[posters].items.empty() &&
+            h.Prop("movies.1.Message") == "66011" && h.Prop("movies.1.Action") == "66015");
+    h.Trip(WINDOW_MUSIC_NAV);
+    answers("not after a trip to somewhere else", Asking().empty());
+  }
+  {
+    // Many add-ons say that a list is empty when they could not get it.
+    Rows h;
+    h.Row(recent, "Alpha / Recent", Where::MOVIES);
+    addons.pages[recent] = Films(recent, 2);
+    h.Open();
+    jobs.Run();
+    h.Frame();
+    Reply(recent);
+    h.Frame();
+    TestClock::Pass(11min);
+    h.Leave(WINDOW_MUSIC_NAV);
+    h.Back();
+    h.Frame();
+    h.Frame(500ms);
+    addons.pages[recent] = {};
+    Reply(recent);
+    h.Frame();
+    answers("empty the first time: what was there stays", h.States() == "ready" && h.lists[posters].items.size() == 3);
+    h.Frame(61s);
+    Reply(recent);
+    h.Frame();
+    answers("empty again", h.States() == "empty");
+  }
+  {
+    // Titles with addresses of elsewhere: new ones each time, and no copy of them.
+    Rows h;
+    h.Row(recent, "Alpha / Recent", Where::MOVIES);
+    const auto direct = [](const std::string& key)
+    {
+      Page page;
+      page.items.push_back(Film("https://example.invalid/film.mkv?key=" + key, "Film"));
+      return page;
+    };
+    addons.pages[recent] = direct("old");
+    h.Open();
+    jobs.Run();
+    h.Frame();
+    Reply(recent);
+    h.Frame();
+    addons.pages[recent] = direct("new");
+    h.Focus(posters);
+    h.Trip();
+    Reply(recent);
+    h.Frame();
+    answers("the addresses that work now", h.lists[posters].items[0]->GetPath().ends_with("key=new"));
+  }
+  {
+    // What the user answered in an add-on is for its rows of the other sections too.
+    Rows h;
+    h.Row(recent, "Alpha / Recent", Where::MOVIES);
+    h.Row(series, "Alpha / Series", Where::TVSHOWS);
+    for (const auto& url : {recent, series})
+      addons.pages[url].asks = Page::DIALOG;
+    h.Open("tvshows");
+    jobs.Run();
+    h.Frame();
+    Reply(series);
+    h.Frame();
+    h.Open();
+    Reply(recent);
+    h.Frame();
+    h.Focus(button);
+    h.Press(button);
+    h.Trip(WINDOW_VIDEO_NAV);
+    Reply(recent);
+    h.Open("tvshows");
+    answers("asked again in the other section", Asking() == Strings{series});
+  }
+  {
+    // A row without titles takes no place next to others.
+    Rows h;
+    h.Row(recent, "Alpha / Recent", Where::MOVIES);
+    h.Row(popular, "Alpha / Popular", Where::MOVIES);
+    h.Open();
+    jobs.Run();
+    h.Frame();
+    Reply(recent);
+    h.Frame();
+    answers("nothing in it", h.States() == "hidden loading");
+    Reply(popular);
+    h.Frame();
+    answers("nothing in any", h.States() == "empty hidden");
+  }
+  {
+    // One that wants the user: its question comes up in the add-on, when the user goes there.
+    Rows h;
+    h.Row(recent, "Alpha / Recent", Where::MOVIES);
+    addons.pages[recent].asks = Page::DIALOG;
+    h.Open();
+    jobs.Run();
+    h.Frame();
+    Reply(recent);
+    h.Frame();
+    answers("it has a question", h.States() == "calls" && h.Prop("movies.1.Message") == "65952" &&
+            h.Prop("movies.1.Action") == "65953" && trace.opened.empty());
+    h.Frame(10min);
+    answers("and is left in peace", Asking().empty());
+    h.Focus(button);
+    h.Press(button);
+    answers("the add-on opens", WentTo(recent));
+    addons.pages[recent] = Films(recent, 2);
+    h.Trip(WINDOW_VIDEO_NAV);
+    Reply(recent);
+    h.Frame();
+    answers("and its titles are there on the way back", h.States() == "ready");
+  }
+  {
+    // Genres: all of them, small, and without a card for the rest.
+    Rows h;
+    h.Row(genres, "Alpha / Genres", Where::MOVIES);
+    Strings names;
+    for (int i = 0; i < 30; ++i)
+      names.push_back("Genre " + std::to_string(i));
+    addons.pages[genres] = Folders(genres, names);
+    h.Open();
+    jobs.Run();
+    h.Frame();
+    Reply(genres);
+    h.Frame();
+    answers("genres", h.Prop("movies.1.Look") == "tiles" && h.Cards(Id("movies", 1, 3)) == names &&
+            h.lists[posters].items.empty());
+  }
+  {
+    // A poster given as the plain picture of a title shows by its shape.
+    Rows h;
+    h.Row(recent, "Alpha / Recent", Where::MOVIES);
+    h.Row(best, "Mix / Best", Where::MOVIES);
+    for (const auto& url : {recent, best})
+    {
+      auto item = Item(url + "&play=1", "Old", false);
+      item.SetProperty("IsPlayable", true);
+      item.SetArt(url == best ? "icon" : "thumb", url + ".jpg");
+      addons.pages[url].items = {item, item};
+    }
+    textures.known = {{recent + ".jpg", {200, 300}}, {best + ".jpg", {300, 200}}};
+    h.Open();
+    jobs.Run();
+    h.Frame();
+    Reply(recent);
+    Reply(best);
+    h.Frame();
+    answers("by the shape of the first picture", h.Prop("movies.1.Look") == "poster" && h.Prop("movies.2.Look") == "landscape" &&
+            textures.cached == Strings{recent + ".jpg", best + ".jpg"});
+  }
+  {
+    // What was seen in Hades has its marks, whether or not the add-on knows.
+    Rows h;
+    h.Row(recent, "Alpha / Recent", Where::MOVIES);
+    addons.pages[recent] = Films(recent, 3);
+    CVideoDatabase::seen = {{recent + "&play=1", 1}, {recent + "&play=2", -30}};
+    h.Open();
+    jobs.Run();
+    h.Frame();
+    Reply(recent);
+    h.Frame();
+    const auto& items = h.lists[posters].items;
+    answers("seen, and how far", items[0]->tag->plays == 1 && items[1]->tag->resume.IsPartWay() &&
+            !items[2]->tag->IsPlayCountSet());
+  }
+}
+
+// The copies, and add-ons that go and come back
+void Away()
+{
+  const std::string file = "7:special://profile/hades-home/" + Key(recent) + ".json";
+  auto& disk = XFILE::CFile::disk;
+  const auto load = [](Rows& h)
+  {
+    h.Open();
+    jobs.Run();
+    h.Frame();
+  };
+  {
+    Rows h;
+    h.Row(recent, "Alpha / Recent", Where::MOVIES);
+    h.Row(popular, "Alpha / Popular", Where::MOVIES);
+    addons.pages[recent] = Films(recent, 3);
+    load(h);
+    Reply(recent);
+    h.Frame();
+    // The job is of the profile that had the row, also where it runs once there is another.
+    state.profile.id = 19;
+    jobs.Run();
+    state.profile.id = 7;
+    away("a copy of what is shown", disk.contains(file) && !disk.contains(file + ".new"));
+
+    // Kodi starts again, and the network is not there yet.
+    h.Leave(WINDOW_MUSIC_NAV);
+    h.Notify(GUI_MSG_WINDOW_RESET);
+    away("nothing left of another skin or profile", h.States().empty() && h.Prop("movies.Count").empty() &&
+         h.lists[Id("movies", 1, 1)].items.empty() && state.extensions.events.handlers.empty());
+    const std::string stranger = "7:special://profile/hades-home/" + Key("gone") + ".json";
+    disk[stranger] = "old";
+    disk["7:special://profile/hades-home/notes.txt"] = "of somebody else";
+    disk["7:special://profile/hades-home/cafe.json"] = "of somebody else";
+    addons.pages[recent] = {};
+    addons.pages[recent].ok = false;
+    load(h);
+    away("there at once the next time", h.States() == "ready loading" || h.States() == "ready waiting");
+    away("the copies of rows that went", !disk.contains(stranger) && disk.contains(file) &&
+         disk.contains("7:special://profile/hades-home/notes.txt") && disk.contains("7:special://profile/hades-home/cafe.json"));
+    Reply(recent);
+    h.Frame();
+    away("and it stays without the net", h.States().starts_with("ready") && h.lists[Id("movies", 1, 1)].items.size() == 4);
+    h.Row(recent, "Alpha / Recent", Where::TVSHOWS);
+    h.SourcesChanged();
+    away("with its titles to another section", h.Prop("tvshows.1.State") == "ready" && h.Prop("movies.1.Label") == "Popular");
+  }
+  {
+    Rows h;
+    h.Row(recent, "Alpha / Recent", Where::MOVIES);
+    h.Row(best, "Mix / Best", Where::MOVIES);
+    addons.pages[recent] = Films(recent, 2);
+    addons.pages[best] = Films(best, 2);
+    load(h);
+    Reply(recent);
+    Reply(best);
+    h.Frame();
+    jobs.Run();
+    const auto installed = state.extensions.installed;
+    std::erase_if(state.extensions.installed, [](const auto& addon) { return addon->ID() == "plugin.video.alpha"; });
+    state.extensions.events.Publish(ADDON::AddonEvents::Disabled("plugin.video.alpha"));
+    away("not on the thread of the event", h.Prop("movies.1.Label") == "Recent");
+    h.Frame();
+    away("an add-on that goes takes its rows", h.Prop("movies.Count") == "1" && h.Prop("movies.1.Label") == "Best" &&
+         h.Cards(Id("movies", 1, 1)).size() == 3 && h.lists[Id("movies", 2, 1)].items.empty() &&
+         Saved().find(Key(recent)) != std::string::npos && disk.contains(file));
+    state.extensions.installed = installed;
+    state.extensions.events.Publish(ADDON::AddonEvents::Enabled("plugin.video.mix"));
+    h.Frame();
+    away("somebody else is back", h.Prop("movies.Count") == "1");
+    state.extensions.events.Publish(ADDON::AddonEvents::Enabled("plugin.video.alpha"));
+    h.Frame();
+    jobs.Run();
+    h.Frame();
+    away("they come back with it, where they were", h.Prop("movies.Count") == "2" && h.Prop("movies.1.Label") == "Recent" &&
+         h.States() == "ready ready");
+    const auto copied = trace.attached;
+    h.Frame(500ms);
+    Reply(recent);
+    h.Frame();
+    const auto before = trace.attached;
+    away("the titles of a copy get the menus of the add-on", before == copied + 1);
+    state.extensions.events.Publish(ADDON::AddonEvents::MetadataChanged("plugin.video.alpha"));
+    h.Frame();
+    away("a visit is no change", Asking().empty() && trace.attached == before);
+    state.extensions.events.Publish(ADDON::AddonEvents::ReInstalled("plugin.video.alpha"));
+    h.Frame();
+    away("an updated one is asked again, with its titles there", Asking() == Strings{recent} && h.States() == "ready ready");
+  }
+  {
+    // All of an add-on that does not answer in its time wait for the same, and all come back at once.
+    Rows h;
+    h.Row(recent, "Alpha / Recent", Where::MOVIES);
+    h.Row(popular, "Alpha / Popular", Where::MOVIES);
+    h.Row(genres, "Alpha / Genres", Where::MOVIES);
+    load(h);
+    h.Frame(61s);
+    h.Frame();
+    away("no minute for each", h.States() == "failed failed failed" && Asking().empty());
+    h.Press(Id("movies", 2, 4));
+    h.Frame();
+    away("but the one that the user wants", Asking() == Strings{popular});
+    addons.pages[popular] = Films(popular, 2);
+    addons.pages[recent] = Films(recent, 2);
+    Reply(popular);
+    h.Frame();
+    away("it is back: the others do not wait", Asking() == Strings{recent} && h.States() == "failed ready failed");
+    Reply(recent);
+    h.Frame();
+    away("one after the other", Asking() == Strings{genres});
+  }
+  {
+    // More rows than the skin file has places for: it is loaded once more, and only then.
+    Rows h;
+    h.Row(recent, "Alpha / Recent", Where::MOVIES);
+    load(h);
+    const int inits = h.inits;
+    h.Row(popular, "Alpha / Popular", Where::MOVIES);
+    h.SourcesChanged();
+    h.Frame();
+    h.Row(genres, "Alpha / Genres", Where::MOVIES);
+    h.SourcesChanged();
+    h.Frame();
+    away("places to spare", h.inits == inits && h.Prop("movies.Slots") == "3");
+    h.Row(best, "Mix / Best", Where::MOVIES);
+    h.SourcesChanged();
+    h.Frame();
+    h.Frame();
+    away("loaded again for one more", h.inits == inits + 1 && h.Prop("movies.Slots") == "6");
+    h.Row(series, "Alpha / Series", Where::TVSHOWS);
+    h.SourcesChanged();
+    h.Frame();
+    h.Frame();
+    away("and for another section", h.inits == inits + 2 && h.Prop("tvshows.Slots") == "3");
+    state.profile.video = true;
+    h.Frame();
+    away("nothing for a locked profile", h.States().empty() && h.Prop("movies.Count").empty() && h.Prop("movies.1.Label").empty());
+    state.profile.video = false;
+  }
+  {
+    // An entry of its own in the main menu: with the name of the add-on, that is not said again.
+    Rows h;
+    h.Row(recent, "Alpha / Recent", Where::OWN);
+    h.Row(best, "Mix / Best", Where::OWN);
+    h.Row(popular, "Alpha / Popular", Where::OWN);
+    h.Init(WINDOW_INVALID, WINDOW_INVALID);
+    away("its own entry", h.Prop("own1.Label") == "Alpha" && h.Prop("own1.Path") == alpha && h.Prop("own1.Count") == "2" &&
+         h.Prop("own1.2.Label") == "Popular" && h.Prop("own1.1.AddOn").empty() && h.Prop("own2.Label") == "Mix");
+    h.Remove(best);
+    away("gone with its last row", h.Prop("own2.Label").empty() && h.Prop("own2.Path").empty() && h.Prop("own1.Label") == "Alpha");
+    for (const char* name : {"b", "c", "d"})
+      state.extensions.Install("plugin.video." + std::string(name), name, "", true, false);
+    h.Row("plugin://plugin.video.b/?x", "b / x", Where::OWN);
+    h.Row("plugin://plugin.video.c/?x", "c / x", Where::OWN);
+    away("three at the most", !h.Row("plugin://plugin.video.d/?x", "d / x", Where::OWN) &&
+         h.Row("plugin://plugin.video.b/?y", "b / y", Where::OWN));
+  }
+}
+
+void KeepFocus()
+{
+  const int button = Id("movies", 1, 4);
+  const auto load = [](Rows& h)
+  {
+    h.Row(recent, "Alpha / Recent", Where::MOVIES);
+    h.Row(popular, "Alpha / Popular", Where::MOVIES);
+    addons.pages[recent] = Films(recent, 3);
+    addons.pages[popular] = Films(popular, 3);
+    h.Open();
+    jobs.Run();
+    h.Frame();
+    h.Frame();
+  };
+  {
+    Rows h;
+    load(h);
+    h.Focus(button);
+    Reply(recent);
+    h.Frame();
+    h.Frame();
+    h.Frame();
+    focus("from the button to the titles that came", h.focused == Id("movies", 1, 1));
+    Reply(popular);
+    h.Frame();
+    h.Focus(Id("movies", 2, 1));
+    h.Remove(popular);
+    h.Pass();
+    for (int i = 0; i < 6; ++i)
+      h.Frame();
+    focus("a row that goes: to the nearest one", h.focused == Id("movies", 1, 1));
+    h.Remove(recent);
+    h.Pass();
+    for (int i = 0; i < 6; ++i)
+      h.Frame();
+    focus("the last one: to the menu", h.focused == 9000);
+  }
+  {
+    // A list that becomes a button in the same row
+    Rows h;
+    load(h);
+    Reply(recent);
+    h.Frame();
+    h.Frame();
+    h.Focus(Id("movies", 1, 1));
+    addons.pages[recent] = {};
+    addons.pages[popular].ok = false;
+    h.Trip();
+    Reply(recent);
+    h.Frame();
+    Reply(popular);
+    h.Frame();
+    h.Frame(61s);
+    Reply(recent);
+    h.Frame();
+    h.Pass();
+    for (int i = 0; i < 6; ++i)
+      h.Frame();
+    focus("nothing left in it: to the row that has a button", h.focused == Id("movies", 2, 4));
+  }
+  {
+    // The key that the page of the rows starts with, and the menu of a title.
+    Rows h;
+    load(h);
+    h.Focus(button);
+    focus("which row it is in", h.IsRowFocused());
+    h.Focus(9000);
+    focus("or none", !h.IsRowFocused());
+  }
+}
+
+struct Chooser : CGUIWindowHadesRows
+{
+  using CGUIWindowHadesRows::OnDeinitWindow;
+  using CGUIWindowHadesRows::OnInitWindow;
+  Rows& home;
+  explicit Chooser(Rows& h) : home(h) { windows.editor = static_cast<CGUIWindowHadesRows*>(this); }
+
+  void Open(const std::string& how = "edit", int from = WINDOW_HOME)
+  {
+    if (!home.inits)
+      home.Init(WINDOW_INVALID, WINDOW_INVALID);
+    windows.active = from;
+    home.HadesHome(how);
+    if (trace.opened.empty() || trace.opened.back().first != WINDOW_HADES_ROWS)
+      STOP();
+    trace.opened.clear();
+    windows.active = WINDOW_HADES_ROWS;
+    OnInitWindow();
+    focused = ID_LINES;
+    FrameMove();
+  }
+  std::string Get(const std::string& name) { return properties["Hades.Rows." + name]; }
+  void Click(int control, std::initializer_list<CGUIDialogSelect::Step> steps = {},
+             std::initializer_list<CGUIKeyboardFactory::Step> typed = {})
+  {
+    dialog.plan = steps;
+    CGUIKeyboardFactory::plan = typed;
+    CGUIMessage msg(GUI_MSG_CLICKED, control, GetID(), ACTION_SELECT_ITEM);
+    OnMessage(msg);
+    if (!dialog.plan.empty() || !CGUIKeyboardFactory::plan.empty())
+    {
+      std::fprintf(stderr, "Home: not asked for: %s\n", dialog.plan.empty() ? "a name" : dialog.plan.front().label.c_str());
+      STOP();
+    }
+  }
+  void Select(const std::string& label)
+  {
+    auto& list = lists[ID_LINES];
+    for (size_t i = 0; i < list.items.size(); ++i)
+      if (list.items[i]->label == label)
+      {
+        list.selected = static_cast<int>(i);
+        return;
+      }
+    std::fprintf(stderr, "Home: no line %s in %s: %s\n", label.c_str(), Get("Page").c_str(), StringUtils::Join(Lines(), ", ").c_str());
+    STOP();
+  }
+  void Press(const std::string& label, std::initializer_list<CGUIDialogSelect::Step> steps = {},
+             std::initializer_list<CGUIKeyboardFactory::Step> typed = {})
+  {
+    Select(label);
+    Click(ID_LINES, steps, typed);
+  }
+  // Presses a folder, and its add-on answers.
+  void Look(const std::string& label, const std::string& url)
+  {
+    Press(label);
+    ::Reply(url);
+    FrameMove();
+  }
+  bool Key(int action, std::initializer_list<CGUIDialogSelect::Step> steps = {})
+  {
+    dialog.plan = steps;
+    const bool used = OnAction(CAction{action});
+    if (!dialog.plan.empty())
+      STOP();
+    return used;
+  }
+  const CFileItem& Line(const std::string& label)
+  {
+    Select(label);
+    return *lists[ID_LINES].items[lists[ID_LINES].selected];
+  }
+  std::string Focused() { return lists[ID_LINES].items[lists[ID_LINES].selected]->label; }
+  Strings Lines()
+  {
+    Strings all;
+    for (const auto& item : lists[ID_LINES].items)
+    {
+      const auto mark = item->Get("Mark");
+      all.push_back(std::string(item->GetProperty("Depth").asInteger32() * 2, ' ') +
+                    (mark.empty() ? "" : mark == "on" ? "+" : "-") + item->label);
+    }
+    return all;
+  }
+};
+
+const std::string films = alpha + "?in=films";
+const std::string shows = alpha + "?in=shows";
+
+void AddOnTree()
+{
+  auto& pages = addons.pages;
+  pages[alpha] = Page{{Item(films, "[B]Films[/B]"), Item(shows, "TV"), Item(lookup, "Find"),
+                       Item(alpha + "settings", "Settings", false), Item("plugin://plugin.video.mix/x", "Other")}};
+  pages[films] = Page{{Item(recent, "Recent"), Item(popular, "Popular"), Item(genres, "Genres")}};
+  pages[shows] = Page{{Item(series, "New")}};
+  pages[recent] = Films(recent, 3);
+  pages[popular] = Films(popular, 3);
+  pages[genres] = Folders(genres, {"Drama", "Comedy"});
+  pages[series] = Films(series, 3, "tvshow");
+  pages[lookup].asks = Page::TEXT;
+}
+
+void Choose()
+{
+  {
+    Rows h;
+    Chooser p(h);
+    AddOnTree();
+    p.Open();
+    chooser("nothing chosen yet: the add-ons", p.Get("Page") == "addons" && p.Get("Title") == "65954" && p.Get("Text") == "65960" &&
+            p.Lines() == Strings{"Alpha", "Mix", "Alpha / Find", "Alpha / Fire"} && p.Line("Alpha / Find").Get("Section") == "1036");
+    p.Press("Alpha");
+    chooser("only its first folder is asked", Asking() == Strings{alpha} && p.Get("Page") == "folders" && p.Get("Text") == "65977" &&
+            p.Get("Waits") == "yes" && p.Lines().empty());
+    TestClock::Pass(9s);
+    p.FrameMove();
+    chooser("a slow one", p.Get("Text") == "66009");
+    ::Reply(alpha);
+    p.FrameMove();
+    chooser("its folders as it has them", p.Lines() == Strings{"Films", "TV", "Find", "Other", "-65958"} && p.Get("Text") == "65961" &&
+            p.Get("Waits").empty() && p.Get("Button").empty() && Asking().empty());
+    p.Press("Films");
+    chooser("the one that is pressed is asked", Asking() == Strings{films} && p.Line("Films").Get("State") == "waits");
+    p.Press("TV");
+    p.Press("TV");
+    chooser("the next one after it", Asking() == Strings{films} && p.Line("TV").Get("State") == "waits");
+    ::Reply(films);
+    p.FrameMove();
+    p.FrameMove();
+    chooser("folders open in their place", p.Lines() == Strings{"Films", "  -65958", "  Recent", "  Popular", "  Genres", "TV", "Find", "Other", "-65958"} &&
+            p.Line("Films").Get("Open") == "yes" && Asking() == Strings{shows});
+    ::Reply(shows);
+    p.FrameMove();
+    p.Look("Recent", recent);
+    chooser("titles are ticked, and say what they are", p.Line("Recent").Get("Mark") == "on" && p.Line("Recent").label2 == "342" &&
+            p.Get("Button") == "190" && p.Focused() == "Recent");
+    p.Press("Recent");
+    chooser("not wanted after all", p.Line("Recent").Get("Mark") == "off" && p.Get("Button").empty() && Asking().empty());
+    p.Press("Recent");
+    p.Look("Genres", genres);
+    chooser("a folder of folders shows them", p.Lines()[5] == "    -65958" && p.Lines()[6] == "    Drama");
+    p.lists[ID_LINES].selected = 5;
+    p.Click(ID_LINES);
+    p.Look("New", series);
+    p.Look("Find", lookup);
+    chooser("one that searches", p.Line("Find").Get("Kind") == "search" && p.Line("Find").label2 == "65962" && p.Line("Find").Get("Mark") == "off" &&
+            addons.given == Strings{""});
+    p.Press("Find");
+    p.Press("Films");
+    chooser("closed again, without asking", p.Lines() == Strings{"Films", "TV", "  -65958", "  +New", "+Find", "Other", "-65958"} && Asking().empty());
+
+    // Each one goes to its section: the genres next to the films, to theirs.
+    p.Click(28301, {{""}});
+    chooser("nothing is done without an answer", Saved().empty() && p.Get("Page") == "folders" &&
+            dialog.entries == Strings{"65970", "65964, Alpha", "10000 · 66007"} && dialog.heading == "65963");
+    state.gui.skin->flags["HomeMenuNoTVShowButton"] = true;
+    p.Click(28301, {{"65970"}});
+    chooser("each one in its section", Saved() == "v1:m" + Key(recent) + "m" + Key(genres) + "t" + Key(series) + "q" + Key(lookup));
+    chooser("an entry of the menu that was hidden", !state.gui.skin->flags["HomeMenuNoTVShowButton"]);
+    chooser("and there they are", p.Get("Page") == "rows" && p.Lines() == Strings{"Recent", "Genres", "New", "Find"} &&
+            p.Line("Recent").Get("Section") == "342" && p.Line("Genres").Get("Section").empty() && p.Line("New").Get("Section") == "20343" &&
+            p.Line("Find").Get("Section") == "137" && trace.notices.back() == "Alpha: 66021");
+    jobs.Run();
+    p.OnDeinitWindow(WINDOW_HOME);
+    h.Back();
+    h.Frame();
+    jobs.Run();
+    h.Frame();
+    chooser("Home has what was seen there", h.States() == "ready ready" && h.Prop("movies.2.Look") == "tiles");
+
+    // What is on Home is known without asking for it.
+    p.Open("add");
+    p.Press("Alpha");
+    ::Reply(alpha);
+    p.FrameMove();
+    p.Look("Films", films);
+    chooser("on Home already", p.Lines()[2] == "  +Recent" && p.Line("Recent").Get("Place") == "342" && p.Get("Button").empty());
+    const int scripts = trace.scripts;
+    p.Press("Recent");
+    chooser("taken off without asking", p.Line("Recent").Get("Mark") == "" && p.Get("Button") == "190" && trace.scripts == scripts && Asking().empty());
+
+    // Back with changes
+    p.Key(ACTION_NAV_BACK, {{""}});
+    chooser("the question again", p.Get("Page") == "folders" && dialog.entries == Strings{"190", "65976"} && dialog.heading == "65975");
+    const auto before = Saved();
+    p.Key(ACTION_NAV_BACK, {{"65976"}});
+    chooser("left as it was", p.Get("Page") == "addons" && Saved() == before);
+    p.Press("Alpha");
+    ::Reply(alpha);
+    p.FrameMove();
+    p.Look("Films", films);
+    p.Press("Recent");
+    p.Key(ACTION_NAV_BACK, {{"190"}});
+    chooser("or kept", p.Get("Page") == "rows" && Saved() == "v1:m" + Key(genres) + "t" + Key(series) + "q" + Key(lookup) &&
+            trace.notices.back() == "Alpha: 66012");
+    p.Key(ACTION_NAV_BACK);
+    chooser("back to where it was opened", !p.OnAction(CAction{ACTION_NAV_BACK}));
+    p.OnDeinitWindow(WINDOW_HOME);
+    chooser("nothing left of it", p.Get("Page") == "rows" && state.posted.empty());
+  }
+  {
+    // One row alone: its place is asked for, with the one that it seems to be for first.
+    Rows h;
+    Chooser p(h);
+    AddOnTree();
+    p.Open("edit", WINDOW_SKIN_SETTINGS);
+    p.Press("Alpha");
+    ::Reply(alpha);
+    p.FrameMove();
+    p.Look("TV", shows);
+    p.Look("New", series);
+    p.Click(28301, {{""}});
+    chooser("a row alone", dialog.focused == 1 && dialog.entries.front() == "342" && dialog.heading == "New" && Saved().empty());
+    p.Click(28301, {{"65964, Alpha"}});
+    chooser("in its own entry", Saved() == "v1:o" + Key(series));
+    p.OnDeinitWindow(WINDOW_SKIN_SETTINGS);
+  }
+  {
+    // Lists that do not say what they have: one question for all of a folder.
+    Rows h;
+    Chooser p(h);
+    AddOnTree();
+    for (const auto& url : {recent, popular})
+      for (auto& item : addons.pages[url].items)
+      {
+        item.GetVideoInfoTag()->m_type.clear();
+        item.GetVideoInfoTag()->seconds = 60;
+      }
+    p.Open();
+    p.Press("Alpha");
+    ::Reply(alpha);
+    p.FrameMove();
+    p.Look("Films", films);
+    p.Look("Recent", recent);
+    p.Look("Popular", popular);
+    p.Click(28301, {{"65970"}, {""}});
+    chooser("nor half of it", Saved().empty() && dialog.heading == "65968, Films" && dialog.entries == Strings{"342", "20343", "3"});
+    p.Click(28301, {{"65970"}, {"20343"}});
+    chooser("one question", Saved() == "v1:t" + Key(recent) + "t" + Key(popular));
+    p.OnDeinitWindow(WINDOW_HOME);
+  }
+  {
+    Rows h;
+    Chooser p(h);
+    AddOnTree();
+    p.Open();
+    p.Press("Alpha");
+    ::Reply(alpha);
+    p.FrameMove();
+    p.Look("Find", lookup);
+    p.Press("Find");
+    p.Click(28301);
+    chooser("a search alone is no row", Saved() == "v1:q" + Key(lookup) && trace.notices.back() == "Alpha: 66022");
+    p.OnDeinitWindow(WINDOW_HOME);
+  }
+  {
+    // Genres in a folder that has films and series: of which they are is not known.
+    Rows h;
+    Chooser p(h);
+    AddOnTree();
+    addons.pages[popular] = Films(popular, 3, "tvshow");
+    p.Open();
+    p.Press("Alpha");
+    ::Reply(alpha);
+    p.FrameMove();
+    p.Look("Films", films);
+    p.Look("Recent", recent);
+    p.Look("Popular", popular);
+    p.Look("Genres", genres);
+    p.lists[ID_LINES].selected += 1;
+    p.Click(ID_LINES);
+    p.Click(28301, {{"65970"}, {"3"}});
+    chooser("genres of both", dialog.heading == "65968, Films" &&
+            Saved() == "v1:m" + Key(recent) + "t" + Key(popular) + "v" + Key(genres));
+    p.OnDeinitWindow(WINDOW_HOME);
+  }
+  {
+    // An add-on that fails, or wants the user first.
+    Rows h;
+    Chooser p(h);
+    AddOnTree();
+    addons.pages[alpha].ok = false;
+    p.Open();
+    p.Press("Alpha");
+    ::Reply(alpha);
+    p.FrameMove();
+    // The skin has the button on the next pass, and until then it takes no focus.
+    chooser("no answer", p.Get("Text") == "66010" && p.Get("Button") == "66015" && p.focused == ID_LINES);
+    p.FrameMove();
+    p.visible.insert(28301);
+    p.FrameMove();
+    chooser("the focus is on what there is to press", p.focused == 28301);
+    addons.pages[alpha].asks = Page::DIALOG;
+    p.Click(28301);
+    ::Reply(alpha);
+    p.FrameMove();
+    chooser("a question of the add-on", p.Get("Text") == "65952" && p.Get("Button") == "65953" && trace.opened.empty());
+    p.Click(28301);
+    chooser("is answered in it", WentTo(alpha));
+    AddOnTree();
+    p.OnDeinitWindow(WINDOW_VIDEO_NAV);
+    windows.active = WINDOW_HADES_ROWS;
+    p.OnInitWindow();
+    p.FrameMove();
+    ::Reply(alpha);
+    p.FrameMove();
+    chooser("and it goes on here", p.Lines().size() == 5);
+    addons.pages[films].ok = false;
+    p.Look("Films", films);
+    chooser("a folder that fails", p.Line("Films").label2 == "66010" && p.Line("Films").Get("Mark").empty());
+    addons.pages[films].ok = true;
+    p.Look("Films", films);
+    chooser("is asked again", p.Line("Films").Get("Open") == "yes");
+    trace.opened.clear();
+    addons.pages[recent].asks = Page::DIALOG;
+    p.Look("Recent", recent);
+    p.Press("Recent");
+    chooser("one that wants to sign in", p.Line("Recent").label2 == "65952" && WentTo(recent));
+
+    // Somebody else is using Kodi now
+    state.profile.id = 19;
+    p.FrameMove();
+    p.FrameMove();
+    chooser("closes with its profile", state.posted == Strings{std::to_string(ACTION_NAV_BACK)});
+    state.profile.id = 7;
+    p.OnDeinitWindow(WINDOW_HOME);
+  }
+}
+
+void Places()
+{
+  Rows h;
+  Chooser p(h);
+  // What 3.0 had is there, where it was.
+  Saved() = "v1:r" + Key(folder) + "s" + Key(another) + "q" + Key(alpha + "gone");
+  h.Row(recent, "Alpha / Recent", Where::MOVIES);
+  h.Row(popular, "Alpha / Popular", Where::MOVIES);
+  h.Row(series, "Alpha / New", Where::TVSHOWS);
+  addons.pages[recent] = Films(recent, 2);
+  h.Open();
+  jobs.Run();
+  h.Frame();
+  Reply(recent);
+  h.Frame();
+  h.Focus(Id("movies", 1, 1));
+  p.Open();
+  places("all of them, by place", p.Lines() == Strings{"Find", "Fire", "Recent", "Popular", "New", "10005"} && p.Get("Text") == "65973" &&
+         p.Get("Button") == "65956" && p.Get("Other") == "65957" && p.Line("Find").Get("Section") == "10000" &&
+         p.Line("Fire").label2 == "Alpha · 66008" && p.Line("10005").Get("State") == "away");
+  p.OnDeinitWindow(WINDOW_HOME);
+  h.Back();
+  h.Focus(Id("movies", 1, 1));
+  p.Open();
+  places("on the row that had the focus", p.Focused() == "Recent");
+
+  // Order
+  p.Press("Recent", {{"116"}});
+  places("being moved", p.Line("Recent").Get("Moving") == "yes" && p.Get("Text") == "65972");
+  p.Key(ACTION_MOVE_DOWN);
+  places("one down, and kept", p.Lines() == Strings{"Find", "Fire", "Popular", "Recent", "New", "10005"} && p.Focused() == "Recent" &&
+         Saved().find(Key(popular)) < Saved().find(Key(recent)));
+  const auto order = Saved();
+  p.Key(ACTION_MOVE_DOWN);
+  places("not into another section", p.Lines()[3] == "Recent" && p.Focused() == "Recent" && Saved() == order);
+  p.Key(ACTION_MOVE_UP);
+  p.Key(ACTION_NAV_BACK);
+  places("left there", p.Get("Text") == "65973" && p.Line("Recent").Get("Moving").empty() && p.Lines()[2] == "Recent");
+  p.Select("Fire");
+  p.Click(ID_LINES, {{"116"}});
+  p.Key(ACTION_MOVE_UP);
+  p.Key(ACTION_SELECT_ITEM);
+  places("shortcuts among the rows of the first page", p.Lines()[0] == "Fire" && p.Get("Page") == "rows");
+
+  // Another place, a name, and off
+  p.Press("Popular", {{"65971"}, {"3"}});
+  places("in another place", dialog.entries == Strings{"20343", "3", "65964, Alpha", "10000 · 66007", "10000 · 66008"} &&
+         p.Line("Popular").Get("Section") == "3" && p.Focused() == "Popular");
+  p.Press("Popular", {{"118"}}, {{"The best"}});
+  places("another name", p.Focused() == "The best" && CGUIKeyboardFactory::shown == 1);
+  p.Press("Recent", {{"1210"}});
+  places("the next one takes its place", p.Lines() == Strings{"Fire", "Find", "New", "The best", "10005"} && p.Focused() == "New");
+  p.Press("10005", {{"1210"}});
+  places("the last one: the one before", dialog.entries == Strings{"116", "1210"} && p.Focused() == "The best");
+  p.Select("The best");
+  p.Key(ACTION_CONTEXT_MENU, {{""}});
+  places("the same with the key of the menu", dialog.heading == "The best");
+
+  // The search of Hades from its own button
+  addons.pages[alpha] = Page{{Item(lookup, "Find")}};
+  addons.pages[lookup].asks = Page::TEXT;
+  p.Click(28302, {{"Alpha"}, {"Find"}});
+  places("a search", p.Lines().back() == "Find" && Saved().ends_with("q" + Key(lookup)));
+  p.lists[ID_LINES].selected = static_cast<int>(p.Lines().size()) - 1;
+  p.Click(ID_LINES, {{"65971"}, {"10000 · 66008"}});
+  places("that can only be opened from elsewhere", dialog.entries == Strings{"10000 · 66008"} && Saved().ends_with("s" + Key(lookup)));
+
+  // A favourite is one folder: only its place is asked.
+  p.Click(28301);
+  places("the ones on Home are not offered again", p.Lines() == Strings{"Alpha", "Mix"});
+  p.Key(ACTION_NAV_BACK);
+  p.Press("Find", {{"1210"}});
+  p.Click(28301);
+  p.Press("Alpha / Find", {{"342"}});
+  places("a favourite", p.Get("Page") == "rows" && p.Focused() == "Find" && Saved().ends_with("m" + Key(folder)));
+  const auto before = Saved();
+  p.Press("Find", {{"1210", [] { Saved() = "v1:s" + Key(alpha); }}});
+  places("not over the change of somebody else", Saved() == "v1:s" + Key(alpha) && trace.notices.back() == "Find: 66020" && before != Saved());
+  p.OnDeinitWindow(WINDOW_HOME);
+}
+
+// The rows of an add-on with an entry of its own go past those of the other one together.
+void Groups()
+{
+  Rows h;
+  Chooser p(h);
+  h.Row(recent, "Alpha / Recent", Where::OWN);
+  h.Row(popular, "Alpha / Popular", Where::OWN);
+  h.Row(best, "Mix / Best", Where::OWN);
+  p.Open();
+  p.Press("Popular", {{"116"}});
+  p.Key(ACTION_MOVE_DOWN);
+  places("past another add-on, all together", Saved() == "v1:o" + Key(best) + "o" + Key(recent) + "o" + Key(popular) &&
+         p.Lines() == Strings{"Best", "Recent", "Popular"} && p.Focused() == "Popular");
+  p.Key(ACTION_MOVE_UP);
+  p.Key(ACTION_MOVE_UP);
+  places("and back", Saved() == "v1:o" + Key(popular) + "o" + Key(recent) + "o" + Key(best));
+  p.OnDeinitWindow(WINDOW_HOME);
+}
+} // namespace
+
+int main()
+{
+  Kinds();
+  Copies();
+  WhenAsked();
+  WhatIsSeen();
+  Away();
+  KeepFocus();
+  Choose();
+  Places();
+  Groups();
+  int failed = 0;
+  std::printf("Home row failures:");
+  for (const auto& [name, checks] : std::initializer_list<std::pair<const char*, const Checks&>>{
+           {"kinds", kinds}, {"copies", copies}, {"asking", asking}, {"answers", answers}, {"away", away},
+           {"focus", focus}, {"chooser", chooser}, {"places", places}})
+  {
+    std::printf(" %s %d/%d", name, checks.failed, checks.total);
+    failed += checks.failed;
+  }
+  std::printf("\n");
+  return failed != 0;
+}

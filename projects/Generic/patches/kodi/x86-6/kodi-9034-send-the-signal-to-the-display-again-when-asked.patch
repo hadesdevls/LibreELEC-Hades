@@ -1,0 +1,654 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:25:45 +0000
+Subject: [PATCH] [Hades] Send the signal to the display again when asked
+
+A display or a receiver can miss a change of mode and show nothing, while
+the PC sees nothing wrong (issue #78). To unplug the cable or to change
+the input of the receiver was the only way out.
+
+The action "resendsignal" turns the output off for half a second and on
+again, with what plays: Ctrl+Shift+L, the green key held down, and a
+button in the video settings of the player. Native Dolby Vision leaves
+and comes back.
+---
+ .../resources/strings.po                      |  12 ++
+ .../resource.language.en_gb/strings.po        |  10 ++
+ system/keymaps/keyboard.xml                   |   6 +
+ system/keymaps/remote.xml                     |   3 +
+ xbmc/application/Application.cpp              |   6 +
+ xbmc/input/actions/ActionIDs.h                |   4 +
+ xbmc/input/actions/ActionTranslator.cpp       |   2 +
+ xbmc/video/dialogs/GUIDialogVideoSettings.cpp |   7 +
+ xbmc/windowing/WinSystem.h                    |   5 +
+ xbmc/windowing/gbm/CMakeLists.txt             |   1 +
+ xbmc/windowing/gbm/LinkAgain.h                | 141 ++++++++++++++++++
+ xbmc/windowing/gbm/WinSystemGbm.cpp           |  37 ++++-
+ xbmc/windowing/gbm/WinSystemGbm.h             |   5 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 132 +++++++++++++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   7 +
+ 15 files changed, 375 insertions(+), 3 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/LinkAgain.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 3bd139a953356afe14f01798d82f123e534445fa..6ed6a5e408284b0c7e2affdb5b2975daf1614f9b 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -30787,6 +30787,18 @@ msgctxt "#64904"
+ msgid "Limited (16-235)"
+ msgstr ""
+ 
++#. Hades: the button in the video settings of the player that sends the signal to the display again (CGUIDialogVideoSettings); translated in Estuary (#56905)
++#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
++msgctxt "#64905"
++msgid "Send the signal to the display again"
++msgstr ""
++
++#. Hades: ... and its help; translated in Estuary (#56906)
++#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
++msgctxt "#64906"
++msgid "Turns the output off for half a second and on again, as if the cable had been unplugged and plugged back. For a TV, a projector or an AV receiver that shows no picture, or a wrong one, after a change of mode. The video waits and goes on where it was. Without a picture to read this on: Ctrl+Shift+L on a keyboard, or hold the green key of the remote while a video plays full screen."
++msgstr ""
++
+ #. Hades: label of setting "audiooutput.hadeswakereceiver"; translated in Estuary (#57000)
+ #: system/settings/settings.xml
+ msgctxt "#65000"
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 6e3a824177bd043b45a70a0c804677dfc805b7d1..278fd857aa313d1628b3ffcb1b3a3d3391df5469 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -8525,6 +8525,16 @@ msgctxt "#56904"
+ msgid "Limited (16-235)"
+ msgstr ""
+ 
++#. Hades: the button in the video settings of the player that sends the signal to the display again (core #64905)
++msgctxt "#56905"
++msgid "Send the signal to the display again"
++msgstr ""
++
++#. Hades: ... and its help (core #64906)
++msgctxt "#56906"
++msgid "Turns the output off for half a second and on again, as if the cable had been unplugged and plugged back. For a TV, a projector or an AV receiver that shows no picture, or a wrong one, after a change of mode. The video waits and goes on where it was. Without a picture to read this on: Ctrl+Shift+L on a keyboard, or hold the green key of the remote while a video plays full screen."
++msgstr ""
++
+ #: system/settings/settings.xml
+ #. Hades: label of setting "audiooutput.hadeswakereceiver" (core #65000)
+ msgctxt "#57000"
+diff --git a/system/keymaps/keyboard.xml b/system/keymaps/keyboard.xml
+index 166a118a9d526d8596523f86ccdfe3b1e65ef5d9..e14b1fe9135926fcca555b67630b034bb8c383e5 100644
+--- a/system/keymaps/keyboard.xml
++++ b/system/keymaps/keyboard.xml
+@@ -220,6 +220,9 @@
+       <k mod="ctrl,shift">ReloadKeymaps</k>
+       <d mod="ctrl,shift">ToggleDebug</d>
+       <r mod="ctrl,shift">ToggleDirtyRegionVisualization</r>
++      <!-- Hades: the output off for a moment and on again, with what plays, for a display or an AV receiver that shows
++           no picture after a change of mode -->
++      <l mod="ctrl,shift">ResendSignal</l>
+       <f11>HDRToggle</f11>
+     </keyboard>
+   </global>
+@@ -456,6 +459,9 @@
+            turned on): each eye is given the picture of the other one, until pressed again or Kodi ends -->
+       <e mod="ctrl,shift">StereoSwapEyes</e>
+       <blue mod="longpress">StereoSwapEyes</blue>
++      <!-- Hades: the green key held sends the signal to the display again (the output off for a moment and on again), for a
++           display or an AV receiver that shows no picture after a change of mode; a short press does what it did -->
++      <green mod="longpress">ResendSignal</green>
+       <text>ActivateWindow(Teletext)</text>
+       <up mod="ctrl">SubtitleShiftUp</up>
+       <down mod="ctrl">SubtitleShiftDown</down>
+diff --git a/system/keymaps/remote.xml b/system/keymaps/remote.xml
+index 45a882df4731c53b42f2e4d8ae7bf18c25bec95a..7c53d9633fc5cc75a2e6c480cc2f0236b91963a3 100644
+--- a/system/keymaps/remote.xml
++++ b/system/keymaps/remote.xml
+@@ -212,6 +212,9 @@
+       <!-- Hades: the blue key held swaps the eyes of a 3D picture, for glasses that take one for the other as they
+            are turned on; a short press does what it did -->
+       <blue mod="longpress">StereoSwapEyes</blue>
++      <!-- Hades: the green key held sends the signal to the display again (the output off for a moment and on again), for a
++           display or an AV receiver that shows no picture after a change of mode; a short press does what it did -->
++      <green mod="longpress">ResendSignal</green>
+       <info>Info</info>
+       <guide>ActivateWindow(TVGuide)</guide>
+       <teletext>ActivateWindow(Teletext)</teletext>
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index bbb30e8fa91699b1251c51f64149e29c20e3dc2b..68abf117dc9ab099a7817707cc676dba0a7727c2 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -1201,6 +1201,12 @@ bool CApplication::OnAction(const CAction &action)
+     CServiceBroker::GetWinSystem()->SwitchDisplay();
+     return true;
+   }
++  // Hades: ... and the signal of the one in use sent again
++  if (action.GetID() == ACTION_RESEND_SIGNAL)
++  {
++    CServiceBroker::GetWinSystem()->ResendSignal();
++    return true;
++  }
+   // Tone Mapping : switch to next tone map method
+   if (action.GetID() == ACTION_CYCLE_TONEMAP_METHOD)
+   {
+diff --git a/xbmc/input/actions/ActionIDs.h b/xbmc/input/actions/ActionIDs.h
+index 5cbbb8b5428ea39e0b4a24b29ca78c22e47640e6..2c60c41b0fa2bbe76c18edc8186f9a966608069a 100644
+--- a/xbmc/input/actions/ActionIDs.h
++++ b/xbmc/input/actions/ActionIDs.h
+@@ -499,6 +499,10 @@ constexpr const int ACTION_STEREO_SWAP_EYES = 297;
+ //! Hades: a slider over the video for the depth of the whole 3D picture (videoplayer.hades3ddepth)
+ constexpr const int ACTION_STEREO_PICTURE_DEPTH = 296;
+ 
++//! Hades: the signal is sent to the display again, with what plays: for a display or an AV receiver
++//! that shows no picture after a change of mode
++constexpr const int ACTION_RESEND_SIGNAL = 295;
++
+ // Voice actions
+ constexpr const int ACTION_VOICE_RECOGNIZE = 300;
+ 
+diff --git a/xbmc/input/actions/ActionTranslator.cpp b/xbmc/input/actions/ActionTranslator.cpp
+index f6f7862fd36a070ff632b885daaf015ed9c933d7..e90d5b0bd0dd4b81e1396272501671b6871fc520 100644
+--- a/xbmc/input/actions/ActionTranslator.cpp
++++ b/xbmc/input/actions/ActionTranslator.cpp
+@@ -224,6 +224,8 @@ constexpr auto ActionMappings = make_map<ActionName, ActionID>({
+ 
+     // Hades: the picture on the next display (a TV and a projector on one PC)
+     {"switchdisplay", ACTION_SWITCH_DISPLAY},
++    // Hades: ... and its signal sent again
++    {"resendsignal", ACTION_RESEND_SIGNAL},
+     {"disccommentary", ACTION_DISC_COMMENTARY},
+ 
+     // Tone mapping
+diff --git a/xbmc/video/dialogs/GUIDialogVideoSettings.cpp b/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+index 4a61a58e1b1f5503ff2d14aaa1937b559aa3c420..465b3ac6b5cc947698a0b8129662e6d489cad8bc 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+@@ -85,6 +85,8 @@
+ #define SETTING_VIDEO_CALIBRATION         "video.calibration"
+ // Hades: saves the frame of the video alone (CScreenShot::TakeVideoFrame())
+ #define SETTING_VIDEO_HADES_SAVE_FRAME    "video.hadessaveframe"
++// Hades: the signal sent to the display again (CWinSystemBase::ResendSignal(), as the action resendsignal)
++#define SETTING_VIDEO_HADES_RESEND_SIGNAL "video.hadesresendsignal"
+ // Hades: opens the projector's own controls (CGUIDialogHadesProjector), where there is one
+ #define SETTING_VIDEO_HADES_PROJECTOR     "video.hadesprojector"
+ #define SETTING_VIDEO_STREAM              "video.stream"
+@@ -300,6 +302,8 @@ void CGUIDialogVideoSettings::OnSettingAction(const std::shared_ptr<const CSetti
+   const std::string &settingId = setting->GetId();
+   if (settingId == SETTING_VIDEO_HADES_SAVE_FRAME)
+     CScreenShot::TakeVideoFrame();
++  else if (settingId == SETTING_VIDEO_HADES_RESEND_SIGNAL)
++    CServiceBroker::GetWinSystem()->ResendSignal();
+   else if (settingId == SETTING_VIDEO_HADES_PROJECTOR)
+   {
+     // (in its place, over the same video, once this one is closed)
+@@ -634,6 +638,9 @@ void CGUIDialogVideoSettings::InitializeSettings()
+   AddButton(groupSaveAsDefault, SETTING_VIDEO_CALIBRATION, 214, SettingLevel::Basic);
+   // Hades: the frame of the video, as Shift+Print Screen saves it (no menu, and so not this one, is in it)
+   AddButton(groupSaveAsDefault, SETTING_VIDEO_HADES_SAVE_FRAME, 62866, SettingLevel::Basic);
++  // Hades: the output off for a moment and on again, for a display that shows no picture or a wrong one
++  AddButton(groupSaveAsDefault, SETTING_VIDEO_HADES_RESEND_SIGNAL, 64905, SettingLevel::Basic, "", false, true,
++            64906);
+ }
+ 
+ void CGUIDialogVideoSettings::AddVideoStreams(const std::shared_ptr<CSettingGroup>& group,
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index c65d649cbe4c7b9fe311e99695721f629ffdec6c..2b18be7368c64d772a9cee7d4948a3f5b6679682 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -395,6 +395,11 @@ public:
+   virtual void SwitchDisplay() {}
+   //! Hades: the entry of the power menu for it, which names that display; empty where there is none
+   virtual std::string SwitchDisplayLabel() { return {}; }
++  /*!
++   * \brief Hades: the signal is sent to the display again, with what plays: the output off for a
++   *        moment and on again (ACTION_RESEND_SIGNAL; on the thread that draws)
++   */
++  virtual void ResendSignal() {}
+ 
+   // OS System screensaver
+   /*!
+diff --git a/xbmc/windowing/gbm/CMakeLists.txt b/xbmc/windowing/gbm/CMakeLists.txt
+index 44261d863e840c7764076ceb1765ba80b51fbaac..aabbcd38b0c3341633fba2d8a79c9d7eab7567a2 100644
+--- a/xbmc/windowing/gbm/CMakeLists.txt
++++ b/xbmc/windowing/gbm/CMakeLists.txt
+@@ -43,6 +43,7 @@ if(TARGET ${APP_NAME_LC}::OpenGLES)
+                       WholeBuffer.h
+                       DeepColourLock.h
+                       LinkBpc.h
++                      LinkAgain.h
+                       OutputSaid.h
+                       AviUnderscan.h
+                       Hdr10Menus.h
+diff --git a/xbmc/windowing/gbm/LinkAgain.h b/xbmc/windowing/gbm/LinkAgain.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..23de08c7b14d54184a37517827344f6280de6206
+--- /dev/null
++++ b/xbmc/windowing/gbm/LinkAgain.h
+@@ -0,0 +1,141 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <chrono>
++#include <cstdint>
++
++namespace KODI::WINDOWING::GBM::LINK_AGAIN
++{
++
++/*!
++ * \brief Hades: the signal sent to the display again because somebody asks for it
++ *        (ACTION_RESEND_SIGNAL), with what plays: the output off for OFF and on again, as when the
++ *        cable is unplugged and plugged back.
++ *
++ * Issue #78: an AV receiver between the PC and the TV gave no picture after one change of mode in
++ * many, while the driver and Kodi saw nothing wrong, and only another change of mode brought it
++ * back. Nothing on the PC can tell that from a picture that is there, so who sees it asks for it.
++ * Any driver stops its link while its output is off, HDMI or DisplayPort, so this is done with the
++ * output alone, the same way with every graphics card.
++ *
++ * Native Dolby Vision, and HDR that goes over its transport, end and begin again around it, as for
++ * a display that lost the link (HOTPLUG_RELINK::CNativeRelink): the output is off for OFF as they
++ * leave (LeaveOff()), and for OFF again as they enter (EntryOff()), because that entry is the
++ * signal that the display has to take in the end.
++ *
++ * Pure: a test runs it on the host (link_again_test.cpp). What it orders is done by
++ * CWinSystemGbmGLESContext::LookForLinkAgain(), on the thread that draws, as everything here.
++ */
++
++//! The output is off for this long. 300 ms brought the picture of the receiver of issue #28 back
++//! every time, and the off and on of a change of mode, some tens, only now and then
++constexpr std::chrono::milliseconds OFF{500};
++//! Two changes of the output are this far apart (as HOTPLUG_RELINK::REENTER_MS: two in a row have
++//! hung the display engine of NVKMS)
++constexpr int64_t APART_MS = 2000;
++//! A request waits this long at most for what else is changing the output
++constexpr int64_t WAIT_MS = 15000;
++//! A request this soon after one that was done is that one: a key that is held asks again and again
++constexpr int64_t SAME_MS = 3000;
++//! Native output that enters this long after it left for a request enters with the output off first
++constexpr int64_t ENTRY_MS = 30000;
++
++//! The clock of the requests, in ms
++inline int64_t NowMs()
++{
++  return std::chrono::duration_cast<std::chrono::milliseconds>(
++             std::chrono::steady_clock::now().time_since_epoch())
++      .count();
++}
++
++//! The output now
++struct Facts
++{
++  bool on{false}; //!< it is meant to be on (not a display put to sleep)
++  bool busy{false}; //!< a change of mode or of what the output carries is on its way
++  bool native{false}; //!< native Dolby Vision, or HDR over its transport, has it
++  int64_t sinceChangeMs{-1}; //!< since it was last set up; negative: never
++};
++
++enum class Step
++{
++  NOTHING, //!< nobody asked, or it waits
++  ASLEEP, //!< the display sleeps: turning it on sets its link up
++  GIVEN_UP, //!< something else was changing the output for WAIT_MS
++  ORDINARY, //!< the output is turned off and on now
++  NATIVE, //!< native output leaves now, with the output off, and enters again after it
++};
++
++class CLinkAgain
++{
++public:
++  //! Somebody asked. \return false where that is the request that was just done, held down
++  bool Ask(int64_t nowMs)
++  {
++    if (m_doneMs >= 0 && nowMs - m_doneMs < SAME_MS)
++      return false;
++    if (m_askedMs < 0)
++      m_askedMs = nowMs;
++    return true;
++  }
++  bool Asked() const { return m_askedMs >= 0; }
++
++  //! What is done in this frame; any step but NOTHING ends the request
++  Step Next(const Facts& facts, int64_t nowMs)
++  {
++    if (!Asked())
++      return Step::NOTHING;
++    if (!facts.on)
++      return End(Step::ASLEEP);
++    if (facts.busy || (facts.sinceChangeMs >= 0 && facts.sinceChangeMs < APART_MS))
++      return nowMs - m_askedMs < WAIT_MS ? Step::NOTHING : End(Step::GIVEN_UP);
++    m_doneMs = nowMs;
++    m_leaves = facts.native;
++    return End(facts.native ? Step::NATIVE : Step::ORDINARY);
++  }
++
++  //! It was done: the request of a key that is still held is counted from here
++  void Done(int64_t nowMs) { m_doneMs = nowMs; }
++
++  //! How long the output is off in the commits that give it back to the ordinary signal (0: as
++  //! always). Until the driver takes them (Left()): a refusal is asked again
++  std::chrono::milliseconds LeaveOff() const
++  {
++    return m_leaves ? OFF : std::chrono::milliseconds::zero();
++  }
++  void Left(int64_t nowMs)
++  {
++    if (m_leaves)
++      m_leftMs = nowMs;
++    m_leaves = false;
++  }
++
++  //! ... and before the commit with which native output enters again; once
++  std::chrono::milliseconds EntryOff(int64_t nowMs)
++  {
++    const bool again = m_leftMs >= 0 && nowMs - m_leftMs < ENTRY_MS;
++    m_leftMs = -1;
++    return again ? OFF : std::chrono::milliseconds::zero();
++  }
++
++private:
++  Step End(Step step)
++  {
++    m_askedMs = -1;
++    return step;
++  }
++
++  int64_t m_askedMs{-1};
++  int64_t m_doneMs{-1};
++  bool m_leaves{false};
++  int64_t m_leftMs{-1};
++};
++
++} // namespace KODI::WINDOWING::GBM::LINK_AGAIN
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index f2d6aa1aa08388e3fae5f1817293c043eaf1ab5e..fbde066f8471b13e3073ccade57c2df1a5a0e616 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -4316,15 +4316,21 @@ bool CWinSystemGbm::FlipDVBridgePage(COutputHandover& state,
+   // CModeChangeHold::DVRestoreInNewWindow(). The decision: NVIDIA_DUAL_MODE::RestoreRestarts(),
+   // which a test builds on the host.)
+   const bool fromScratch = withMode && state.HeldLinkFromScratch() && ModeFromScratch();
++  // Hades: ... and with every driver where somebody asked for the signal to be sent again, with the
++  // output off for as long as that takes (LinkAgain.h)
++  const auto leaveOff = restore ? m_linkAgain.LeaveOff() : std::chrono::milliseconds::zero();
+   if (valid && restore &&
+-      NVIDIA_DUAL_MODE::RestoreRestarts(withMode, fromScratch, drm->IsActive(),
+-                                        state.HeldDriver() == COutputHandover::Driver::NVIDIA_DRM))
++      NVIDIA_DUAL_MODE::RestoreRestarts(
++          withMode, fromScratch, drm->IsActive(),
++          state.HeldDriver() == COutputHandover::Driver::NVIDIA_DRM || leaveOff.count() > 0))
+   {
+     drm->SetActive(false);
+     const bool off = drm->FlipPageTransactional(stage(true) ? bo : nullptr, true);
+     drm->SetActive(true);
+     if (off)
+     {
++      if (leaveOff.count() > 0)
++        KODI::TIME::Sleep(leaveOff);
+       // If turning it on is refused, the head stays off with the original properties until the
+       // retry of EndDVBridge() (once a second) repeats this: the in-place restore would be the
+       // same commit.
+@@ -4413,6 +4419,32 @@ bool CWinSystemGbm::FlipDVBridgePage(COutputHandover& state,
+                               "refused; entering in place");
+     }
+   }
++  // Hades: native output that enters again after somebody asked for the signal to be sent again
++  // (LinkAgain.h): this entry is the signal that the display has to take in the end, so the output
++  // is off for as long before it too. Only the drivers whose entry sets the output up again anyway:
++  // nvidia-drm changes a running head, and enters as it does for every video. Turned on by the
++  // commit below, the one of every entry.
++  if (valid && !restore && inPlace && !accepted && !state.TransportOn() && drm->IsActive() &&
++      state.HeldDriver() != COutputHandover::Driver::NVIDIA_DRM &&
++      !(state.HeldHdr10Tunnel() && ((flip && !flip->entryReady) || m_hdr10Plus.RetryNeeded())))
++  {
++    const auto entryOff = m_linkAgain.EntryOff(LINK_AGAIN::NowMs());
++    if (entryOff.count() > 0)
++    {
++      drm->SetActive(false);
++      const bool off = drm->FlipPageTransactional(stage(false) ? bo : nullptr, true);
++      drm->SetActive(true);
++      if (off)
++        KODI::TIME::Sleep(entryOff);
++      CLog::Log(LOGINFO,
++                "Signal sent again: {}",
++                off ? StringUtils::Format("the output is off for {} ms before native output "
++                                          "enters",
++                                          entryOff.count())
++                    : std::string("the driver refused to turn the output off before native output "
++                                  "enters, which enters as always"));
++    }
++  }
+   if (!accepted && inPlace)
+   {
+     const bool tunnel = state.HeldHdr10Tunnel();
+@@ -4473,6 +4505,7 @@ bool CWinSystemGbm::FlipDVBridgePage(COutputHandover& state,
+   surface.CompleteTransactionalBuffer(accepted, accepted && ahead);
+   if (accepted && restore)
+   {
++    m_linkAgain.Left(LINK_AGAIN::NowMs());
+     surface.EndTransactionalMode();
+     // Hades: the output is read back, and what is not as it was found is set again
+     // (COutputHandover::Finish()), which lets the capture go
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 24929f0aa25e9c2583b9a116b34516750a35da8c..8e486ac1d45a2498c1096a69aba7776114333766 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -47,6 +47,7 @@
+ #include "windowing/gbm/DisplayLut.h"
+ #include "windowing/gbm/DisplayModeMemory.h"
+ #include "windowing/gbm/DisplaySwitch.h"
++#include "windowing/gbm/LinkAgain.h"
+ #include "windowing/gbm/DisplayValues.h"
+ #include "windowing/gbm/DisplayWait.h"
+ #include "windowing/gbm/VrrVideo.h"
+@@ -1001,6 +1002,10 @@ protected:
+   //! queues again, after the output state of before the video, the colorimetry and the HDR
+   //! metadata that Kodi asked for last, which the renderer that went cleared meanwhile
+   bool m_dvRestoreRequeue = false;
++  //! Hades: the signal sent to the display again because somebody asked for it (LinkAgain.h):
++  //! LookForLinkAgain() of the GLES context, and FlipDVBridgePage() for how long the output is off
++  //! as native output leaves and enters for it
++  KODI::WINDOWING::GBM::LINK_AGAIN::CLinkAgain m_linkAgain;
+   std::atomic<bool> m_limitedInputPending{false}; //!< see NotifyLimitedInput()
+ #ifdef HAVE_DVBRIDGE
+   //! Looks at the display again (DVNewVideo), every display, as CDisplayLook decides: probed (the
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 79beacc15e42a30bd165b4b363ac0cdbf18bebd2..9f90bfd891fcccfc4fa807b81be4ff6b9086950a 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -787,6 +787,8 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+   AskFrameForCommit(rendered || videoLayer);
+   // Hades: ... and its link, where it came back on a scrambled HDMI link of nvidia-drm
+   LookForRelink();
++  // Hades: ... or because somebody asked for the signal to be sent again (nothing otherwise)
++  LookForLinkAgain();
+   // Hades: ... and whether the display locked onto HDR of more than 8 bits that the parameters of
+   // nvidia-modeset made (HdrMoreBits.h)
+   LookForHdrLock();
+@@ -2702,6 +2704,122 @@ void CWinSystemGbmGLESContext::RelinkDecide(HOTPLUG_RELINK::Facts facts,
+   OutputLeftOff();
+ }
+ 
++void CWinSystemGbmGLESContext::ResendSignal()
++{
++  if (!std::dynamic_pointer_cast<CDRMAtomic>(m_DRM))
++  {
++    CLog::Log(LOGWARNING, "Signal sent again: asked for, and not possible with this graphics driver "
++                          "(it takes no atomic commits)");
++    return;
++  }
++  if (m_linkAgain.Ask(LINK_AGAIN::NowMs()))
++    CLog::Log(LOGINFO, "Signal sent again: asked for");
++}
++
++// Hades: the signal sent to the display again because somebody asked for it (LinkAgain.h). As for a
++// change of mode, the player and the audio engine are told that the display is lost and that it is
++// back: the film waits where it is, and its sound is set up again with the picture.
++void CWinSystemGbmGLESContext::LookForLinkAgain()
++{
++  if (!m_linkAgain.Asked())
++    return;
++  const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++  if (!drm)
++    return;
++  using LINK_AGAIN::Step;
++  const auto now = std::chrono::steady_clock::now();
++  const auto sinceMs = [&now](std::chrono::steady_clock::time_point at)
++  { return std::chrono::duration_cast<std::chrono::milliseconds>(now - at).count(); };
++  LINK_AGAIN::Facts facts;
++  facts.on = drm->IsActive();
++  facts.busy = drm->ModesetPending() || DisplaySwitching() || m_flipOutputOff;
++  if (const auto at = drm->LastModesetAt())
++    facts.sinceChangeMs = sinceMs(*at);
++  if (m_relinkDone && (facts.sinceChangeMs < 0 || sinceMs(m_relinkAt) < facts.sinceChangeMs))
++    facts.sinceChangeMs = sinceMs(m_relinkAt);
++#ifdef HAVE_DVBRIDGE
++  facts.busy = facts.busy || LinkAgainBusy();
++  facts.native = m_outputHandover.HoldsOutput();
++#endif
++  const Step step = m_linkAgain.Next(facts, LINK_AGAIN::NowMs());
++  if (step == Step::NOTHING)
++    return;
++  if (step == Step::ASLEEP || step == Step::GIVEN_UP)
++  {
++    CLog::Log(LOGINFO, "Signal sent again: not done: {}",
++              step == Step::ASLEEP
++                  ? "the display is asleep, and turning it on sets its link up"
++                  : "something else was changing the output all this time, which sets it up too");
++    return;
++  }
++  const drmModeModeInfo* mode = drm->GetSelectedMode();
++  CLog::Log(LOGINFO,
++            "Signal sent again: the output of {} ({}, {}x{} @ {} Hz) is turned off for {} ms and on "
++            "again{}",
++            drm->GetConnector() ? drm->GetConnector()->GetName() : "none", DriverName(),
++            mode ? mode->hdisplay : 0, mode ? mode->vdisplay : 0, mode ? mode->vrefresh : 0,
++            LINK_AGAIN::OFF.count(),
++            step == Step::NATIVE ? ": native output leaves for it, and enters again after it" : "");
++  // (the display's hot-plug that may follow is its answer to this: LookForRelink())
++  m_relinkDone = true;
++  m_relinkAt = now;
++#ifdef HAVE_DVBRIDGE
++  if (step == Step::NATIVE)
++  {
++    // The one of a video goes on as after a display that lost the link (CNativeRelink). The menus
++    // in Dolby Vision start again by themselves, a few seconds later, as after a sleep
++    if (m_dvMenus)
++    {
++      DVMenusStop("the signal is sent again");
++      m_wokeAt = now;
++    }
++    else
++    {
++      const bool restored = EndDVBridge();
++      DVRelinkTried(restored);
++    }
++    m_linkAgain.Done(LINK_AGAIN::NowMs());
++    return;
++  }
++  // (the menus in HDR10, and in SDR carried by it, end and start again the same way)
++  DVMenusStop("the signal is sent again");
++  m_wokeAt = now;
++#endif
++  const auto active = [&drm]
++  { return drm->GetCrtc() && drm->GetCrtc()->ReadPropertyValue("ACTIVE").value_or(0) != 0; };
++  Hide();
++  const bool off = !drm->LastCommitRefused() && !active();
++  if (off)
++  {
++    OnLostDevice();
++    KODI::TIME::Sleep(LINK_AGAIN::OFF);
++  }
++  Show(true);
++  m_linkAgain.Done(LINK_AGAIN::NowMs());
++  if (!off)
++  {
++    CLog::Log(LOGWARNING, "Signal sent again: the driver refused to turn the output off: it stays as "
++                          "it was");
++    return;
++  }
++  StartDisplayReset();
++  if (active())
++  {
++    // (HDR of more than 8 bits that the parameters made is looked at again: HdrMoreBits.h)
++    if (m_hdrOnOutput != HDR_MORE_BITS::Made::NOTHING)
++    {
++      m_hdrLockArmed = true;
++      m_hdrLockAt = std::chrono::steady_clock::now();
++    }
++    return;
++  }
++  // (as in RelinkDecide(): it is asked again with the frames after it, after 1 s and less often then)
++  CLog::Log(LOGERROR, "Signal sent again: the output could not be turned on again: it is asked to "
++                      "again, after 1 s and then less often");
++  drm->AllowModeset();
++  OutputLeftOff();
++}
++
+ // Hades: what went out of HDR, as the depth question found it (ProbeOutputDepth()): where the
+ // parameters of nvidia-modeset made it (a format of more than 8 bits that NVKMS would not have
+ // chosen), the display is looked at a moment later (LookForHdrLock())
+@@ -10265,7 +10383,9 @@ int CWinSystemGbmGLESContext::RenderHdr10Tunnel(const CDVBridgeGLES::Layer& laye
+   m_dvStepFrame = {};
+   m_dvGpuTimerFrame = -1;
+   m_dvDrawnOver = false;
+-  if (!BeginDVBridge(true, m_compositeTransfer))
++  // (Hades: not while the output is left for the link, as native Dolby Vision: CNativeRelink)
++  if (m_dvNativeRelink.Holds(SteadyNowNs() / 1000000, m_dispReset) ||
++      !BeginDVBridge(true, m_compositeTransfer))
+   {
+     m_dvShown = {};
+     return -1;
+@@ -12135,6 +12255,16 @@ bool CWinSystemGbmGLESContext::OutputMoveBlocked() const
+          m_flipOutputOff;
+ }
+ 
++bool CWinSystemGbmGLESContext::LinkAgainBusy() const
++{
++  // (a change of mode held for the video that opens, and what native output waits with on its way in
++  // or out: none of it is cut in two)
++  return m_modeHold.Holding() != CModeChangeHold::Kind::NONE || m_dvEndDeferred ||
++         m_dvMovePending || m_dvHandOver || m_dvStartWaits || g_modeChangeOutput != 0 ||
++         m_dvNativeRelink.Holds(NowMs(), m_dispReset) ||
++         (m_outputHandover.HoldsOutput() && !m_dvRendererNative && !m_dvMenus);
++}
++
+ bool CWinSystemGbmGLESContext::HoldsModeForVideo(const RESOLUTION_INFO& res)
+ {
+   // The change that VideoPlayer told of, and no other one that came meanwhile
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index bdb82cbd3177659f6be58a29449055ed7507b2eb..4efeb3eed290227d711a71a6383d685947882c82 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -909,6 +909,8 @@ protected:
+                                  RESOLUTION_IN_PLACE::Facts& facts) override;
+ #ifdef HAVE_DVBRIDGE
+   int VideoOutputBitDepth(const VideoPicture* picture) const override;
++  //! Hades: the action resendsignal (LinkAgain.h)
++  void ResendSignal() override;
+   bool NativeDVOutputInUse() const override { return m_outputHandover.HoldsOutput(); }
+   //! Hades: Dolby Vision sent as HDR10+ is on for the video (its first payload comes once its first
+   //! picture is measured: CHdmiVrrOff wants to know in the commit of the mode)
+@@ -1036,6 +1038,9 @@ private:
+   void RelinkOutputFacts(HOTPLUG_RELINK::Facts& facts, int& bpc);
+   //! ... what the facts call for, done: the log, and the output turned off and on
+   void RelinkDecide(HOTPLUG_RELINK::Facts facts, int bpc, const std::string& scdc);
++  //! Hades: the output turned off and on, with what plays, because somebody asked for the signal to
++  //! be sent again (ResendSignal(), LinkAgain.h); any driver, any connector
++  void LookForLinkAgain();
+   //! ... the read of the display's SCDC, made on a thread of its own (a frame never waits for
+   //! it), the facts that it is for, and when it began
+   std::future<HOTPLUG_RELINK::ScdcRead> m_relinkRead;
+@@ -1912,6 +1917,8 @@ private:
+   //! Hades: native output left and entered again for a display that lost the link, and what the try
+   //! to leave it came to (restored, or refused by the driver)
+   HOTPLUG_RELINK::CNativeRelink m_dvNativeRelink;
++  //! Hades: native output, or a change of mode for a video, is on its way in or out (LookForLinkAgain())
++  bool LinkAgainBusy() const;
+   void DVRelinkTried(bool restored);
+   //! Hades: the frame that marks the end of the signal went (or was tried) before the restoration
+   //! that is pending (PresentDVEndOfStream(), video/dveos)

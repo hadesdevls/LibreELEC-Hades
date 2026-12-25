@@ -179,6 +179,20 @@ void CheckEdges(CDrawer& drawer, Shown& shown)
 }
 
 // (3.0) Somebody afar looks: numbers for them, and nothing drawn for a dialog that is not there
+template<class Told> void expectWants(CDrawer& drawer, const Told& told)
+{
+  drawer.Post(Frame(690));
+  Await(idle);
+  told();
+  int started = 0;
+  for (; drawer.AfarWants() && started < 10; ++started)
+    drawer.AfarStarted();
+  drawer.Post(Frame(691));
+  Await(idle);
+  const bool before = drawer.AfarWants();
+  Check(started == 3 && !before && told() && drawer.AfarWants(), "three on their way at most, until one is taken");
+}
+
 void CheckAfar(Service& service, Shown& shown)
 {
   CDrawer& drawer = service.drawer;
@@ -249,6 +263,24 @@ void CheckAfar(Service& service, Shown& shown)
   resumeDrawing.release();
   Await(idle);
   Check(!told() && afar.shown.state == State::OWN_PLANE, "a drawing in progress does not bring it back afar");
+  // (3.0.1) as many as whoever looks takes: three on their way at most
+  expectWants(drawer, told);
+  // ... and the light of each picture, where it is asked for and the curve does not say it
+  const auto light = [&](bool asked, bool pending, double seconds)
+  {
+    auto job = Frame(700, seconds);
+    job->second.lightAsked = asked;
+    job->second.clippingPending = pending;
+    drawer.Post(std::move(job));
+    Await(idle);
+    return service.last.Coded();
+  };
+  service.last.Clear();
+  Check(light(false, false, 10.0).empty(), "the light of a picture: not where nobody asked");
+  const auto one = light(true, false, 10.04);
+  Check(one.size() == CLastPictures::BYTES && light(true, true, 10.08).size() == 2 * CLastPictures::BYTES &&
+            service.last.From() == 10.04,
+        "... and one by one where it was, also while the black bars are looked for: they are not the brightest");
   drawer.m_for = DIALOG | AFAR;
   run(740, false);
   Check(told() && changed() && afar.shown.outStats.maxCode == 740 && shown.outStats.maxCode == 740 &&
@@ -331,9 +363,9 @@ int main()
     Await(idle);
     return changed();
   };
-  const auto film = [&] { return shown.drawn->displayPeak.cover; };
+  const auto film = [&] { return shown.drawn->whole->displayPeak.cover; };
   Check(show(Views()) && shown.drawn->mode == WaveMode::LUMA && !shown.drawn->wave.pixels.empty() &&
-            shown.drawn->display.width == 320 && shown.drawn->displayPeak.width == 200,
+            shown.drawn->display.width == 320 && shown.drawn->whole->displayPeak.width == 200,
         "draws a measured pass, at the size that each view has");
   const auto first = film();
   drawer.Late(true);
@@ -345,10 +377,10 @@ int main()
   drawer.Late(false);
   Check(changed() && !shown.late, "late indication clears");
   service.contexts[7] = Context{};
-  service.kept = 1;
+  service.taken = 1;
   service.Unavailable(State::OWN_PLANE, "");
   Check(service.contexts.empty(), "no context left for an older GPU result");
-  Check(!service.kept, "no picture of before waits to be measured");
+  Check(!service.taken, "no picture of before waits to be measured");
   Check(changed() && shown.state == State::OWN_PLANE, "separate plane replaces measured state");
   Check(!shown.drawn && !shown.outStats.valid, "unavailable drops old image and numbers");
   Check(!show(Views(WaveMode::PARADE)) && shown.state == State::OWN_PLANE, "redraw cannot revive a lost plane");
@@ -378,7 +410,9 @@ int main()
   Check(changed() && shown.state == State::MEASURED && shown.outStats.maxCode == 640,
         "new pass after invalidation survives the previous draw");
   hold(128);
+  Check(!drawer.Behind(), "one that is being drawn: another can be measured");
   drawer.Post(Frame(256));
+  Check(drawer.Behind(), "... but one that waits says that the drawing is behind");
   drawer.Post(Frame(384, 2.0));
   release();
   Check(changed() && shown.outStats.maxCode == 384 && film() != first && drawer.FilmSeen(0).size() == 2 &&
@@ -398,6 +432,30 @@ int main()
   Await(idle);
   Check(changed() && film() == first && drawer.FilmSeen(0).size() == 1 && shown.seenSeconds == 1,
         "another film starts with nothing seen");
+  // (3.0.1) the graph of the whole film is as wide as the screen, and a picture more hardly changes it
+  Check(run(512) && film() != first && drawer.FilmSeen(0).size() == 1,
+        "as much seen of another film: its own graph, at once");
+  const auto at = std::chrono::steady_clock::now();
+  const auto serial = [&] { return shown.drawn->whole->serial; };
+  const uint64_t before = serial();
+  const auto drawnOnce = film();
+  drawer.Post(Frame(900));
+  Await(idle);
+  Check(changed() && (std::chrono::steady_clock::now() - at >= std::chrono::milliseconds(250) ||
+                      (serial() == before && film() == drawnOnce)),
+        "a picture more of the same second: it is not drawn with each");
+  std::this_thread::sleep_for(std::chrono::milliseconds(260));
+  drawer.Redraw();
+  Await(idle);
+  Check(changed() && serial() != before && film() != drawnOnce, "... but a few times a second");
+  const uint64_t grown = serial();
+  std::this_thread::sleep_for(std::chrono::milliseconds(260));
+  drawer.Redraw();
+  Await(idle);
+  Check(changed() && serial() == grown, "... and only where the film has something new");
+  Want none = Views();
+  none.Of(Graph::FILM) = {};
+  Check(show(none) && !shown.drawn->whole, "nothing of it where no view shows it");
   CheckEdges(drawer, shown);
   CheckAfar(service, shown);
   drawer.m_for = DIALOG;

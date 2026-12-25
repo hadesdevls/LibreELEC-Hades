@@ -53,7 +53,7 @@ def fixture(root):
     yield '  const int badges = 0; // what they say: viewing/start_badges_test.cpp\n'
     yield between(summary, '  const auto nowMs =', '    if (step.state == SUM::State::READY)')
     yield '  }\n}\n'
-    yield 'void Output::PublishPlayerInfo(bool summary, std::optional<bool> visible)\n{\n'
+    yield 'void Output::PublishPlayerInfo(bool summary, std::optional<bool> visible, bool opens)\n{\n'
     gate = between(details, '  auto* gui =', '  // Every key is always set')
     clock = 'std::chrono::steady_clock::now()'
     if gate.count(clock) != 1:

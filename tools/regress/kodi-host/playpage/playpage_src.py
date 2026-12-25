@@ -93,7 +93,7 @@ need('if (!force) WatchPlayback(info, now);' in info and
      0 <= info.find('m_dvPublishTime = now;') < info.find('WatchPlayback(info, now);') <
      info.find('PublishPlaybackSummary(info, now);') and code(GBM).count('WatchPlayback(info, now)') == 1,
      'the playback is looked at on the pass of what is published, twice a second at most')
-page = body(GBM, 'void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary, std::optional<bool> visible)')
+page = body(GBM, 'void CWinSystemGbmGLESContext::PublishPlayerInfo(')
 need('CPlaybackWatch::Declare(info);' in page, 'the keys of the page are set, empty, each time')
 at = page.find('if (publishing.values) { KODI::UTILS::CPlaybackWatch::Get().Publish(info);')
 need(at > page.find('const Summary summary = Decide(input);') > 0 and page.count('Get().Publish(info)') == 1,
@@ -109,7 +109,7 @@ published = set(re.findall(r'"(hades\.(?:conn|ev)\.[a-z0-9.]+)"', WATCH))
 drawn = set()
 for f in glob.glob(os.path.join(K, 'addons/skin.estuary/xml/*.xml')) + glob.glob(os.path.join(K, 'system/hades/*.xml')):
     drawn |= set(re.findall(r'Property\((hades\.(?:conn|ev)\.[a-z0-9.]+)\)', open(f, encoding='utf-8').read()))
-need(len(declared) == 31 and declared == published == drawn,
+need(len(declared) == 32 and declared == published == drawn,
      'the %d keys that are declared are those published and those drawn%s' % (
          len(declared), ''.join(' ' + k for k in sorted(declared ^ published | declared ^ drawn))))
 

@@ -12,7 +12,7 @@ hdr10plus_not_dv), is what Check this setup says for that code and argument, and
 never said as "as intended" (LibreELEC-settings-9440); the words that are Kodi's own strings ($LOCALIZE) are said with
 them, those of a connection that brings less than the video needs (LibreELEC-settings-9920), and those of an HDR10+
 video that goes out as HDR10, its heading too (LibreELEC-settings-9942); every heading of HadesSumHeadVar is that of
-the page; Estuary's sentence of what to do for HDR played as SDR
+the page (LibreELEC-settings-9994); Estuary's sentence of what to do for HDR played as SDR
 (#52597) names Settings > System > HDR, where the setting is, in every language of the skin.
 Prints ok:/FAIL: lines and ALL PASSED last."""
 import glob

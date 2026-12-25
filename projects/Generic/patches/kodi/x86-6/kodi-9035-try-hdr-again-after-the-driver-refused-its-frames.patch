@@ -1,0 +1,439 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:25:46 +0000
+Subject: [PATCH] [Hades] Try HDR again after the driver refused its frames
+
+When the driver refused the frames of HDR10 in 4:2:2, that way of sending
+it was off until the display changed, and with a video that has few
+pictures a second it took long to give up.
+
+Two seconds of refused commits are enough, counted by their time, and it
+is tried once more with the next video.
+---
+ xbmc/windowing/gbm/DVRefusedRun.h             | 106 ++++++++++++++++++
+ xbmc/windowing/gbm/WinSystemGbm.cpp           |  30 +++--
+ xbmc/windowing/gbm/WinSystemGbm.h             |  11 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  49 ++++++--
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   8 +-
+ 5 files changed, 182 insertions(+), 22 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/DVRefusedRun.h
+
+diff --git a/xbmc/windowing/gbm/DVRefusedRun.h b/xbmc/windowing/gbm/DVRefusedRun.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8f0a2f2019f8a3f1b7738b89405dd815b0321e02
+--- /dev/null
++++ b/xbmc/windowing/gbm/DVRefusedRun.h
+@@ -0,0 +1,106 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <optional>
++
++namespace KODI
++{
++namespace WINDOWING
++{
++namespace GBM
++{
++
++/*!
++ * \brief Frames of native output (Dolby Vision, HDR over the tunnel) that the driver refuses, one
++ * after another
++ *
++ * Native output ends when 24 different pictures in a row could not be shown over two seconds
++ * (CWinSystemGbmGLESContext::DVBridgeFrameShown()). A picture counts once there, so that a pause
++ * on one that could not be drawn ends nothing. But where the driver refuses the commits the player
++ * may not get past the first picture: it is the same one that is drawn and refused in each pass,
++ * the display keeps the frame before it, or shows nothing, and native output never ended (a Radeon
++ * RX 570 whose tunnel did not read back exact, issue #79). So the refusals of the driver are
++ * counted by the time they last, whatever the picture is.
++ *
++ * Only commits count: a pause that draws nothing new makes none, and a refusal long after the one
++ * before it adds MAX_STEP_MS at most, so that two refusals a minute apart are not a minute of them.
++ * A frame that is shown starts again.
++ *
++ * This class only decides.
++ */
++class CDVRefusedRun
++{
++public:
++  //! \return true when the driver has refused every frame for GIVE_UP_MS: native output ends
++  bool Refused(int64_t nowMs)
++  {
++    if (m_lastMs)
++      m_timeMs += std::clamp<int64_t>(nowMs - *m_lastMs, 0, MAX_STEP_MS);
++    m_lastMs = nowMs;
++    return m_timeMs >= GIVE_UP_MS;
++  }
++  //! A frame was shown, or native output ended
++  void Reset()
++  {
++    m_lastMs.reset();
++    m_timeMs = 0;
++  }
++  //! The driver has refused a frame since the last one that was shown
++  bool Any() const { return m_lastMs.has_value(); }
++
++  static constexpr int64_t GIVE_UP_MS = 2000;
++  static constexpr int64_t MAX_STEP_MS = 100;
++
++private:
++  std::optional<int64_t> m_lastMs;
++  int64_t m_timeMs{0};
++};
++
++/*!
++ * \brief When HDR over the tunnel is tried again after a failure
++ *
++ * A failure of it is taken to be one of this display and card: it is not tried again until the
++ * display changes, as each try may cost two seconds of a still picture. But what the driver
++ * refused may come from how the output was set up: amdgpu keeps a mode that the tunnel takes over
++ * as it is, and where the read back of such an output is not exact it sets the next one up whole.
++ * So after a refusal of the driver it is tried once more, with the next video; a second failure is
++ * the last word until the display changes.
++ */
++class CHdr10TunnelRetry
++{
++public:
++  //! It failed. \return true when the next video tries it again
++  bool Failed(bool refusedByDriver)
++  {
++    m_next = refusedByDriver && !m_tried;
++    return m_next;
++  }
++  //! Another video opened. \return true when it is tried again with it
++  bool VideoOpened()
++  {
++    if (!m_next)
++      return false;
++    m_next = false;
++    m_tried = true;
++    return true;
++  }
++  //! The display changed: what failed before says nothing of it
++  void Forget() { *this = {}; }
++
++private:
++  bool m_next{false};
++  bool m_tried{false};
++};
++
++} // namespace GBM
++} // namespace WINDOWING
++} // namespace KODI
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index fbde066f8471b13e3073ccade57c2df1a5a0e616..883642a6bba05898d7859c915536610fc1c9ecee 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -3637,22 +3637,27 @@ void CWinSystemGbm::DisplayTunnelFacts(bool hlg, bool& ycbcr422, bool& hdr) cons
+         info->SupportsEOTF(hlg ? KODI::UTILS::Eotf::HLG : KODI::UTILS::Eotf::PQ);
+ }
+ 
+-void CWinSystemGbm::DisableHdr10Tunnel(const char* reason, const char* code)
++void CWinSystemGbm::DisableHdr10Tunnel(const char* reason, const char* code, bool refusedByDriver)
+ {
+   const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
+   const std::vector<std::string> refused = drm ? drm->DVRefused() : std::vector<std::string>{};
+-  if (m_hdr10TunnelDisabled.exchange(true))
+-    return;
++  bool again = false;
++  {
++    std::unique_lock lock(m_dvRetryLock);
++    if (m_hdr10TunnelDisabled.exchange(true))
++      return;
++    again = m_hdr10TunnelRetry.Failed(refusedByDriver);
++  }
+   CLog::Log(
+       LOGERROR,
+       "DVBridge: HDR over the tunnel is turned off: {}{}{}; the video continues on the ordinary "
+-      "output, and it is not tried again until the display changes (Dolby Vision is not "
+-      "affected)",
++      "output, and it is {} (Dolby Vision is not affected)",
+       reason,
+       refused.empty() ? std::string()
+                       : " (the driver refused it for: " + DVBRIDGE::REFUSED::Join(refused) +
+                             "; the kernel log says what it found)",
+-      code ? std::string(" [") + code + "]" : std::string());
++      code ? std::string(" [") + code + "]" : std::string(),
++      again ? "tried once more with the next video" : "not tried again until the display changes");
+ }
+ 
+ void CWinSystemGbm::DisableNativeDVOutput(const char* reason, const char* code)
+@@ -3777,6 +3782,10 @@ bool CWinSystemGbm::DVNewVideo()
+ void CWinSystemGbm::DVVideoOpened()
+ {
+   std::unique_lock lock(m_dvRetryLock);
++  // Hades: ... and HDR over the tunnel, once, after the driver refused its frames
++  if (m_hdr10TunnelRetry.VideoOpened() && m_hdr10TunnelDisabled.exchange(false))
++    CLog::Log(LOGINFO, "DVBridge: HDR over the tunnel is tried once more from this video on, after "
++                       "the driver refused its frames");
+   if (!m_dvDisabled)
+     return;
+   if (m_dvRetryWait > 1)
+@@ -4175,9 +4184,10 @@ void CWinSystemGbm::AdoptDisplayAfterHotplug(const std::vector<uint8_t>& edid)
+ 
+ void CWinSystemGbm::ForgetDisplayFailures(const char* video)
+ {
++  std::unique_lock lock(m_dvRetryLock);
++  m_hdr10TunnelRetry.Forget();
+   if (m_hdr10TunnelDisabled.exchange(false))
+     CLog::Log(LOGINFO, "DVBridge: HDR over the tunnel is tried again, after the display changed");
+-  std::unique_lock lock(m_dvRetryLock);
+   m_dvRetryBackoff = 0;
+   m_dvRetryWait = 0;
+   if (!m_dvDisabled.exchange(false))
+@@ -4290,6 +4300,7 @@ bool CWinSystemGbm::FlipDVBridgePage(COutputHandover& state,
+   bool accepted = false;
+   bool inPlace = true;
+   bool ahead = false;
++  bool waits = false; // (Hades: nothing is committed, for the mode on the output: below)
+   // nvidia-drm: leaving the transport raises the depth from 8 bpc to the driver's choice on the
+   // same mode, which NVKMS applies to the running head, and moves the HDMI link from an
+   // unscrambled to a scrambled TMDS rate at 2160p24 to 30. Once (RTX 4080, LG C5) the TV lost
+@@ -4373,6 +4384,7 @@ bool CWinSystemGbm::FlipDVBridgePage(COutputHandover& state,
+     if (!NVIDIA_DUAL_MODE::EntersInMode(onCrtc, committed))
+     {
+       inPlace = false;
++      waits = true;
+       if (state.TakeEntryNotice())
+       {
+         const auto* mode = drm->GetSelectedMode();
+@@ -4501,7 +4513,11 @@ bool CWinSystemGbm::FlipDVBridgePage(COutputHandover& state,
+     }
+   }
+   if (flip)
++  {
+     flip->ahead = accepted && ahead;
++    // Hades: (not a frame that could not be staged, which says nothing of the driver)
++    flip->rejected = valid && !waits && !accepted;
++  }
+   surface.CompleteTransactionalBuffer(accepted, accepted && ahead);
+   if (accepted && restore)
+   {
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 8e486ac1d45a2498c1096a69aba7776114333766..dd8cbd0c8204211246f6bd0c947396160e5f5478 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -17,6 +17,7 @@
+ #include "HDROutputRead.h"
+ #include "HDRSignal.h"
+ #include "HdrMoreBits.h"
++#include "DVRefusedRun.h"
+ #include "LinkDepth.h"
+ #include "OutputFormat.h"
+ #include "ResolutionInPlace.h"
+@@ -154,6 +155,8 @@ public:
+     //! out: it was refused with its fences, and then committed without them, the way that
+     //! waits (what FlipDVBridgePage() returns is whether that one was accepted)
+     bool refused = false;
++    //! out: the frame was committed, and the driver took it neither way: it is not shown
++    bool rejected = false;
+     //! in: the HDR tunnel can enter with this video's HDR metadata
+     bool entryReady = true;
+   };
+@@ -236,11 +239,14 @@ public:
+   //! a refusal (NativeDVOutputReason()), as "capture"; "failed" without one
+   void DisableNativeDVOutput(const char* reason, const char* code = nullptr);
+   //! Hades: HDR over the tunnel failed on this display: it is not tried again until the display
+-  //! changes
++  //! changes, but once with the next video where the driver refused its frames
++  //! (CHdr10TunnelRetry)
+   //! (the failure of Dolby Vision is a different one: a tunnel that fails must not cost Dolby
+   //! Vision its
+   //! retries). Told in the log with what the driver said of it.
+-  void DisableHdr10Tunnel(const char* reason, const char* code = nullptr);
++  void DisableHdr10Tunnel(const char* reason,
++                          const char* code = nullptr,
++                          bool refusedByDriver = false);
+   bool Hdr10TunnelDisabled() const { return m_hdr10TunnelDisabled.load(); }
+   //! Hades: the output that native output has captured is the one of HDR over the tunnel: what
+   //! fails
+@@ -656,6 +662,7 @@ protected:
+   //! Hades: the connector has DVBRIDGE_HDR10_TUNNEL_LAB (ReadOutputFormat())
+   bool m_hdr10TunnelProperty = false;
+   std::atomic<bool> m_hdr10TunnelDisabled{false};
++  CHdr10TunnelRetry m_hdr10TunnelRetry; //!< Hades: under m_dvRetryLock
+   std::string
+       m_formatProperty; //!< "color format" (Linux 7.3) or NV_CONNECTOR_COLOR_FORMAT (NVIDIA)
+   bool m_formatNvidia = false;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 9f90bfd891fcccfc4fa807b81be4ff6b9086950a..dbb78cbb07ee844b94b2b242e40e2de6b188387b 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -851,6 +851,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+     const auto presentStart = std::chrono::steady_clock::now();
+     bool presented = false;
+     bool presentedAhead = false; //!< Hades: ... and its commit did not wait for its flip
++    bool refused = false; //!< Hades: ... or the driver refused it
+     // Hades: the commit of this frame changes nothing but the picture (CDVPresentStall): the
+     // output carries the transport already, and Kodi has asked for nothing else since
+     bool plainFrame = false;
+@@ -1028,6 +1029,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+         AnnounceHeldModeChange(true);
+         presented = FlipDVBridgePage(m_outputHandover, false, &flip);
+         presentedAhead = presented && flip.ahead;
++        refused = flip.rejected;
+         // Hades: a frame ahead that is the first after a seek: the time between its flip and the
+         // one before it is the seek's (DVAheadFlipped())
+         if (presentedAhead)
+@@ -1218,7 +1220,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+         m_dvStats.notShown++;
+       if (m_dvSignalling && now - m_dvStats.start >= std::chrono::seconds(10))
+         LogDVStats("last 10 s");
+-      DVBridgeFrameShown(presented, m_dvFramePts, m_tunnelSerial);
++      DVBridgeFrameShown(presented, m_dvFramePts, m_tunnelSerial, refused);
+     }
+     else
+     {
+@@ -13648,6 +13650,7 @@ bool CWinSystemGbmGLESContext::DVMenusAfterVideo()
+   m_dvVerifyPending = false;
+   m_dvVerifyShownCopied = false;
+   m_dvFailedFrames = 0;
++  m_dvRefusedRun.Reset();
+   m_dvShownTime = {};
+   m_dvLastShownPts = DVD_NOPTS_VALUE;
+   m_dvWorked = false;
+@@ -15000,6 +15003,7 @@ bool CWinSystemGbmGLESContext::EndDVBridge(bool tellModeset, bool withMode)
+   m_dvVerifyPending = false;
+   m_dvVerifyShownCopied = false;
+   m_dvFailedFrames = 0;
++  m_dvRefusedRun.Reset();
+   m_dvShownTime = {};
+   m_dvLastShownPts = DVD_NOPTS_VALUE;
+   m_dvWorked = false;
+@@ -18459,6 +18463,7 @@ bool CWinSystemGbmGLESContext::DVPresentStalled(bool plain, double presentMs, bo
+   // As for frames that cannot be shown (DVBridgeFrameShown()): the ordinary output now, and the
+   // renderer is configured again for it with the next picture
+   m_dvFailedFrames = 0;
++  m_dvRefusedRun.Reset();
+   m_dvShownTime = {};
+   m_dvLastShownPts = DVD_NOPTS_VALUE;
+   m_dvWorked = false;
+@@ -18468,10 +18473,15 @@ bool CWinSystemGbmGLESContext::DVPresentStalled(bool plain, double presentMs, bo
+   return true;
+ }
+ 
+-void CWinSystemGbmGLESContext::DVBridgeFrameShown(bool shown, double pts, unsigned int tunnelSerial)
++void CWinSystemGbmGLESContext::DVBridgeFrameShown(bool shown,
++                                                  double pts,
++                                                  unsigned int tunnelSerial,
++                                                  bool refused)
+ {
+   // Give up only on a sustained failure: 24 frames in a row that could not be shown, over at
+   // least two seconds, so that a short hiccup (start, seek) never disables native output.
++  // Hades: or two seconds in which the driver refused every commit, also of one picture
++  // (CDVRefusedRun)
+   constexpr unsigned int minFailedFrames = 24;
+   constexpr auto minFailureTime = std::chrono::seconds(2);
+   // Hades: a frame not drawn because native output is left for the link is no failure of it
+@@ -18480,6 +18490,7 @@ void CWinSystemGbmGLESContext::DVBridgeFrameShown(bool shown, double pts, unsign
+   if (shown)
+   {
+     m_dvFailedFrames = 0;
++    m_dvRefusedRun.Reset();
+     m_dvLastFailedPts = DVD_NOPTS_VALUE;
+     m_tunnelLastFailed = 0;
+     if (tunnelSerial || m_outputHandover.HeldHdr10Tunnel())
+@@ -18509,36 +18520,50 @@ void CWinSystemGbmGLESContext::DVBridgeFrameShown(bool shown, double pts, unsign
+     }
+     return;
+   }
++  const auto now = std::chrono::steady_clock::now();
++  const bool refusing =
++      refused && m_dvRefusedRun.Refused(std::chrono::duration_cast<std::chrono::milliseconds>(
++                                            now.time_since_epoch())
++                                            .count());
+   // Count the same picture only once, even when its time is missing. Two pictures
+   // on opposite sides of a seek may have the same timestamp but different serials.
+-  if (m_dvFailedFrames && (tunnelSerial ? tunnelSerial == m_tunnelLastFailed
+-                                       : !m_tunnelLastFailed && pts != DVD_NOPTS_VALUE &&
+-                                             pts == m_dvLastFailedPts))
++  const bool same = m_dvFailedFrames && (tunnelSerial ? tunnelSerial == m_tunnelLastFailed
++                                                      : !m_tunnelLastFailed && pts != DVD_NOPTS_VALUE &&
++                                                            pts == m_dvLastFailedPts);
++  if (same && !refusing)
+     return;
+   m_tunnelLastFailed = tunnelSerial;
+   m_dvLastFailedPts = pts;
+   const bool tunnel = tunnelSerial || m_outputHandover.HeldHdr10Tunnel();
+-  if (tunnel)
+-    Hdr10TunnelGuardFrame(0.0, true);
+-  const auto now = std::chrono::steady_clock::now();
+-  if (m_dvFailedFrames++ == 0)
+-    m_dvFirstFailedFrame = now;
++  if (!same)
++  {
++    if (tunnel)
++      Hdr10TunnelGuardFrame(0.0, true);
++    if (m_dvFailedFrames++ == 0)
++      m_dvFirstFailedFrame = now;
++  }
+   // Frames that cannot be shown, three in a row, start the minute of working output again.
+   if (m_dvFailedFrames >= 3)
+   {
+     m_dvShownTime = {};
+     m_dvLastShownPts = DVD_NOPTS_VALUE;
+   }
+-  if (m_dvFailedFrames < minFailedFrames || now - m_dvFirstFailedFrame < minFailureTime ||
++  if ((!refusing &&
++       (m_dvFailedFrames < minFailedFrames || now - m_dvFirstFailedFrame < minFailureTime)) ||
+       (tunnel ? Hdr10TunnelDisabled() : NativeDVOutputDisabled()))
+     return;
++  // (Hades: whether the driver refused the last of them: the tunnel has another try then)
++  const bool byDriver = m_dvRefusedRun.Any();
+   m_dvFailedFrames = 0;
++  m_dvRefusedRun.Reset();
+   m_dvShownTime = {};
+   m_dvLastShownPts = DVD_NOPTS_VALUE;
+   m_dvWorked = false;
+   if (tunnel)
+   {
+-    DisableHdr10Tunnel("its frames could not be shown for two seconds");
++    DisableHdr10Tunnel(byDriver ? "the driver refused its frames for two seconds"
++                                : "its frames could not be shown for two seconds",
++                       nullptr, byDriver);
+     if (m_outputHandover.HoldsOutput())
+       EndDVBridge();
+     return;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 4efeb3eed290227d711a71a6383d685947882c82..4ae527799b753b66728196ed19be135bf36fc994 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -56,6 +56,7 @@
+ #include "DVPathChoice.h"
+ #include "DVPlusClock.h"
+ #include "DVPresentStall.h"
++#include "DVRefusedRun.h"
+ #include "DVRepeatKeep.h"
+ #include "DVStartSignal.h"
+ #include "DVStepDown.h"
+@@ -806,7 +807,11 @@ public:
+   void TellHdmi14bStart() const;
+   //! Outcome of one Dolby Vision frame; enough failures in a row fall back to the ordinary output.
+   //! pts identifies the picture (DVD_NOPTS_VALUE if unknown): one drawn again counts once
+-  void DVBridgeFrameShown(bool shown, double pts, unsigned int tunnelSerial = 0);
++  //! \param refused (Hades) not shown because the driver refused its commit (DVFlip::rejected)
++  void DVBridgeFrameShown(bool shown,
++                          double pts,
++                          unsigned int tunnelSerial = 0,
++                          bool refused = false);
+   //! The renderer was flushed (seek, stream change); counted in the DV statistics. Main thread.
+   void DVBridgeFlushed()
+   {
+@@ -2222,6 +2227,7 @@ private:
+   bool m_dvWorked = false; //!< DVOutputWorked() reported for this native output
+   double m_dvLastFailedPts = DVD_NOPTS_VALUE;
+   std::chrono::steady_clock::time_point m_dvFirstFailedFrame;
++  CDVRefusedRun m_dvRefusedRun; //!< Hades: ... and those that the driver refused, by their time
+   //! Hades: whether the frames that the kernel takes reach the display (their flips come)
+   CDVPresentStall m_dvPresentStall;
+   //! ... told of a frame whose commit was taken (plain: it changed nothing but the picture; ahead:

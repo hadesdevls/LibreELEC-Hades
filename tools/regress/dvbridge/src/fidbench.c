@@ -24,7 +24,7 @@
 // the black lifted in the transports (dvbridge_render_set_black_lift(), where the bridge has it); FB_BRIGHT=<mode>
 // with FB_PEAK=<12-bit PQ>: brighter than mastered in the transports and their metadata, for a display of that peak
 // (dvbridge_render_set_brighter() and dvbridge_render_set_cm40() with the v4.0 part as given, where the bridge has
-// it; neither is called without FB_BRIGHT); with FB_LL=<1|2> as well, Dolby Vision Low-Latency, the picture mapped to a
+// it; neither is called without FB_BRIGHT); FB_NOBARS=1: the bars that the metadata declares left out; with FB_LL=<1|2> as well, Dolby Vision Low-Latency, the picture mapped to a
 // display of that peak, set after brighter than mastered (1) or before it (2): what the serializer is told of brighter
 // than mastered is said for each picture ("picture <N> brighter: ...", on stdout only).
 // Usage: fidbench <data dir> <out dir> <tag> <picture> [<picture> ...]
@@ -476,6 +476,18 @@ static int LowLatency(struct gl* g)
 }
 #endif
 
+// FB_NOBARS=1: the metadata without the bars it declares (every offset of its level 5 blocks 0), so that the picture
+// reaches the first line, whose pixels carry the metadata: the bars are drawn as black whatever the picture has there
+static void NoBars(AVDOVIMetadata* meta)
+{
+  for (int i = 0; i < meta->num_ext_blocks; ++i)
+  {
+    AVDOVIDmData* block = av_dovi_get_ext(meta, i);
+    if (block->level == 5)
+      memset(&block->l5, 0, sizeof block->l5);
+  }
+}
+
 int main(int argc, char** argv)
 {
   if (argc < 5)
@@ -597,6 +609,8 @@ int main(int argc, char** argv)
     }
     if (p.bl_pts != p.el_pts)
       printf("NOTE picture %u: the layers' times differ (%lld, %lld)\n", number, p.bl_pts, p.el_pts);
+    if (envi("FB_NOBARS", 0))
+      NoBars((AVDOVIMetadata*)p.meta);
     Draw(&g, &bl, &el, (const AVDOVIMetadata*)p.meta, p.meta_size, p.bl_pts / 1000.0, dir, tag, number);
     ++drawn;
     fid_free(&p);

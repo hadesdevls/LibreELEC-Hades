@@ -68,8 +68,19 @@ struct Interceptor
   CGUIWindow* window;
   CGUIWindow* get() const { return window; }
 };
+// (3.0.1: a script that only fills a row of Home shows nothing)
+struct LanguageHook
+{
+  bool quiet{false};
+};
+bool IsQuietRun(LanguageHook* hook)
+{
+  return hook->quiet;
+}
 struct Window
 {
+  LanguageHook* GetLanguageHook() { return &hook; }
+  LanguageHook hook;
   void EnableCallbacks() {}
   void PulseActionEvent() {}
   Interceptor* window{nullptr};
@@ -110,6 +121,10 @@ int main()
   window.iWindowId = 13000;
   WindowDialogMixin script{&window};
 
+  window.hook.quiet = true;
+  script.show();
+  Check(!messenger.sent.dwMessage, "a script that fills a row in the background opens nothing");
+  window.hook.quiet = false;
   script.show();
   manager.Handle(&messenger.sent);
   Check(dialog->actions == 1 && dialog->last == HACK_CUSTOM_ACTION_OPENING, "a dialog of a script opens");

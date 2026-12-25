@@ -100,6 +100,24 @@ int main()
                 std::string::npos &&
             av.AvText().find("changed") == std::string::npos);
 #endif
+#ifndef OLD_RULE
+  // (3.0.1) what the player information says of picture and sound: the offset without what the user's settings move
+  // it by, once enough frames were counted, and of one setting alone
+  CPresentLag sync;
+  const CPresentLag::AvSettings moved{-100.0, 20.0}; // (an audio offset of -100 ms and 20 ms of latency: -120 ms)
+  for (int i = 0; i < 47; ++i)
+    sync.Add(i % 2 ? Way::AHEAD : Way::WAITING, t0 + i * ms, t0 + i * ms - 117 * ms, moved);
+  Check("47 frames: not said yet", !sync.WithoutSettingsMs());
+  sync.Add(Way::AHEAD, t0, t0 - 117 * ms, moved);
+  Check("48 of them, 117 ms before their sound with -120 ms of the settings: 3 ms after it without them",
+        sync.WithoutSettingsMs() && std::abs(*sync.WithoutSettingsMs() - 3.0) < 1e-6);
+  sync.Add(Way::AHEAD, t0, t0, CPresentLag::AvSettings{});
+  Check("the settings changed in between: not said", !sync.WithoutSettingsMs());
+  CPresentLag plain;
+  for (int i = 0; i < 60; ++i)
+    plain.Add(Way::ORDINARY, t0, t0 + 2 * ms);
+  Check("no settings known: not said", !plain.WithoutSettingsMs());
+#endif
   std::printf("%s (%d failures)\n", failures ? "FAILED" : "ALL PASSED", failures);
   return failures != 0;
 }

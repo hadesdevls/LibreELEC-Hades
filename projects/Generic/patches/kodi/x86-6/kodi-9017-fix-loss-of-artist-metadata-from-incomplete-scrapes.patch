@@ -1,0 +1,200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alex Lancaster <alexlancaster@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 03:15:23 -0500
+Subject: [PATCH] [Music] Fix loss of artist metadata from incomplete scrapes
+
+(cherry picked from commit 7a9073f2a66a4bc87c72baec80e1f952e5da2e1b)
+---
+ xbmc/music/Artist.cpp                | 58 ++++++++++++----
+ xbmc/music/test/TestMusicInfoTag.cpp | 99 ++++++++++++++++++++++++++++
+ 2 files changed, 143 insertions(+), 14 deletions(-)
+
+diff --git a/xbmc/music/Artist.cpp b/xbmc/music/Artist.cpp
+index a162f427d78827065e359ddad9e51da94861fbd5..e640c9891e87fb870b6527a515043a1be6f36bab 100644
+--- a/xbmc/music/Artist.cpp
++++ b/xbmc/music/Artist.cpp
+@@ -31,6 +31,9 @@ void CArtist::MergeScrapedArtist(const CArtist& source, bool override /* = true
+    a previously scraped mbid, merge the new scraped value, flagging it as being from the
+    scraper rather than derived from music file tags.
+    */
++  const bool sameArtist = !source.strMusicBrainzArtistID.empty() &&
++                          source.strMusicBrainzArtistID == strMusicBrainzArtistID;
++
+   if (!source.strMusicBrainzArtistID.empty() && (strMusicBrainzArtistID.empty() || bScrapedMBID))
+   {
+     strMusicBrainzArtistID = source.strMusicBrainzArtistID;
+@@ -43,23 +46,50 @@ void CArtist::MergeScrapedArtist(const CArtist& source, bool override /* = true
+   if ((override && !source.strSortName.empty()) || strSortName.empty())
+     strSortName = source.strSortName;
+ 
+-  strType = source.strType;
+-  strGender = source.strGender;
+-  strDisambiguation = source.strDisambiguation;
+-  genre = source.genre;
+-  strBiography = source.strBiography;
+-  styles = source.styles;
+-  moods = source.moods;
+-  instruments = source.instruments;
+-  strBorn = source.strBorn;
+-  strFormed = source.strFormed;
+-  strDied = source.strDied;
+-  strDisbanded = source.strDisbanded;
+-  yearsActive = source.yearsActive;
++  // Keep stored values the scrape leaves empty only when it carries the stored MusicBrainz ID, otherwise it may be another artist.
++  if (!sameArtist || !source.strType.empty())
++    strType = source.strType;
++
++  if (!sameArtist || !source.strGender.empty())
++    strGender = source.strGender;
++
++  if (!sameArtist || !source.strDisambiguation.empty())
++    strDisambiguation = source.strDisambiguation;
++
++  if (!sameArtist || !source.genre.empty())
++    genre = source.genre;
++
++  if (!sameArtist || !source.strBiography.empty())
++    strBiography = source.strBiography;
++
++  if (!sameArtist || !source.styles.empty())
++    styles = source.styles;
++
++  if (!sameArtist || !source.moods.empty())
++    moods = source.moods;
++
++  if (!sameArtist || !source.instruments.empty())
++    instruments = source.instruments;
++
++  if (!sameArtist || !source.strBorn.empty())
++    strBorn = source.strBorn;
++
++  if (!sameArtist || !source.strFormed.empty())
++    strFormed = source.strFormed;
++
++  if (!sameArtist || !source.strDied.empty())
++    strDied = source.strDied;
++
++  if (!sameArtist || !source.strDisbanded.empty())
++    strDisbanded = source.strDisbanded;
++
++  if (!sameArtist || !source.yearsActive.empty())
++    yearsActive = source.yearsActive;
+ 
+   thumbURL = source.thumbURL; // Available remote art
++
+   // Current artwork - thumb, fanart etc., to be stored in art table
+-  if (!source.art.empty())
++  if (!sameArtist || !source.art.empty())
+     art = source.art;
+ 
+   discography = source.discography;
+diff --git a/xbmc/music/test/TestMusicInfoTag.cpp b/xbmc/music/test/TestMusicInfoTag.cpp
+index ccbb67bb307443a859108966695cbb983adc8a48..6502b18131df20d8e4ff1baf584d18248ecc4222 100644
+--- a/xbmc/music/test/TestMusicInfoTag.cpp
++++ b/xbmc/music/test/TestMusicInfoTag.cpp
+@@ -86,6 +86,105 @@ TEST(TestMusicInfoTag, AlbumNfoVersionZero)
+   CheckNfoVersion(album, "album");
+ }
+ 
++namespace
++{
++CArtist ScrapedArtist(const std::string& mbid)
++{
++  CArtist artist;
++  artist.strMusicBrainzArtistID = mbid;
++  artist.bScrapedMBID = true;
++  artist.strType = "Person";
++  artist.strGender = "Male";
++  artist.strDisambiguation = "Disambiguation";
++  artist.genre = {"Rock"};
++  artist.strBiography = "Biography";
++  artist.styles = {"Style"};
++  artist.moods = {"Mood"};
++  artist.instruments = {"Guitar"};
++  artist.strBorn = "1940";
++  artist.strFormed = "1960";
++  artist.strDied = "1980";
++  artist.strDisbanded = "1970";
++  artist.yearsActive = {"1960s"};
++  return artist;
++}
++
++void ExpectSameDetails(const CArtist& expected, const CArtist& actual)
++{
++  EXPECT_EQ(expected.strType, actual.strType);
++  EXPECT_EQ(expected.strGender, actual.strGender);
++  EXPECT_EQ(expected.strDisambiguation, actual.strDisambiguation);
++  EXPECT_EQ(expected.genre, actual.genre);
++  EXPECT_EQ(expected.strBiography, actual.strBiography);
++  EXPECT_EQ(expected.styles, actual.styles);
++  EXPECT_EQ(expected.moods, actual.moods);
++  EXPECT_EQ(expected.instruments, actual.instruments);
++  EXPECT_EQ(expected.strBorn, actual.strBorn);
++  EXPECT_EQ(expected.strFormed, actual.strFormed);
++  EXPECT_EQ(expected.strDied, actual.strDied);
++  EXPECT_EQ(expected.strDisbanded, actual.strDisbanded);
++  EXPECT_EQ(expected.yearsActive, actual.yearsActive);
++}
++} // namespace
++
++TEST(TestMusicInfoTag, MergeScrapedArtistKeepsWhatTheSameArtistsScrapeLacks)
++{
++  CArtist artist = ScrapedArtist("artist-mbid");
++  CArtist scraped;
++  scraped.strMusicBrainzArtistID = "artist-mbid";
++  scraped.strBiography = "New biography";
++  scraped.genre = {"Pop"};
++
++  artist.MergeScrapedArtist(scraped);
++
++  CArtist expected = ScrapedArtist("artist-mbid");
++  expected.strBiography = "New biography";
++  expected.genre = {"Pop"};
++  ExpectSameDetails(expected, artist);
++}
++
++TEST(TestMusicInfoTag, MergeScrapedArtistReplacesAllWithoutTheSameMBID)
++{
++  for (const std::string mbid : {"other-mbid", ""})
++  {
++    SCOPED_TRACE(mbid);
++    CArtist artist = ScrapedArtist("artist-mbid");
++    CArtist scraped;
++    scraped.strMusicBrainzArtistID = mbid;
++    scraped.strBiography = "Other biography";
++
++    artist.MergeScrapedArtist(scraped);
++
++    ExpectSameDetails(scraped, artist);
++  }
++}
++
++TEST(TestMusicInfoTag, MergeScrapedArtistReplacesAllWhenBothMBIDsAreMissing)
++{
++  CArtist artist = ScrapedArtist("");
++  CArtist scraped;
++  scraped.strBiography = "Other biography";
++
++  artist.MergeScrapedArtist(scraped);
++
++  ExpectSameDetails(scraped, artist);
++}
++
++TEST(TestMusicInfoTag, MergeScrapedArtistOverrideKeepsMissingDetails)
++{
++  CArtist artist = ScrapedArtist("artist-mbid");
++  CArtist scraped;
++  scraped.strMusicBrainzArtistID = "artist-mbid";
++  scraped.strBiography = "New biography";
++
++  artist.MergeScrapedArtist(scraped, true);
++
++  CArtist expected = ScrapedArtist("artist-mbid");
++  expected.strBiography = "New biography";
++
++  ExpectSameDetails(expected, artist);
++}
++
+ TEST(TestMusicInfoTag, TrimmingGenresTrimsTheTagsOwnCopies)
+ {
+   MUSIC_INFO::CMusicInfoTag tag;

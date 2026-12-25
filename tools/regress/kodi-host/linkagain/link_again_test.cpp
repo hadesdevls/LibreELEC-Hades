@@ -1,0 +1,418 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * Copyright (C) 2026 LibreELEC Hades
+ *
+ * The signal sent to the display again because somebody asks for it (LinkAgain.h, the action resendsignal): the code of the
+ * window system itself (link_again_gen.py), on an output that only remembers when it was off, with a clock of the test.
+ * What it has to be: the output off for half a second, once, with any driver; the film told of it as of a change of mode;
+ * native output left and entered around it, two seconds apart, with its last entry after half a second off too where the
+ * driver sets the output up again for it anyway; and nothing at all while nobody asks.
+ */
+#define HAVE_DVBRIDGE 1
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+struct TestClock
+{
+  using duration = std::chrono::nanoseconds;
+  using rep = duration::rep;
+  using period = duration::period;
+  using time_point = std::chrono::time_point<TestClock>;
+  static constexpr bool is_steady = true;
+  static inline time_point at{std::chrono::hours(1)};
+  static time_point now() { return at; }
+};
+static int64_t Ms()
+{
+  return std::chrono::duration_cast<std::chrono::milliseconds>(TestClock::at.time_since_epoch()).count();
+}
+namespace KODI::TIME
+{
+static void Sleep(std::chrono::milliseconds time) { TestClock::at += time; }
+}
+
+#include "windowing/gbm/HotplugRelink.h"
+#include "windowing/gbm/drm/NvidiaDualMode.h"
+#include "LinkAgain.inc"
+
+using namespace KODI::WINDOWING::GBM;
+using namespace std::chrono_literals;
+
+static unsigned checks = 0, errors = 0;
+static void Check(bool ok, const std::string& what)
+{
+  ++checks;
+  errors += !ok;
+  std::printf("%s: %s\n", ok ? "ok" : "FAIL", what.c_str());
+}
+
+enum { LOGINFO, LOGWARNING, LOGERROR, LOGDEBUG };
+struct CLog
+{
+  static inline std::vector<std::string> lines;
+  static void Log(int, std::string_view text, const auto&...) { lines.emplace_back(text); }
+};
+struct StringUtils
+{
+  static std::string Format(std::string_view text, const auto&...) { return std::string(text); }
+};
+namespace HDR_MORE_BITS { enum class Made { NOTHING, SOMETHING }; }
+struct CModeChangeHold { enum class Kind { NONE, START }; Kind kind = Kind::NONE; Kind Holding() const { return kind; } };
+
+struct drmModeModeInfo { int hdisplay = 3840, vdisplay = 2160, vrefresh = 24, clock = 297000; };
+struct CDRMConnector { std::string GetName() const { return "HDMI-A-1"; } };
+struct CDRMAtomic;
+struct CDRMCrtc
+{
+  bool on = true;
+  std::optional<uint64_t> ReadPropertyValue(std::string_view) const { return on; }
+};
+struct CDRMUtils { virtual ~CDRMUtils() = default; };
+struct CDRMLegacy : CDRMUtils {};
+// The output: when it went off and came on, and what it carried
+struct CDRMAtomic : CDRMUtils
+{
+  CDRMCrtc crtc;
+  CDRMConnector connector;
+  drmModeModeInfo mode;
+  bool active = true, transport = false, staged = false, pending = false, refusedLast = false;
+  int refuseOff = 0, refuseOn = 0, refuseAll = 0, modesetsAllowed = 0;
+  std::optional<TestClock::time_point> modesetAt;
+  struct Off { int64_t from, ms; bool transportAfter; };
+  std::vector<Off> offs;
+  int64_t offAt = 0;
+  unsigned inPlace = 0; // changes of the signal with the output on
+
+  bool IsActive() const { return active; }
+  bool ModesetPending() const { return pending; }
+  std::optional<TestClock::time_point> LastModesetAt() const { return modesetAt; }
+  const drmModeModeInfo* GetSelectedMode() const { return &mode; }
+  CDRMConnector* GetConnector() { return &connector; }
+  CDRMCrtc* GetCrtc() { return &crtc; }
+  bool LastCommitRefused() const { return refusedLast; }
+  void AllowModeset() { ++modesetsAllowed; }
+  bool SetActive(bool on) { active = on; return true; }
+  bool FlipPageTransactional(void* bo, bool modeset)
+  {
+    refusedLast = !bo || (refuseAll && refuseAll--) || (!active && refuseOff && refuseOff--) ||
+                  (active && !crtc.on && refuseOn && refuseOn--);
+    if (refusedLast)
+      return false;
+    if (modeset)
+      modesetAt = TestClock::now();
+    if (crtc.on && !active)
+      offAt = Ms();
+    else if (!crtc.on && active)
+      offs.push_back({offAt, Ms() - offAt, staged});
+    else if (crtc.on && transport != staged)
+      ++inPlace;
+    crtc.on = active;
+    transport = staged;
+    return true;
+  }
+};
+
+struct COutputHandover
+{
+  enum class Driver { NVIDIA_DRM, KMS_PROPERTIES };
+  Driver driver = Driver::KMS_PROPERTIES;
+  bool holds = false, on = false, tunnel = false;
+  Driver HeldDriver() const { return driver; }
+  bool HoldsOutput() const { return holds; }
+  bool TransportOn() const { return holds && on; }
+  bool HeldHdr10Tunnel() const { return tunnel; }
+  bool HeldLinkFromScratch() const { return false; }
+  bool TakeRefusalNotice() { return true; }
+};
+struct DVFlip { bool entryReady = true; };
+
+static int g_modeChangeOutput = 0;
+
+struct CWinSystemGbmGLESContext
+{
+  std::shared_ptr<CDRMUtils> m_DRM = std::make_shared<CDRMAtomic>();
+  CDRMAtomic& D() { return *std::dynamic_pointer_cast<CDRMAtomic>(m_DRM); }
+  LINK_AGAIN::CLinkAgain m_linkAgain;
+  HOTPLUG_RELINK::CNativeRelink m_dvNativeRelink;
+  COutputHandover m_outputHandover;
+  CModeChangeHold m_modeHold;
+  struct { bool retry = false; bool RetryNeeded() const { return retry; } } m_hdr10Plus;
+  bool m_dvEndDeferred = false, m_dvMovePending = false, m_dvHandOver = false, m_dvStartWaits = false;
+  bool m_dvRendererNative = false, m_dvMenus = false, m_flipOutputOff = false, m_dispReset = false;
+  bool m_relinkDone = false, m_hdrLockArmed = false, switching = false;
+  HDR_MORE_BITS::Made m_hdrOnOutput = HDR_MORE_BITS::Made::NOTHING;
+  TestClock::time_point m_relinkAt{}, m_hdrLockAt{}, m_wokeAt{};
+  int64_t backAt = 0, retryAt = 0;
+  unsigned lost = 0, back = 0, menusEnded = 0, leftOff = 0, frames = 0;
+
+  void ResendSignal();
+  void LookForLinkAgain();
+  bool LinkAgainBusy() const;
+
+  std::string DriverName() { return "driver"; }
+  bool DisplaySwitching() const { return switching; }
+  static int64_t NowMs() { return Ms(); }
+  bool ModeFromScratch() { return false; }
+  void OnLostDevice() { lost += !m_dispReset; m_dispReset = true; }
+  void StartDisplayReset() { backAt = Ms() + 1000; }
+  void OutputLeftOff() { m_flipOutputOff = true; ++leftOff; }
+  bool Commit(bool transport, bool modeset) { D().staged = transport; return D().FlipPageTransactional(this, modeset); }
+  void Hide() { D().SetActive(false); if (!Commit(D().transport, true)) {} }
+  void Show(bool) { D().SetActive(true); Commit(D().transport, true); }
+  void DVMenusStop(const char*)
+  {
+    if (!m_dvMenus)
+      return;
+    ++menusEnded;
+    EndDVBridge();
+    m_dvMenus = false;
+  }
+  bool EndDVBridge()
+  {
+    if (!m_outputHandover.holds)
+      return true;
+    OnLostDevice();
+    StartDisplayReset();
+    if (!FlipDVBridgePage(m_outputHandover, true, nullptr, false))
+      return false;
+    m_outputHandover.holds = m_outputHandover.on = false;
+    m_dvNativeRelink.Ended();
+    return true;
+  }
+  void DVRelinkTried(bool restored) { m_dvNativeRelink.Tried(restored, Ms()); retryAt = Ms() + 1000; }
+
+  bool FlipDVBridgePage(COutputHandover& state, bool restore, DVFlip* flip, bool withMode)
+  {
+    auto* drm = &D();
+    void* bo = this;
+    const bool valid = true;
+    bool accepted = false, inPlace = true;
+    const auto stage = [&](bool restoring) { drm->staged = !restoring; return true; };
+#include "link_again_leave.inc"
+#include "link_again_enter.inc"
+    if (!accepted && inPlace)
+      accepted = drm->FlipPageTransactional(stage(restore) ? bo : nullptr, restore || !state.TransportOn());
+#include "link_again_left.inc"
+    if (accepted && !restore)
+      state.on = true;
+    return accepted;
+  }
+
+  // One pass of the thread that draws (PresentRender()): the film goes on with it, a frame each 40 ms
+  void Frame()
+  {
+    LookForLinkAgain();
+    if (m_outputHandover.holds && m_dvNativeRelink.Leaves() && Ms() >= retryAt)
+    {
+      retryAt = Ms() + 1000;
+      if (EndDVBridge())
+        DVRelinkTried(true);
+    }
+    if (m_dvRendererNative && !m_dvNativeRelink.Holds(Ms(), m_dispReset))
+    {
+      if (!m_outputHandover.holds)
+        m_outputHandover.holds = true;
+      const bool entry = !m_outputHandover.on;
+      if (entry)
+      {
+        OnLostDevice(); // (its first frame is told of as a change of mode)
+        StartDisplayReset();
+      }
+      DVFlip flip;
+      if (FlipDVBridgePage(m_outputHandover, false, &flip, false))
+      {
+        ++frames;
+        if (entry)
+          m_dvNativeRelink.Ended();
+      }
+    }
+    if (m_dispReset && Ms() >= backAt)
+    {
+      m_dispReset = false;
+      ++back;
+    }
+    TestClock::at += 40ms;
+  }
+  void Run(std::chrono::milliseconds time)
+  {
+    for (const auto end = TestClock::at + time; TestClock::at < end;)
+      Frame();
+  }
+};
+
+#include "link_again_look.inc"
+
+static std::string Offs(CWinSystemGbmGLESContext& w)
+{
+  std::string text;
+  for (const auto& off : w.D().offs)
+    text += " " + std::to_string(off.ms) + (off.transportAfter ? "t" : "");
+  return text.empty() ? " none" : text;
+}
+static bool Half(const CDRMAtomic::Off& off) { return off.ms >= 500 && off.ms < 700; }
+
+static CWinSystemGbmGLESContext Film(COutputHandover::Driver driver, bool native, bool tunnel = false)
+{
+  CWinSystemGbmGLESContext w;
+  w.m_outputHandover.driver = driver;
+  w.m_outputHandover.tunnel = tunnel;
+  w.m_dvRendererNative = native;
+  w.Run(5s);
+  w.lost = w.back = 0;
+  return w;
+}
+
+int main()
+{
+  using Driver = COutputHandover::Driver;
+  {
+    auto w = Film(Driver::KMS_PROPERTIES, false);
+    Check(w.D().offs.empty() && !w.lost, "nobody asks: the output stays on, and nobody is told anything");
+    w.ResendSignal();
+    w.Run(5s);
+    Check(w.D().offs.size() == 1 && Half(w.D().offs[0]), "an ordinary picture: off once, for half a second:" + Offs(w));
+    Check(w.D().crtc.on && w.lost == 1 && w.back == 1, "... on again, and the film told that the display was lost and is back");
+    Check(!w.m_linkAgain.Asked() && w.m_relinkDone, "... the request ends with it, and the display's hot-plug is its answer");
+    w.m_hdrOnOutput = HDR_MORE_BITS::Made::SOMETHING;
+    w.ResendSignal();
+    w.Run(1s);
+    Check(w.D().offs.size() == 2 && w.m_hdrLockArmed, "... and again when it is asked again, with HDR looked at after it");
+  }
+  {
+    auto w = Film(Driver::KMS_PROPERTIES, false);
+    for (int i = 0; i < 50; ++i) // (a key held for 2 s)
+    {
+      w.ResendSignal();
+      w.Frame();
+    }
+    w.Run(5s);
+    Check(w.D().offs.size() == 1, "a key that is held asks once:" + Offs(w));
+  }
+  {
+    auto w = Film(Driver::KMS_PROPERTIES, false);
+    w.Hide();
+    w.ResendSignal();
+    w.Run(5s);
+    Check(!w.D().crtc.on && !w.m_linkAgain.Asked(), "a display that sleeps is not turned on, and the request ends");
+    w.Show(true);
+    w.Run(5s);
+    Check(w.D().offs.size() == 1, "... nor turned off again once it is on");
+  }
+  {
+    auto w = Film(Driver::KMS_PROPERTIES, false);
+    w.D().pending = true;
+    w.ResendSignal();
+    w.Run(3s);
+    Check(w.D().offs.empty() && w.D().crtc.on, "a change of mode on its way is not cut in two");
+    w.D().pending = false;
+    w.D().modesetAt = TestClock::now();
+    const int64_t at = Ms();
+    w.Run(5s);
+    Check(w.D().offs.size() == 1 && w.D().offs[0].from - at >= 2000, "... the output goes off 2 s after it");
+    w.D().pending = true;
+    w.ResendSignal();
+    w.Run(20s);
+    w.D().pending = false;
+    w.Run(5s);
+    Check(w.D().offs.size() == 1 && !w.m_linkAgain.Asked(), "... and not at all where that takes too long: the request ends");
+  }
+  for (const char* what : {"hold", "end", "move", "video", "start", "told", "stalled", "switch"})
+  {
+    auto w = Film(Driver::KMS_PROPERTIES, false);
+    const std::string_view name = what;
+    const auto set = [&](bool on)
+    {
+      if (name == "hold")
+        w.m_modeHold.kind = on ? CModeChangeHold::Kind::START : CModeChangeHold::Kind::NONE;
+      (name == "end" ? w.m_dvEndDeferred : name == "move" ? w.m_dvMovePending : name == "video" ? w.m_dvHandOver
+       : name == "start" ? w.m_dvStartWaits : name == "stalled" ? w.m_flipOutputOff : w.switching) =
+          on && name != "hold" && name != "told";
+      g_modeChangeOutput = on && name == "told";
+    };
+    set(true);
+    w.ResendSignal();
+    w.Run(1s);
+    const bool waits = w.D().offs.empty() && w.m_linkAgain.Asked();
+    set(false);
+    w.Run(1s);
+    Check(waits && w.D().offs.size() == 1, "a request waits for what the output is about to do: " + std::string(name));
+  }
+  for (const bool tunnel : {false, true})
+  {
+    const std::string who = tunnel ? "HDR over the tunnel" : "native Dolby Vision";
+    auto w = Film(Driver::KMS_PROPERTIES, true, tunnel);
+    Check(w.D().offs.empty() && w.D().transport && w.frames > 50, who + ": it enters as always while nobody asks");
+    w.ResendSignal();
+    const unsigned before = w.frames;
+    w.Run(8s);
+    const auto& offs = w.D().offs;
+    Check(offs.size() == 2 && Half(offs[0]) && !offs[0].transportAfter, who + ": off for half a second as it leaves:" + Offs(w));
+    Check(offs.size() == 2 && Half(offs[1]) && offs[1].transportAfter, "... and before it enters again");
+    Check(offs.size() == 2 && offs[1].from - (offs[0].from + offs[0].ms) >= 2000, "... two seconds later");
+    Check(w.D().transport && w.frames > before + 25 && !w.m_dispReset && w.lost == w.back,
+          "... and the film goes on in it, with nobody left waiting for the display");
+    w.m_dvRendererNative = false;
+    w.EndDVBridge();
+    w.Run(3s);
+    w.m_dvRendererNative = true;
+    w.Run(3s);
+    Check(offs.size() == 2 && w.D().transport, "... the video after it leaves and enters as always");
+  }
+  {
+    auto w = Film(Driver::NVIDIA_DRM, true);
+    const unsigned inPlace = w.D().inPlace;
+    w.ResendSignal();
+    w.Run(8s);
+    Check(w.D().offs.size() == 1 && Half(w.D().offs[0]) && w.D().inPlace == inPlace + 1 && w.D().transport,
+          "nvidia-drm: off for half a second as it leaves, and it enters as in every video:" + Offs(w));
+  }
+  {
+    auto w = Film(Driver::KMS_PROPERTIES, true);
+    w.D().refuseAll = 4;
+    w.ResendSignal();
+    w.Run(500ms);
+    Check(w.m_outputHandover.holds && w.m_dvNativeRelink.Leaves(), "a refusal to leave: asked for again");
+    w.Run(8s);
+    Check(w.D().offs.size() == 2 && Half(w.D().offs[0]) && Half(w.D().offs[1]) && w.D().transport,
+          "... with the half second still in it:" + Offs(w));
+  }
+  {
+    auto w = Film(Driver::KMS_PROPERTIES, false);
+    w.m_dvMenus = true;
+    w.m_outputHandover.holds = w.m_outputHandover.on = w.D().transport = true;
+    w.ResendSignal();
+    w.Run(1s);
+    Check(w.menusEnded == 1 && w.D().offs.size() == 1 && Half(w.D().offs[0]) && !w.D().transport &&
+              w.m_wokeAt != TestClock::time_point{},
+          "the menus in Dolby Vision end, with the output off once, and start again later as after a sleep:" + Offs(w));
+  }
+  {
+    auto w = Film(Driver::KMS_PROPERTIES, false);
+    w.D().refuseOff = 1;
+    w.ResendSignal();
+    w.Run(3s);
+    Check(w.D().crtc.on && w.D().offs.empty() && !w.lost, "the driver refuses to turn the output off: nothing changed, nobody told");
+  }
+  {
+    auto w = Film(Driver::KMS_PROPERTIES, false);
+    w.D().refuseOn = 1;
+    w.ResendSignal();
+    w.Run(1s);
+    Check(!w.D().crtc.on && w.leftOff == 1 && w.D().modesetsAllowed == 1, "it refuses to turn it on: that is asked again (FlipOutputOn())");
+  }
+  {
+    CWinSystemGbmGLESContext w;
+    w.m_DRM = std::make_shared<CDRMLegacy>();
+    w.ResendSignal();
+    Check(!w.m_linkAgain.Asked(), "a driver without atomic commits: said, and nothing waits");
+  }
+  std::printf("%u checks, %u failures\n%s\n", checks, errors, errors ? "FAILED" : "PASSED");
+  return errors != 0;
+}

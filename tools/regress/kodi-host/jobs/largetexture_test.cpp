@@ -11,7 +11,11 @@
 //  - an image let go of before its fetch runs, or while its cached copy is looked for, is never fetched;
 //  - a cached copy that does not load is loaded once, then fetched, as before;
 //  - without the cache, a file on a server waits for a fetch of its own, and a local one loads at once;
-//  - fetches are not paused during playback (CJobManager::PauseJobs()).
+//  - fetches are not paused during playback (CJobManager::PauseJobs());
+//  - (3.0.1) during playback an image that is taken out of a video (a bookmark, a chapter) waits for the one before
+//    it, through the cache always, while other images are fetched beside it: one let go of while it decodes still
+//    counts until it ends, one let go of before its turn, or before a worker takes it, is never decoded; with nothing
+//    playing, as many at once as other images.
 // Built with the sanitizers (address and undefined, and thread in a second build). Prints a line per failed check and
 // PASSED or FAILED (n) last.
 #include "GUILargeTextureManager.h"
@@ -87,6 +91,8 @@ struct World
   std::map<std::string, int> checks, loads, fetches;
   int atSource = 0; // fetches and loads of files on a server running
   int maxAtSource = 0;
+  int atVideo = 0; // ... those that decode a video
+  int maxAtVideo = 0;
   int timeouts = 0;
 
   void Reset()
@@ -100,6 +106,7 @@ struct World
     loads.clear();
     fetches.clear();
     atSource = maxAtSource = 0;
+    atVideo = maxAtVideo = 0;
   }
   // wait for a gate of the test, at most 30 s (a test that forgets one fails, and does not hang)
   void Wait(std::unique_lock<std::mutex>& lock, const bool& gate)
@@ -150,9 +157,12 @@ void Install()
     {
       std::unique_lock lock(world.m);
       ++world.fetches[url];
+      const int video = url.rfind("image://video@", 0) == 0;
       world.maxAtSource = std::max(world.maxAtSource, ++world.atSource);
+      world.maxAtVideo = std::max(world.maxAtVideo, world.atVideo += video);
       world.Wait(lock, world.sourcesGo);
       --world.atSource;
+      world.atVideo -= video;
       world.cached.insert(url);
       world.corrupt.erase(url);
     }
@@ -231,6 +241,10 @@ std::string U(int i)
 std::string C(int i)
 {
   return "http://slow.test/c" + std::to_string(i) + ".jpg";
+}
+std::string V(int i)
+{
+  return "image://video@film.mkv/chapter" + std::to_string(i);
 }
 } // namespace
 
@@ -455,6 +469,116 @@ int main()
     CServiceBroker::GetJobManager()->UnPauseJobs();
     Done(manager, {v});
   }
+
+  // ---- (3.0.1) images out of a video with nothing playing: as many at once as any other image
+  {
+    world.Reset();
+    CGUILargeTextureManager manager;
+    std::vector<std::string> all;
+    for (int i = 0; i < 2 * limit; ++i)
+      all.push_back(V(i));
+    for (const auto& p : all)
+      Ask(manager, p);
+    expect(Poll([&] { return world.Get(world.atVideo) == limit; }, 5s),
+           "with nothing playing, " + std::to_string(limit) + " videos decoded at once, as before");
+    world.Go(world.sourcesGo);
+    expect(Poll(
+               [&]
+               {
+                 for (const auto& p : all)
+                   if (State(manager, p) != 1)
+                     return false;
+                 return true;
+               }) &&
+               world.Get(world.maxAtVideo) == limit,
+           "... and no more, and each one shown");
+    Done(manager, all);
+  }
+
+  // (from here on something plays)
+  CServiceBroker::GetJobManager()->PauseJobs();
+  // ---- (3.0.1) images out of a video: one at a time, with the cache and without it, and others beside them
+  for (const bool useCache : {true, false})
+  {
+    const std::string how = useCache ? "" : " (asked for without the cache)";
+    world.Reset();
+    CGUILargeTextureManager manager;
+    std::vector<std::string> all;
+    for (int i = 0; i < 2 * limit; ++i)
+      all.push_back(V(i));
+    for (const auto& p : all)
+      Ask(manager, p, useCache);
+    expect(Poll([&] { return world.Get(world.atVideo) == 1; }, 5s), "a video being decoded" + how);
+    all.push_back(U(0));
+    Ask(manager, U(0));
+    expect(Poll([&] { return world.Count(world.fetches, U(0)) == 1; }, 5s),
+           "an image on a server fetched beside it" + how);
+    std::this_thread::sleep_for(300ms);
+    expect(world.Get(world.maxAtSource) == 2, "... and nothing else (" + std::to_string(world.Get(world.maxAtSource)) +
+                                                  " at once)" + how);
+    world.Go(world.sourcesGo);
+    const bool shown = Poll(
+        [&]
+        {
+          for (const auto& p : all)
+            if (State(manager, p) != 1)
+              return false;
+          return true;
+        });
+    bool once = true;
+    for (const auto& p : all)
+      once = once && world.Count(world.fetches, p) == 1 && From(manager, p) == CachedPath(p) + " 300x450";
+    expect(shown && once, "each one shown, decoded once" + how);
+    expect(world.Get(world.maxAtVideo) == 1,
+           "never two videos decoded at once (" + std::to_string(world.Get(world.maxAtVideo)) + ")" + how);
+    Done(manager, all);
+  }
+
+  // ---- (3.0.1) a video let go of while it decodes: the next one waits for its end; one let go of before its turn is
+  // never decoded
+  {
+    world.Reset();
+    CGUILargeTextureManager manager;
+    Ask(manager, V(0));
+    Poll([&] { return world.Get(world.atVideo) == 1; }, 5s);
+    Ask(manager, V(1));
+    Poll([&] { return world.Count(world.checks, V(1)) == 1; }, 5s);
+    std::this_thread::sleep_for(200ms);
+    manager.ReleaseImage(V(0), W, H, AR, true);
+    manager.ReleaseImage(V(1), W, H, AR, true);
+    Ask(manager, V(2));
+    std::this_thread::sleep_for(400ms);
+    expect(world.Count(world.fetches, V(2)) == 0, "a video waits for the end of one let go of while it decoded");
+    world.Go(world.sourcesGo);
+    expect(Poll([&] { return State(manager, V(2)) == 1; }, 5s), "... and is decoded then");
+    expect(world.Count(world.fetches, V(1)) == 0 && world.Get(world.maxAtVideo) == 1,
+           "one let go of before its turn is not decoded");
+    Done(manager, {V(2)});
+  }
+
+  // ---- (3.0.1) a video let go of while it waits for a worker is not decoded, and the next one is
+  {
+    world.Reset();
+    CGUILargeTextureManager manager;
+    std::vector<std::string> all;
+    for (int i = 0; i < limit; ++i)
+      all.push_back(U(i));
+    for (const auto& p : all)
+      Ask(manager, p);
+    Poll([&] { return world.Get(world.atSource) == limit; }, 5s);
+    Ask(manager, V(0));
+    Poll([&] { return world.Count(world.checks, V(0)) == 1; }, 5s);
+    std::this_thread::sleep_for(200ms);
+    manager.ReleaseImage(V(0), W, H, AR, true);
+    Ask(manager, V(1));
+    std::this_thread::sleep_for(200ms);
+    world.Go(world.sourcesGo);
+    expect(Poll([&] { return State(manager, V(1)) == 1; }, 5s) && world.Count(world.fetches, V(0)) == 0,
+           "a video let go of while it waited for a worker is not decoded, and the next one is");
+    all.push_back(V(1));
+    Done(manager, all);
+  }
+  CServiceBroker::GetJobManager()->UnPauseJobs();
 
   expect(world.timeouts == 0, "no fetch or lookup waited for a gate the test never opened (" +
                                   std::to_string(world.timeouts) + ")");

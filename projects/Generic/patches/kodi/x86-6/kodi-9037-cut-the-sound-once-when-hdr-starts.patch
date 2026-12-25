@@ -1,0 +1,448 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:25:48 +0000
+Subject: [PATCH] [Hades][ActiveAE] Cut the sound once when HDR starts
+
+The display says for a moment that it takes no sound when HDR starts or
+ends, and again that it does. The outputs were listed and opened again for
+each of the two.
+
+A display whose data go away is waited for a moment. When they come back
+as they were, the output is opened again alone.
+
+And the monitors of ALSA no longer use the audio engine once Kodi has let
+it go: a display turned off as Kodi stopped closed it with an error.
+
+Both were found first by CroqueMr in their build.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 95 ++++++++++++++++---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   | 11 ++-
+ .../ActiveAE/ActiveAESuspendedChanges.h       | 78 +++++++++++++++
+ xbmc/cores/AudioEngine/Interfaces/AE.h        |  7 +-
+ .../Sinks/alsa/ALSADeviceMonitor.cpp          |  4 +-
+ .../Sinks/alsa/ALSAHControlMonitor.cpp        |  8 +-
+ .../test/TestActiveAESuspendedChanges.cpp     | 57 +++++++++++
+ 7 files changed, 242 insertions(+), 18 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index d8b1ca9d8bedeb7242bc9ba8a57b2a71be1ae5d2..fce8448acce459e85bea4ea41c3ae843d9a54148 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -96,6 +96,9 @@ constexpr std::chrono::milliseconds DISPLAY_LOST_RETRY{10000};
+ constexpr uint8_t DEVICE_CHANGE_WAKE_UP = 1;
+ constexpr uint8_t DEVICE_CHANGE_ELD_AS_LISTED = 2;
+ constexpr uint8_t DEVICE_CHANGE_ELD_CHANGED = 3;
++// (3.0.1: one whose ELD has no bytes now, and the end of the wait for it)
++constexpr uint8_t DEVICE_CHANGE_ELD_AWAY = 4;
++constexpr uint8_t DEVICE_CHANGE_ELD_WAIT_OVER = 5;
+ 
+ // The protocol copies pointer values into a byte buffer.
+ CActiveAESound* SoundFromMessage(const Actor::Message& message)
+@@ -858,6 +861,7 @@ void CActiveAE::Dispose()
+ 
+   // (Hades: no wake-up of the device change events kept comes after this)
+   m_extDeviceChangeTimer.Stop(true);
++  m_extEldAwayTimer.Stop(true);
+   m_bStop = true;
+   m_outMsgEvent.Set();
+   StopThread();
+@@ -1410,6 +1414,10 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+           if (m_sink.GetDeviceType(m_mode == MODE_PCM ? m_settings.device : m_settings.passthroughdevice) == AE_DEVTYPE_HDMI)
+           {
+             m_reloadSettings = false;
++            // Hades: (an ELD that was being waited for is away still: known when the display is back)
++            if (m_extEldAway.Waiting())
++              m_extSuspendedChanges.Eld(false);
++            m_extEldAway.End();
+             UnconfigureSink();
+             m_stats.SetSuspended(true);
+             m_state = AE_TOP_CONFIGURED_SUSPEND;
+@@ -1424,6 +1432,14 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+           // (CDeviceChangePace); the wake-up for that comes back here, marked
+           const auto changeStart = std::chrono::steady_clock::now();
+           const bool wakeUp = msg->data && msg->data[0] == DEVICE_CHANGE_WAKE_UP;
++          // Hades (3.0.1): an ELD that is away is waited for a moment, and one that is back as it was
++          // listed needs no listing (CEldAway); not so where an event is kept for one
++          const auto then = EldThen(*msg, changeStart);
++          if (then != INTERNAL::CEldAway::Then::LIST_AGAIN &&
++              then != INTERNAL::CEldAway::Then::OPEN_AGAIN)
++            return;
++          const bool list =
++              then == INTERNAL::CEldAway::Then::LIST_AGAIN || m_extDeviceChangePace.Due();
+           switch (m_extDeviceChangePace.Event(changeStart, wakeUp))
+           {
+             case INTERNAL::CDeviceChangePace::Action::NOTHING:
+@@ -1439,14 +1455,18 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+           // Hades: told without debug logging, with how long the output was closed (a cut in the
+           // sound of whatever plays)
+           CLog::Log(LOGINFO,
+-                    "CActiveAE - device change event{}: the output is closed, the outputs are "
+-                    "listed again and it is opened again",
+-                    wakeUp ? " (for the events kept over the bound of a second)" : "");
++                    "CActiveAE - device change event{}: the output is closed, {} opened again",
++                    wakeUp ? " (for the events kept over the bound of a second)" : "",
++                    list ? "the outputs are listed again and it is"
++                         : "and with every ELD as the outputs were listed it is");
+           UnconfigureSink();
+-          m_controlPort.PurgeOut(CActiveAEControlProtocol::DEVICECHANGE);
+-          m_sink.EnumerateSinkList(true, "");
+-          LoadSettings();
+-          ValidateOutputDevices(false);
++          if (list)
++          {
++            m_controlPort.PurgeOut(CActiveAEControlProtocol::DEVICECHANGE);
++            m_sink.EnumerateSinkList(true, "");
++            LoadSettings();
++            ValidateOutputDevices(false);
++          }
+           m_extErrorRetries = 0;
+           m_extError = false;
+           Configure();
+@@ -1728,9 +1748,14 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+           // the audio data were away then stayed (the TV of 2026-10-21 got 5.1 PCM for a film).
+           // An ELD event says whether every ELD is as the last listing read it: the last one
+           // stands for all (ActiveAESuspendedChanges.h)
++          // (3.0.1: the end of a wait that began before is of no use here: DISPLAYLOST)
++          if (signal == CActiveAEControlProtocol::DEVICECHANGE && msg->data &&
++              msg->data[0] == DEVICE_CHANGE_ELD_WAIT_OVER)
++            return;
+           if (signal == CActiveAEControlProtocol::DEVICECHANGE && msg->data &&
+               (msg->data[0] == DEVICE_CHANGE_ELD_AS_LISTED ||
+-               msg->data[0] == DEVICE_CHANGE_ELD_CHANGED))
++               msg->data[0] == DEVICE_CHANGE_ELD_CHANGED ||
++               msg->data[0] == DEVICE_CHANGE_ELD_AWAY))
+             m_extSuspendedChanges.Eld(msg->data[0] == DEVICE_CHANGE_ELD_AS_LISTED);
+           else
+             m_extSuspendedChanges.Device();
+@@ -7681,11 +7706,13 @@ void CActiveAE::DeviceChange()
+   m_controlPort.SendOutMessage(CActiveAEControlProtocol::DEVICECHANGE);
+ }
+ 
+-void CActiveAE::EldChange(bool asListed)
++void CActiveAE::EldChange(bool asListed, bool away)
+ {
+   // (Hades: on the thread of ALSA's control events: a message, as DeviceChange() sends, marked; where
+-  // the engine is not suspended for a lost display it is any device change event)
+-  const uint8_t mark = asListed ? DEVICE_CHANGE_ELD_AS_LISTED : DEVICE_CHANGE_ELD_CHANGED;
++  // the engine is neither suspended for a lost display nor configured it is any device change event)
++  const uint8_t mark = asListed ? DEVICE_CHANGE_ELD_AS_LISTED
++                       : away   ? DEVICE_CHANGE_ELD_AWAY
++                                : DEVICE_CHANGE_ELD_CHANGED;
+   m_controlPort.SendOutMessage(CActiveAEControlProtocol::DEVICECHANGE, &mark, sizeof(mark));
+ }
+ 
+@@ -7696,6 +7723,52 @@ void CActiveAE::DeviceChangeWakeUp()
+                                sizeof(DEVICE_CHANGE_WAKE_UP));
+ }
+ 
++void CActiveAE::EldAwayWakeUp()
++{
++  // (on the thread of the timer)
++  m_controlPort.SendOutMessage(CActiveAEControlProtocol::DEVICECHANGE, &DEVICE_CHANGE_ELD_WAIT_OVER,
++                               sizeof(DEVICE_CHANGE_ELD_WAIT_OVER));
++}
++
++INTERNAL::CEldAway::Then CActiveAE::EldThen(const Message& msg,
++                                            std::chrono::steady_clock::time_point now)
++{
++  using Event = INTERNAL::CEldAway::Event;
++  using Then = INTERNAL::CEldAway::Then;
++  Event event = Event::OTHER;
++  switch (msg.data ? msg.data[0] : 0)
++  {
++    case DEVICE_CHANGE_ELD_AS_LISTED:
++      event = Event::AS_LISTED;
++      break;
++    case DEVICE_CHANGE_ELD_AWAY:
++      event = Event::AWAY;
++      break;
++    case DEVICE_CHANGE_ELD_WAIT_OVER:
++      event = Event::OVER;
++      break;
++    default:
++      break;
++  }
++  Then then = m_extEldAway.Take(event, now);
++  if (then == Then::WAIT_FROM_NOW)
++  {
++    // (one wake-up at a time: one set for a wait that ended before its time goes)
++    m_extEldAwayTimer.Stop(true);
++    if (m_extEldAwayTimer.Start(INTERNAL::CEldAway::WAIT))
++      CLog::Log(LOGINFO,
++                "CActiveAE - an ELD went away and no display was lost: it is waited for up to {} ms, "
++                "with the output as it is",
++                INTERNAL::CEldAway::WAIT.count());
++    else
++    {
++      m_extEldAway.End();
++      then = Then::LIST_AGAIN;
++    }
++  }
++  return then;
++}
++
+ void CActiveAE::KeepDeviceChangeWhileReconfiguring(int signal, const Message* msg)
+ {
+   bool kept = false;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index c31ebdc8ef424c509eb80d1a1b9bdd505d565d7c..c28662fb5ccf61ed30480077f21b978455fccab6 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -418,7 +418,7 @@ public:
+   bool IsSettingVisible(const std::string &settingId) override;
+   void KeepConfiguration(unsigned int millis) override;
+   void DeviceChange() override;
+-  void EldChange(bool asListed) override;
++  void EldChange(bool asListed, bool away) override;
+   void DefaultDeviceChange() override;
+   void DeviceCountChange(const std::string& driver) override;
+   bool GetCurrentSinkFormat(AEAudioFormat &SinkFormat) override;
+@@ -548,6 +548,11 @@ protected:
+   bool KeepDeviceChangeForLater(std::chrono::steady_clock::time_point now);
+   //! Hades: the wake-up of the device change events kept: a device change event of its own
+   void DeviceChangeWakeUp();
++  //! Hades: a device change event while configured: whether it is acted on now, and whether by a
++  //! listing of the outputs or by opening the output again alone (CEldAway)
++  INTERNAL::CEldAway::Then EldThen(const Message& msg, std::chrono::steady_clock::time_point now);
++  //! Hades: the wake-up of a wait for an ELD: a device change event of its own
++  void EldAwayWakeUp();
+   //! Hades: a device change event while the engine drains to reconfigure, kept (CKeptDeviceChanges)
+   void KeepDeviceChangeWhileReconfiguring(int signal, const Message* msg);
+   //! Hades: ... and sent again, once the engine is configured or in error
+@@ -767,6 +772,10 @@ protected:
+   //! once when the bound allows (ActiveAEDeviceChangePace.h), with the wake-up for them
+   INTERNAL::CDeviceChangePace m_extDeviceChangePace;
+   CTimer m_extDeviceChangeTimer{[this] { DeviceChangeWakeUp(); }};
++  //! Hades (3.0.1): configured, an ELD went away with no word of a lost display: it is waited for
++  //! (ActiveAESuspendedChanges.h), with the wake-up for the end of the wait
++  INTERNAL::CEldAway m_extEldAway;
++  CTimer m_extEldAwayTimer{[this] { EldAwayWakeUp(); }};
+   //! Hades: the device change events that came while the engine drained to reconfigure
+   INTERNAL::CKeptDeviceChanges m_extReconfigureDeviceChanges;
+   //! Settings changed while the engine was draining or its output was suspended.
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESuspendedChanges.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESuspendedChanges.h
+index af86f3c4e177af026885dda80ad93fcb00d06d19..534fb03f85797ad57558f13a8a2843cb20b4d465 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESuspendedChanges.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESuspendedChanges.h
+@@ -8,6 +8,9 @@
+ 
+ #pragma once
+ 
++#include <chrono>
++#include <optional>
++
+ namespace ActiveAE::INTERNAL
+ {
+ 
+@@ -72,4 +75,79 @@ private:
+   bool m_eldAsListed = false;
+ };
+ 
++/*!
++ * \brief Hades (3.0.1): the ELD of an output that goes away while the display was not said to be
++ *        lost, and comes back as it was
++ *
++ * Not every change of the signal is a change of mode for Kodi. i915 and xe send the first HDR
++ * metadata, and the last, with a mode set of their own (intel_display.c: the infoframes that are on
++ * are compared, and a difference is no fast one), which takes the audio of the HDMI output away and
++ * brings it back as any other. Nobody had told the engine of a lost display: each of the two events
++ * closed the output, listed every output again (about half a second) and opened it again, the first
++ * of them on a listing read without the ELD. The sound of a video that began in HDR at the rate that
++ * was there already was cut twice.
++ *
++ * An ELD gone is now waited for, with the output as it is, for WAIT at most. Back as it was listed,
++ * the output is opened again on that listing, once: the driver forgot which speaker is which and the
++ * packets of audio in bitstream with the rest. Not back, the outputs are listed again, as before. Any
++ * other change, and an ELD with other bytes, is acted on when it comes.
++ */
++class CEldAway
++{
++public:
++  using Clock = std::chrono::steady_clock;
++  //! (a change of the signal brings it back in 0.1 to 0.6 s; a display that is off, never)
++  static constexpr std::chrono::milliseconds WAIT{1500};
++
++  enum class Event
++  {
++    AWAY, //!< an ELD that the last listing read has no bytes now
++    AS_LISTED, //!< every ELD is as the last listing read it
++    OTHER, //!< anything else
++    OVER, //!< the wake-up of a wait
++  };
++  enum class Then
++  {
++    WAIT_FROM_NOW, //!< a wake-up is set for WAIT from now
++    WAIT_ON, //!< the wake-up that is set covers it
++    OPEN_AGAIN, //!< the output is opened again on what was listed
++    LIST_AGAIN, //!< the outputs are listed again
++    NOTHING, //!< a wake-up whose wait ended before
++  };
++
++  Then Take(Event event, Clock::time_point now)
++  {
++    switch (event)
++    {
++      case Event::AWAY:
++        if (!m_since)
++        {
++          m_since = now;
++          return Then::WAIT_FROM_NOW;
++        }
++        if (now - *m_since < WAIT)
++          return Then::WAIT_ON;
++        break;
++      case Event::AS_LISTED:
++        m_since.reset();
++        return Then::OPEN_AGAIN;
++      case Event::OVER:
++        if (!m_since)
++          return Then::NOTHING;
++        break;
++      case Event::OTHER:
++        break;
++    }
++    m_since.reset();
++    return Then::LIST_AGAIN;
++  }
++
++  bool Waiting() const { return m_since.has_value(); }
++  //! Somebody else sees to it from now on
++  void End() { m_since.reset(); }
++
++private:
++  std::optional<Clock::time_point> m_since;
++};
++
+ } // namespace ActiveAE::INTERNAL
+diff --git a/xbmc/cores/AudioEngine/Interfaces/AE.h b/xbmc/cores/AudioEngine/Interfaces/AE.h
+index cfb846a8abd8e7996c255c206ac00f315140a1bb..5895def905c628a7fc76a6f20fed5f390cf570ee 100644
+--- a/xbmc/cores/AudioEngine/Interfaces/AE.h
++++ b/xbmc/cores/AudioEngine/Interfaces/AE.h
+@@ -304,10 +304,11 @@ public:
+ 
+   /*!
+    * \brief Hades: an ELD changed (what a display says of its audio); asListed: every ELD that the
+-   *        last listing of the outputs read is now as it was read, by its bytes. An engine that does
+-   *        not tell them apart takes it as any device change.
++   *        last listing of the outputs read is now as it was read, by its bytes; away: it is not, and
++   *        the one that changed has no bytes now. An engine that does not tell them apart takes it as
++   *        any device change.
+    */
+-  virtual void EldChange(bool /*asListed*/) { DeviceChange(); }
++  virtual void EldChange(bool /*asListed*/, bool /*away*/) { DeviceChange(); }
+ 
+   /*!
+    * \brief Notify AE that the system default output device changed
+diff --git a/xbmc/cores/AudioEngine/Sinks/alsa/ALSADeviceMonitor.cpp b/xbmc/cores/AudioEngine/Sinks/alsa/ALSADeviceMonitor.cpp
+index 058862ff0375219bdb8b0a3e25ce353c1ba3343f..abf26d3f2d5c0ff92968898f87ade872ecd69136 100644
+--- a/xbmc/cores/AudioEngine/Sinks/alsa/ALSADeviceMonitor.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/alsa/ALSADeviceMonitor.cpp
+@@ -124,6 +124,8 @@ void CALSADeviceMonitor::FDEventCallback(int id, int fd, short revents, void *da
+ 
+   if (audioDevicesChanged)
+   {
+-    CServiceBroker::GetActiveAE()->DeviceChange();
++    // Hades: (none while Kodi stops, as in CALSAHControlMonitor)
++    if (IAE* engine = CServiceBroker::GetActiveAE())
++      engine->DeviceChange();
+   }
+ }
+diff --git a/xbmc/cores/AudioEngine/Sinks/alsa/ALSAHControlMonitor.cpp b/xbmc/cores/AudioEngine/Sinks/alsa/ALSAHControlMonitor.cpp
+index ee2c67adca30815f42309501c8ba3035e1959471..c6dacf723e38301a3c0279bece6e8241e7027226 100644
+--- a/xbmc/cores/AudioEngine/Sinks/alsa/ALSAHControlMonitor.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/alsa/ALSAHControlMonitor.cpp
+@@ -153,7 +153,10 @@ int CALSAHControlMonitor::HCTLCallback(snd_hctl_elem_t *elem, unsigned int mask)
+                                 : std::to_string(bytes.size()) + " bytes",
+                 asListed ? "every ELD is as the outputs were listed"
+                          : "an ELD is not as the outputs were listed");
+-      CServiceBroker::GetActiveAE()->EldChange(asListed);
++      // Hades: (none while Kodi stops: the engine is let go before these monitors are, and a display turned
++      // off with the PC says so just then)
++      if (IAE* engine = CServiceBroker::GetActiveAE())
++        engine->EldChange(asListed, !asListed && read && bytes.empty());
+       return 0;
+     }
+     CLog::Log(LOGINFO,
+@@ -165,7 +168,8 @@ int CALSAHControlMonitor::HCTLCallback(snd_hctl_elem_t *elem, unsigned int mask)
+      * Currently we just re-enumerate on any change.
+      * Custom callbacks for handling other control monitoring may be implemented when needed.
+      */
+-    CServiceBroker::GetActiveAE()->DeviceChange();
++    if (IAE* engine = CServiceBroker::GetActiveAE())
++      engine->DeviceChange();
+   }
+ 
+   return 0;
+diff --git a/xbmc/cores/AudioEngine/Sinks/test/TestActiveAESuspendedChanges.cpp b/xbmc/cores/AudioEngine/Sinks/test/TestActiveAESuspendedChanges.cpp
+index e292838f83edfde5edad520c8a486a9812e019ca..1d7236c8ad87ed3603be3ca9ee6dab6409aa16c7 100644
+--- a/xbmc/cores/AudioEngine/Sinks/test/TestActiveAESuspendedChanges.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/test/TestActiveAESuspendedChanges.cpp
+@@ -10,7 +10,9 @@
+ 
+ #include <gtest/gtest.h>
+ 
++using ActiveAE::INTERNAL::CEldAway;
+ using ActiveAE::INTERNAL::CSuspendedChanges;
++using namespace std::chrono_literals;
+ 
+ // The start of every video on the owner's RTX 4080 SUPER (1.2.3, start-52): the change of mode
+ // cleared the ELD of the HDMI output and set it again, the same bytes. The outputs were listed again
+@@ -79,3 +81,58 @@ TEST(TestActiveAESuspendedChanges, Reset)
+   changes.Eld(true);
+   EXPECT_FALSE(changes.ListAgain());
+ }
++
++namespace
++{
++using Event = CEldAway::Event;
++using Then = CEldAway::Then;
++const CEldAway::Clock::time_point T0{1000s};
++} // namespace
++
++// The first HDR metadata on i915: the ELD goes and is back, the same bytes: the output is opened again
++// once, and nothing is listed; the wake-up of the wait, which comes later, does nothing
++TEST(TestActiveAEEldAway, GoneAndBackAsListed)
++{
++  CEldAway eld;
++  EXPECT_EQ(eld.Take(Event::AWAY, T0), Then::WAIT_FROM_NOW);
++  EXPECT_TRUE(eld.Waiting());
++  EXPECT_EQ(eld.Take(Event::AS_LISTED, T0 + 400ms), Then::OPEN_AGAIN);
++  EXPECT_FALSE(eld.Waiting());
++  EXPECT_EQ(eld.Take(Event::OVER, T0 + CEldAway::WAIT), Then::NOTHING);
++}
++
++// A display that was turned off: listed again once the wait is over, and once only
++TEST(TestActiveAEEldAway, NotBack)
++{
++  CEldAway eld;
++  EXPECT_EQ(eld.Take(Event::AWAY, T0), Then::WAIT_FROM_NOW);
++  EXPECT_EQ(eld.Take(Event::AWAY, T0 + 500ms), Then::WAIT_ON);
++  EXPECT_EQ(eld.Take(Event::OVER, T0 + CEldAway::WAIT), Then::LIST_AGAIN);
++  EXPECT_FALSE(eld.Waiting());
++  EXPECT_EQ(eld.Take(Event::OVER, T0 + 2 * CEldAway::WAIT), Then::NOTHING);
++}
++
++// Another display, or a device: at once, and the wait is over with it
++TEST(TestActiveAEEldAway, SomethingElse)
++{
++  CEldAway eld;
++  EXPECT_EQ(eld.Take(Event::OTHER, T0), Then::LIST_AGAIN);
++  eld.Take(Event::AWAY, T0 + 1s);
++  EXPECT_EQ(eld.Take(Event::OTHER, T0 + 1200ms), Then::LIST_AGAIN);
++  EXPECT_FALSE(eld.Waiting());
++  EXPECT_EQ(eld.Take(Event::OVER, T0 + 3s), Then::NOTHING);
++}
++
++// Every wait is a whole one, and one whose wake-up went elsewhere does not hold the next event for good
++TEST(TestActiveAEEldAway, EachWaitWhole)
++{
++  CEldAway eld;
++  EXPECT_EQ(eld.Take(Event::AWAY, T0), Then::WAIT_FROM_NOW);
++  EXPECT_EQ(eld.Take(Event::AS_LISTED, T0 + 100ms), Then::OPEN_AGAIN);
++  EXPECT_EQ(eld.Take(Event::AWAY, T0 + 1s), Then::WAIT_FROM_NOW);
++  EXPECT_EQ(eld.Take(Event::AWAY, T0 + 1s + CEldAway::WAIT), Then::LIST_AGAIN);
++  EXPECT_EQ(eld.Take(Event::AWAY, T0 + 9s), Then::WAIT_FROM_NOW);
++  eld.End();
++  EXPECT_FALSE(eld.Waiting());
++  EXPECT_EQ(eld.Take(Event::AS_LISTED, T0 + 10s), Then::OPEN_AGAIN);
++}

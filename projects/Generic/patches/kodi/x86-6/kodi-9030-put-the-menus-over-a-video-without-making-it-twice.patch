@@ -1,0 +1,358 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:25:41 +0000
+Subject: [PATCH] [Hades][DV] Put the menus over a video without making it
+ twice
+
+With the menus or the player information over a Dolby Vision video in the
+source transport, the picture was made again in 32-bit floats, the menu
+drawn on it and the result read back, at every picture. The packer now
+reads the menu where it is and joins both as it packs, which it did only
+in some frames before. The bytes that go out are the same.
+
+The part of the screen up to which a menu is drawn in the tiles that it
+reaches goes from 50 % to 90 %: the player information takes some 70 %.
+---
+ tools/dvbridge/dvbridge_render.c              | 19 ++++++++--
+ tools/dvbridge/dvbridge_render.h              |  9 +++--
+ tools/dvbridge/dvbridge_source.c              | 36 ++++++++++++++-----
+ tools/dvbridge/dvbridge_source.h              | 11 ++++--
+ .../VideoRenderers/DVBridgeGLES.cpp           |  5 +++
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  3 ++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 28 +++++++++------
+ 7 files changed, 85 insertions(+), 26 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index fa93c7553450207601ed90989e8412e5a237f892..5a15563a9257d4acf5e28e0b85a54964b2e2ad8d 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -6249,6 +6249,11 @@ bool dvbridge_render_can_cover_gui(const struct dvbridge_renderer *r)
+     return r && (!r->source_packer || dvbridge_source_can_cover_gui(r->source_packer));
+ }
+ 
++bool dvbridge_render_can_cover_placed(const struct dvbridge_renderer *r)
++{
++    return r && dvbridge_source_can_cover_placed(r->source_packer);
++}
++
+ bool dvbridge_render_can_gui_in_place(const struct dvbridge_renderer *r)
+ {
+     return r && dvbridge_source_can_gui_in_place(r->source_packer);
+@@ -6449,6 +6454,13 @@ void dvbridge_render_seeked(struct dvbridge_renderer *r)
+         dvbridge_seeked(r->context);
+ }
+ 
++/* Hades (3.0.1): the GUI texture that the packer of the prepared frame of standard Dolby Vision composites
++ * itself, in either transport; 0: none, it is in the picture */
++static unsigned gui_placed(const struct dvbridge_renderer *r)
++{
++    return r->source ? dvbridge_source_gui_placed(r->source_packer) : r->std_gui;
++}
++
+ bool dvbridge_render_pack(struct dvbridge_renderer *r, struct dvbridge_gl_packer *packer,
+                           unsigned framebuffer, int width, int height, bool flip, int cover)
+ {
+@@ -6505,10 +6517,11 @@ bool dvbridge_render_pack(struct dvbridge_renderer *r, struct dvbridge_gl_packer
+             dvbridge_cover_reach(margins, r->cover_box, reach);
+             known = r->cover_supposed ? DVBRIDGE_DV_COVER_GUESS : DVBRIDGE_DV_COVER_MEASURED;
+         } else if (cover == DVBRIDGE_COVER_MEASURE && r->source_packer &&
+-                   (r->std_gui
++                   (gui_placed(r)
+                         /* (Hades: the GUI that the packer composites as it packs is not in the
+-                         * picture: measured from its texture, as its composite would draw it) */
+-                        ? dvbridge_source_cover_gui(r->source_packer, rgb, r->std_gui, margins,
++                         * picture: measured from its texture, as its composite would draw it; 3.0.1:
++                         * so too in the source transport) */
++                        ? dvbridge_source_cover_gui(r->source_packer, rgb, gui_placed(r), margins,
+                                                     &edges)
+                         : dvbridge_source_cover(r->source_packer, rgb, margins, &edges))) {
+             known = DVBRIDGE_DV_COVER_MEASURED;
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index d491296e7b13706e874dd8609c2506b3c1531511..533c9ced8ac50a97f20391d0c0e1686199a7db35 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -1011,8 +1011,9 @@ void dvbridge_render_set_drawn(struct dvbridge_renderer *renderer, unsigned gui,
+  * GUI white of Kodi's composite in units of 10000 cd/m2 (0: not asked). It takes that frame out of the
+  * GUI cache. dvbridge_render_gui_in_place(): the prepared frame takes it, and the caller does not
+  * composite its GUI over the picture of dvbridge_render_texture() (dvbridge_render_complete() draws the
+- * picture whole and gives the composite back: false after that); its level 5 block is then made with
+- * every edge that has bars (DVBRIDGE_COVER_MEASURE cannot measure it). can: the packer has the program,
++ * picture whole and gives the composite back: false after that). Hades (3.0.1): DVBRIDGE_COVER_MEASURE
++ * measures what is drawn over its bars from the GUI texture (dvbridge_source_cover_gui()), and takes every
++ * edge that has bars where that cannot be (dvbridge_render_can_cover_placed()). can: the packer has the program,
+  * and no frame packed so failed. Hades: gamma, the tone curve of that composite (the exponent of a pure
+  * power, or 0 for the sRGB EOTF of IEC 61966-2-1); another value is not composited in place.
+  * Hades: with Low-Latency the same call asks dvbridge_render_pack() to composite the GUI as it
+@@ -1046,6 +1047,10 @@ void dvbridge_render_set_gui_in_place_standard(struct dvbridge_renderer *rendere
+  * its blend rounds as the pass supposes: dvbridge_source_can_cover_gui()), or nothing measures them:
+  * dvbridge_render_set_gui_in_place_standard() is taken where the frame goes out converted. */
+ bool dvbridge_render_can_cover_gui(const struct dvbridge_renderer *renderer);
++/* Hades (3.0.1): and those of a frame in the source transport whose GUI its packer reads in place
++ * (dvbridge_source_can_cover_placed()): dvbridge_render_set_gui_in_place() may be asked for any frame. */
++#define DVBRIDGE_RENDER_COVER_PLACED 1
++bool dvbridge_render_can_cover_placed(const struct dvbridge_renderer *renderer);
+ /* Hades: (for tests) whether the renderer holds a copy of a converted picture drawn again, which the
+  * caller drew into (render(): 132 MB, until the stream ends) */
+ #define DVBRIDGE_RENDER_KEPT 1
+diff --git a/tools/dvbridge/dvbridge_source.c b/tools/dvbridge/dvbridge_source.c
+index cc5014c5f19448e07fe3bea55bb6a75e37b7fd58..05c6acc513be17be53778f1ea473f85333df1777 100644
+--- a/tools/dvbridge/dvbridge_source.c
++++ b/tools/dvbridge/dvbridge_source.c
+@@ -1710,7 +1710,8 @@ static const char COVER_BLOCKS[] =
+  * again where a is at most 2^-25 (1 - a rounds to 1) and where 2^-24 <= a < 1.5 2^-24 (the sum rounds
+  * up to 2): the far bilinear tail of a faint texel, an opacity under 2.5e-4. Such a pixel is not drawn
+  * over in that picture, and is not here: the edges are those that COVER measures on the picture with
+- * the GUI composited into it. The bounds are compared as exact values (their bits), so that no
++ * the GUI composited into it. Hades (3.0.1): alone, for a frame of the source transport whose GUI is
++ * read in place: no picture was made for it, and nothing but the GUI is over its bars. The bounds are compared as exact values (their bits), so that no
+  * contraction of the shader's arithmetic moves them. OpenGL ES leaves the rounding of a blend to the
+  * GPU: the pass is made only where this GPU's blend leaves 2 exactly where the bounds say
+  * (cover_gui_blends()). One fragment for each 4 x 4 of the raster, as COVER (without the tiles of what
+@@ -1722,6 +1723,7 @@ static const char COVER_GUI[] =
+     "uniform highp sampler2D drawn;\n"
+     "uniform highp sampler2D gui;\n"
+     "uniform ivec4 active_rect;\n" /* x0, y0, x1, y1 */
++    "uniform int alone;\n"
+     "out vec4 color;\n"
+     "bool gui_over(int x, int y)\n"
+     "{\n"
+@@ -1740,7 +1742,7 @@ static const char COVER_GUI[] =
+     "        for (int y = b0.y; y < b0.y + 4; ++y)\n"
+     "            for (int x = b0.x; x < b0.x + 4; ++x)\n"
+     "                if ((x < active_rect.x || x >= active_rect.z || y < active_rect.y || y >= active_rect.w) &&\n"
+-    "                    (texelFetch(drawn, ivec2(x, y), 0).a != 2.0 || gui_over(x, y)))\n"
++    "                    ((alone == 0 && texelFetch(drawn, ivec2(x, y), 0).a != 2.0) || gui_over(x, y)))\n"
+     "                    edges = max(edges, vec4(x < active_rect.x, x >= active_rect.z, y < active_rect.y,\n"
+     "                                            y >= active_rect.w));\n"
+     "    color = edges;\n"
+@@ -2321,7 +2323,9 @@ struct dvbridge_source_packer {
+     /* Hades: pass 5 for a frame whose GUI the packer of the converted transport composites (COVER_GUI,
+      * dvbridge_source_cover_gui()); 0 where it was not made */
+     GLuint cover_gui;
+-    GLint cg_drawn, cg_gui, cg_active;
++    /* Hades (3.0.1): it leaves the edges of the composite on this GPU, to the last bit of a faint alpha */
++    bool cover_gui_exact;
++    GLint cg_drawn, cg_gui, cg_active, cg_alone;
+     struct texture cover_quarter;
+     /* Hades: the texels of the edges that dvbridge_source_cover() reads back */
+     uint8_t cover_read[COVER_COLUMNS * COVER_ROWS * 4];
+@@ -2767,17 +2771,19 @@ static struct dvbridge_source_packer *create_packer(bool allow_quad)
+     p->cover_active = p->cover ? glGetUniformLocation(p->cover, "active_rect") : -1;
+     p->cover_blocks = link(COVER_BLOCKS);
+     p->cover_quads = p->cover_blocks ? glGetUniformLocation(p->cover_blocks, "quads") : -1;
+-    /* Hades: (nothing else needs it: without it the packer of the converted transport does not
+-     * composite the GUI of standard Dolby Vision as it packs where the level 5 block is measured,
+-     * dvbridge_source_can_cover_gui(); nor where this GPU's blend does not round as its bounds say) */
++    /* Hades: (without it the packer of the converted transport does not composite the GUI of standard
++     * Dolby Vision as it packs where the level 5 block is measured, dvbridge_source_can_cover_gui(); nor
++     * where this GPU's blend does not round as its bounds say) */
+     p->cover_gui = link(COVER_GUI);
+     p->cg_drawn = p->cover_gui ? glGetUniformLocation(p->cover_gui, "drawn") : -1;
+     p->cg_gui = p->cover_gui ? glGetUniformLocation(p->cover_gui, "gui") : -1;
+     p->cg_active = p->cover_gui ? glGetUniformLocation(p->cover_gui, "active_rect") : -1;
+-    if (p->cg_drawn < 0 || p->cg_gui < 0 || p->cg_active < 0 || !cover_gui_blends()) {
++    p->cg_alone = p->cover_gui ? glGetUniformLocation(p->cover_gui, "alone") : -1;
++    if (p->cg_drawn < 0 || p->cg_gui < 0 || p->cg_active < 0 || p->cg_alone < 0) {
+         glDeleteProgram(p->cover_gui);
+         p->cover_gui = 0;
+     }
++    p->cover_gui_exact = p->cover_gui && cover_gui_blends();
+     /* Hades: passes 6 and 7, and how 3, 4 and 5 take their tiles */
+     p->gui_tiles_program = link(GUI_TILES);
+     p->drawn_program = link(DRAWN);
+@@ -4217,6 +4223,11 @@ bool dvbridge_source_gui_in_placed(const struct dvbridge_source_packer *p)
+     return p && p->inplace;
+ }
+ 
++unsigned dvbridge_source_gui_placed(const struct dvbridge_source_packer *p)
++{
++    return p && p->inplace ? p->inplace_gui : 0;
++}
++
+ _Static_assert(DVBRIDGE_SOURCE_TILE == DRAWN_TILE && DVBRIDGE_SOURCE_TILE_COLUMNS == DRAWN_COLUMNS &&
+                    DVBRIDGE_SOURCE_TILE_ROWS == DRAWN_ROWS,
+                "the tile mask of dvbridge_source.h is that of the passes");
+@@ -5175,8 +5186,9 @@ void dvbridge_source_gui_targets(const struct dvbridge_source_packer *p, unsigne
+ static bool cover(struct dvbridge_source_packer *p, unsigned layer, unsigned gui,
+                   const unsigned margins[4], unsigned *edges)
+ {
+-    /* Hades: (the GUI read in place: there is no picture with the GUI composited over it to read) */
+-    if (p && p->inplace)
++    /* Hades: (the GUI read in place: there is no picture with the GUI composited over it to read;
++     * 3.0.1: its texture is, dvbridge_source_cover_gui()) */
++    if (p && p->inplace && !gui)
+         return false;
+     if (!p || !layer || !margins || !edges || margins[0] + margins[1] >= 3840 ||
+         margins[2] + margins[3] >= 2160 || (gui && !p->cover_gui))
+@@ -5205,6 +5217,7 @@ static bool cover(struct dvbridge_source_packer *p, unsigned layer, unsigned gui
+         bind(p, 0, layer);
+         glUniform1i(p->cg_drawn, 0);
+         glUniform4i(p->cg_active, x0, y0, x1, y1);
++        glUniform1i(p->cg_alone, p->inplace);
+         /* (the texture's own filter, as Kodi's composite samples it: no sampler object) */
+         glActiveTexture(GL_TEXTURE1);
+         glBindTexture(GL_TEXTURE_2D, gui);
+@@ -5277,6 +5290,11 @@ void dvbridge_source_cover_reach(const struct dvbridge_source_packer *p, const u
+ }
+ 
+ bool dvbridge_source_can_cover_gui(const struct dvbridge_source_packer *p)
++{
++    return p && p->cover_gui_exact;
++}
++
++bool dvbridge_source_can_cover_placed(const struct dvbridge_source_packer *p)
+ {
+     return p && p->cover_gui;
+ }
+diff --git a/tools/dvbridge/dvbridge_source.h b/tools/dvbridge/dvbridge_source.h
+index e1c535c773d5ba5e1d14c106e2320422f20c0548..81c04e7ca7aafc0de8b4362371aa792f711fdf32 100644
+--- a/tools/dvbridge/dvbridge_source.h
++++ b/tools/dvbridge/dvbridge_source.h
+@@ -249,7 +249,7 @@ bool dvbridge_source_complete(struct dvbridge_source_packer *packer,
+  * layer, composites it at each pixel from the GUI texture, with the arithmetic of Kodi's composite where
+  * fragment shaders have highp, into PQ, not in limited range, with Kodi's blend factors.
+  * dvbridge_source_complete() draws the picture whole and gives the composite back to the caller;
+- * dvbridge_source_cover() cannot measure such a picture (false). The same bytes wherever the GUI covers
++ * dvbridge_source_cover() cannot measure such a picture (false), dvbridge_source_cover_gui() can. The same bytes wherever the GUI covers
+  * no pixel (the alpha of its sample is 0); under it, the same expressions as the composite and the
+  * blend unit. can: the program was made, and no pack so failed. Hades: gamma, the tone curve of Kodi's
+  * composite (its u_guiGamma: the exponent of a pure power from 1 to 3, or 0 for the sRGB EOTF of IEC
+@@ -257,6 +257,8 @@ bool dvbridge_source_complete(struct dvbridge_source_packer *packer,
+ void dvbridge_source_gui_in_place(struct dvbridge_source_packer *packer, float peak, float gamma);
+ bool dvbridge_source_can_gui_in_place(const struct dvbridge_source_packer *packer);
+ bool dvbridge_source_gui_in_placed(const struct dvbridge_source_packer *packer);
++/* Hades (3.0.1): the GUI texture so read, 0: none (dvbridge_source_cover_gui()) */
++unsigned dvbridge_source_gui_placed(const struct dvbridge_source_packer *packer);
+ /* Hades: the tile mask of what is drawn over the picture of the last dvbridge_source_picture(), to
+    the CPU
+  * without waiting for it: the tiles of the raster (DVBRIDGE_SOURCE_TILE x DVBRIDGE_SOURCE_TILE
+@@ -365,11 +367,16 @@ void dvbridge_source_cover_reach(const struct dvbridge_source_packer *packer, co
+  * GUI FBO) the packer of the converted transport composites as it packs (dvbridge_gl_pack_gui()): a
+  * pixel of the bars is drawn over where the layer's alpha is not 2, or where Kodi's composite of that
+  * texture would leave it not 2 (COVER_GUI, dvbridge_source.c): the edges that dvbridge_source_cover()
+- * measures on the picture with the GUI composited into it. can: that pass was made on this GPU. */
++ * measures on the picture with the GUI composited into it. can: that pass was made on this GPU.
++ * Hades (3.0.1): and of a picture whose GUI is read in place (dvbridge_source_gui_in_placed()), which has
++ * no pixel of its own yet: measured from the GUI alone. can_cover_placed: that can be measured. It asks
++ * nothing of this GPU's blend, which is not used: where that rounds otherwise, only an opacity under
++ * 2.5e-4 (the far tail of the filter on a faint texel, no code of the picture) is counted another way. */
+ #define DVBRIDGE_SOURCE_COVER_GUI 1
+ bool dvbridge_source_cover_gui(struct dvbridge_source_packer *packer, unsigned layer, unsigned gui,
+                                const unsigned margins[4], unsigned *edges);
+ bool dvbridge_source_can_cover_gui(const struct dvbridge_source_packer *packer);
++bool dvbridge_source_can_cover_placed(const struct dvbridge_source_packer *packer);
+ 
+ /* Hades: the GUI cache. Where every texel of the GUI texture of dvbridge_source_drawn() that a
+  * tile of the raster may read is opaque (alpha 1) and is the texel it was at the frame before, the
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index db65998fd163c843735a019274d52f4175268c83..adc0ec324680d9c84df2c9d04f5b1b772f106cb0 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -1641,6 +1641,11 @@ bool CDVBridgeGLES::GuiInPlace() const
+   return m_prepared && !m_direct && dvbridge_render_gui_in_place(m_renderer);
+ }
+ 
++bool CDVBridgeGLES::CanCoverInPlace() const
++{
++  return dvbridge_render_can_cover_placed(m_renderer);
++}
++
+ bool CDVBridgeGLES::RequestDrawnTiles(unsigned int serial)
+ {
+   return m_prepared && !m_direct && m_renderer && dvbridge_render_tiles_request(m_renderer, serial);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 92df5927e4fb47ff8d4f4cd774ec83a8b784ed1c..f4f6be3a10994d69e05526d153884a607cc5a7c6 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -452,6 +452,9 @@ public:
+   //! Hades: the packer composites the GUI over the prepared frame itself (SetDrawnOver()): nothing is
+   //! to be drawn into the PQ picture for it. False once the picture is made whole (CompletePicture()).
+   bool GuiInPlace() const;
++  //! Hades (3.0.1): what the GUI draws over the bars can be measured from its texture for a frame of the
++  //! source transport whose packer composites it (inPlacePeak of SetDrawnOver() for any frame)
++  bool CanCoverInPlace() const;
+   //! Hades: the tile mask of what is drawn over the prepared frame, to the CPU without waiting
+   //! (dvbridge_render_tiles_request(), _poll()): one byte a tile of 16 x 16 pixels, 240 x 135, row
+   //! 0 the top of the raster. Request only after PrepareHardware() of a frame composed in the
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index e50ef23eb8c01afdd5cbb763d9bb4e8d451cc8a0..fee5e3aa68aaa0a24611b09dd036ed7b665beb11 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -3972,8 +3972,8 @@ void CWinSystemGbmGLESContext::CompositeGui()
+                   "DVBridge: the GUI over the picture is composited by the packer of the transport, "
+                   "from the GUI texture, with the arithmetic of the GUI composite: not into the "
+                   "3840x2160 picture in 32-bit floats that it was composited into and the packer "
+-                  "read again (frames presented a frame ahead, in YCbCr; the same bytes wherever the "
+-                  "GUI covers nothing; video/dvguiinplace)");
++                  "read again (pictures in YCbCr; the same bytes, measured on the software bridge; "
++                  "video/dvguiinplace)");
+       }
+       return;
+     }
+@@ -11706,17 +11706,20 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+   // dvbridge_gl_pack_gui()); the level 5 block of a frame that measures what is drawn over the bars
+   // measures it from the GUI texture, as from the picture with the GUI composited into it
+   // (dvbridge_source_cover_gui()). The same bytes wherever the GUI covers nothing.
++  // Hades (3.0.1): and so in the source transport, in every frame: the player information left open cost
++  // as much again as the film (the picture of 32-bit floats made under it, the GUI composited into it and
++  // read back, at every picture). The same bytes, under the GUI too, on the software bridge.
+   float guiInPlace = 0.0f;
+   float guiInPlaceStandard = 0.0f;
+   if (!overlayFree && !captured && drawnTiles && m_guiFbo.IsValid() && m_compositeShader &&
+       m_compositeShader->IsPQ() && !m_compositeCodeBits &&
+       (!drawnSettings || drawnSettings->GetAdvancedSettings()->m_videoDVGuiInPlace))
+   {
+-    // (the source transport reads the GUI in place only in the frames presented a frame ahead,
+-    // whose level 5 block takes the box of what is drawn: not in the frame that makes a held change
+-    // of mode, which waits)
++    // (where what the GUI draws over the bars cannot be measured from its texture, only in the frames
++    // presented a frame ahead, whose level 5 block takes the box of what is drawn: not in the frame
++    // that makes a held change of mode, which waits)
+     const bool sourceInPlace =
+-        m_dvBridge->LowLatency() ||
++        m_dvBridge->LowLatency() || m_dvBridge->CanCoverInPlace() ||
+         (DVAheadWanted() &&
+          m_modeAnnounce.Pending() != CHeldModeAnnouncement::Step::BEFORE_NEXT);
+     if (m_compositeShader->IsExact())
+@@ -12455,6 +12458,10 @@ bool DVMenusReasonLasts(CDVMenus::Why why)
+ constexpr int64_t DV_MENUS_SETTLE_MS = 3000;
+ // how long after a wake from a suspend the menus wait
+ constexpr auto DV_MENUS_AFTER_WAKE = std::chrono::seconds(5);
++// Hades (3.0.1): the part of the screen under the GUI up to which its composite is drawn in the tiles that
++// it reaches: the fragments left out are those it discards. (Half of it before: the player information,
++// which takes some 70 % of the screen, was composited over the whole of it at every picture.)
++constexpr unsigned int TILES_MOST_PERCENT = 90;
+ } // namespace
+ 
+ void CWinSystemGbmGLESContext::HdrTilesUpdate(bool dolbyVision)
+@@ -12488,14 +12495,15 @@ void CWinSystemGbmGLESContext::HdrTilesUpdate(bool dolbyVision)
+       }
+       m_tilesRects.assign(DVBRIDGE_TILE_RECTS_MAX, dvbridge_tile_rect{});
+       int n = usable ? dvbridge_tiles_merge(m_hdrTiles.data(), columns, rows, m_tilesRects.data(),
+-                                            DVBRIDGE_TILE_RECTS_MAX, 50)
++                                            DVBRIDGE_TILE_RECTS_MAX, TILES_MOST_PERCENT)
+                      : -1;
+       // Hades: more rectangles than the composite takes, over HDR10 or HLG (a subtitle: its words, a
+       // tile or more apart, in rows of tiles that its letters fill unevenly): the one rectangle that
+       // bounds the marked tiles, the same bytes as the whole quad over the band of the subtitle
+       // (dvbridge_tiles_bounds()). The composite of the Dolby Vision frames keeps the whole quad.
+       if (n < 0 && usable && !m_hdrMaskDv)
+-        n = dvbridge_tiles_bounds(m_hdrTiles.data(), columns, rows, m_tilesRects.data(), 50);
++        n = dvbridge_tiles_bounds(m_hdrTiles.data(), columns, rows, m_tilesRects.data(),
++                                  TILES_MOST_PERCENT);
+       m_tilesRects.resize(n > 0 ? static_cast<size_t>(n) : 0);
+       m_tilesUse = n > 0;
+       m_tilesGen = serial;
+@@ -12650,10 +12658,10 @@ void CWinSystemGbmGLESContext::DVTilesUpdate(bool wanted)
+     {
+       m_tilesKind = TILES_PACKER;
+       m_tilesRects.assign(DVBRIDGE_TILE_RECTS_MAX, dvbridge_tile_rect{});
+-      // (more than 24 rectangles, or marked tiles over half of them: the whole quad, as before)
++      // (more than 24 rectangles, or marked tiles over TILES_MOST_PERCENT of them: the whole quad)
+       const int n =
+           dvbridge_tiles_merge(mask, DVBRIDGE_SOURCE_TILE_COLUMNS, DVBRIDGE_SOURCE_TILE_ROWS,
+-                               m_tilesRects.data(), DVBRIDGE_TILE_RECTS_MAX, 50);
++                               m_tilesRects.data(), DVBRIDGE_TILE_RECTS_MAX, TILES_MOST_PERCENT);
+       m_tilesRects.resize(n > 0 ? static_cast<size_t>(n) : 0);
+       m_tilesUse = n > 0;
+       m_tilesGen = serial;

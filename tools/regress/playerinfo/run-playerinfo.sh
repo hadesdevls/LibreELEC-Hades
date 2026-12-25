@@ -289,6 +289,10 @@ stage_skinpasses() {
   language_mutant skin-check-language-cut 's2 = s.replace("<scroll>true</scroll>", "")' "the texts that do not fit cut instead of scrolled" 'px in a label of' fr_fr
   language_mutant skin-check-language-room 's2 = s.replace("!String.IsEmpty(VideoPlayer.VideoAspect) + String.IsEmpty(Player.Process(videodar))", "!String.IsEmpty(VideoPlayer.VideoAspect)")' \
     "the shape of the picture said twice" '12 rows take 588 of its 576 px' fr_fr
+  # (3.0.1) the heading over the pages, the first thing that is read, does not scroll in any language
+  sc_mutant skin-check-heading-scrolls 's2 = s.replace("<width>850</width>", "<width>600</width>")' \
+    "the heading of a video that is not Dolby Vision in a label of 600 px" 'the heading [a-z0-9_]+ scrolls' \
+    addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
   # a copy with that letter at 30 px must be found to cut
   $RG_PY - "$J/addons/skin.estuary/xml/Font.xml" <<'PY'
 import re, sys

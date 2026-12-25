@@ -1595,6 +1595,11 @@ static void MemoryPart(struct gl* g, struct picture* pictures)
 //              converted take the packer's composite, the others are as before;
 //   lift:      the black lifted, and another GUI white and tone curve;
 //   time:      the render, the composite and the packing of a frame, and of a frame drawn again, both ways.
+// Mode foldsource (3.0.1): the same of the source transport, whose packer composites the GUI itself without the picture
+// of pass 3 (dvbridge_render_set_gui_in_place()), measured from the GUI texture (dvbridge_source_cover_gui()): the
+// pictures in YCbCr (profiles 7 and 8) so, those of profile 5 as before; time against the composite with the GUI cache.
+static int g_foldSource;
+static uint64_t g_foldKey; // (time) the key of the composite of renderer 0, for the GUI cache
 static float g_foldPeak = 203.0f / 10000.0f; // the GUI white of the composite (u_pqPeak) and the packer
 static float g_foldGamma = 0.0f;              // its tone curve (u_guiGamma: 0 the sRGB EOTF)
 static const char* g_foldParts;
@@ -1634,8 +1639,13 @@ static struct fold_frame FoldFrame(struct gl* g, struct fold_gl* f, int k, const
   struct dvbridge_gl_frame b = {0}, e = {0};
   if (!Import(g, p, &b, &e))
     return out;
-  dvbridge_render_set_drawn(r, gui, w, h);
+  // (a picture read back is made whole: in the source transport only its tiles under the GUI are made otherwise)
+  dvbridge_render_set_drawn(r, g_foldSource && picture ? 0 : gui, w, h);
   dvbridge_render_set_gui_in_place_standard(r, gui && fold ? g_foldPeak : 0.0f, g_foldGamma);
+  if (g_foldKey && !fold && dvbridge_render_set_drawn_key)
+    dvbridge_render_set_drawn_key(r, g_foldKey);
+  if (g_foldSource)
+    dvbridge_render_set_gui_in_place(r, gui && fold ? g_foldPeak : 0.0f, g_foldGamma);
   glFinish();
   double t0 = Now();
   int ok = dvbridge_render_rgb(r, &b.frame, p->meta, p->bytes, pts, p->layered ? pts : NAN, *geometry);
@@ -1822,7 +1832,10 @@ static int FoldPair(struct gl* g, struct fold_gl* f, const struct picture* p, do
                        !memcmp(out[0].packets, out[1].packets, (size_t)out[0].count * 32 * sizeof(uint32_t));
   const int sameL5 = packed && !memcmp(out[0].sent, out[1].sent, sizeof(out[0].sent));
   // (the packer composites only a frame that goes out converted; one in the source transport as before)
-  const int way = out[1].source ? !out[1].inplace && !out[0].inplace : out[1].inplace && !out[0].inplace;
+  const int affine = strncmp(p->name, "p5", 2) != 0;
+  const int way = g_foldSource ? out[0].source && out[1].source && !out[0].inplace && out[1].inplace == affine
+                  : out[1].source ? !out[1].inplace && !out[0].inplace
+                                  : out[1].inplace && !out[0].inplace;
   const int ok = packed && way && sameMeta && sameL5 && !d.plainDiffer && d.lumaMax <= 1 && d.chromaMax <= 1 &&
                  out[0].drawn == out[1].drawn;
   char line[768];
@@ -1956,6 +1969,37 @@ static void FoldL5(struct gl* g, struct fold_gl* f, const struct picture* p)
       FoldPair(g, f, p, g_pts += 41708.0, &FOLD_SCOPE, gui, w, h, DVBRIDGE_COVER_MEASURE, NULL, 0, what, out);
       glDeleteTextures(1, &gui);
     }
+  free(rgba);
+}
+
+// (the source transport) a frame whose GUI was composited into the picture over its bars (PQ subtitles asked for the
+// whole picture), then one whose GUI is read in place and draws nothing over them: what was in the picture before is
+// not of this frame, whose picture was not made
+static void FoldStale(struct gl* g, struct fold_gl* f, const struct picture* p)
+{
+  uint8_t* rgba = malloc((size_t)1920 * 1080 * 4);
+  GLuint gui[2];
+  for (int i = 0; i < 2; ++i)
+  {
+    memset(rgba, 0, (size_t)1920 * 1080 * 4);
+    if (i == 0)
+    {
+      GuiRect(rgba, 1920, 1080, 0, 0, 1, 0.08, 255, 255, 255, 255);
+      GuiRect(rgba, 1920, 1080, 0, 0.9, 1, 1, 255, 255, 255, 255);
+    }
+    else
+      GuiRect(rgba, 1920, 1080, 0.25, 800 / 1080.0, 0.75, 860 / 1080.0, 255, 255, 255, 255);
+    gui[i] = GuiTexture(1920, 1080, rgba);
+  }
+  FoldReset(f);
+  g_pts += 3e6;
+  for (int k = 0; k < 2; ++k)
+    FoldFrame(g, f, k, p, g_pts, &FOLD_SCOPE, gui[0], 1920, 1080, k, 1, DVBRIDGE_COVER_MEASURE, NULL, NULL, NULL);
+  struct fold_frame out[2];
+  g_pts += 3e6;
+  FoldPair(g, f, p, g_pts, &FOLD_SCOPE, gui[1], 1920, 1080, DVBRIDGE_COVER_MEASURE, NULL, 0,
+           "a subtitle inside the picture after a frame with an OSD drawn into the picture over the bars", out);
+  glDeleteTextures(2, gui);
   free(rgba);
 }
 
@@ -2185,7 +2229,10 @@ static void FoldReuse(struct gl* g, struct fold_gl* f, const struct picture* p)
              "%d %d); a copy kept %d (want %d)",
              runs[ri].what, same, reused[0], reused[1], reused[2], reused[3], runs[ri].reused[0], runs[ri].reused[1],
              runs[ri].reused[2], runs[ri].reused[3], kept, runs[ri].kept);
-    Check(packed && same && !memcmp(reused, runs[ri].reused, sizeof(reused)) && kept == runs[ri].kept, line);
+    // (the source transport keeps no copy, and takes its planes again in its own way)
+    Check(packed && same &&
+              (g_foldSource || (!memcmp(reused, runs[ri].reused, sizeof(reused)) && kept == runs[ri].kept)),
+          line);
   }
   dvbridge_render_allow_reuse(f->r[0], true);
   glDeleteTextures(1, &gui);
@@ -2250,7 +2297,7 @@ static void FoldPart(struct gl* g, struct picture* pictures, unsigned count)
   {
     f.r[k] = dvbridge_renderer_create(g->gl->gpu, g->log);
     if (f.r[k])
-      dvbridge_render_use_source_transport(f.r[k], 0);
+      dvbridge_render_use_source_transport(f.r[k], g_foldSource);
   }
   g_foldBytes[0] = malloc((size_t)W * H * 4);
   g_foldBytes[1] = malloc((size_t)W * H * 4);
@@ -2259,9 +2306,9 @@ static void FoldPart(struct gl* g, struct picture* pictures, unsigned count)
   g_compositePeak = g_foldPeak;
   g_compositeGamma = g_foldGamma;
   Check(f.r[0] && f.r[1] && g_foldBytes[0] && g_foldBytes[1] && g_foldFloats && g_foldAlpha &&
-            dvbridge_gl_packer_gui(g->packer),
+            (g_foldSource || dvbridge_gl_packer_gui(g->packer)),
         "fold: two renderers, and the packer has the program that composites the GUI");
-  Check(dvbridge_render_can_cover_gui(f.r[1]),
+  Check(g_foldSource ? dvbridge_render_can_cover_placed(f.r[1]) : dvbridge_render_can_cover_gui(f.r[1]),
         "fold: the edges drawn over can be measured from the GUI texture on this GPU (its blend rounds as that "
         "measure supposes)");
   if (g_failures)
@@ -2272,6 +2319,8 @@ static void FoldPart(struct gl* g, struct picture* pictures, unsigned count)
   {
     FoldL5(g, &f, &pictures[5]);
     FoldL5(g, &f, &pictures[3]);
+    if (g_foldSource)
+      FoldStale(g, &f, &pictures[5]);
   }
   if (FoldAsked("seq"))
     FoldSequence(g, &f, &pictures[3]);
@@ -2279,7 +2328,7 @@ static void FoldPart(struct gl* g, struct picture* pictures, unsigned count)
     FoldThreshold(g, &f, &pictures[5]);
   if (FoldAsked("reuse"))
     FoldReuse(g, &f, &pictures[3]);
-  if (FoldAsked("level"))
+  if (FoldAsked("level") && !g_foldSource)
   {
     // the source transport, level 1 of the conversion under the GUI: a picture that it carries at level 1 only goes out
     // converted under the GUI (dvbridge_render_gui_level()), the others in the source transport as before
@@ -2347,6 +2396,11 @@ static void FoldPart(struct gl* g, struct picture* pictures, unsigned count)
   }
   if (FoldAsked("time"))
   {
+    if (g_foldSource && dvbridge_render_use_gui_cache)
+    {
+      dvbridge_render_use_gui_cache(f.r[0], true);
+      g_foldKey = 1;
+    }
     static const unsigned which[2] = {3, 5};
     FoldTime(g, &f, pictures, which, 2);
   }
@@ -2361,6 +2415,210 @@ static void FoldPart(struct gl* g, struct picture* pictures, unsigned count)
   }
 }
 #endif
+
+// ---- what goes out read as dvbridge_render_sent() says (the video analyser, 3.0.1), mode sent
+// Of a frame with nothing drawn over it: composed, the planes that the packer takes have the codes of the bytes that it
+// packs (what it does to the luma after them included), but for the bits of the metadata; and drawn at once into the
+// window, what those bytes are decoded to is the picture that is drawn where there is one, but for the chroma that two
+// pixels share.
+static double SentEotf(double e)
+{
+  const double p = pow(e > 0 ? e : 0, 1 / 78.84375);
+  return pow(fmax(p - 0.8359375, 0) / (18.8515625 - 18.6875 * p), 1 / 0.1593017578125);
+}
+static double SentOetf(double y)
+{
+  if (y <= 0)
+    return 0;
+  const double t = pow(y, 0.1593017578125);
+  return pow((0.8359375 + 18.8515625 * t) / (1 + 18.6875 * t), 78.84375);
+}
+static void SentDecode(const struct dvbridge_sent* s, double y, double cb, double cr, double out[3])
+{
+  const double c[3] = {y / 4096 - s->offset[0], cb / 4096 - s->offset[1], cr / 4096 - s->offset[2]};
+  double v[3];
+  for (int i = 0; i < 3; ++i)
+    v[i] = s->to_rgb[3 * i] * c[0] + s->to_rgb[3 * i + 1] * c[1] + s->to_rgb[3 * i + 2] * c[2];
+  if (!s->affine)
+  {
+    double l[3];
+    for (int i = 0; i < 3; ++i)
+      l[i] = SentEotf(fmin(fmax(v[i], 0), 1));
+    for (int i = 0; i < 3; ++i)
+      v[i] = SentOetf(s->lms[3 * i] * l[0] + s->lms[3 * i + 1] * l[1] + s->lms[3 * i + 2] * l[2]);
+  }
+  for (int i = 0; i < 3; ++i)
+    out[i] = fmin(fmax(v[i], 0), 1);
+}
+// the luma code of the planes as it is packed (dvbridge_brighter_code(), dvbridge_black_lift_code())
+static unsigned SentLuma(const struct dvbridge_sent* s, unsigned y)
+{
+  if (s->brighter[2] > s->brighter[1])
+    y = dvbridge_brighter_code(y, s->brighter[0], s->brighter[1], s->brighter[2]);
+  return dvbridge_black_lift_code(y, s->black[0] > 0 ? (unsigned)s->black[0] : 0, s->black_lift);
+}
+// the bytes (rows from the bottom) of a pixel of the raster, from its top
+static const uint8_t* SentBytes(const uint8_t* bytes, int x, int y)
+{
+  return bytes + ((size_t)(H - 1 - y) * W + x) * 4;
+}
+static void* SentTexture(GLuint texture, int w, int h, GLenum format, GLenum type, size_t bytes)
+{
+  void* p = malloc((size_t)w * h * bytes);
+  const GLuint fbo = FramebufferOf(texture);
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+  glPixelStorei(GL_PACK_ALIGNMENT, 1);
+  glReadPixels(0, 0, w, h, format, type, p);
+  if (type == GL_FLOAT && glGetError() == GL_INVALID_OPERATION)
+  {
+    // (a plane of 16 bits, whose samples are read as such)
+    uint16_t* words = malloc((size_t)w * h * 8);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_SHORT, words);
+    for (size_t i = 0; i < (size_t)w * h * 4; ++i)
+      ((float*)p)[i] = words[i] / 65535.0f;
+    free(words);
+  }
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glDeleteFramebuffers(1, &fbo);
+  if (fbo && glGetError() == GL_NO_ERROR)
+    return p;
+  free(p);
+  return NULL;
+}
+static void SentPart(struct gl* g, struct picture* pictures, unsigned count)
+{
+  static const struct
+  {
+    const char* name;
+    int converted, scope, lift, brighter;
+  } CASES[] = {{"whole", 0, 0, 0, 0}, {"scope", 0, 1, 0, 0}, {"lifted", 0, 1, 40, 2}, {"converted", 1, 1, 0, 0}};
+  uint8_t* packed = malloc((size_t)W * H * 4);
+  int kinds[3] = {0};
+  for (unsigned i = 0; i < count; ++i)
+    for (unsigned c = 0; c < sizeof(CASES) / sizeof(*CASES); ++c)
+    {
+      const struct dvbridge_geometry* geometry = CASES[c].scope ? &FOLD_SCOPE : &FOLD_WHOLE;
+      struct dvbridge_gl_frame b = {0}, e = {0};
+      char text[200], name[64];
+      snprintf(name, sizeof(name), "%s: %s", pictures[i].name, CASES[c].name);
+      dvbridge_renderer_reset(g->renderer);
+      dvbridge_render_use_source_transport(g->renderer, !CASES[c].converted);
+      dvbridge_render_set_black_lift(g->renderer, CASES[c].lift);
+      dvbridge_render_set_brighter(g->renderer, CASES[c].brighter);
+      dvbridge_render_set_drawn(g->renderer, 0, 0, 0);
+      int ok = Import(g, &pictures[i], &b, &e);
+      // composed
+      g_pts += 41708.0;
+      const double el = pictures[i].layered ? g_pts : NAN;
+      ok = ok && dvbridge_render_rgb(g->renderer, &b.frame, pictures[i].meta, pictures[i].bytes, g_pts, el, *geometry) &&
+           dvbridge_render_complete(g->renderer);
+      pl_tex tex = ok ? dvbridge_render_texture(g->renderer) : NULL;
+      const GLuint rgb = tex ? pl_opengl_unwrap(g->gl->gpu, tex, NULL, NULL, NULL) : 0;
+      float* picture = rgb ? SentTexture(rgb, W, H, GL_RGBA, GL_FLOAT, 16) : NULL;
+      struct dvbridge_sent s = {0};
+      const int said = ok && dvbridge_render_sent(g->renderer, &s) && !s.packed && s.raster[0] == W && s.raster[1] == H;
+      float* luma = said && s.luma ? SentTexture(s.luma, s.picture[2], s.picture[3], GL_RGBA, GL_FLOAT, 16) : NULL;
+      GLuint* rows = said && s.rows ? SentTexture(s.rows, s.picture[2] / 2, (s.picture[3] + 1) / 2, GL_RGBA_INTEGER,
+                                                  GL_UNSIGNED_INT, 16) : NULL;
+      ok = ok && picture &&
+           dvbridge_render_pack(g->renderer, g->packer, g->fbo, W, H, true, DVBRIDGE_COVER_NONE) && ReadInto(g->fbo, packed) &&
+           dvbridge_render_commit(g->renderer);
+      if (luma && rows)
+      {
+        kinds[0]++;
+        long lumas = 0, chromas = 0;
+        for (int y = 0; ok && y < H; ++y)
+          for (int x = 0; x < W; ++x)
+          {
+            const int in = x >= s.active[0] && x < s.active[2] && y >= s.active[1] && y < s.active[3];
+            const int px = x - s.picture[0], py = y - s.picture[1];
+            unsigned want = (unsigned)s.black[0], chroma = (unsigned)s.black[1 + (x & 1)];
+            if (in)
+            {
+              want = SentLuma(&s, (unsigned)(luma[((size_t)py * s.picture[2] + px) * 4] * 4096.0f + 0.5f));
+              chroma = rows[((size_t)(py / 2) * (s.picture[2] / 2) + px / 2) * 4 + (py & 1) * 2 + (x & 1)];
+            }
+            const uint8_t* q = SentBytes(packed, x, y);
+            lumas += want != ((unsigned)q[1] << 4 | (q[2] & 15u));
+            // (the metadata: the least bit of the first rows)
+            const unsigned mask = y < 16 ? ~1u : ~0u;
+            chromas += (chroma & mask) != (((unsigned)q[0] << 4 | q[2] >> 4) & mask);
+          }
+        snprintf(text, sizeof(text), "sent: %s: the planes have the codes that are packed (%ld of luma and %ld of chroma do not)", name,
+                 lumas, chromas);
+        Check(ok && !lumas && !chromas, text);
+      }
+      else
+      {
+        kinds[1] += s.rgb != 0;
+        snprintf(text, sizeof(text), "sent: %s: the picture that it is packed from (planes %u and %u%s)", name, s.luma, s.rows, luma ? ", the second not read" : "");
+        Check(ok && said && s.rgb && s.rgb == rgb && !s.luma, text);
+      }
+      // drawn at once into the window
+      dvbridge_renderer_reset(g->renderer);
+      g_pts += 41708.0;
+      const int direct = ok && dvbridge_render_packed(g->renderer, &b.frame, pictures[i].meta, pictures[i].bytes, g_pts,
+                                                      pictures[i].layered ? g_pts : NAN, *geometry, g->scanout, true) &&
+                         dvbridge_render_commit(g->renderer);
+      glFinish();
+      const int read = direct && dvbridge_render_sent(g->renderer, &s) && s.packed && ReadInto(g->fbo, packed);
+      if (direct)
+      {
+        kinds[2]++;
+        long most = 0, n = 0, histogram[2][1024] = {{0}};
+        double sum = 0;
+        for (int y = 0; read && y < H; ++y)
+          for (int x = 0; x < W; ++x)
+          {
+            const int even = x & ~1;
+            const uint8_t* q = SentBytes(packed, x, y);
+            double chroma[2], out[3];
+            for (int k = 0; k < 2; ++k)
+            {
+              const uint8_t* at = SentBytes(packed, even + k, y);
+              chroma[k] = at[0] << 4 | at[2] >> 4;
+              if (x != even && even + 2 < s.active[2])
+              {
+                at = SentBytes(packed, even + 2 + k, y);
+                chroma[k] = (chroma[k] + (at[0] << 4 | at[2] >> 4)) / 2;
+              }
+            }
+            SentDecode(&s, q[1] << 4 | (q[2] & 15), chroma[0], chroma[1], out);
+            const float* p = picture + ((size_t)y * W + x) * 4;
+            double apart = 0;
+            for (int k = 0; k < 3; ++k)
+              apart = fmax(apart, fabs(out[k] - fmin(fmax(p[k], 0), 1)) * 1023);
+            sum += apart;
+            most += apart > 4;
+            n++;
+            histogram[0][(int)(fmax(out[0], fmax(out[1], out[2])) * 1023 + 0.5)]++;
+            histogram[1][(int)(fmin(fmax(fmax(p[0], fmax(p[1], p[2])), 0), 1) * 1023 + 0.5)]++;
+          }
+        // (how far the histogram of the brightest channel went, in codes of 10 bits)
+        long ahead = 0;
+        double moved = 0;
+        for (int k = 0; k < 1024; ++k)
+        {
+          ahead += histogram[0][k] - histogram[1][k];
+          moved += labs(ahead);
+        }
+        snprintf(text, sizeof(text), "sent: %s: drawn at once, decoded: %.3f of a code from the picture, %.2f %% more than 4; its histogram %.3f of a code away",
+                 name, n ? sum / n : -1, n ? 100.0 * most / n : -1, n ? moved / n : -1);
+        // (what lifts the picture is after it)
+        Check(read && n && (CASES[c].lift || (sum / n < 1.2 && most * 100.0 / n < 4.0 && moved / n < 0.6)), text);
+      }
+      free(picture);
+      free(luma);
+      free(rows);
+      dvbridge_gl_frame_release(&e);
+      dvbridge_gl_frame_release(&b);
+    }
+  free(packed);
+  dvbridge_render_set_black_lift(g->renderer, 0);
+  dvbridge_render_set_brighter(g->renderer, 0);
+  printf("sent: %d composed in the source transport, %d converted, %d drawn at once\n", kinds[0], kinds[1], kinds[2]);
+  Check(kinds[0] >= 9 && kinds[1] >= 6 && kinds[2] >= 12, "sent: each of its three forms seen");
+}
 
 int main(int argc, char** argv)
 {
@@ -2459,6 +2717,8 @@ int main(int argc, char** argv)
       BytesPart(&g, pictures, COUNT);
     else if (!strcmp(mode, "cache"))
       CachePart(&g, pictures, COUNT);
+    else if (!strcmp(mode, "sent"))
+      SentPart(&g, pictures, COUNT);
     else if (!strcmp(mode, "cachemix"))
       CacheMixPart(&g, pictures);
     else if (!strcmp(mode, "time"))
@@ -2492,8 +2752,11 @@ int main(int argc, char** argv)
     }
 #endif
 #ifdef DVBRIDGE_RENDER_GUI_IN_PLACE_STANDARD
-    else if (!strcmp(mode, "fold"))
+    else if (!strcmp(mode, "fold") || !strcmp(mode, "foldsource"))
+    {
+      g_foldSource = !strcmp(mode, "foldsource");
       FoldPart(&g, pictures, COUNT);
+    }
 #endif
   }
   printf("libplacebo: %ld warnings and errors\n", g_messages);

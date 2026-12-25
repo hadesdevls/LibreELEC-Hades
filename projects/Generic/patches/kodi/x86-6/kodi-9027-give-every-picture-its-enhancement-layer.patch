@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:25:38 +0000
+Subject: [PATCH] [Hades][DV] Give every picture its enhancement layer
+
+Since 3.0 the two layers of profile 7 are paired by the times of the
+demuxer. The time of the enhancement picture was that time rounded, and
+the one of the base picture is cut to a whole microsecond by Kodi. The
+engine adds a layer only when both times are the same, so a layer that
+was one microsecond away was left out, and nothing said so. The same
+would happen after a join of clips with another time.
+
+A layer that has been paired takes the time of its picture. One that
+still comes with another time is told in the log, once for each video.
+---
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp         |  1 +
+ .../VideoPlayer/DVDCodecs/Video/DVPairingTime.h     | 13 +++++++++++++
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.cpp     | 11 +++++++++++
+ .../cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h |  1 +
+ 4 files changed, 26 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index 676b8ff4ef908590d79cb754f0cc6b5558e9f1de..d41084f49a7a06e43713658d6624c82b1ea90798 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -2561,6 +2561,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPairedPicture(VideoPicture* pV
+                   timed ? "the presentation times of the two tracks" : "picture order count");
+       }
+       UseLayerDVMetadata(*base, enhancement);
++      CDVPairingTime::Paired(*enhancement, base->doviSourcePts);
+       base->doviEnhancement = {enhancement, [](AVFrame* f) { av_frame_free(&f); }};
+       pVideoPicture->CopyRef(*base);
+       m_dvPending.pop_front();
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPairingTime.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPairingTime.h
+index 8d6b69725ccac95b7100fc0f42a30daba818cf9b..f4a9f53c526628868121de5eece90982e7c80784 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPairingTime.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPairingTime.h
+@@ -11,6 +11,7 @@
+ extern "C"
+ {
+ #include <libavutil/avutil.h>
++#include <libavutil/frame.h>
+ }
+ 
+ #include <algorithm>
+@@ -106,6 +107,18 @@ public:
+     return number && entry.number == number ? entry.time : AV_NOPTS_VALUE;
+   }
+ 
++  /*!
++   * \brief The enhancement picture that was found by those times goes on with the time of its base picture
++   * \param layer the enhancement picture
++   * \param picture the time that the base picture has for the renderer (VideoPicture::doviSourcePts)
++   *
++   * The bridge adds a layer only to the picture of the same time (dvbridge_render_rgb()), so that one left from
++   * another picture is never added, and it has the player's times. Those are not the times above: they are moved
++   * where the times of the stream jump, and Kodi cuts them to whole microseconds where these are rounded, so that
++   * one picture in fifty of a Matroska film was a microsecond off, and went out without its layer.
++   */
++  static void Paired(AVFrame& layer, int64_t picture) { layer.pts = picture; }
++
+   //! The decoder is flushed: a seek, whose times may be any
+   void Flush()
+   {
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 2d30cb8ae711ba72fe9efa2c62dcf47ac4ca4986..a1b9c32ed6865b218d63292fd114debdded20243 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -790,6 +790,7 @@ void CDVBridgeGLES::Reset()
+   m_prepared = m_packed = false;
+   m_direct = false;
+   m_reusedSaid = false;
++  m_layerTimeSaid = false;
+   m_sourceWhyLogged = nullptr;
+   m_refusalsCount = 0;
+   // (resetting the renderer destroys what libplacebo had cached, and it checks for errors then)
+@@ -864,6 +865,16 @@ bool CDVBridgeGLES::Prepare(const Layer& base, const Layer* enhancement,
+     {
+       bl.frame.enhancement_layer = &el.frame;
+       elPts = enhancement->pts;
++      // Hades (3.0.1): the bridge does not add a layer of another time than its picture's, and before this nothing
++      // but the count of the pictures without it said so
++      if (elPts != base.pts && !m_layerTimeSaid)
++      {
++        m_layerTimeSaid = true;
++        CLog::Log(LOGWARNING,
++                  "DVBridge: an enhancement picture came with the time {:.0f} us for a picture of {:.0f} us: it is "
++                  "not added to it (said once in a video)",
++                  elPts, base.pts);
++      }
+     }
+     else
+     {
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 2348c84b2923e68cbc8adfa52a217e5f6532aea0..92df5927e4fb47ff8d4f4cd774ec83a8b784ed1c 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -966,6 +966,7 @@ private:
+   //! Hades: a prepared frame took the picture of the frame before it (Reused()), and the log said
+   //! so in this video (Prepare(); Reset() forgets it)
+   bool m_reusedSaid = false;
++  bool m_layerTimeSaid = false; //!< Hades: that a layer came with another time than its picture, once a video
+   //! Hades: what the log said of how the mapping to the display takes the PQ curves (LogNotes())
+   int m_pqTablesSaid = 0;
+   unsigned m_guiCacheFrames = 0;

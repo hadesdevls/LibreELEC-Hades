@@ -82,12 +82,14 @@ void SourceTests()
     f.Run(20, FILM, 0.1);
     Check(f.meter.Now() == C::State::PLENTY && Near(f.meter.Arriving(), FILM, FILM * 0.02),
           "a full cache that takes only what is played: the source still gives more than enough");
+    Check(f.meter.RoomLeft(), "and what arrives is only what was asked for (3.0.1)");
     Check(Near(f.meter.Fastest(), FILM * 4.0, FILM * 0.6), "and the most it gave is remembered");
   }
   {
     Source f;
     f.Run(20, FILM * 1.1, 1.0);
     Check(f.meter.Now() == C::State::TIGHT && !f.meter.EmptyIn(), "a tenth more than the video takes is just enough");
+    Check(!f.meter.RoomLeft(), "and it is all that the source gives: no room is said (3.0.1)");
   }
   {
     Source f;
@@ -115,7 +117,7 @@ void SourceTests()
     f.s.counted = false;
     f.s.forward = -1;
     f.Run(20, FILM, 0.0);
-    Check(f.meter.Now() == C::State::UNKNOWN && !f.meter.Arriving() && !f.meter.Ahead(),
+    Check(f.meter.Now() == C::State::UNKNOWN && !f.meter.Arriving() && !f.meter.Ahead() && !f.meter.RoomLeft(),
           "nothing is said of a source that does not count");
   }
   {

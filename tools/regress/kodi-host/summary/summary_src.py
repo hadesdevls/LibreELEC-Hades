@@ -49,7 +49,7 @@ H = read('xbmc/windowing/gbm/WinSystemGbmGLESContext.h')
 S = read('xbmc/utils/PlaybackSummary.h')
 dvinfo = body(C, 'void CWinSystemGbmGLESContext::PublishDVInfo(bool force)')
 summ = body(C, 'void CWinSystemGbmGLESContext::PublishPlaybackSummary(')
-pinfo = body(C, 'void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary, std::optional<bool> visible)')
+pinfo = body(C, 'void CWinSystemGbmGLESContext::PublishPlayerInfo(')
 present = body(C, 'void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)')
 sound = body(C, 'PlayingSound ReadPlayingSound(')
 audio = read('xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp')
@@ -295,11 +295,11 @@ need(re.search(r'if \(!publishing\.values\)\n\s+\{\n\s+const bool ofSummary = '
      'has a summary')
 need(re.search(r'if \(publishing\.values \|\| !summary\)\n\s+\{\n\s+m_playerInfoShown = publishing\.values;', pinfo)
      is not None, 'a pass for the summary alone is not taken for the page (its next frame returns at once)')
-need('if (publishing.values && Speakers(channels, bed).empty()' in pinfo,
+need('if (videoPlaying && publishing.values && Speakers(channels, bed).empty()' in pinfo,
      'kodi.log on the speakers named by nothing counts 3 s of the page open, not passes of the summary')
-need(re.search(r'counted apart\. Hades: with the\n\s+// passes of the page \(or the check\), not those of the '
-               r'playback summary alone\n\s+if \(publishing\.values\)\n\s+\{\n\s+const double t', pinfo) is not None,
-     'the lost frames are sampled with the page\'s passes alone')
+need(re.search(r'if \(publishing\.values && m_lostFramesVideo == DVBRIDGE::VideoNumber\(\)\)\n\s+\{\n\s+'
+               r'const CLostFrames::Lost lost =', pinfo) is not None,
+     'the lost frames are read with the page\'s passes alone')
 need('"Playback summary: its values published in {:.1f} ms' in pinfo and 'if (summary && !publishing.values)' in pinfo,
      'kodi.log times a pass for the summary (INFO the first time and from 12 ms)')
 
