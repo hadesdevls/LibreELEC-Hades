@@ -1,0 +1,78 @@
+From 16a1824ffda5bbad7c030d7105904f615862cf44 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 06:15:29 +0000
+Subject: [PATCH] gdhcp: ask for any address soon after an unanswered
+ INIT-REBOOT
+
+connman releases its address when it stops, and asks for the same one
+when it starts again, in the INIT-REBOOT state. A server that has no
+record of a lease must stay silent then (RFC 2131, 4.3.2), and after a
+release many have none: every start waited for the 5 s of a request
+before it sent a DHCPDISCOVER, which was answered at once. On a PC with
+a cable, those 5 s were most of the wait for the network.
+
+Send a DHCPDISCOVER one second after the request that nobody answered.
+It is one more message: where it is not answered either, the client
+starts again at 5 s and sends what it sent before, when it did, for a
+network that is not ready yet. A server that does know the lease
+answers the request, and nothing changes there.
+---
+ gdhcp/client.c | 28 ++++++++++++++++++++++++++--
+ 1 file changed, 26 insertions(+), 2 deletions(-)
+
+diff --git a/gdhcp/client.c b/gdhcp/client.c
+index 1ac5dcc..a248928 100644
+--- a/gdhcp/client.c
++++ b/gdhcp/client.c
+@@ -53,6 +53,7 @@
+ #define DISCOVER_RETRIES 6
+ 
+ #define REQUEST_TIMEOUT 5
++#define REBOOT_TIMEOUT 1
+ #define REQUEST_RETRIES 3
+ 
+ typedef enum _listen_mode {
+@@ -2798,6 +2799,29 @@ static gboolean reboot_timeout(gpointer user_data)
+ 	return FALSE;
+ }
+ 
++static gboolean reboot_silent(gpointer user_data)
++{
++	GDHCPClient *dhcp_client = user_data;
++
++	/*
++	 * A server that does not know the lease stays silent (RFC 2131,
++	 * 4.3.2), and that is so at every start when the address was
++	 * released at the last stop: do not wait for the whole time of a
++	 * request before asking for any address. It is one more message:
++	 * the ones that reboot_timeout() starts go out when they did.
++	 */
++	dhcp_client->requested_ip = 0;
++	dhcp_client->state = INIT_SELECTING;
++	send_discover(dhcp_client, 0);
++
++	dhcp_client->timeout = timeout_start_seconds(dhcp_client,
++					REQUEST_TIMEOUT - REBOOT_TIMEOUT,
++					reboot_timeout,
++					dhcp_client);
++
++	return FALSE;
++}
++
+ static gboolean ipv4ll_defend_timeout(gpointer dhcp_data)
+ {
+ 	GDHCPClient *dhcp_client = dhcp_data;
+@@ -3002,8 +3026,8 @@ int g_dhcp_client_start(GDHCPClient *dhcp_client, const char *last_address)
+ 		send_request(dhcp_client);
+ 
+ 		dhcp_client->timeout = timeout_start_seconds(dhcp_client,
+-								REQUEST_TIMEOUT,
+-								reboot_timeout,
++								REBOOT_TIMEOUT,
++								reboot_silent,
+ 								dhcp_client);
+ 		return 0;
+ 	}
+-- 
+2.53.0
+

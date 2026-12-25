@@ -57,6 +57,9 @@
 #              Then what the other programs of the system bus can do to it (avahi_dbus_test.sh, with the libraries and
 #              the dbus-daemon of the image): only the daemon tells a client of the library what was found, and a group
 #              takes no more services than its limit. Without the two patches for that, exactly their 5 checks must fail
+#   dhcp      the address that connman asks for at a start (dhcp_reboot_test.sh), with the patches of the recipe: from a
+#              server that forgot the one of the last time, that kept it, that is slow, that refuses it, and that nobody
+#              hears. Without connman-9004, exactly its 2 checks must fail
 #   mountpoints udevil, with the patches of the recipe and the libraries of the image (mount_points_test.sh): twelve devices
 #              with the same label mounted at the same moment, each in a place of its own, and one after another in the
 #              places of before. Without udevil-9002, exactly the check of those at once must fail
@@ -548,6 +551,34 @@ stage_avahi() {
   rg_rm "$D"
 }
 
+stage_dhcp() {
+  local D=$RG_W/dhcp Q=packages/network/connman L ver sha tb p v
+  [ -n "${REGRESS_LE_BUILD:-}" ] || { rg_item dhcp FAILED "no build folder (REGRESS_LE_BUILD)"; return 1; }
+  ver=$(rg_pkgvar $Q PKG_VERSION); sha=$(rg_pkgvar $Q PKG_SHA256)
+  tb=$(rg_source connman "connman-$ver.tar.gz") && [ "$(sha256sum < "$tb" | cut -c1-64)" = "$sha" ] ||
+    { rg_item dhcp FAILED "no connman-$ver.tar.gz with PKG_SHA256 in REGRESS_SOURCES"; return 1; }
+  rg_le_tree "$D/tree" $Q/patches || { rg_item dhcp FAILED "no patches in the recipe"; return 1; }
+  rg_fresh "$D/src"
+  tar -xf "$tb" --strip-components=1 -C "$D/src" || { rg_item dhcp FAILED "cannot unpack $tb"; return 1; }
+  for p in "$D/tree/$Q/patches"/*.patch; do
+    patch -d "$D/src" -p1 -F0 -s -f --no-backup-if-mismatch < "$p" ||
+      { rg_item dhcp FAILED "$(basename "$p") does not apply"; return 1; }
+  done
+  cp -a "$D/src" "$D/srcbefore"
+  patch -d "$D/srcbefore" -R -p1 -F0 -s -f --no-backup-if-mismatch < "$(echo "$D/tree/$Q/patches"/connman-9004-*.patch)" ||
+    { rg_item dhcp.before FAILED "connman-9004 cannot be taken out"; return 1; }
+  # (each waits for the 35 s of a server that nobody hears: both at once)
+  L=$RG_W/logs/dhcp.log
+  rg_log "$L" bash "$HERE/dhcp_reboot_test.sh" "$D/src" "$D/out" "$REGRESS_LE_BUILD" "$SYS" &
+  rg_log "$RG_W/logs/dhcp.before.log" bash "$HERE/dhcp_reboot_test.sh" "$D/srcbefore" "$D/before" "$REGRESS_LE_BUILD" "$SYS"
+  wait $!
+  v=$(rg_pass "$L" '^PASSED: 0 failed of 5 checks$' '^FAIL: ')
+  rg_item dhcp "$(rg_say "$v")" "$(rg_rest "$v")"
+  v=$(rg_fails "$RG_W/logs/dhcp.before.log" 2 '^FAIL: ' '^FAIL: (released|deaf): ')
+  rg_item dhcp.before "$(rg_say "$v")" "$(rg_rest "$v")"
+  rg_rm "$D"
+}
+
 stage_mountpoints() {
   local D=$RG_W/mountpoints Q=packages/sysutils/udevil L ver sha tb p v
   [ -n "${REGRESS_LE_BUILD:-}" ] || { rg_item mountpoints FAILED "no build folder (REGRESS_LE_BUILD)"; return 1; }
@@ -588,4 +619,4 @@ stage_systemd() {
   [ "$(rg_say "$v")" = PASSED ]
 }
 
-rg_main "harness mkimage serial firewall autoshare sambaguest diagfilter diagstate savedstarts autorun nfsdiscovery avahi mountpoints systemd" "$@"
+rg_main "harness mkimage serial firewall autoshare sambaguest diagfilter diagstate savedstarts autorun nfsdiscovery avahi dhcp mountpoints systemd" "$@"
