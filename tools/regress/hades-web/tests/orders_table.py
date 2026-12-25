@@ -19,6 +19,7 @@ ORDERS = {
     'CHAPTER': (20, REMOTE, 'NUMBER', 'NOTHING', ''), 'VOLUME_BY': (32, GUEST, 'NUMBER', 'NOTHING', 'no more than so much a second'),
     'VOLUME_TO': (33, GUEST, 'NUMBER', 'NOTHING', 'no more than so much a second'), 'MUTE': (34, GUEST, 'NONE', 'NOTHING', ''),
     'COVER': (64, GUEST, 'NONE', 'NOTHING', ''), 'MORE': (65, GUEST, 'NONE', 'NOTHING', 'of what this phone asked for'),
+    'PAUSE_TO': (21, GUEST, 'NUMBER', 'NOTHING', ''), 'MORE_OF': (67, GUEST, 'NUMBER', 'NOTHING', 'of what this phone asked for'),
     'AUDIO_TRACK': (96, REMOTE, 'NUMBER', 'NOTHING', ''), 'SUBTITLE_TRACK': (97, REMOTE, 'NUMBER', 'NOTHING', ''),
     'AUDIO_DELAY': (98, REMOTE, 'NUMBER', 'NOTHING', ''), 'SUBTITLE_DELAY': (99, REMOTE, 'NUMBER', 'NOTHING', ''),
     'SUBTITLE_SEARCH': (100, REMOTE, 'NONE', 'NOTHING', 'one at a time'), 'SUBTITLE_TAKE': (101, REMOTE, 'NUMBER', 'NOTHING', 'one of those found'),
@@ -41,6 +42,7 @@ ORDERS = {
     'SETTINGS_FIND': (86, PICTURE, 'NONE', 'NOTHING', ''), 'PICTURE_SAFE': (87, PICTURE, 'NUMBER', 'NOTHING', ''),
     # the picture and its profiles
     'METERS': (128, PICTURE, 'NUMBER', 'NOTHING', ''), 'LOOK': (129, PICTURE, 'NUMBER', 'NOTHING', ''),
+    'LIVE': (216, PICTURE, 'NUMBER', 'NOTHING', 'one at a time'),
     'TRY': (130, PICTURE, 'NAMED', 'NOTHING', 'of the list'), 'TRY_SAVE': (131, PICTURE, 'NAMED', 'NOTHING', ''),
     'TRY_DROP': (132, PICTURE, 'NONE', 'NOTHING', ''), 'TRY_SIDE': (133, PICTURE, 'NUMBER', 'NOTHING', ''),
     'PROFILE': (134, PICTURE, 'NUMBER', 'NOTHING', ''), 'ORIGINAL': (135, PICTURE, 'NUMBER', 'NOTHING', ''),
@@ -88,4 +90,4 @@ ORDERS = {
 }
 #: all that a phone has that came with a key made on another computer (3.0): what a TV that shows nothing needs, and what
 #: it takes to bring the report whole. Whoever adds one gives it to somebody that nobody at the TV let in
-BY_KEY = ['SCREEN', 'PICTURE_SAFE', 'REPORT', 'REPORT_PART', 'MORE']
+BY_KEY = ['SCREEN', 'PICTURE_SAFE', 'REPORT', 'REPORT_PART', 'MORE', 'MORE_OF']

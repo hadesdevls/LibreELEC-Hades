@@ -12,6 +12,8 @@ const kept = (fn, otherwise) => {
   }
 };
 
+// (the texts do not wait for the rest of the page: page.js asks for them again if they do not come)
+import('./text.js').then(text => text.begin()).catch(() => {});
 try {
   await import('./page.js');
   kept(() => sessionStorage.removeItem(STORE));

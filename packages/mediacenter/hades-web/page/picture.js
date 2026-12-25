@@ -5,7 +5,7 @@
 import {el, set, fill, button, hide} from './dom.js';
 import {state} from './link.js';
 import {page, part, seg, toggle, row, note, cap} from './kit.js';
-import {analyser, screen, stage, curve, curveWords, stats} from './meters.js';
+import {analyser, screen, stage, curve, curveWords, stats, SAY_MS} from './meters.js';
 import {recent} from './light.js';
 import {views, freezer, own} from './views.js';
 import {profiles, controls, isFirst, chips, hold, saving, route, advanced, inUse} from './look.js';
@@ -20,7 +20,7 @@ import {t} from './text.js';
 function look(shell, node, told) {
   const eyes = analyser(node), view = screen({cut: true, meters: eyes});
   const bend = curve(w => w < 520 ? .74 : .56, true), words = el('p', {class: 'cap'});
-  eyes.add(bend, {show: now => set(words, {text: curveWords(now)})});
+  eyes.add(bend, {every: SAY_MS, show: now => set(words, {text: curveWords(now)})});
   const some = chips(shell), first = controls((main, here) => main && here), more = controls((main, here) => !main && here);
   const others = controls((main, here) => !here), bar = saving(() => told.now()), way = el('p', {class: 'lead'}), none = el('div');
   const beam = row({icon: 'beam', name: t('projector'), help: t('projector.short'), run: shell.projector});

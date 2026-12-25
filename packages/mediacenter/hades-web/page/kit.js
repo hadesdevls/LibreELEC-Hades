@@ -3,8 +3,8 @@
 //
 // The controls that the sections share. Each one is {node, set(...)}: what it shows is given to it with set(), and it
 // touches only what changes. What it does is given to it with run.
-import {el, set, fill, hide, button, icon, sheet, shut, say, buzz, draw, snug, snugly} from './dom.js';
-import {state, inTouch} from './link.js';
+import {el, set, fill, hide, button, icon, sheet, shut, say, buzz, draw, runs, snug, snugly} from './dom.js';
+import {state, inTouch, hurry} from './link.js';
 import {locale, t} from './text.js';
 
 export const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -52,7 +52,7 @@ export const cap = text => el('p', {class: 'cap', text});
 export function row({icon: drawn, name = '', help = '', value = '', run, go = !!run, ...more}) {
   const b = el('b', {text: name, dir: 'auto'}), small = el('small', {text: help, hidden: !help, dir: 'auto'});
   const v = el('span', {class: 'v', text: value, hidden: !value, dir: 'auto'});
-  const node = el(run ? 'button' : 'div', {class: 'row', type: run ? 'button' : null, ...more, on: run ? {click: run} : {}},
+  const node = el(run ? 'button' : 'div', {class: 'row', type: run ? 'button' : null, ...more, on: run ? {click: runs(run)} : {}},
     drawn && icon(drawn), el('span', {class: 'm'}, b, small), v, go && el('span', {class: 'go'}, icon('go')));
   return {node, set({name: n, help: h, value: w, ...rest}) {
     if (n !== undefined)
@@ -68,7 +68,7 @@ export function row({icon: drawn, name = '', help = '', value = '', run, go = !!
 export function toggle({name, help = '', run, icon: drawn}) {
   const b = el('b', {text: name, dir: 'auto'}), small = el('small', {text: help, hidden: !help, dir: 'auto'});
   const node = el('button', {type: 'button', class: 'row', role: 'switch', 'aria-checked': 'false',
-    on: {click: () => run(node.getAttribute('aria-checked') !== 'true')}},
+    on: {click: runs(() => run(node.getAttribute('aria-checked') !== 'true'))}},
   drawn && icon(drawn), el('span', {class: 'm'}, b, small), el('span', {class: 'sw'}));
   return {node, set({on, name: n = name, help: h = help, off = false}) {
     set(node, {'aria-checked': String(!!on), disabled: off});
@@ -138,7 +138,7 @@ export function radios(name, rows) {
   return node;
 }
 export const radio = ({name, help = '', on, run, ...more}) => el('button', {type: 'button', class: 'row', role: 'radio',
-  'aria-checked': String(!!on), autofocus: on, ...more, on: {click: run}},
+  'aria-checked': String(!!on), autofocus: on, ...more, on: {click: runs(run)}},
 el('span', {class: 'm'}, el('b', {text: name, dir: 'auto'}), help && el('small', {text: help, dir: 'auto'})), icon('tick'));
 
 /** A panel to choose one: options [[id, name, help]]; pick(id) */
@@ -166,15 +166,21 @@ export function last(run) {
     if (busy)
       return;
     busy = true;
-    while (waits) {
+    // (with no connection it waits here, where the last one takes the place of the one before)
+    hurry();
+    const there = async () => await inTouch(0) || (rests = Infinity) && inTouch(until - performance.now());
+    while (waits && await there()) {
       const mine = waits;
       waits = null;
-      if (await run(...mine) === 'lost' && await inTouch(until - performance.now())) {
+      if (await run(...mine) === 'lost') {
         waits ||= mine;
         rests = Infinity;
       } else if (rests)
         rests = performance.now() + 1500;
     }
+    if (waits)
+      rests = performance.now() + 1500;
+    waits = null;
     busy = false;
   };
   go.waits = () => busy || performance.now() < rests;
@@ -334,9 +340,13 @@ export function every(ms, node, run) {
     there ||= isThere();
     if (there && !isThere())
       return;
-    if (there && !node.ownerDocument.hidden && !state.lost && state.phase === 'in')
-      await run();
-    setTimeout(look, there ? ms : 50);
+    // (what goes wrong once does not end it: it is seen in the console, and it goes on)
+    try {
+      if (there && !node.ownerDocument.hidden && !state.lost && state.phase === 'in')
+        await run();
+    } finally {
+      setTimeout(look, there ? ms : 50);
+    }
   };
   look();
 }
@@ -348,13 +358,19 @@ export const INK = {paper: '#F7F6F2', ash: '#9CA1AB', light: '#FFDEB3', grid: '#
  * It is always from left to right: figures and curves are, in every language.
  */
 export function drawing(name, ratio, draw, grows = false) {
-  const canvas = el('canvas', {role: 'img', 'aria-label': name}),
-    node = el('div', {class: grows ? 'graph grows' : ratio ? 'graph' : 'graph fill', dir: 'ltr'}, canvas);
+  const canvas = el('canvas', {role: 'img', 'aria-label': name}), x = canvas.getContext('2d'), after = [];
+  const node = el('div', {class: grows ? 'graph grows' : ratio ? 'graph' : 'graph fill', dir: 'ltr'}, canvas);
+  let wide = 0, high = 0, least = 0, said = name, later = 0;
+  const measure = () => [wide, high] = [node.clientWidth, node.clientHeight];
   const paint = () => {
-    const w = node.clientWidth, own = ratio && Math.round(w * (typeof ratio === 'function' ? ratio(w) : ratio));
-    if (grows)
-      node.style.minHeight = own + 'px';
-    const h = own && !grows ? own : node.clientHeight;
+    // (its size is only read when it changes: to read it lays the page out, and this may be drawn with each picture. What
+    // is in a window of its own is not told)
+    if (!wide || node.ownerDocument !== document)
+      measure();
+    const w = wide, own = ratio && Math.round(w * (typeof ratio === 'function' ? ratio(w) : ratio));
+    if (grows && least !== own)
+      node.style.minHeight = (least = own) + 'px';
+    const h = own && !grows ? own : high;
     if (!w || !h)
       return;
     const r = Math.min(3, devicePixelRatio || 1), [cw, ch] = [Math.round(w * r), Math.round(h * r)];
@@ -364,17 +380,73 @@ export function drawing(name, ratio, draw, grows = false) {
       if (ratio && !grows)
         canvas.style.height = h + 'px';
     }
-    const x = canvas.getContext('2d');
     x.setTransform(r, 0, 0, r, 0, 0);
     x.clearRect(0, 0, w, h);
     x.font = '400 14px Jost, sans-serif';
     x.lineWidth = 1;
     x.lineJoin = 'round';
     draw(x, w, h);
+    after.forEach(run => run());
   };
-  new ResizeObserver(paint).observe(node);
+  new ResizeObserver(() => {
+    measure();
+    paint();
+  }).observe(node);
   document.fonts?.ready.then(paint);
-  return {node, canvas, paint, tell: text => set(canvas, {'aria-label': text})};
+  // (what it is, in words, for who listens: a function, or the words; once a second at most)
+  const speak = () => set(canvas, {'aria-label': typeof said === 'function' ? said() : said});
+  return {node, canvas, paint, then: run => after.push(run), tell(text) {
+    said = text;
+    if (later)
+      return;
+    speak();
+    later = setTimeout(() => {
+      later = 0;
+      speak();
+    }, 1000);
+  }};
+}
+/** A box with its corners rounded, where the browser knows how to */
+export const rounded = (x, left, top, wide, high, corners) =>
+  x.roundRect ? x.roundRect(left, top, wide, high, corners) : x.rect(left, top, wide, high);
+/**
+ * What there is under the mouse, or under a finger that rests on a drawing or goes along it, in words, with a line there.
+ * read(x, y): null, nothing; or {text, x: where the line goes up, or y: where it goes across}
+ */
+export function reads(graph, read) {
+  const tip = el('span', {class: 'tip num'}), line = el('i', {class: 'tip-line'});
+  const node = el('div', {class: 'tips', 'aria-hidden': 'true', hidden: true}, line, tip);
+  let at = null, bye = 0;
+  const show = () => {
+    const now = at && read(...at);
+    hide(node, !now);
+    if (!now)
+      return;
+    set(tip, {text: now.text});
+    set(line, {class: now.y === undefined ? 'tip-line' : 'tip-line across'});
+    line.style.transform = now.y === undefined ? `translateX(${now.x}px)` : `translateY(${now.y}px)`;
+  };
+  const move = e => {
+    clearTimeout(bye);
+    const r = graph.canvas.getBoundingClientRect();
+    // (while something is dragged over it, that says its own)
+    at = e.pointerType === 'mouse' && e.buttons ? null : [e.clientX - r.left, e.clientY - r.top];
+    show();
+  };
+  const leave = ms => {
+    clearTimeout(bye);
+    bye = setTimeout(() => {
+      at = null;
+      show();
+    }, ms);
+  };
+  graph.canvas.addEventListener('pointerdown', e => e.pointerType !== 'mouse' && move(e));
+  graph.canvas.addEventListener('pointermove', move);
+  graph.canvas.addEventListener('pointerleave', e => leave(e.pointerType === 'mouse' ? 0 : 2500));
+  graph.canvas.addEventListener('pointercancel', () => leave(0));
+  graph.node.classList.add('reads');
+  graph.node.append(node);
+  graph.then(() => at && show());
 }
 /** A line through points [[x, y]] */
 export function line(x, points, color, width, dash = []) {
@@ -386,14 +458,6 @@ export function line(x, points, color, width, dash = []) {
   x.stroke();
   x.setLineDash([]);
 }
-export function bytes(text) {
-  try {
-    return Uint8Array.from(atob(text), c => c.charCodeAt(0));
-  } catch {
-    return new Uint8Array(0);
-  }
-}
-
 /** What this phone remembers for itself; none of it is needed: a browser may keep nothing */
 export function kept(name, otherwise) {
   try {

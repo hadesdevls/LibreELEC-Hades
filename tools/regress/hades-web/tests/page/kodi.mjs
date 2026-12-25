@@ -43,8 +43,8 @@ function fitted(n, most) {
   return most <= LIMIT || n < KNEE ? Math.min(n, LIMIT) : KNEE + (LIMIT - KNEE) * Math.min(1, x * (1 + x / last ** 2) / (1 + x));
 }
 /**
- * What the analyser would say of it, order 128, with where it is at its limit (marks: what goes before the small picture,
- * WebPicture.cpp): of a film that reaches so many nits
+ * What the analyser would say of it, order 216, of a film that reaches so many nits (its graphs in base 64: page_sections.mjs
+ * sends them beside it, as WebPicture.cpp does); and where it is at its limit
  */
 export function measured(most = 1000, kind = 0) {
   const f = scene(kind), hist = new Float64Array(256), wave = new Float64Array(128 * 64), rgb = new Float64Array(3 * 128 * 64), chart = new Float64Array(4096);
@@ -83,12 +83,11 @@ export function measured(most = 1000, kind = 0) {
   };
   // (from black to the brightest that this film has: only what it has is known)
   const curve = Array.from({length: 33}, (_, i) => most * (i / 32) ** 3).map(n => [n, fitted(n, most)]);
-  const out = {g: 3, state: 'on', late: 0, out: one(all.out), in: one(all.in, {high: 0}), limit: LIMIT, small: [203, .75, 2.5],
+  const out = {state: 'on', late: 0, out: one(all.out), in: one(all.in, {high: 0}), limit: LIMIT, small: [203, .75, 2.5],
     at: [0, 127.78, 1000, 872.22, 2.3881], tvmaps: false, gpu: .11, sec: 4679.7, top: +pq(LIMIT).toFixed(4),
     marks: [0, 1, 10, 100, 203, 400, 1000].map(n => [+pq(n).toFixed(4), String(n)]), hist: bars(hist), histin: bars(histin), wave: halves(wave), rgb: halves(rgb),
     chart: halves(chart), curve, last: lastPictures(4679.7, most)};
-  const rows = [0, 65535];
-  return {told: out, marks: Buffer.concat([Buffer.from([1, ...rows.flatMap(v => [v & 255, v >> 8])]), cells])};
+  return {told: {...out, rows: [0, 1]}, cells};
 }
 /** The light of the pictures of the last 12 seconds, as HadesScopesFrames.h says it: two cuts, and a light that turns */
 export function lastPictures(end, most, long = 12, known = 7) {
@@ -315,18 +314,18 @@ export function answers(l = 0) {
     controls: [own(S.lift, 'try', true, '12'), own(S.brighter, 'profile', true, '1'), own(S.cm, 'normal', true), own(S.curve, 'set', false), own(S.light, 'normal', false),
       own(S.detail, 'normal', false), own(S.edges, 'normal', false), own(S.bands, 'normal', false), own(S.sharp, 'normal', false),
       ...FILM24.map(s => own(s, 'normal', !/scene|filmpeak/.test(s.id)))], film: {peak: 1000, w: 3840, h: 2160, r: 23.976, s: false, f: 'dv', dn: 'LG TV SSCR2'}},
-    128: measured().told,
+    216: measured().told,
     200: {sheet: guided(l).offer, corrections: ['LG C5.ccss'], reports: ['Calibration report 2026-12-23.txt'],
       codes: {from: 'https://example.org/argyll.tar.xz', size: 6622868}},
     202: {ok: true}, 204: 'LibreELEC Hades: a report\n',
     210: byHand(l), 212: {id: 800}, 213: lines(),
     142: {facts, plays: true, edid: '00ffffffffffff001e6d0100010101010122010380a05a780aee91a3544c9926'},
-    143: {p: Array.from({length: 78}, (_, i) => [i * 60, 220 + 500 * Math.abs(Math.sin(i / 7)) * (i % 9 ? .6 : 1), 14 + 30 * Math.abs(Math.sin(i / 11)), 1000, 20, i === 40 ? 2 : 0]), d: 7548},
+    143: {p: Array.from({length: 234}, (_, i) => [i * 20, 220 + 500 * Math.abs(Math.sin(i / 21)) * (i % 27 ? .6 : 1), 14 + 30 * Math.abs(Math.sin(i / 33)), 1000, 20, i === 120 ? 2 : 0]), d: 7548},
     144: {can: true, on: true, undo: true, place: 'LG TV SSCR2', own: false, others: false, lowered: 3.5, speakers: [{n: 'FL FR', pre: -3.5, bands: [['peak', 82, -4.5, 3.2, true], ['peak', 2100, 2, 1.1, true], ['high', 9000, 1.5, .7, true]],
       curve: flat(hz => bell(82, -4.5, .45)(hz) + bell(2100, 2, 1.1)(hz) + 1.5 / (1 + (9000 / hz) ** 2))}, {n: 'FC', pre: 0, bands: [], curve: flat(() => 0)}]},
     160: {there: true, checked: true, version: '3.0', time: now, zone: -new Date().getTimezoneOffset(), room: {all: 31e9, free: 21.6e9}, memory: {all: 66.5e9, free: 58.1e9}, up: 9000,
       cpu: {name: 'AMD Ryzen 9 7950X3D', use: 6, warm: 52}, gpu: {warm: 47}, net: {how: 'wifi', mbps: 866, signal: 38}, seal: {boot: 'on', seal: 'unsealed'}, crash: 0},
-    161: [`${w('LibreELEC Hades 3.0', 'LibreELEC Hades 3.0')}`, '2026-12-22 07:58:12.103 T:881    info <general>: Playback: 3840x2160 @ 23.976 Hz, Dolby Vision',
+    161: ['7', `${w('LibreELEC Hades 3.0', 'LibreELEC Hades 3.0')}`, '2026-12-22 07:58:12.103 T:881    info <general>: Playback: 3840x2160 @ 23.976 Hz, Dolby Vision',
       '2026-12-22 07:58:12.410 T:902 warning <general>: CurlFile: [lan-ip-3] did not answer in time, asked again',
       '2026-12-22 08:02:40.007 T:902   error <general>: Repository: [redacted] could not be read'].join('\n'),
     164: [{id: 'aa11', name: w('My phone', 'Mi móvil'), level: 4, used: now, me: true}, {id: 'bb22', name: w('Ana’s phone', 'Móvil de Ana'), level: 1, used: now - 7200, ends: now + 40000},

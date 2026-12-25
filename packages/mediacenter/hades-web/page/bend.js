@@ -6,8 +6,9 @@
 // player, of the scene that is on, takes its place as soon as it comes. A curve stays only if somebody saves it.
 import {el, set, fill, hide, button, sheet, shut, say, buzz} from './dom.js';
 import {state, order, pull} from './link.js';
-import {seg, pills, row, note, cap, num, some, clamp, drawing, line, named, copy, last, kept, keep, INK} from './kit.js';
-import {plane, behind} from './meters.js';
+import {seg, pills, row, note, cap, num, some, clamp, drawing, line, named, copy, last, kept, keep, reads, INK} from './kit.js';
+import {plane, behind, both, nearer, NEAR, SAY_MS} from './meters.js';
+import {inSight} from './live.js';
 import {putSetting} from './setting.js';
 import {pq, nits, through, fixedOn, along, where, guess, dark, rises, written, listed, typed, POINTS, LEAST, MOST} from './shape.js';
 import {t} from './text.js';
@@ -48,7 +49,7 @@ export function hands() {
 export function bend(have, eyes, told, ratio) {
   // mine: the one that is drawn, {id, name, fixed, peak, p}, or null, the automatic one; there: the one that the lines have
   let mine = null, there = null, taken = '', until = 0, picked = -1, gone = -1, fresh = true, whole = true, other = 0, beside = [];
-  let lines = null, scene = null, spot = null, place = null;
+  let lines = null, scene = null, spot = null, place = null, near = null, asked = 0, later = 0;
   const held = () => performance.now() < until || send.waits(), touch = () => until = performance.now() + 1500;
   const can = () => !!state.pic?.can, reach = () => lines?.peak || mine?.peak || eyes.now()?.limit || 1000;
   const wholeNow = () => whole && !!lines || !!mine?.fixed;
@@ -61,10 +62,11 @@ export function bend(have, eyes, told, ratio) {
   const greys = Array.from({length: 193}, (_, i) => i / 192);
   const graph = drawing(t('curve'), ratio, (x, w, h) => {
     const all = wholeNow(), peak = reach(), far = mine?.p.at(-1)?.[0] || 0;
-    const most = [1000, 4000, 10000].find(n => n >= Math.max(lines?.most || 0, other, far)) || MOST;
-    place = plane(x, w, h, {least: .01, inMost: most, outMost: all ? peak * 1.3 : most, limit: all ? peak : 0, histogram: scene,
-      left: all ? '' : t('hand.asif')});
-    const {b, X, Y} = place, first = pq(.01), last = pq(most), at = greys.map(v => first + (last - first) * v);
+    const black = near?.on(), least = black ? NEAR.least : .01;
+    const most = black ? NEAR.inMost : [1000, 4000, 10000].find(n => n >= Math.max(lines?.most || 0, other, far)) || MOST;
+    place = plane(x, w, h, {least, inMost: most, outMost: black ? NEAR.outMost : all ? peak * 1.3 : most, limit: all ? peak : 0,
+      histogram: scene, left: all ? '' : t('hand.asif')});
+    const {b, X, Y} = place, first = pq(least), last = pq(most), at = greys.map(v => first + (last - first) * v);
     const draw = (f, ink, thick, dash) => line(x, at.map(v => [X(nits(v)), clamp(Y(f(v)), b.t, b.b)]), ink, thick, dash);
     if (all && lines)
       draw(v => nits(along(lines.auto, v)), '#ffffff80', 1.5, [2, 5]);
@@ -76,7 +78,7 @@ export function bend(have, eyes, told, ratio) {
       lines?.beside.forEach((one, i) => one.length && draw(v => nits(along(one, v)), BESIDE[i], 2, [[5, 4], [2, 3]][i]));
     const mineLine = now(), f = mine && !empty() ? through(mine) : null;
     draw(all ? v => mineLine ? nits(along(mineLine, v)) : nits(fixedOn(mine, pq(peak))(v)) : v => f ? nits(f(v)) : nits(v), INK.paper, 2.8, []);
-    if (spot && film(spot.light) !== null) {
+    if (spot && film(spot.light) !== null && film(spot.light) <= most) {
       const from = film(spot.light);
       line(x, [[X(from), b.t], [X(from), b.b]], INK.light, 1.5, [4, 4]);
       x.beginPath();
@@ -97,6 +99,14 @@ export function bend(have, eyes, told, ratio) {
   const layer = el('div', {class: 'dots'});
   graph.node.append(layer);
   graph.node.classList.add('bend');
+  near = nearer(graph);
+  reads(graph, x => {
+    if (!place || x < place.b.l || x > place.b.r)
+      return null;
+    const light = place.nitsX(x), f = !wholeNow() && mine && !empty() ? through(mine) : null;
+    // (as if the film had another light: it says so in the drawing)
+    return {x, text: wholeNow() ? both(light, shows(light) ?? -1) : `${both(light, -1)} → ${some(f ? nits(f(pq(light))) : light)} nits`};
+  });
   const dots = all => {
     const p = mine?.p || [];
     while (layer.children.length > p.length)
@@ -105,6 +115,7 @@ export function bend(have, eyes, told, ratio) {
       layer.append(dot(layer.children.length));
     p.forEach(([from, to], i) => {
       const one = layer.children[i], shown = height([from, to]);
+      hide(one, from > NEAR.inMost && near.on()); // (out of what is looked at)
       one.style.left = place.X(from) + 'px';
       one.style.top = clamp(place.Y(shown), place.b.t, place.b.b) + 'px';
       set(one, {class: i === gone ? 'dot out' : i === picked ? 'dot on' : 'dot', 'aria-label': t('hand.point', {n: i + 1, all: p.length}),
@@ -301,9 +312,17 @@ export function bend(have, eyes, told, ratio) {
       tellMore();
     }
   });
-  eyes.add({wants: () => 1, show(next) {
+  eyes.add({wants: () => inSight(graph.node) ? 1 : null, show(next) {
     scene = behind(next);
-    ask();
+    graph.paint();
+    // (the lines are worked out by the thread of the player that draws the film: not with each picture)
+    // (and the last one of a scene gets its own also where nothing comes after it, as in a pause)
+    later ||= setTimeout(() => {
+      later = 0;
+      asked = performance.now();
+      if (graph.node.isConnected)
+        ask();
+    }, Math.max(0, asked + SAY_MS - performance.now()));
   }});
 
   // ---- which one

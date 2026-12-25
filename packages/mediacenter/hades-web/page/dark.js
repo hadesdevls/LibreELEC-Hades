@@ -8,6 +8,7 @@ import {el, button, over, shut, buzz} from './dom.js';
 import {state, watch} from './link.js';
 import {act} from './act.js';
 import {press, ring, tell, louder, volumeWord, focusWords} from './remote.js';
+import {isWhole} from './whole.js';
 import {t} from './text.js';
 
 const STRETCH = 64, FIRST = 38, HOLD_MS = 650, TAP_MS = 350, VOLUME = 28;
@@ -33,13 +34,14 @@ export function dark() {
   const color = document.querySelector('meta[name=theme-color]'), before = color.content;
   color.content = '#000000';
   // (without the bars of the browser, where it can: they are the brightest thing left)
-  const full = document.documentElement.requestFullscreen?.({navigationUI: 'hide'});
+  const already = isWhole();
+  const full = already ? null : document.documentElement.requestFullscreen?.({navigationUI: 'hide'});
   full?.catch(() => {});
   over(node, () => {
     clearTimeout(dim);
     color.content = before;
     word = () => {};
-    if (document.fullscreenElement)
+    if (document.fullscreenElement && !already)
       document.exitFullscreen().catch(() => {});
   });
   focused = focusWords().big;

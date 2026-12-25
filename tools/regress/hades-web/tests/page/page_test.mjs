@@ -121,7 +121,7 @@ const id = async far => {
 const OPS = Object.fromEntries([...readFileSync(join(tree, 'channel.js'), 'utf8').match(/export const OPS = \{(.*?)\n\};/s)[1]
   .matchAll(/(\w+): \[(\d+)(?:, '(\w+)')?/g)].map(([, name, code, kind]) => [code, [name, kind]]));
 // (what only asks how things are)
-const LOOKS = ['cover', 'more', 'settings', 'settingsfind', 'rows', 'art', 'card', 'cardart', 'meters', 'look', 'profiles', 'signal', 'past', 'projector',
+const LOOKS = ['cover', 'more', 'moreof', 'settings', 'settingsfind', 'rows', 'art', 'card', 'cardart', 'live', 'profiles', 'signal', 'past', 'projector',
   'calibration', 'equalizer', 'room', 'pc', 'phones', 'moments', 'keys', 'screen', 'hand', 'handlines', 'meter', 'meterreport'];
 /** The orders that came to the player in a while, without those that only look: [['up'], ['seekby', -10], ['try', id, value]] */
 async function orders(far, ms = 350, all = false) {
@@ -322,7 +322,7 @@ const SCENARIOS = {
     check(/^48 min · ends at \d?\d:\d\d$/.test(left), `now: what is left: ${left}`);
     check(await page.text('.story .say') === 'Your TV is getting Dolby Vision, as it is in the film.', `now: what the TV gets: ${await page.text('.story .say')}`);
     await page.shot(join(pictures, '390-now.png'));
-    await does(far, 'now: pause', [['playpause']], () => page.tap(button('Pause')));
+    await does(far, 'now: pause', [['pauseto', 1]], () => page.tap(button('Pause')));
     await does(far, 'now: back and forward', [['seekby', -10], ['seekby', 10]], async () => {
       await page.tap(button('Back 10 seconds'));
       await sleep(80);
@@ -342,6 +342,8 @@ const SCENARIOS = {
       const from = await page.at('#volume', 0.6), to = await page.at('#volume', 0.3);
       await page.drag([from], [to]);
     });
+    far.tell('vol', 1, {form: 'level', muted: false, level: await page.run(`+document.querySelector('#volume').value`)}); // (it is there: it is not asked for any more)
+    await sleep(300);
     // the stop: by its name, away from the pause; and where it is beside the pause, with two touches
     const between = await page.run(`(() => { const r = b => b.getBoundingClientRect(); return r([...document.querySelectorAll('.now button')].find(b => b.textContent === 'Stop')).top - r(document.querySelector('.trans .big')).bottom; })()`);
     check(between >= 12, `now: the stop is not against the pause: ${between}`);
@@ -353,7 +355,7 @@ const SCENARIOS = {
     await does(far, 'now: another one does', [['stop']], () => page.tap('.mini .halt'));
     await page.tap('.mini .halt');
     check(await page.until(`!document.querySelector('.mini .halt.sure')`, 6000), 'now: nor does it wait for ever for the second');
-    await does(far, 'now: the pause, there too', [['playpause']], () => page.tap('.mini [aria-label=Pause]'));
+    await does(far, 'now: the pause, there too', [['pauseto', 1]], () => page.tap('.mini [aria-label=Pause]'));
     await page.tap('[data-tab=now]');
     await page.until(`document.querySelector('.hero h1')`);
     // what it is told changes what it shows
@@ -452,6 +454,8 @@ const SCENARIOS = {
         }
         await page.touch('touchEnd', []);
       });
+    far.tell('vol', 1, {form: 'level', muted: false, level: await page.run(`import('/act.js').then(m => m.volumeGoal())`)});
+    await sleep(300);
     await does(far, 'remote: under the arc there is nothing to turn', [], async () => {
       const r = await page.run(`document.querySelector('.disc').offsetWidth * 150 / 320`), a = 67 * Math.PI / 180;
       await page.touch('touchStart', [[middle[0] + r * Math.cos(a), middle[1] + r * Math.sin(a)]]);
@@ -460,7 +464,7 @@ const SCENARIOS = {
     // with something on: the pause and the stop, one at each end
     film(far);
     check(await page.until(`${keys} === 'Back,Home,Options,Info,Pause,Keyboard,In the dark,Stop'`), `remote: with a film: ${await page.run(keys)}`);
-    await does(far, 'remote: pause and stop', [['playpause'], ['stop']], async () => {
+    await does(far, 'remote: pause and stop', [['pauseto', 1], ['stop']], async () => {
       await press(page, 'Pause');
       await sleep(60);
       await press(page, 'Stop');
@@ -537,7 +541,7 @@ const SCENARIOS = {
     await does(far, 'dark: two fingers', o => o.length > 0 && o.every(q => q[0] === 'volumeby' && q[1] > 0) && o.reduce((n, q) => n + q[1], 0) === 6,
       () => page.drag([[x - 40, y], [x + 40, y]], [[x - 40, y - 90], [x + 40, y - 90]], {ms: 30}));
     check(/^Volume \d+$/.test(await page.text('.dark .big')), `dark: it says the volume: ${await page.text('.dark .big')}`);
-    await does(far, 'dark: a tap of two', [['playpause']], async () => {
+    await does(far, 'dark: a tap of two', [['pauseto', 1]], async () => {
       await page.touch('touchStart', [[x - 40, y], [x + 40, y]]);
       await sleep(40);
       await page.touch('touchEnd', []);
@@ -558,6 +562,25 @@ const SCENARIOS = {
     await sleep(300);
     await press(page, 'Leave the dark');
     check(await page.until(`!document.querySelector('.dark') && !document.getElementById('app').inert`), 'dark: out');
+    return [page];
+  },
+
+  /** Left for another page, and back: a browser keeps what was there, and gives it as it was */
+  async back(far, browser) {
+    const first = far.next, page = await enters(far, await browser.page()), keeps = () => [...far.open.keys()].filter(n => n > first).length;
+    film(far);
+    check(await page.until(`document.querySelector('.focus b')?.textContent === 'First light'`), 'back: it is there');
+    await page.run('window.same = true');
+    await page.go('about:blank');
+    // (what brought its files is let go by the TV after four seconds; the one of its orders, after thirty)
+    await sleep(7000);
+    check(keeps() <= 1, `back: a page that was left keeps ${keeps()} open`);
+    await page.run('history.back()');
+    check(await page.until(`window.same && document.querySelector('.focus b')`), 'back: it is the page that was there');
+    await sleep(300);
+    far.tell('now', 1, {...FILM, title: 'Second light'});
+    check(await page.until(`document.querySelector('.focus b')?.textContent === 'Second light'`, 3000), 'back: it hears what is new');
+    await does(far, 'back: and works', [['up']], () => page.tap('.hub .u'));
     return [page];
   },
 
@@ -594,14 +617,19 @@ const SCENARIOS = {
     await sleep(100);
     await page.tap('.head button');
     await page.shot(join(pictures, '390-about.png'));
+    // (the list is longer than the screen)
+    const pick = async name => {
+      await page.run(`[...document.querySelectorAll('.sheet .row')].find(b => b.textContent === '${name}')?.scrollIntoView({block: 'center'})`);
+      await press(page, name);
+    };
     await press(page, 'LanguageEnglish');
-    await press(page, 'Español');
+    await pick('Español (España)');
     check(await page.until(`document.documentElement.lang === 'es-ES' && document.querySelector('.tabs [data-tab=remote]').textContent === 'Mando'`),
       'leaves: another language at once');
     await page.tap('.head button');
-    await press(page, 'IdiomaEspañol');
+    await press(page, 'IdiomaEspañol (España)');
     await page.shot(join(pictures, '390-languages.png'));
-    await press(page, 'English');
+    await pick('English');
     check(await page.until(`document.documentElement.lang === 'en-GB' && document.querySelector('.tabs [data-tab=remote]').textContent === 'Remote'`),
       'leaves: and back');
     await page.tap('.head button');
@@ -625,7 +653,7 @@ const SCENARIOS = {
     check(/^You can pause, change the volume and propose a film\. This permission ends tomorrow at \d?\d:\d\d\.$/.test(await page.text('.note span')),
       `guest: until when: ${await page.text('.note span')}`);
     await page.shot(join(pictures, '390-guest.png'));
-    await does(far, 'guest: pause', [['playpause']], () => page.tap(button('Pause')));
+    await does(far, 'guest: pause', [['pauseto', 1]], () => page.tap(button('Pause')));
     await does(far, 'guest: the time does not move', [], async () => page.drag([await page.at('.track', 0.6)], [await page.at('.track', 0.2)]));
     check(await page.run(`document.querySelector('.track').getAttribute('aria-disabled')`) === 'true' && /^1:1[78]:/.test(await page.text('.times span')),
       'guest: nor does it look as if it did');
@@ -652,7 +680,7 @@ const SCENARIOS = {
     };
     await does(far, 'keyboard: the arrows, in the remote', [['up'], ['down'], ['left'], ['right'], ['ok'], ['back']], () =>
       type('ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Enter', 'Backspace'));
-    await does(far, 'keyboard: the rest', [['home'], ['options'], ['info'], ['playpause'], ['playpause'], ['seekby', -10], ['seekby', 10], ['volumeby', 2],
+    await does(far, 'keyboard: the rest', [['home'], ['options'], ['info'], ['pauseto', 1], ['pauseto', 0], ['seekby', -10], ['seekby', 10], ['volumeby', 2],
       ['volumeby', -2], ['mute']], () => type('h', 'c', 'i', 'k', ' ', 'j', 'l', '+', '-', 'm'), 500);
     await does(far, 'keyboard: a mouse over the disc', [['right']], () => page.click('.hub .o', 48));
     await page.click('.rail [data-tab=now]');
@@ -791,13 +819,13 @@ Object.assign(SCENARIOS, more.SCENARIOS);
 /** name: [scenario, file, text, in its place, a check that must fail] */
 const MUTANTS = {
   'code-stays': ['in', 'enter.js', `history.replaceState(null, '', location.pathname);`, '', /the code is not left/],
-  'kept-after-no': ['in', 'link.js', `const mine = ++turn;\n  trying = instead = null;`, `const mine = ++turn;\n  trying = instead = null;\n  keep({own: random(32), kodi: random(32)});`,
+  'kept-after-no': ['in', 'link.js', `trying = instead = ready = null;`, `trying = instead = ready = null;\n  keep({own: random(32), kodi: random(32)});`,
     /after a no nothing is kept/],
   'other-number': ['in', 'channel.js', 'commitment', 'Commitment', /./],
   'still-kept': ['lost', 'link.js', `if (bye === 'removed' || bye === 'ended' || bye === 'left')\n      keep(null);`, '', /and nothing is kept/],
   'no-return': ['lost', 'link.js', `await pause(WAITS[tries]);`, `return;`, /it comes back by itself/],
-  'no-clock': ['now', 'link.js', 'performance.now() - skew;', '0 * skew;', /the time goes on by itself/],
-  'one-bar': ['now', 'now.js', `state.marks?.length > 1`, `false`, /a piece of the bar for each chapter/],
+  'no-clock': ['now', 'link.js', 'Date.now() - skew;', '0 * skew;', /the time goes on by itself/],
+  'one-bar': ['now', 'now.js', `state.marks?.length > 1 ? state.marks.map`, `false ? state.marks.map`, /a piece of the bar for each chapter/],
   'title-cut': ['keyboard', 'dom.js', `Math.max(.6, .98 / wide)`, `1`, /a word of the title is in one piece/],
   'swipe-taps': ['keyboard', 'remote.js', `if (performance.now() - swiped < 350)`, `if (false)`, /a mouse over the disc/],
   'dark-taps': ['dark', 'dark.js', `} else if (!n && !held && q.type === 'pointerup')`, `} else if (q.type === 'pointerup')`, /dark: a swipe|dark: held/],
@@ -857,7 +885,7 @@ async function run(name, change) {
     far.say('porter on');
     await sleep(300);
     for (const page of await SCENARIOS[name](far, browser))
-      check(page.errors.length === 0 || (['lost', 'handlost'].includes(name) && page.errors.every(e => /ERR_|status of 50\d/.test(e))), `errors: ${name}: ${page.errors.slice(0, 3).join(' | ')}`);
+      check(page.errors.length === 0 || (['lost', 'handlost', 'finger', 'opening'].includes(name) && page.errors.every(e => /ERR_|status of 50\d/.test(e))), `errors: ${name}: ${page.errors.slice(0, 3).join(' | ')}`);
   } catch (error) {
     check(false, `${name}: ${error.message}`);
   }

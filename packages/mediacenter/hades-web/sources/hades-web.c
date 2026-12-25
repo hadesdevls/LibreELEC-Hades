@@ -56,8 +56,9 @@
 #define RESCUE_SOCKET "/run/hades-web/rescue.sock" /* who answers while the player does not */
 #define KEY_SOCKET "/run/hades-key/rescue.sock" /* ... and who answers a phone that comes with a key, never the player */
 #define PAGE_FOLDER "/usr/share/hades-web"
-/* A browser opens up to six at once. Several share an address: two windows of a phone, the phones behind a router of
-   the house. So an address may have those of four browsers, and never more than half of them all. */
+/* A browser opens up to six at once to bring the page, and one or two more for what a page listens to and what a finger
+   asks for; the page keeps three. Several share an address: two windows of a phone, the phones behind a router of the
+   house. So an address may have those of four browsers, one of which begins, and never more than half of them all. */
 #define MOST_CONNECTIONS 48
 #define MOST_OF_AN_ADDRESS 24
 #define MOST_BODY (40 * 1024) /* a piece of a file that a phone sends, closed (Orders.h) */
@@ -68,6 +69,9 @@
 /* ... and however little by little it comes, or what is given is taken: one letter now and then would keep a place of
    those above for ever */
 #define SECONDS_FOR_THE_WHOLE 30
+/* ... with nothing asked, after a file: a page is brought by six, and has no use for them afterwards. And after a stream,
+   that ends because its page does */
+#define SECONDS_AFTER_A_FILE 4
 #define SECONDS_TO_TAKE_IT 60
 #define SECONDS_WITH_NOBODY 300
 /* A player that stands still, all of it, can still have a line open to it, and does not read it: who answers in its place
@@ -134,6 +138,7 @@ struct seat
   struct seat* next;
   int fd;
   int64_t until; /* 0: it waits for the player, or listens */
+  int64_t idle; /* ... and that of one that brought a file or a stream, until something else is asked on it; 0: it did not */
 };
 static struct seat* g_seats;
 static char g_aFile; /* what the state of a connection says where a file is asked for: that has no request of these */
@@ -177,6 +182,7 @@ static const char* type_of(const char* name)
   static const char* const TYPES[][2] = {
       {".html", "text/html; charset=utf-8"}, {".css", "text/css; charset=utf-8"}, {".js", "text/javascript; charset=utf-8"},
       {".json", "application/json"},         {".svg", "image/svg+xml"},           {".ttf", "font/ttf"},
+      {".png", "image/png"},
   };
   const char* end = strrchr(name, '.');
   for (size_t i = 0; end && i < sizeof(TYPES) / sizeof(TYPES[0]); ++i)
@@ -386,6 +392,15 @@ static void give_time(struct MHD_Connection* connection, int seconds)
     seat->until = seconds ? now_ms() + seconds * 1000 : 0;
 }
 
+/* ... and how long it stays if nothing is asked on it, which is never more than that; 0: no less */
+static void give_rest(struct MHD_Connection* connection, int seconds)
+{
+  const union MHD_ConnectionInfo* about = MHD_get_connection_info(connection, MHD_CONNECTION_INFO_SOCKET_CONTEXT);
+  struct seat* seat = about ? about->socket_context : NULL;
+  if (seat)
+    seat->idle = seconds ? now_ms() + seconds * 1000 : 0;
+}
+
 /* What a browser sends, as it comes: false when it is more than this kind may have */
 static bool take(struct request* r, const char* data, size_t size)
 {
@@ -490,7 +505,7 @@ static enum MHD_Result answer(struct MHD_Connection* connection, unsigned int st
   static const char* const HEADERS[][2] = {
       /* the page runs its own files and no other, talks to this address only, and is in no other page */
       {"Content-Security-Policy",
-       "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob:; connect-src 'self'; "
+       "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; "
        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'"},
       {"X-Content-Type-Options", "nosniff"},
       {"X-Frame-Options", "DENY"},
@@ -706,6 +721,7 @@ static enum MHD_Result handle(void* cls, struct MHD_Connection* connection, cons
     return MHD_YES;
   }
 
+  give_rest(connection, 0);
   /* (each call may write over what the one before gave) */
   const union MHD_ConnectionInfo* about = MHD_get_connection_info(connection, MHD_CONNECTION_INFO_CONNECTION_FD);
   const int fd = about ? about->connect_fd : -1;
@@ -754,6 +770,7 @@ static void completed(void* cls, struct MHD_Connection* connection, void** state
   (void)why;
   give_time(connection, SECONDS_FOR_THE_WHOLE); /* (for the next one) */
   struct request* r = *state == &g_aFile ? NULL : *state;
+  give_rest(connection, *state == &g_aFile || (r && r->kind == STREAM) ? SECONDS_AFTER_A_FILE : 0);
   *state = NULL;
   if (!r)
     return;
@@ -842,13 +859,16 @@ static int64_t cut_slow(void)
   const int64_t now = now_ms();
   int64_t next = SECONDS_TO_TAKE_IT * 1000;
   for (struct seat* s = g_seats; s; s = s->next)
-    if (s->until && s->until <= now)
+  {
+    const int64_t end = s->idle && s->idle < s->until ? s->idle : s->until;
+    if (end && end <= now)
     {
       shutdown(s->fd, SHUT_RDWR); /* (the library sees it as one that the browser closed) */
-      s->until = 0;
+      s->until = s->idle = 0;
     }
-    else if (s->until && s->until - now < next)
-      next = s->until - now;
+    else if (end && end - now < next)
+      next = end - now;
+  }
   return next;
 }
 

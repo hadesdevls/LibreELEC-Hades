@@ -6,6 +6,7 @@
 # phone is told; messages played back, changed, cut, out of order; every order there is, with each permission; what is
 # long and files; the keys for home automation; a phone taken off; the end of a permission.
 # Usage: channel_test.py <phone_stand_in> <work folder>. "FAIL: ..." for each check that fails; "PASSED: 0 failed".
+import json
 import os
 import struct
 import sys
@@ -264,6 +265,22 @@ open(os.path.join(work, 'cover'), 'wb').write(os.urandom(40000))
 kodi.do('cover ' + os.path.join(work, 'cover'))
 check(bea.order('cover') == open(os.path.join(work, 'cover'), 'rb').read(), 'orders: the picture of what plays')
 
+# (a page that only shows something is not somebody who does something: the TV is not looked at more often for it)
+def looks(op, for_=2.5):
+    first, end = int(kodi.ask('looked', 'looked')), time.monotonic() + for_
+    while time.monotonic() < end:
+        if op:
+            bea.order(op)
+        time.sleep(.05)
+    return int(kodi.ask('looked', 'looked')) - first
+
+
+time.sleep(5.2)
+calm = [looks(None), looks('cover')]
+check(calm[1] <= calm[0] + 1, 'orders: the TV is looked at %d times while a page looks, and %d while it does not' % (calm[1], calm[0]))
+check(looks('mute') > 2 * calm[0] + 2, 'orders: and more often while a finger does something')
+kodi.lines[:] = []
+
 # at once
 kodi.do('hold')
 boxes = [ana.seal(5, ana.message('up')) for i in range(6)]
@@ -465,9 +482,9 @@ refused('unknown', 'off: its hello after it left', leaves.hello)
 # (what each one needs, written again from the design and not read from Orders.h: who sees, who uses, who changes the
 # picture and the sound, who administers)
 NEEDS = {}
-for level, codes in ((1, (16, 32, 33, 34, 64, 65, 112, 113, 114, 117, 121, 123)),
+for level, codes in ((1, (16, 21, 32, 33, 34, 64, 65, 67, 112, 113, 114, 117, 121, 123)),
                      (2, (*range(1, 10), 17, 18, 19, 20, 48, 49, *range(96, 102), 103, 104, 115, 116, 118, 119, 120, 122, 187, 189, 192, 215)),
-                     (3, (66, *range(80, 88), 102, *range(128, 157), *range(168, 181), 188, 190, 191, *range(200, 205), *range(210, 215))),
+                     (3, (66, *range(80, 88), 102, *range(128, 157), *range(168, 181), 188, 190, 191, *range(200, 205), *range(210, 215), 216)),
                      (4, (105, *range(160, 168), 184, 185, 186, 193))):
     NEEDS.update(dict.fromkeys(codes, level))
 rest()
@@ -489,7 +506,7 @@ for level, p in those.items():
         good = said == 'form' if least is None else said == 'level' if least > level else said not in ('level', 'form', 'busy')
         if not good:
             wrong.append((code, said))
-        if least and least <= level and code not in (65, 66):
+        if least and least <= level and code not in (65, 66, 67):
             want.append(code)
     check(not wrong, 'table: with level %d: %s' % (level, wrong))
     got = [int(x.split()[1]) for x in reached(kodi)]
@@ -545,14 +562,105 @@ kodi.do('data ' + os.path.join(work, 'data'))
 check(picture.order(80, ('system.hdr', '')) == long, 'long: what does not go in one packet')
 check(picture.order('more') == 'nothing', 'long: more of what is whole')
 first = picture.order(80, ('system.hdr', ''), whole=False)
-check(picture.order(137) == long and picture.order('more') == 'nothing', 'long: another one leaves the one before')
-check(len(first) < 65536 and those[1].order('more') == 'nothing', 'long: of another phone')
+n, other = picture.n - 1, picture.order(137, whole=False)
+check(other == first, 'long: another one meanwhile')
+# (each by the number of its order: two of them on their way at once)
+both = {n: first, picture.n - 1: other}
+for i in range(2):
+    for of in both:
+        both[of] += picture.order('moreof', of, whole=False)
+check(all(long.startswith(got) and len(got) > 180000 for got in both.values()), 'long: two at once, each its own: %s' % [len(got) for got in both.values()])
+for of in both:
+    while len(both[of]) < len(long) and (got := picture.order('moreof', of, whole=False)) != 'nothing':
+        both[of] += got
+check(all(got == long for got in both.values()) and picture.order('moreof', n) == picture.order('more') == 'nothing', 'long: both, whole, and nothing is left')
+check(len(first) < 65536 and those[1].order('more') == those[1].order('moreof', n) == 'nothing', 'long: of another phone')
 open(os.path.join(work, 'data'), 'wb').write(bytes((4 << 20) + 1))
 kodi.do('data ' + os.path.join(work, 'data'))
 check(picture.order(137) == 'done', 'long: more than 4 MB is not given')
 open(os.path.join(work, 'data'), 'wb').write(b'')
 kodi.do('data ' + os.path.join(work, 'data'))
 kodi.lines[:] = []
+
+# ------------------------------------------------------------------------------- the analyser as it goes
+def live(got):
+    """What there is in an answer: what is said, and the bytes under their names"""
+    size = struct.unpack('<I', got[:4])[0]
+    said, at, parts = json.loads(got[4:4 + size]), 4 + size, {}
+    for name, count in said['with']:
+        parts[name] = got[at:at + count]
+        at += count
+    assert at == len(got), 'cut short'
+    return said, parts
+
+
+def ask(has=0, graphs=0, picture_=True, limits=False):
+    return graphs | picture_ << 8 | limits << 9 | has << 10
+
+
+def whole(p, answer, n):
+    """An answer that was waited for apart, with all that did not go in one packet"""
+    p.more = False
+    all_ = p.result(answer[1], n)
+    while p.more:
+        all_ += p.order('moreof', n, whole=False)
+    return all_
+
+
+began = time.monotonic()
+check(picture.order('live', ask()) == 'nothing' and .4 < time.monotonic() - began < 1.5, 'live: with no video it is not known yet, after a while')
+seen = {'look': os.urandom(90000), 'cells': os.urandom(2304), 'hist': os.urandom(256), 'chart': os.urandom(2048)}
+for name, data in seen.items():
+    open(os.path.join(work, name), 'wb').write(data)
+    kodi.do('give 216.%s data %s' % (name, os.path.join(work, name)))
+open(os.path.join(work, 'said'), 'w').write('{"state":"on","n":"@G"}')
+kodi.do('give 216 data ' + os.path.join(work, 'said'))
+for name in ('hist', 'chart'):
+    kodi.do('give 216.%s data %s' % (name, os.path.join(work, name)))
+kodi.do('seen 7')
+said, parts = live(picture.order('live', ask()))
+check(said['g'] == said['n'] == 7 and said['state'] == 'on' and parts == {'look': seen['look']}, 'live: its picture and nothing else: %s, %s' % (said, list(parts)))
+said, parts = live(picture.order('live', ask(0, 1 | 4, True, True)))
+check(parts == seen, 'live: all of it, of one moment, in one answer: %s' % list(parts))
+said, parts = live(picture.order('live', ask(0, 4, False)))
+check(parts == {'chart': seen['chart']}, 'live: a graph without the picture: %s' % list(parts))
+began = time.monotonic()
+check(picture.order('live', ask(7)) == 'nothing' and .4 < time.monotonic() - began < 1.5, 'live: nothing new: it says so after a while: %.2f' % (time.monotonic() - began))
+# held until there is something new, and given then
+waits = line.send(1, picture.seal(5, picture.message('live', ask(7))))
+time.sleep(.15)
+began = time.monotonic()
+kodi.do('seen 8')
+got = line.take(waits)
+said, parts = live(whole(picture, got, picture.n - 1))
+check(got[2] - began < .1 and said['g'] == 8 and said['held'] >= 100, 'live: as soon as there is something new: %.3f, %s' % (got[2] - began, said))
+# one of them at a time, and it is not of those that an order of a finger waits behind
+old, n = line.send(1, picture.seal(5, picture.message('live', ask(8)))), picture.n - 1
+time.sleep(.05)
+kodi.do('hold')
+exchanges = [line.send(1, picture.seal(5, picture.message('up'))) for i in range(4)]
+time.sleep(.05)
+kodi.do('free')
+got = [picture.result(line.take(e)[1], picture.n - 4 + i) for i, e in enumerate(exchanges)]
+check(got == ['done'] * 4, 'live: it is not one of the four that may wait: %s' % got)
+new = line.send(1, picture.seal(5, picture.message('live', ask(8, 1))))
+got = line.take(old, .3)
+check(got and picture.result(got[1], n) == 'nothing', 'live: another one ends the one before')
+began = time.monotonic()
+check(picture.order('up') == 'done' and time.monotonic() - began < .1 and not line.got.get(new), 'live: an order meanwhile does not wait for it')
+kodi.do('seen 9')
+said, parts = live(whole(picture, line.take(new), picture.n - 2))
+check(said['g'] == 9 and parts == {'hist': seen['hist'], 'look': seen['look']}, 'live: and the new one is answered: %s' % said)
+# (its numbers go round: what the page has is known for one of them all the same)
+kodi.do('seen %d' % ((1 << 21) + 5))
+said, parts = live(picture.order('live', ask(9)))
+check(said['g'] == 6 and picture.order('live', ask(6)) == 'nothing', 'live: once its numbers begin again: %s' % said)
+open(os.path.join(work, 'said'), 'w').write('{"state":"none"}')
+kodi.do('give 216 data ' + os.path.join(work, 'said'))
+said, parts = live(picture.order('live', ask(6)))
+check(said['state'] == 'none' and not parts, 'live: nothing plays: %s' % said)
+kodi.do('give 216')
+reached(kodi)
 
 # ------------------------------------------------------------------------------- home automation
 secret = os.urandom(32)

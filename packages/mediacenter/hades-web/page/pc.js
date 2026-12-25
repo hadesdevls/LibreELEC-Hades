@@ -73,7 +73,7 @@ export function report(shell) {
 // ------------------------------------------------------------------------------------------- the log
 
 export function log() {
-  let text = null, all = 0;
+  let text = null, all = 0, mark = 1, follows = true, next = 0;
   const lines = el('pre', {class: 'log', tabindex: 0, dir: 'ltr'}), count = el('p', {class: 'cap', role: 'status'}), out = el('p', {class: 'cap'});
   const input = el('input', {type: 'search', autocomplete: 'off', placeholder: t('log.find'), 'aria-label': t('log.find')});
   const paint = () => {
@@ -81,29 +81,56 @@ export function log() {
     // (the last ones, that are what somebody looks for; a page with all of them would not move)
     const shown = some.slice(-1500);
     set(count, {text: text === null ? t('start') : t('log.lines', {n: some.length})});
-    fill(lines, [words, text?.length, all], () => shown.map(l => el(/ (?:error|critical|fatal|warning) </.test(l) || !all ? 'mark' : 'span',
+    fill(lines, [words, mark, text?.length, all], () => shown.map(l => el(/ (?:error|critical|fatal|warning) </.test(l) || !all ? 'mark' : 'span',
       {text: l + '\n'})));
     hide(lines, !shown.length);
-    lines.scrollTop = lines.scrollHeight;
+    if (follows)
+      lines.scrollTop = lines.scrollHeight;
     const taken = TAKEN.map(([what, name]) => [(text || '').match(what)?.length || 0, name()]).filter(one => one[0]);
     set(out, {text: taken.length ? `${t('log.taken')} ${taken.map(([n, name]) => `${name}: ${num(n)}`).join(', ')}.` : ''});
   };
-  const get = async () => {
-    text = null;
+  /** It, if it is not the one that there is here; a line of its own before it says which one it is */
+  const ask = async () => {
+    const which = all, from = performance.now(), came = await pull('log', mark * 2 + which);
+    // (the player goes through all of it: a PC that takes long is asked less often)
+    next = performance.now() + 4 * (performance.now() - from);
+    if (which !== all || came?.text === undefined)
+      return false;
+    const end = came.text.indexOf('\n');
+    [mark, text] = [Number(came.text.slice(0, end)), came.text.slice(end + 1)];
     paint();
-    const came = await pull('log', all);
-    if (came?.text === undefined)
-      return set(count, {text: t('log.none')});
-    text = came.text;
-    paint();
+    return true;
   };
+  const get = async () => {
+    [text, mark] = [null, 1];
+    follow(true);
+    paint();
+    if (!await ask() && text === null)
+      set(count, {text: t('log.none')});
+  };
+  const goes = button({name: t('log.follow'), icon: 'down', class: 'btn', run: () => {
+    follow(!follows);
+    if (follows)
+      lines.scrollTop = lines.scrollHeight;
+  }});
+  /** As it is written, while its end is what is in sight: who goes back to read something is let read it */
+  function follow(on) {
+    follows = on;
+    set(goes, {'aria-pressed': String(on), class: on ? 'btn on' : 'btn'});
+  }
+  lines.addEventListener('scroll', () => {
+    const end = lines.scrollHeight - lines.scrollTop - lines.clientHeight < 30;
+    if (end !== follows)
+      follow(end);
+  });
+  every(2000, lines, () => follows && text !== null && performance.now() > next && ask());
   const pick = seg(t('log'), [[0, t('log.wrong')], [1, t('log.all')]], id => {
     all = id;
     get();
   }, 0);
   input.addEventListener('input', paint);
   sheet(t('log'), [pick.node, el('label', {class: 'find'}, icon('search'), input), count, lines, out,
-    el('div', {class: 'acts'}, button({name: t('keep'), icon: 'save', class: 'btn', run: () => text
+    el('div', {class: 'acts'}, goes, button({name: t('keep'), icon: 'save', class: 'btn', run: () => text
       && keepFile('hades-log.txt', [text], 'text/plain')}))])
     .classList.add('large');
   get();
@@ -115,7 +142,13 @@ const UPDATES = {looking: () => t('update.looking'), current: () => t('update.cu
   waiting: () => t('update.waiting'),
   failed: () => t('update.failed')};
 /** The page of a version, that the signed manifest of the channel names: only a link of https is one (WebPc.cpp says the same) */
-const isSafe = link => typeof link === 'string' && URL.canParse(link) && new URL(link).protocol === 'https:';
+const isSafe = link => {
+  try {
+    return typeof link === 'string' && new URL(link).protocol === 'https:';
+  } catch {
+    return false;
+  }
+};
 const updateName = u => u?.state === 'newer' ? t('update.newer', {version: u.version}) : UPDATES[u?.state]?.() || t('update.unknown');
 function update() {
   const inside = el('div');

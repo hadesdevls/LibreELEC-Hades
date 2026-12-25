@@ -4,19 +4,21 @@
 // The remote control: what has the focus on the TV, the disc (arrows, OK, and the volume round it) and the keys. It is a
 // section of its own, and stays beside the others on a wide screen.
 import {el, set, svg, button, icon, shortcut, covered, draw, hide, snug, snugly} from './dom.js';
-import {state, level, order, picture, isBusy} from './link.js';
-import {act} from './act.js';
+import {state, level, picture, isBusy, expect} from './link.js';
+import {act, volumeTo, volumeGoal, volumeLeft} from './act.js';
 import {plain, plays} from './now.js';
 import {t} from './text.js';
 
 const rings = new Set(); // what lights up on the side that one pressed: the disc, and the ring of the dark
-const words = new Set(); // the volume, in words (the dark)
+const words = new Set(); // who says the volume in words (the dark)
 
 /** An arrow or OK: what was pressed lights up a moment. The light of the eclipse is of the mark, and stays where it is */
 export function press(op) {
   for (const node of rings) {
-    if (!node.isConnected)
+    if (!node.isConnected) {
+      rings.delete(node); // (of a page that was drawn again)
       continue;
+    }
     clearTimeout(node.back);
     node.dataset.went = op;
     node.back = setTimeout(() => delete node.dataset.went, 240);
@@ -28,17 +30,19 @@ export const tell = fn => words.add(fn);
 
 /** The volume by a finger or a key: +1, -1 */
 export function louder(by) {
-  const {form, level: at = 0} = state.vol || {};
-  if (form === 'level') {
-    // (shown at once; the player says after what it really is)
-    state.vol = {...state.vol, muted: by > 0 ? false : state.vol.muted, level: Math.max(0, Math.min(100, at + by * 2))};
-    for (const fn of words)
-      fn();
-  }
-  return act('volumeby', form === 'level' ? by * 2 : by);
+  const {form, muted, level: at = 0} = state.vol || {};
+  volumeLeft();
+  const asked = act('volumeby', form === 'level' ? by * 2 : by);
+  if (form !== 'level')
+    return asked;
+  // (shown at once; the player says after what it really is)
+  const came = expect('vol', {...state.vol, muted: by > 0 ? false : muted, level: Math.max(0, Math.min(100, at + by * 2))}, asked);
+  for (const fn of words)
+    fn();
+  return came;
 }
 export function volumeWord() {
-  const {form, muted, level: at} = state.vol || {};
+  const {form, muted: silent, level: real} = state.vol || {}, goal = volumeGoal(), at = goal ?? real, muted = silent && goal === null;
   return !form ? '' : muted ? t('muted') : form === 'level' ? t('volume.at', {level: at}) : t(form === 'steps' ? 'volume.receiver' : 'volume.theirs');
 }
 
@@ -97,15 +101,16 @@ export function disc() {
   mute.append(count);
   const node = el('div', {class: 'disc', dir: 'ltr'}, drawn, hub, sun, less, mute, more, says);
   ring(node);
-  let shown = '', until = 0, local = 0;
+  let shown = '';
   const paint = () => {
-    const {form = 'theirs', muted, level: now = 0} = state.vol || {}, v = (performance.now() < until ? local : now) / 100;
-    const key = [form, muted, v, volumeWord()].join();
+    // (the arc is as far as the volume is, and the knob where a finger wants it: Kodi goes up to it a little at a time)
+    const {form = 'theirs', muted: silent, level: now = 0} = state.vol || {}, goal = volumeGoal(), v = now / 100, to = (goal ?? now) / 100;
+    const muted = silent && goal === null, key = [form, muted, v, to, volumeWord()].join();
     if (key === shown)
       return;
     shown = key;
     // (an arc only where there is a level to turn: nobody knows it of an amplifier, nor of what is set on the TV)
-    const base = {fill: 'none', 'stroke-width': 5, 'stroke-linecap': 'round'}, [x, y] = at(v);
+    const base = {fill: 'none', 'stroke-width': 5, 'stroke-linecap': 'round'}, [x, y] = at(to);
     drawn.replaceChildren(...form !== 'level' ? [] : [
       svg('path', {d: arc(0.9999), class: 'arc', ...base}),
       svg('path', {d: arc(Math.max(0.001, v)), class: muted ? 'mutes' : 'sounds', ...base}),
@@ -115,13 +120,9 @@ export function disc() {
     set(node, {'data-form': form});
     set(mute, {'aria-pressed': String(!!muted)});
     draw(mute, muted ? 'silent' : 'speaker');
-    count.textContent = form === 'level' ? Math.round(v * 100) : '';
+    count.textContent = form === 'level' ? Math.round(to * 100) : '';
     set(says, {class: form === 'level' ? 'vols sr' : 'vols', text: form === 'steps' && muted ? t('muted') : volumeWord()});
   };
-  words.add(() => {
-    until = 0;
-    paint();
-  });
 
   // A finger over the disc is an arrow for each stretch that it goes; on the ring, it turns the volume
   let swiped = -Infinity;
@@ -137,7 +138,7 @@ export function disc() {
     let move, up = () => {};
     if (far > 0.385) {
       const angle = q => (Math.atan2(q.clientY - cy, q.clientX - cx) * 180 / Math.PI - FROM + 720) % 360;
-      let before = angle(e), v = state.vol?.level, moved = 0;
+      let before = angle(e), v = volumeGoal() ?? state.vol?.level, moved = 0;
       // (on the arc, or a little past its ends: below it there is none)
       if (state.vol?.form !== 'level' || far > 0.56 || before > TURN + 12 && before < 348)
         return;
@@ -149,11 +150,8 @@ export function disc() {
         v = Math.max(0, Math.min(100, v + step / TURN * 100));
         if (moved < 2)
           return;
-        local = Math.round(v);
-        until = performance.now() + 1200;
-        state.vol.muted = false;
+        volumeTo(Math.round(v));
         paint();
-        order('volumeto', local);
       };
       up = () => moved < 2 && louder(there > state.vol.level ? 1 : -1);
     } else {

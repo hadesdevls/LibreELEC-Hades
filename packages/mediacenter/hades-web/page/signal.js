@@ -3,7 +3,7 @@
 //
 // The signal, link by link: what the screen says that it takes, what Hades sends, and how the cable carries it. In plain
 // words, with the reasons that the player information of the TV gives, or as it is read, to copy it.
-import {el, fill, button, sheet, shut} from './dom.js';
+import {el, fill, button, icon, sheet, shut} from './dom.js';
 import {pull} from './link.js';
 import {seg, note, every, copy, keepFile, some} from './kit.js';
 import {settingsList} from './settings.js';
@@ -72,6 +72,23 @@ function rows(f) {
   ].map(([title, why, some]) => [title, why, some.filter(r => r[1])]);
 }
 
+const FORMATS = {'dv.std': 'Dolby Vision, Standard', 'dv.ll': 'Dolby Vision, Low-Latency', 'dv.old': 'Dolby Vision, HDMI 1.4b',
+  hdr10plus: 'HDR10+', hdr10: 'HDR10', hlg: 'HLG'};
+/** The one of them that goes out now */
+const isOut = (id, f) => id === ({pq: 'hdr10', hlg: 'hlg', hdr10plus: 'hdr10plus',
+  dv: f['dv.transport'] === 'lowlatency' ? 'dv.ll' : f['dv.vsif'] === 'hdmi14b' ? 'dv.old' : 'dv.std'})[f['out.signal']];
+const WHY = {off: 'formats.off', std: 'formats.std'};
+/** Each kind of HDR, whether the screen takes it, and why it does not go out where there is something that decides it */
+function formats(told) {
+  return el('section', {class: 'formats'}, el('h3', {text: t('formats')}), el('p', {class: 'cap', text: t('formats.why')}),
+    el('div', {class: 'group'}, ...told.formats.map(([id, takes, why]) => {
+      const out = told.plays && isOut(id, told.facts), text = [out && t('formats.now'),
+        why && (WHY[why] ? t(WHY[why]) : code('dv', why))].filter(Boolean).join('. ') || t(takes ? 'formats.yes' : 'formats.no');
+      return el('div', {class: 'row'}, el('span', {class: out ? 'ok w' : takes ? 'ok' : 'ok yet'}, icon(takes ? 'tick' : 'x')),
+        el('span', {class: 'm'}, el('b', {text: FORMATS[id] || id, dir: 'ltr'}), el('small', {text})));
+    })));
+}
+
 function raw(told) {
   const words = Object.entries(told.facts).map(([k, v]) => `${k}: ${v}`).join('\n');
   const hex = (told.edid || '').replace(/(.{32})/g, '$1\n').trim(), text = `${words}${hex ? `\n\nEDID\n${hex}` : ''}\n`;
@@ -100,7 +117,8 @@ export function signal(shell) {
     f['out.differs'] && note('', el('p', {text: f['out.differs'], dir: 'auto'})),
     !told.plays && el('p', {class: 'soft', text: t('signal.nothing')}),
     el('div', {class: 'three'}, ...rows(f).map(([title, why, some]) => el('section', {}, el('h3', {text: title}), el('p', {class: 'cap', text: why}),
-      el('dl', {class: 'facts num'}, ...some.map(([name, value]) => el('div', {}, el('dt', {text: name}), el('dd', {text: value, dir: 'auto'})))))))];
+      el('dl', {class: 'facts num'}, ...some.map(([name, value]) => el('div', {}, el('dt', {text: name}), el('dd', {text: value, dir: 'auto'}))))))),
+    told.formats?.length > 0 && formats(told)];
   });
   sheet(t('signal.title'), [pick.node, inside]).classList.add('large');
   every(3000, inside, async () => {

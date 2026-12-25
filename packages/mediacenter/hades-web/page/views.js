@@ -5,7 +5,7 @@
 // section Picture, in Picture tuning, in a window of their own and in the analyser of the TV.
 import {el, set, hide, button} from './dom.js';
 import {seg, cap} from './kit.js';
-import {analyser, screen, stage, graph, stats, past, apart} from './meters.js';
+import {analyser, screen, stage, graph, stats, past, apart, SAY_MS} from './meters.js';
 import {flow, key, says, zones, recent} from './light.js';
 import {t} from './text.js';
 
@@ -62,7 +62,7 @@ export function views(eyes, {whole = false, ratio = w => w < 520 ? .78 : .6, cha
     which = id;
     paint();
   }, which);
-  eyes.add(light, lit, wave, chart, parts, {show: now => set(line, {text: says(now)})});
+  eyes.add(light, lit, wave, chart, parts, {every: SAY_MS, show: now => set(line, {text: says(now)})});
   paint();
   return {node, pick: pick.node};
 }

@@ -3,8 +3,8 @@
 //
 // The section Now: what plays, its time, its keys, its volume, and what the TV is getting.
 import {el, set, draw, hide, button, icon, entire} from './dom.js';
-import {state, level, picture, position, order} from './link.js';
-import {act} from './act.js';
+import {state, level, picture, position} from './link.js';
+import {act, volumeTo, volumeGoal} from './act.js';
 import {t, locale, mode as written} from './text.js';
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -30,11 +30,39 @@ export function left() {
     : t('now.minutes', {minutes});
 }
 
+/** What tells one film from another, of what the player says of it */
+export const filmNow = () => plays() ? JSON.stringify([state.now.title, state.now.more]) : null;
+
+let asked = null; // {ms, until}: where a finger took it, until the player is there
+export function seek(ms) {
+  asked = {ms, until: performance.now() + 1500};
+  return act('seekto', Math.round(ms / 1000));
+}
+
+const OPENS_MS = 60000, OVER_MS = 15000; // so long it may take to begin; ... while another one is still there
+let next = null; // {title, url, was: the film that there was, since, window}
+/** That film is going to play: an add-on may take a while to find it, and until then nothing does */
+export function opens(title, url) {
+  next = {title, url, was: filmNow(), since: Date.now(), window: state.focus?.window};
+}
+/** What is opening, or null; late: it did not begin */
+function opening() {
+  if (!next)
+    return null;
+  const film = filmNow(), gone = Date.now() - next.since;
+  if (!film)
+    next.was = null; // (what there was has ended: the same one again is a new one)
+  if (film && (film !== next.was || gone > OVER_MS) || gone > 5 * OPENS_MS)
+    return next = null;
+  const {window, question} = state.focus || {};
+  return {...next, late: gone > OPENS_MS, asks: !!state.ask || question, at: window !== next.window && plain(window)};
+}
+
 /** The bar of the time, in the pieces that the chapters make: a finger, or the arrows and the page keys, move it */
 function track(moved) {
   const bar = el('div', {class: 'bar'}), bead = el('span', {class: 'bead'}), says = el('span', {class: 'tip num'});
   const node = el('div', {class: 'track', role: 'slider', tabindex: 0, 'aria-label': t('now.position'), 'aria-valuemin': 0}, bar, bead, says);
-  let marks = null, pieces = [], dragging = null, asked = null;
+  let marks = null, pieces = [], dragging = null;
   const from = () => state.marks?.length > 1 ? state.marks.map(m => m[0] * 1000) : [0];
   const show = ms => {
     const all = state.now.d, starts = from();
@@ -53,10 +81,9 @@ function track(moved) {
     set(node, {'aria-valuemax': Math.round(all / 1000), 'aria-valuenow': Math.round(ms / 1000), 'aria-valuetext': hms(ms)});
   };
   const go = ms => {
-    asked = {ms, until: performance.now() + 1500};
     show(ms);
+    seek(ms);
     moved();
-    act('seekto', Math.round(ms / 1000));
   };
   const may = () => level() >= 2 && state.now?.seek;
   set(node, {on: {
@@ -64,6 +91,7 @@ function track(moved) {
       if (!may() || e.button)
         return;
       node.setPointerCapture(e.pointerId);
+      const film = filmNow();
       const at = q => {
         const r = node.getBoundingClientRect();
         dragging = clamp((q.clientX - r.left) / r.width, 0, 1) * state.now.d;
@@ -76,8 +104,11 @@ function track(moved) {
         node.classList.remove('held');
         const to = dragging;
         dragging = null;
-        if (q.type === 'pointerup')
+        // (the next one began under the finger: what it pointed at was of the one before)
+        if (q.type === 'pointerup' && film === filmNow())
           go(to);
+        else
+          moved();
       };
       node.classList.add('held');
       node.addEventListener('pointermove', at);
@@ -112,19 +143,19 @@ export function volume() {
   const mute = button({name: t('mute'), icon: 'speaker', bare: true, class: 'round', run: () => act('mute')});
   const node = el('div', {class: 'group volume'}, el('div', {class: 'l'}, el('span', {text: t('volume')}), says),
     el('div', {class: 'line'}, mute, slider, less, more), word);
-  let until = 0;
-  const paint = v => {
-    slider.style.setProperty('--p', v + '%');
-    set(says, {text: state.vol.muted ? t('muted') : String(v)});
+  // (the line is as far as the volume is, and the bead where a finger wants it: Kodi goes up to it a little at a time)
+  const paint = () => {
+    const {muted, level: at = 0} = state.vol, goal = volumeGoal();
+    slider.value = goal ?? at;
+    slider.style.setProperty('--p', at + '%');
+    set(says, {text: muted && goal === null ? t('muted') : String(goal ?? at)});
   };
   slider.addEventListener('input', () => {
-    until = performance.now() + 1200;
-    state.vol.muted = false;
-    paint(+slider.value);
-    order('volumeto', +slider.value);
+    volumeTo(+slider.value);
+    paint();
   });
   return {node, update() {
-    const {form, muted, level: at = 0} = state.vol || {};
+    const {form, muted} = state.vol || {};
     if (!form)
       return;
     hide(slider, form !== 'level');
@@ -134,12 +165,9 @@ export function volume() {
     set(word, {text: form === 'theirs' ? t('volume.why') : form === 'steps' ? t('volume.steps') : '', hidden: form === 'level'});
     set(mute, {'aria-pressed': String(!!muted)});
     draw(mute, muted ? 'silent' : 'speaker');
-    if (form === 'level') {
-      if (performance.now() > until) {
-        slider.value = at;
-        paint(at);
-      }
-    } else
+    if (form === 'level')
+      paint();
+    else
       set(says, {text: muted ? t('muted') : ''});
   }};
 }
@@ -196,7 +224,8 @@ export function now(shell) {
   const guest = level() < 2, bar = track(() => tick()), sound = volume(), tv = story();
   const back = el('img', {class: 'back', alt: '', hidden: true}), art = el('img', {class: 'art', alt: '', hidden: true});
   const title = el('h1'), more = el('p', {class: 'soft'});
-  const hero = el('div', {class: 'hero'}, back, art, el('span', {class: 'ecl huge'}), el('div', {class: 'txt'}, title, more));
+  const tale = button({name: t('now.about'), class: 'link', hidden: true, run: () => shell.film()});
+  const hero = el('div', {class: 'hero'}, back, art, el('span', {class: 'ecl huge'}), el('div', {class: 'txt'}, title, more, tale));
   const at = el('span'), rest = el('span', {dir: 'auto'});
   const time = el('div', {class: 'time', dir: 'ltr'}, bar.node, el('div', {class: 'times num'}, at, rest));
   const press = (name, drawn, op, arg, cls) => button({name: t(name), icon: drawn, bare: true, class: cls, run: () => act(op, arg)});
@@ -212,9 +241,9 @@ export function now(shell) {
   const says = guest && el('span'), ends = guest && el('p', {class: 'note'}, icon('info'), says);
   const mine = el('section', {}, ends, sound.node), pad = el('div', {class: 'pad two'}, mine, tv.node);
   const remote = !guest && button({name: t('now.choose'), icon: 'remote', class: 'btn on', run: () => shell.open('remote')});
-  const none = el('div', {class: 'none pad'}, el('p', {class: 'soft', text: t(guest ? 'now.none.guest' : 'now.none.more')}), remote);
+  const why = el('p', {class: 'soft', role: 'status'}), none = el('div', {class: 'none pad'}, why, remote);
   const node = el('div', {class: 'now'}, hero, none, time, keys, under, pad);
-  let extra = null, drawn = '';
+  let extra = null, drawn = '', said = '';
   new ResizeObserver(() => entire(title)).observe(hero);
   document.fonts.ready.then(() => entire(title));
   if (!guest)
@@ -225,22 +254,28 @@ export function now(shell) {
       update();
     }, () => { /* (what is here works without it, and the page asks for it again when it is opened again) */ });
   const tick = () => {
-    if (!plays())
+    if (!plays() || opening())
       return;
     bar.update();
     set(at, {text: state.now.d > 0 ? hms(bar.at()) : ''});
     set(rest, {text: left()});
   };
   const update = () => {
-    const is = state.now || {}, on = plays();
+    const is = state.now || {}, soon = opening(), on = plays() && !soon;
     set(node, {class: on ? 'now' : 'now empty'});
-    set(title, {text: on ? plain(is.title) : t('now.none')});
+    set(title, {text: on ? plain(is.title) : soon ? plain(soon.title) : t('now.none')});
+    set(why, {text: !soon ? t(guest ? 'now.none.guest' : 'now.none.more') : soon.late ? t('now.late') : soon.asks ? t('now.asks')
+      : [t('now.opening'), soon.at && t('focus.on', {window: soon.at})].filter(Boolean).join(' ')});
+    why.classList.toggle('waits', !!soon && !soon.late && !soon.asks);
     set(title, {dir: 'auto', class: title.textContent.length > 24 ? 'long' : null});
     const part = is.chapters ? t('now.chapter', {chapter: is.chapter, name: state.marks?.[is.chapter - 1]?.[1] || ''}).replace(/,\s*$/, '') : '';
-    const words = on ? [plain(is.more), part].filter(Boolean) : [];
-    if (more.textContent !== words.join(' · '))
-      more.replaceChildren(...words.flatMap((word, i) => [i ? ' · ' : '', el('bdi', {text: word})]));
-    const url = on ? picture(update) : null;
+    const words = on ? [plain(is.more), part].filter(Boolean) : [], can = !!extra && is.seek && state.marks?.length > 1;
+    if (said !== (said = JSON.stringify([words, can])))
+      more.replaceChildren(...words.flatMap((word, i) => [i ? ' · ' : '', word === part && can
+        ? el('button', {type: 'button', class: 'in', 'aria-haspopup': 'dialog', on: {click: () => extra.chapters()}}, el('bdi', {text: word}))
+        : el('bdi', {text: word})]));
+    hide(tale, !on || !is.about);
+    const url = on ? picture(update) : soon?.url || null;
     for (const img of [back, art])
       if (url ? img.getAttribute('src') !== url : !img.hidden) {
         hide(img, !url);

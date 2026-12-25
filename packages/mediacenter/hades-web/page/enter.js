@@ -28,8 +28,11 @@ function code() {
 }
 
 let tried = null; // the code that this phone came with
-export function start() {
+/** texts: when they are there. Only a phone that says how it is called needs them: the others are on their way already */
+export async function start(texts) {
   const secret = tried = code();
+  if (secret || !isKnown())
+    await texts;
   // (a key is for once, and its code may be read twice: the phone that is in goes on in)
   if (secret && keyed && isKnown())
     return enter(() => ask(secret, ownName()));

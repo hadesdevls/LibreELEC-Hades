@@ -79,7 +79,7 @@ prepare() {
     xbmc/cores/AudioEngine/Utils xbmc/platform/posix/utils/FileHandle.h xbmc/utils/ScopeGuard.h xbmc/utils/Variant.{h,cpp} \
     xbmc/settings/Hades{Room,Speakers}.h xbmc/windowing/ScreenShape.h \
     system/hades/HadesIncludes.xml addons/skin.estuary/language addons/resource.language.en_gb system/language-overlay \
-    xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes{,Draw,Numbers,Frames}.h xbmc/utils/LimitedRange.h \
+    xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes{,Draw,Numbers,Frames,Room}.h xbmc/utils/LimitedRange.h \
     xbmc/utils/{Variant,JSONVariantParser,JSONVariantWriter}.{cpp,h} xbmc/interfaces/json-rpc xbmc/interfaces/IAnnouncer.h \
     xbmc/network/{TCPServer,WebServer}.{cpp,h} xbmc/network/{websocket,httprequesthandler} \
     xbmc/utils/{HttpParser,HttpResponse,HttpRangeUtils,Base64,Digest}.{cpp,h} xbmc/utils/{LogPrivacy,LogAddress,EndianSwap}.h \
@@ -120,13 +120,13 @@ build() {
   [ "$*" = sound_test ] && { build_sound "$T" "$O"; return; }
   # shellcheck disable=SC2086
   {
-    [ $alone ] || for f in Noise Phones Channel Service; do echo "$T/$H/$f.cpp $O/$f.o"; done
+    [ $alone ] || for f in Noise Phones Channel Service Live; do echo "$T/$H/$f.cpp $O/$f.o"; done
     for t in "$@"; do [ -f "$O/$t.cpp" ] && echo "$O/$t.cpp $O/$t.o" || echo "$HERE/tests/$t.cpp $O/$t.o"; done
   } | xargs -P "$RG_JOBS" -n 2 sh -c 'g++ '"$(echo $F)"' -c "$0" -o "$1"' || return 1
   for t in "$@"; do
     # shellcheck disable=SC2086
     if [ $alone ]; then g++ $F "$O/$t.o" $more -o "$O/$t"; else
-      g++ $F "$O/$t.o" "$O"/{Noise,Phones,Channel,Service}.o "$RG_W/ssl/libcrypto.a" -o "$O/$t"; fi || return 1
+      g++ $F "$O/$t.o" "$O"/{Noise,Phones,Channel,Service,Live}.o "$RG_W/ssl/libcrypto.a" -o "$O/$t"; fi || return 1
   done
 }
 

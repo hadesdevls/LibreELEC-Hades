@@ -94,7 +94,7 @@ check(sorted(ahead) == sorted(always), 'files: asked for at once, and what is al
 OF_THE_BROWSER = set('''if for while switch catch return import super function constructor
     AbortController ArrayBuffer Blob DataView Error Event Image IntersectionObserver Map Number Path2D Promise ResizeObserver Set String TextDecoder
     TextEncoder URL Uint8Array WeakMap addEventListener atob btoa clearInterval clearTimeout createImageBitmap fetch getComputedStyle matchMedia open
-    parseFloat queueMicrotask removeEventListener requestAnimationFrame scrollTo setInterval setTimeout'''.split())
+    parseFloat queueMicrotask removeEventListener requestAnimationFrame requestIdleCallback scrollTo setInterval setTimeout'''.split())
 for name, text in scripts.items():
     bare = re.sub(r'(?m)^\s*//.*$', '', text)
     for bad in ('innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write', 'eval(', 'new Function', 'srcdoc', "'style'", '"style"',
@@ -114,13 +114,21 @@ for name, text in scripts.items():
         one = re.escape(called)
         check(re.search(r'(?<![\w$.])%s(?![\w$(])|\bfunction\*? %s\(|(?<![\w$.])%s\((?:[^()]|\([^()]*\))*\) \{' % (one, one, one), words),
               'files: %s calls %s, and has not taken it from anywhere' % (name, called))
+# (a name that a file asks another for, and that one does not give, stops all of the page there, and only then)
+gives = {name: set(re.findall(r'(?m)^export (?:async )?(?:function\*?|const|let|class) ([\w$]+)', text)) |
+         {more for all_ in re.findall(r'(?m)^export (?:const|let) (.*;)', text) for more in re.findall(r', ([\w$]+) = ', all_)}
+         for name, text in scripts.items()}
+for name, text in scripts.items():
+    for taken, file in re.findall(r"(?m)^import \{([^}]+)\} from '\./([^']+)'", text):
+        for one in taken.split(','):
+            check(file == 'noble.js' or one.split(' as ')[0].strip() in gives.get(file, ()), 'files: %s takes %s from %s, that does not give it' % (name, one.strip(), file))
 for name in ('index.html', 'page.css', 'mark.svg'):
     for address in re.findall(r"(?:https?:)?//[^'\"\s)]+", re.sub(r'<!--.*?-->|/\*.*?\*/', '', read(name), flags=re.S)):
         check(address == 'http://www.w3.org/2000/svg', 'elsewhere: %s in %s' % (address, name))
 for file in re.findall(r'(?:src|href)="/([^"]+)"', html) + re.findall(r'url\(/([^)]+)\)', read('page.css')):
     check(file in files or file in ('jost.ttf', 'noble.js'), 'files: the page asks for %s' % file)
 for name in files:
-    check(name == 'lang' or re.fullmatch(r'[a-z0-9_@.-]+\.(html|css|js|svg|json|ttf|md|txt)', name), 'files: the porter does not give %s' % name)
+    check(name == 'lang' or re.fullmatch(r'[a-z0-9_@.-]+\.(html|css|js|svg|png|json|ttf|md|txt)', name), 'files: the porter does not give %s' % name)
 
 # ---- a mode is written in the figures of the language: 60.000 Hz is sixty thousand in half of them (mode() of text.js)
 modes = [re.search(r"\b(?:written|nice)\((?:f\[')?$", code[:m.start()]) for m in re.finditer(r'\bout\.mode\b', code)]

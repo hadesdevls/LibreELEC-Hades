@@ -25,7 +25,7 @@ const app = document.getElementById('app');
 const single = () => keyed || !!state.rescue;
 const mine = () => single() ? SECTIONS.filter(s => s.id === 'unseen')
   : SECTIONS.filter(s => level() >= s.level && (!s.wide || wide.matches));
-let section = null, within, parts = [], built = '', worse = false;
+let section = null, within, parts = [], built = '', worse = false, written = false;
 const what = () => (state.phase === 'in' ? ['in', level(), wide.matches, single()]
   : [state.phase, !!state.lost, state.digits, level(), state.me?.until, state.me?.soon]).join();
 
@@ -52,6 +52,7 @@ const shell = {
     : shell.open('settings', 'system.projector'),
   calibration: file => brought(import('./calibration.js')).then(m => m?.calibration(shell, file)),
   meter: file => brought(import('./meter.js')).then(m => m?.meter(shell, file)),
+  film: () => brought(import('./library.js')).then(m => m?.film()),
   room: files => brought(import('./room.js')).then(m => m?.correction(shell, files)),
 };
 const brought = one => one.catch(() => say(t('part.no')));
@@ -64,6 +65,22 @@ async function load(one) {
     return one.load();
   }
 }
+/** The files of the sections come before they are opened, one by one, when there is nothing else to do: on a slow wifi that is
+ *  what one waits for. Not for who pays for what comes, nor what is only for another screen */
+async function ahead() {
+  if (navigator.connection?.saveData)
+    return;
+  for (const one of SECTIONS.filter(s => s.load && !s.quiet)) {
+    await new Promise(done => self.requestIdleCallback ? requestIdleCallback(done, {timeout: 5000}) : setTimeout(done, 1500));
+    if (!mine().includes(one) || state.lost || document.hidden)
+      continue;
+    // (the browser remembers a module that did not come, and a file not)
+    if (await fetch(`/${one.id}.js`, {credentials: 'same-origin'}).then(came => came.ok && came.text(), () => null))
+      await one.load().catch(() => {});
+  }
+}
+/** What is seen of a section while its file comes, if that is more than a moment */
+const soon = () => el('div', {class: 'page pad soon', 'aria-hidden': 'true'}, el('i'), el('i'), el('i'), el('i'));
 /** In the place of a section whose file did not come. The browser remembers that, so the page is loaded again, and it opens here */
 const missing = () => ({node: el('div', {class: 'page pad'}, el('h1', {text: t('part.no')}), el('p', {class: 'soft', text: t('part.no.why')}),
   button({name: t('retry'), class: 'btn on', run: () => location.reload()})), update() {}});
@@ -142,9 +159,13 @@ async function build() {
       set(pp, {'aria-label': s ? t('pause') : t('play')});
     }
   }});
+  const shape = one.load && soon(), late = shape && setTimeout(() => main.append(shape), 150);
   const make = one.make || await load(one).then(m => m.default, () => missing);
+  clearTimeout(late);
   if (!main.isConnected)
     return; // (another one was opened while this one came)
+  if (shape)
+    shape.remove();
   const part = make(shell, within);
   main.append(part.node);
   parts.push(part);
@@ -158,7 +179,9 @@ function refresh() {
   for (const part of parts)
     part.update();
 }
-watch(() => {
+const changed = () => {
+  if (!written)
+    return; // (the connection may be there before the texts)
   // (after more than a start, one is taken to where it is asked whether there is a picture)
   if (state.rescue)
     worse ||= state.rescue.state !== 'starting' || !!state.rescue.safe;
@@ -182,12 +205,14 @@ watch(() => {
   plugged(shell);
   if (black)
     afterwards(dark);
-});
-wide.addEventListener('change', () => state.phase === 'in' && build());
-setInterval(() => !document.hidden && state.phase === 'in' && refresh(), 500);
+};
+watch(changed);
+wide.addEventListener('change', () => written && state.phase === 'in' && build());
+setInterval(() => written && !document.hidden && state.phase === 'in' && refresh(), 500);
 const solid = () => app.querySelector('.head')?.classList.toggle('solid', scrollY > 30);
 addEventListener('scroll', solid, {passive: true});
 addEventListener('pointerdown', () => state.lost && hurry());
+addEventListener('touchstart', () => {}, {passive: true}); // (without one, Safari does not show what a finger presses)
 shortcut({keys: ['?'], when: () => !covered() && state.phase === 'in', run: () => about(shell), name: 'keys', shows: '?'});
 
 // (the shortcuts of the page leave alone what has Ctrl in it; this one is of every program that has a finder)
@@ -200,6 +225,10 @@ addEventListener('keydown', e => {
 
 begin(shell);
 drop(shell);
-await language();
+const texts = language();
+start(texts);
+await texts;
+written = true;
 document.title = 'LibreELEC Hades';
-start();
+changed();
+setTimeout(ahead, 4000);

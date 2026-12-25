@@ -12,6 +12,7 @@ const HELLO = 1, CODE = 2, NUMBER = 3, NAME = 4, ORDER = 5, LISTEN = 6, HELLO_BA
 const NONCE = 0xf0, LEAVE = 0xf1;
 const WHY = {1: 'unknown', 2: 'closed', 3: 'busy', 4: 'form', 5: 'session'};
 const BLOCK = 64;
+const MOST_MISSED = 32; // answers that did not come, of the last ones, and still may
 
 /**
  * What a phone may ask for (Orders.h of Kodi), and what goes with it: 'number'; 'text'; 'named' [a name, a text]; 'piece'
@@ -19,9 +20,9 @@ const BLOCK = 64;
  */
 export const OPS = {
   up: [1], down: [2], left: [3], right: [4], ok: [5], back: [6], home: [7], options: [8], info: [9],
-  playpause: [16], stop: [17], seekby: [18, 'number'], seekto: [19, 'number'], chapter: [20, 'number'],
+  playpause: [16], stop: [17], seekby: [18, 'number'], seekto: [19, 'number'], chapter: [20, 'number'], pauseto: [21, 'number'],
   volumeby: [32, 'number'], volumeto: [33, 'number'], mute: [34],
-  text: [48, 'text'], textdone: [49, 'text'], cover: [64, undefined, 'bytes'], more: [65], upload: [66, 'piece'],
+  text: [48, 'text'], textdone: [49, 'text'], cover: [64, undefined, 'bytes'], more: [65], upload: [66, 'piece'], moreof: [67, 'number'],
   settings: [80, 'named'], settingto: [81, 'named'], settingnormal: [82, 'named'], settingsnormal: [83, 'named'],
   settingkeep: [84, 'number'], step: [85, 'number'], settingsfind: [86], safe: [87, 'number'],
   audio: [96, 'number'], subtitle: [97, 'number'], audiodelay: [98, 'number'], subtitledelay: [99, 'number'],
@@ -30,7 +31,8 @@ export const OPS = {
   rows: [112], art: [113, 'number', 'bytes'], card: [114, 'number'], play: [115, 'number'], playanew: [116, 'number'],
   next: [117, 'number'], queueout: [118, 'number'], queueplay: [119, 'number'], proposal: [120, 'number'], find: [121, 'text'],
   findthere: [122, 'text'], cardart: [123, 'number', 'bytes'], queuemove: [215, 'text'],
-  meters: [128, 'number'], look: [129, 'number', 'bytes'], try: [130, 'named'], trysave: [131, 'named'], trydrop: [132],
+  meters: [128, 'number'], look: [129, 'number', 'bytes'], live: [216, 'number', 'bytes'],
+  try: [130, 'named'], trysave: [131, 'named'], trydrop: [132],
   tryside: [133, 'number'], profile: [134, 'number'], original: [135, 'number'], pattern: [136, 'number'], profiles: [137],
   profilesout: [138, null, 'words'], profilesin: [139], rulemove: [140, 'number'], ruleout: [141, 'number'], signal: [142],
   past: [143, 'number'], profileput: [150, 'named'],
@@ -200,7 +202,9 @@ class Noise {
 
 /**
  * A session with the player. way: {call(box): the answer; listen(box): an async iterable of what comes}, both of
- * Uint8Array. One order at a time: the next one is asked when the one before was answered.
+ * Uint8Array. Several orders may be out at once, each on a connection of its own. The player takes no number that is lower
+ * than one that it took already: of two that arrive the other way round it refuses the first one, which is not done
+ * (Refused, 'session'), and whoever asked for it sends it again.
  */
 export class Channel {
   constructor(way, own) {
@@ -217,7 +221,7 @@ export class Channel {
     return box.slice(1);
   }
   begin(sid, [out, back]) {
-    Object.assign(this, {sid, out, back, sent: 0, parts: 0, answers: 0});
+    Object.assign(this, {sid, out, back, sent: 0, parts: 0, answers: 0, missed: new Set()});
   }
   seal(kind, message) {
     const size = message.length + 2, plain = new Uint8Array(Math.ceil(size / BLOCK) * BLOCK);
@@ -228,15 +232,25 @@ export class Channel {
   }
   opened(box, kind) {
     const view = new DataView(box.buffer, box.byteOffset), low = view.getUint32(0, true), high = view.getUint32(4, true);
-    // What it is told comes one after another; an answer can be lost with its connection, but none comes twice
-    if (kind === LISTEN ? high !== 0 || low !== this.parts : high !== ANSWERS || low < this.answers)
+    // What it is told comes one after another. An answer can be lost with its connection, and two of them can come the
+    // other way round, each on its own: one that is late is taken if it is one that is missing, and none is taken twice
+    if (kind === LISTEN ? high !== 0 || low !== this.parts : high !== ANSWERS || (low < this.answers && !this.missed.has(low)))
       throw new Strange('out of order');
     const plain = open(this.back, box.slice(0, 8), join(Uint8Array.of(kind), this.sid), box.slice(8));
-    kind === LISTEN ? ++this.parts : this.answers = low + 1;
+    if (kind === LISTEN)
+      ++this.parts;
+    else if (!this.missed.delete(low)) {
+      for (let n = Math.max(this.answers, low - MOST_MISSED); n < low; ++n)
+        this.missed.add(n);
+      for (const n of this.missed)
+        if (this.missed.size > MOST_MISSED)
+          this.missed.delete(n); // (in the order that they were put in: the oldest one)
+      this.answers = low + 1;
+    }
     return plain;
   }
-  async ask(kind, message) {
-    return this.opened(Channel.body(await this.way.call(this.seal(kind, message)), ANSWER), ANSWER);
+  async ask(kind, message, shows = false) {
+    return this.opened(Channel.body(await this.way.call(this.seal(kind, message), shows), ANSWER), ANSWER);
   }
 
   /** A phone that was let in by the player that has the key kodi */
@@ -279,15 +293,25 @@ export class Channel {
 
   /**
    * An order of OPS: what came of it (a word), or what was asked for: a picture (Uint8Array), or what the player tells
-   * (an object, or as OPS has it). A long one comes in parts, that are asked for one after another.
+   * (an object, or as OPS has it). A long one comes in parts, that are asked for one after another, by the number of this
+   * order: another long one may be coming at the same time. shows: it is not of a finger (link.js)
    */
-  async order(op, arg) {
-    const [code, kind, gives] = OPS[op], came = await this.once(code, goes(kind, arg));
+  async order(op, arg, shows = false) {
+    const [code, kind, gives] = OPS[op], came = await this.once(code, goes(kind, arg), shows);
     if (typeof came === 'string' || came.picture)
       return came.picture || came;
-    const parts = [came.part];
+    const parts = [came.part], next = () => this.once(OPS.moreof[0], eight(came.of % 2 ** 31).slice(0, 4), shows);
     for (let rest = came; rest.more;) {
-      rest = await this.once(OPS.more[0], new Uint8Array(0));
+      // (refused, because another order went past it on the way, it goes again. What was asked for is done already: that is
+      // never what is refused here)
+      for (let i = 0; ; ++i)
+        try {
+          rest = await next();
+          break;
+        } catch (error) {
+          if (!(error instanceof Refused) || i === 3)
+            throw error;
+        }
       if (!rest.part)
         throw new Strange('the rest did not come');
       parts.push(rest.part);
@@ -298,12 +322,12 @@ export class Channel {
     const text = new TextDecoder().decode(whole);
     return gives === 'words' ? {text} : JSON.parse(text);
   }
-  async once(code, more) {
-    const number = eight(this.sent), said = await this.ask(ORDER, join(Uint8Array.of(code), more));
+  async once(code, more, shows) {
+    const of = this.sent, number = eight(of), said = await this.ask(ORDER, join(Uint8Array.of(code), more), shows);
     if (said[0] === 0x69 || said[0] === 0x64) {
       if (!same(said.slice(1, 9), number))
         throw new Strange('the answer to another order');
-      return said[0] === 0x69 ? {picture: said.slice(9)} : {more: said[9] === 1, part: said.slice(10)};
+      return said[0] === 0x69 ? {picture: said.slice(9)} : {of, more: said[9] === 1, part: said.slice(10)};
     }
     const told = JSON.parse(new TextDecoder().decode(said.slice(1)));
     if (told.re !== new DataView(number.buffer).getUint32(0, true))

@@ -6,7 +6,9 @@
 // does not know is not drawn.
 import {el, set, fill, hide} from './dom.js';
 import {state} from './link.js';
-import {clamp, num, some, drawing, line, bytes, INK} from './kit.js';
+import {clamp, num, some, drawing, reads, rounded, line, INK} from './kit.js';
+import {inSight} from './live.js';
+import {both as inWords, READ_MS} from './meters.js';
 import {pq, nits} from './shape.js';
 import {LEVELS, lights, inNits, share, columns, smooth, became, about, LastPictures} from './measured.js';
 import {t} from './text.js';
@@ -60,7 +62,7 @@ function inTwo(text) {
 
 /** The drawing: ratio as in drawing() */
 export function flow(ratio) {
-  let now = null, film = null, shown = null;
+  let now = null, film = null, shown = null, scale = null;
   const place = drawing(t('light.title'), ratio, (x, w, h) => {
     if (!film && !shown)
       return;
@@ -70,8 +72,9 @@ export function flow(ratio) {
     const l = 12, r = w - 12, X = n => l + clamp(at(n), 0, 1) * (r - l), foot = h - 30, both = film && shown;
     // (one side alone has all of the height)
     const tall = both ? (foot - 10) * .38 : foot - 14, up = 8 + tall, down = both ? up + (foot - 10) * .24 : 0;
+    scale = {l, r, foot, percent, at: n => clamp(at(n), 0, 1), light};
     const shape = (list, y, way, ink) => {
-      const c = smooth(columns(bytes(list[0]), list[1], COLUMNS, light)), most = Math.max(...c, 1), wide = (r - l) / COLUMNS;
+      const c = smooth(columns(list[0], list[1], COLUMNS, light)), most = c.reduce((a, v) => Math.max(a, v), 1), wide = (r - l) / COLUMNS;
       const last = c.findLastIndex(v => v > 0);
       x.beginPath();
       x.moveTo(l, y);
@@ -93,7 +96,7 @@ export function flow(ratio) {
     const whole = inNits(now.out, 'peak'), curve = both && (isAsItIs(now) ? [[LEAST, LEAST], [whole, whole]] : now.curve?.length && now.curve);
     if (curve) {
       const places = curve.map(([from, to]) => [at(from), at(to)]), gap = down - up;
-      const there = columns(bytes(film[0]), film[1], LINES + 1, p => light(clamp((p * (LINES + 1) - .5) / LINES, 0, 1)));
+      const there = columns(film[0], film[1], LINES + 1, p => light(clamp((p * (LINES + 1) - .5) / LINES, 0, 1)));
       // (a scene with one light alone: that one)
       const drawn = places.length > 1 ? Array.from(there, (v, i) => [i / LINES, v ? goes(places, i / LINES) : null]) : places;
       for (const [from, to] of drawn) {
@@ -130,7 +133,7 @@ export function flow(ratio) {
       if (left) {
         x.fillStyle = '#0e0f12e0';
         x.beginPath();
-        x.roundRect(limit - wide - 18, foot - 28 - high, wide + 14, 24 + high, 12);
+        rounded(x, limit - wide - 18, foot - 28 - high, wide + 14, 24 + high, 12);
         x.fill();
       }
       x.fillStyle = INK.light;
@@ -138,14 +141,24 @@ export function flow(ratio) {
       rows.forEach((row, i) => x.fillText(row, limit + (left ? -11 : 9), foot - 11 - high + 20 * i));
     }
   });
-  return {node: place.node, wants: () => place.node.clientWidth ? 1 : 0, show(next) {
+  reads(place, x => {
+    if (!scale || !(film || shown) || x < scale.l || x > scale.r)
+      return null;
+    const part = (x - scale.l) / (scale.r - scale.l), light = scale.light(part);
+    if (scale.percent)
+      return {x, text: `${num(part * 100)} %`};
+    // (of a light of the film, what the screen has of it, where it was measured)
+    const to = film && shown && (isAsItIs(now) ? part : now.curve?.length > 1 ? goes(now.curve.map(p => p.map(scale.at)), part) : null);
+    return {x, text: inWords(film ? light : -1, typeof to === 'number' ? scale.light(to) : film ? -1 : light)};
+  });
+  return {node: place.node, wants: () => inSight(place.node) ? 1 : null, show(next) {
     const on = next.state === 'on' && next.hist && next.out?.peak !== undefined;
     now = next;
     const out = on ? [next.hist, next.out] : null;
     // (what goes to a TV that fits it is the film; and what goes out as it is, is both)
     film = !on ? null : next.tvmaps ? out : next.histin && next.in ? [next.histin, next.in] : isAsItIs(next) ? out : null;
     shown = on && !next.tvmaps ? out : null;
-    place.tell(on ? `${t('light.title')}. ${says(next)}` : t('light.title'));
+    place.tell(() => now.state === 'on' ? `${t('light.title')}. ${says(now)}` : t('light.title'));
     place.paint();
   }};
 }
@@ -154,7 +167,7 @@ const NAMES = ['light.shades', 'light.mids', 'light.highs'];
 /** How much of the picture is in the shadows, in the midtones and in the highlights, where the player says it */
 export function zones() {
   const node = el('dl', {class: 'zones num'});
-  return {node, show(now) {
+  return {node, every: READ_MS, show(now) {
     const all = now.state === 'on' && now.zones?.film?.length === 3 ? now.zones.film : [];
     hide(node, !all.length);
     fill(node, all.length, () => all.map((_, i) => el('div', {}, el('dt', {text: t(NAMES[i])}), el('dd'))));
@@ -171,7 +184,7 @@ const SECONDS = 12;
 export function recent(ratio) {
   const last = new LastPictures(), counts = el('span', {}, el('i', {class: 'counted'}), t('last.counted'));
   const legend = key(), why = el('p', {class: 'cap', text: t('last.why')});
-  let reach = 100, film = '';
+  let reach = 100, film = '', scale = null;
   legend.append(counts);
   const place = drawing(t('last'), ratio, (x, w, h) => {
     const all = last.pictures, read = last.known() ? all : last.reads;
@@ -180,6 +193,7 @@ export function recent(ratio) {
       return;
     const most = Math.max(LEVELS[0], ...all.map(p => p[3]), ...read.map(p => Math.max(p[1], p[2])));
     const top = pq(Math.max(reach, most)), lo = pq(.05), b = {l: 60, r: w - 14, t: 12, b: h - 28};
+    scale = {b, second: at => end - (b.r - at) / (b.r - b.l) * SECONDS, of: read, all, end};
     const X = s => b.r - (end - s) / SECONDS * (b.r - b.l), Y = n => b.b - (pq(Math.max(n, .05)) - lo) / (top - lo) * (b.b - b.t);
     x.fillStyle = INK.ash;
     x.textAlign = 'right';
@@ -229,12 +243,18 @@ export function recent(ratio) {
     runs(all, 3).forEach(run => draws(run, INK.light, 1.8, [6, 4]));
   });
   const node = el('div', {class: 'recent'}, legend, place.node, why);
-  // (they are asked for only while somebody has them in sight, in the window that they are in)
-  const seen = () => {
-    const at = place.node.getBoundingClientRect();
-    return at.width > 0 && at.bottom > 0 && at.top < node.ownerDocument.defaultView?.innerHeight;
-  };
-  return {node, wants: () => seen() ? 16 : 0, show(next) {
+  const nearest = (list, second) => list.reduce((best, p) => Math.abs(p[0] - second) < Math.abs((best?.[0] ?? 1e9) - second) ? p : best, null);
+  reads(place, x => {
+    if (!scale || x < scale.b.l || x > scale.b.r)
+      return null;
+    const second = scale.second(x), one = nearest(scale.of, second), counted = nearest(scale.all, second);
+    if (!one || Math.abs(one[0] - second) > 1)
+      return null;
+    const text = [inWords(one[1], one[2]), counted?.[3] >= 0 && `${t('last.counted')}: ${some(counted[3])} nits`].filter(Boolean).join(' · ');
+    return text ? {x, text} : null;
+  });
+  let words = 0;
+  return {node, wants: () => inSight(place.node) ? 16 : null, show(next) {
     const mine = `${state.now?.title} ${state.now?.d}`;
     // (the player knows the light of its pictures also while the analyser rests, so that no frame is late)
     const rests = (next.state === 'stop' || next.late) && next.last;
@@ -248,11 +268,14 @@ export function recent(ratio) {
         last.read(next.sec, inNits(film, 'peak'), inNits(shown, 'peak'));
     }
     if (next.last)
-      last.add(next.last, bytes(next.last.f));
+      last.add(next.last, next.last.f);
     const read = (last.known() ? last.pictures : last.reads).at(-1), counted = last.pictures.at(-1)?.[3] ?? -1;
-    hide(counts, counted < 0);
-    set(why, {text: counted < 0 ? t('last.read') : t('last.why')});
-    place.tell([t('last'), ...[[read?.[1], 'light.film'], [read?.[2], 'light.shown'], [counted, 'last.counted']].filter(([n]) => n >= 0)
+    if (performance.now() - words > READ_MS) {
+      words = performance.now();
+      hide(counts, counted < 0);
+      set(why, {text: counted < 0 ? t('last.read') : t('last.why')});
+    }
+    place.tell(() => [t('last'), ...[[read?.[1], 'light.film'], [read?.[2], 'light.shown'], [counted, 'last.counted']].filter(([n]) => n >= 0)
       .map(([n, name]) => `${t(name)}: ${some(n)} nits`)].join('. '));
     place.paint();
   }};

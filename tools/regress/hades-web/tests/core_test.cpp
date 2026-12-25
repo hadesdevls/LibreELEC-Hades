@@ -281,7 +281,7 @@ static void Windows(const char* header)
               may(ADMINISTER, op, {settings, keyboard}, false, true) == DONE && may(REMOTE, op, {home, keyboard}, true, true) == WINDOW,
           "table: writing");
   }
-  for (const Op op : {Op::PLAY_PAUSE, Op::VOLUME_BY, Op::VOLUME_TO, Op::MUTE, Op::COVER})
+  for (const Op op : {Op::PLAY_PAUSE, Op::PAUSE_TO, Op::VOLUME_BY, Op::VOLUME_TO, Op::MUTE, Op::COVER})
     Check(may(GUEST, op, {settings}) == DONE && may(GUEST, op, {home, ask}) == DONE, "table: what a guest may do");
   for (const Op op : {Op::STOP, Op::SEEK_BY, Op::SEEK_TO, Op::CHAPTER})
     Check(may(GUEST, op, {film}) == LEVEL && may(REMOTE, op, {film}) == DONE, "table: what a guest may not do");
@@ -895,7 +895,7 @@ static void Safe()
 //! A phone that came with a key made on another computer: what it may, and the file of the key (rescue/Key.h)
 void ByKey()
 {
-  const std::set<int> may{65, 87, 162, 163, 187};
+  const std::set<int> may{65, 67, 87, 162, 163, 187};
   for (int op = 0; op < 256; ++op)
     Check(May(Level::RESCUE, static_cast<Op>(op)) == may.contains(op), "key: a phone with a key and the order " + std::to_string(op));
   for (const Action& action : ACTIONS)

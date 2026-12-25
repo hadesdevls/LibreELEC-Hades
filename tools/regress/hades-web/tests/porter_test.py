@@ -376,6 +376,52 @@ check(len(left) == 40, 'left: after %d pages that somebody left it lets nobody i
 for s in left:
     s.c.close()  # (the porter closed its end long ago: there is nothing left to shut down)
 older.close()
+
+
+# a connection that brought a file and that nobody uses is let go soon, for there are six of them for each page; and one on
+# which something else is asked has as long as any other, for that and after it
+def stays(then):
+    c = http.client.HTTPConnection(HOME, PORT, timeout=9, source_address=('192.168.77.15', 0))
+    c.request('GET', '/', headers={'Host': '%s:%d' % (HOME, PORT)})
+    c.getresponse().read()
+    try:
+        if then:
+            c.putrequest('POST', '/k', skip_host=True)
+            for k, v in {**Http(HOME, PORT).headers(), 'Content-Length': '64'}.items():
+                c.putheader(k, v)
+            c.endheaders(bytes(32))
+            time.sleep(5.5)
+            c.send(bytes(32))
+            r = c.getresponse()
+            r.read()
+            used.append(r.status)
+        began = time.monotonic()
+        if c.sock: # (none: it was closed with what it brought)
+            select.select([c.sock], [], [], 7)
+        idle[then] = time.monotonic() - began
+    except (OSError, http.client.HTTPException) as e:
+        used.append(repr(e))
+    c.close()
+
+
+idle, used = {}, []
+stay = [threading.Thread(target=stays, args=(then,)) for then in (False, True)]
+# (nor is one that brought a stream, once it ended)
+ida = let_in('Ida', 2, '192.168.77.15')
+kodi.do('remove ' + ida.id.hex())
+while ida.told():
+    pass
+began = time.monotonic()
+select.select([ida.stream.sock], [], [], 7)
+idle['told'] = time.monotonic() - began
+check(ida.stream.ended and 3 < idle['told'] < 6, 'idle: one that brought a stream stays for %.1f s' % idle['told'])
+for t in stay:
+    t.start()
+for t in stay:
+    t.join()
+check(3 < idle.get(False, 0) < 6, 'idle: one that brought a file stays for %.1f s' % idle.get(False, 0))
+check(used == [200], 'idle: one that is used for something that takes its time: %s' % used)
+check(idle.get(True, 0) > 6.5, 'idle: ... and after it, for %.1f s' % idle.get(True, 0))
 # a browser that does not read what it is told
 for t in dribbles:
     t.join()

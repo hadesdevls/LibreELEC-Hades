@@ -4,8 +4,9 @@
 // The six colours of the film on a wheel, with those of the scene behind: one is dragged around for its hue, and away
 // from the middle for how strong it is. What is grey stays grey: it is the middle, and nothing moves it.
 import {el, set} from './dom.js';
-import {state, order, pull} from './link.js';
-import {clamp, drawing, line, last, signed, bytes, INK} from './kit.js';
+import {state, order} from './link.js';
+import {clamp, drawing, line, last, signed, INK} from './kit.js';
+import {inSight} from './live.js';
 import {side, paint} from './shape.js';
 import {putSetting} from './setting.js';
 import {t} from './text.js';
@@ -118,8 +119,8 @@ export function wheel() {
   layer.append(...spots);
   graph.node.append(layer);
   graph.node.classList.add('bend', 'wheel');
-  return {node: graph.node, wants: () => 4, show(now) {
-    data = now.state === 'on' && now.chart ? bytes(now.chart) : null;
+  return {node: graph.node, wants: () => inSight(graph.node) ? 4 : null, show(now) {
+    data = now.state === 'on' && now.chart || null;
     graph.paint();
   }, set(controls) {
     if (performance.now() < until || send.waits())

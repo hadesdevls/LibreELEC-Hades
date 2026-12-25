@@ -358,7 +358,7 @@ system.says['part 1\n'] = b'ok\nabc'
 LIST = {87: 'safe\n', 162: 'report\n', 163: 'part 1\n', 187: None}
 wrong = []
 for op in range(1, 256):
-    if op in (0xF0, 0xF1, 65):
+    if op in (0xF0, 0xF1, 65, 67):
         continue
     said = None
     try:

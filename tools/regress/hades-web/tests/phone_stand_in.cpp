@@ -15,9 +15,15 @@
 //   data <file>                    what the other orders that only look give (as Kodi gives what is long)
 //   give <order>[.<text or argument>] <data|picture> <file>...    the same of one order, by its number, or for what it is
 //                                  asked for; of several files, one by the argument. For a browser: page/kodi.mjs
-//   seen <n>                       the number of what the picture and the meters have now, for who has it already
+//   give 216 data <file>           what the analyser says, in JSON ("@G": its number), and give 216.<part> data <file>...
+//                                  the bytes that go with it: look, look.3 (in that size), was, cells, hist, wave...; of
+//                                  several files, one after another as it goes on. <part>=<file> in the same line: at once
+//   seen <n>                       the number of what the analyser has now, for who has it already
+//   engine <n>                     ... and it goes on by itself, so many times a second (0: no longer)
 //   comes <order> <result>         what comes of an order that may be carried out (done, nothing, question, busy, not)
 //   key <id> <secret> <actions, comma> <name> | nokey <id>      the keys for home automation
+//   slow <order> <ms>              what comes of that order comes so long after (0: at once again)
+//   looked                         how many times it was asked what there is to tell
 //   hold | free                    orders are kept, and then carried out
 //   phones                         what was saved last, and how many times
 //   off | on [<file of the phones>]    turned off, and on again
@@ -29,6 +35,7 @@
 // An order: its number, its argument, its text in hex, the level of the phone and what came of it; and, of one that has
 // a name or takes a file, the name and the size of the file, which is left in <socket>.file.
 // Usage: phone_stand_in <socket> [<file of the phones>]
+#include "network/hadesweb/Live.h"
 #include "network/hadesweb/Service.h"
 #include "network/hadesweb/Windows.h"
 
@@ -52,9 +59,10 @@ static void Print(const std::string& line)
   std::fflush(stdout);
 }
 
-class CTestApp : public IApplication
+class CTestApp : public IApplication, public ILiveSource
 {
 public:
+  CLive live{*this};
   CService* service{nullptr};
   std::vector<InFront> front{{WINDOW_HOME, Owner::KODI}};
   bool system{false}, keyboard{false}, hold{false};
@@ -70,7 +78,10 @@ public:
   };
   std::map<std::string, Gift> gifts;
   std::map<int, Result> comes;
-  int64_t seen{0};
+  std::map<int, int> slow;
+  std::vector<std::jthread> late;
+  std::atomic<int> looked{0};
+  int64_t seen{0}, engine{0}, since{0};
   std::string file; //!< where what a phone uploaded is left
   std::vector<std::function<void()>> held;
   std::mutex mutex;
@@ -94,6 +105,13 @@ public:
       const auto wanted = comes.find(static_cast<int>(order.op));
       if (result == Result::DONE && wanted != comes.end())
         result = wanted->second;
+      if (order.op == Op::LIVE && result == Result::DONE)
+        return live.Ask(LiveAsk(order.number),
+                        [this, ticket](Result came, Bytes&& all)
+                        {
+                          service->Run([ticket, came, all = std::move(all)](CChannel& channel, int64_t) mutable
+                                       { channel.Done(ticket, came, std::move(all), CChannel::What::DATA); });
+                        });
       if (Gift gift; result == Result::DONE && Given(order, gift, result))
         return service->Run([ticket, result, gift](CChannel& channel, int64_t) mutable
                             { channel.Done(ticket, result, result == Result::DONE ? std::move(gift.files.front()) : Bytes(), gift.what); });
@@ -104,11 +122,83 @@ public:
             channel.Done(ticket, result, std::move(given), isLong ? CChannel::What::DATA : CChannel::What::PICTURE);
           });
     };
-    if (hold)
+    if (const auto slower = slow.find(static_cast<int>(order.op)); slower != slow.end())
+      late.emplace_back(
+          [this, act, until = NowMs() + slower->second](const std::stop_token& stop)
+          {
+            while (!stop.stop_requested() && NowMs() < until)
+              std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            if (stop.stop_requested())
+              return;
+            const std::lock_guard again(mutex);
+            act();
+          });
+    else if (hold)
       held.push_back(act);
     else
       act();
   }
+  // The analyser (Live.h), as WebPicture.cpp has it
+  void Begin() override {}
+  void Keep() override {}
+  void Want(int) override {}
+  Plays Is() override
+  {
+    const std::lock_guard lock(mutex);
+    const auto said = gifts.find("216");
+    if (said == gifts.end())
+      return Plays::NOT_KNOWN;
+    const Bytes& text = said->second.files.front();
+    return std::string(text.begin(), text.end()).find(R"("state":"none")") != std::string::npos ? Plays::NOTHING : Plays::VIDEO;
+  }
+  Now Take(bool) override
+  {
+    const std::lock_guard lock(mutex);
+    const auto now = static_cast<uint64_t>(Seen());
+    return {now, now};
+  }
+  Told Tell(const LiveAsk& ask, bool newer, bool picture) override
+  {
+    Told told;
+    if (!newer)
+      return told;
+    const std::lock_guard lock(mutex);
+    const Bytes& text = gifts["216"].files.front();
+    told.said.assign(text.begin(), text.end());
+    const std::string now = std::to_string(Seen());
+    for (size_t at; (at = told.said.find("\"@G\"")) != std::string::npos;)
+      told.said.replace(at, 4, now);
+    if (const size_t at = told.said.find(",\"last\":{"); !(ask.graphs & LiveAsk::LAST) && at != std::string::npos)
+      told.said.erase(at, told.said.find('}', at) + 1 - at);
+    for (const auto& [name, wants] : {std::pair("last", ask.graphs & LiveAsk::LAST), {"hist", ask.graphs & LiveAsk::HISTOGRAM},
+                                      {"histin", ask.graphs & LiveAsk::HISTOGRAM}, {"rgb", ask.graphs & LiveAsk::COLOURS},
+                                      {"wave", ask.graphs & LiveAsk::WAVE}, {"chart", ask.graphs & LiveAsk::CHART}, {"look", picture},
+                                      {"was", picture && ask.before}, {"cells", picture && ask.limits}})
+      if (wants)
+        for (const std::string& key : {"216." + std::string(name) + "." + std::to_string(ask.size), "216." + std::string(name)})
+          if (const auto gift = gifts.find(key); gift != gifts.end())
+          {
+            const auto& files = gift->second.files;
+            told.parts.push_back({name, files[static_cast<size_t>(Seen()) % files.size()]});
+            break;
+          }
+    // (what the page is told is what it is given: another thread may change it before it goes)
+    kept.clear();
+    kept.reserve(told.parts.size());
+    for (auto& part : told.parts)
+    {
+      kept.emplace_back(part.bytes.begin(), part.bytes.end());
+      part.bytes = kept.back();
+    }
+    return told;
+  }
+  std::vector<Bytes> kept;
+  int64_t Seen() const { return seen + (engine ? (NowMs() - since) * engine / 1000 : 0); }
+  static int64_t NowMs()
+  {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+
   /*! What "give" said for an order; and nothing, if what it has now is what who asks has already */
   bool Given(const Order& order, Gift& gift, Result& result) const
   {
@@ -167,6 +257,7 @@ public:
   void Look() override
   {
     looks = true;
+    ++looked;
     if (frozen)
       return;
     service->Looked([](CChannel&, int64_t) {});
@@ -314,21 +405,38 @@ int main(int argc, char** argv)
       CTestApp::Gift gift;
       in >> a >> b;
       gift.what = b == "picture" ? CChannel::What::PICTURE : CChannel::What::DATA;
+      std::map<std::string, CTestApp::Gift> parts;
       while (in >> b)
       {
-        std::ifstream file(b, std::ios::binary);
-        gift.files.emplace_back(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+        const size_t name = a == "216" ? b.find('=') : std::string::npos;
+        std::ifstream file(name == std::string::npos ? b : b.substr(name + 1), std::ios::binary);
+        (name == std::string::npos ? gift : parts["216." + b.substr(0, name)])
+            .files.emplace_back(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
       }
       const std::lock_guard lock(app.mutex);
+      // (nothing of what the analyser says is of the one before)
+      if (a == "216")
+        std::erase_if(app.gifts, [](const auto& one) { return one.first.starts_with("216.") && !one.first.starts_with("216.look") &&
+                                                              !one.first.starts_with("216.was") && !one.first.starts_with("216.cells"); });
       if (gift.files.empty())
         app.gifts.erase(a);
       else
         app.gifts[a] = std::move(gift);
+      for (auto& [name, part] : parts)
+        app.gifts[name] = std::move(part);
     }
     else if (what == "seen")
     {
       const std::lock_guard lock(app.mutex);
       in >> app.seen;
+      app.since = CTestApp::NowMs();
+    }
+    else if (what == "engine")
+    {
+      const std::lock_guard lock(app.mutex);
+      app.seen = app.Seen();
+      app.since = CTestApp::NowMs();
+      in >> app.engine;
     }
     else if (what == "comes")
     {
@@ -356,6 +464,17 @@ int main(int argc, char** argv)
       in >> a;
       service.Run([a](CChannel& c, int64_t) { c.RemoveKey(a); });
     }
+    else if (what == "slow")
+    {
+      int op = 0, ms = 0;
+      in >> op >> ms;
+      const std::lock_guard lock(app.mutex);
+      app.slow.erase(op);
+      if (ms)
+        app.slow[op] = ms;
+    }
+    else if (what == "looked")
+      Print("looked " + std::to_string(app.looked));
     else if (what == "hold" || what == "free")
     {
       std::vector<std::function<void()>> held;
@@ -369,6 +488,7 @@ int main(int argc, char** argv)
     }
     else if (what == "off")
     {
+      app.live.Stop();
       service.Stop();
       Print(".");
       continue;
@@ -416,6 +536,8 @@ int main(int argc, char** argv)
     // (in order with what is done on the other thread)
     service.Run([](CChannel&, int64_t) { Print("."); });
   }
+  app.late.clear();
+  app.live.Stop();
   service.Stop();
   Print("bye");
   return 0;

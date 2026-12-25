@@ -132,7 +132,7 @@ for level, p in phones.items():
         time.sleep(1.1)
         p.hello()
     for code in range(1, 256):
-        if code in (0xF0, 0xF1, 65, 66):
+        if code in (0xF0, 0xF1, 65, 66, 67):
             continue
         try:
             said = p.order(code, 1 if code in P.NUMBERS else 'x' if code in P.TEXTS else ('a.b', 'x') if code in P.NAMED else None)

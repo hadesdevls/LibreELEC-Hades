@@ -7,7 +7,7 @@
 import {el, set, fill, hide, button} from './dom.js';
 import {state} from './link.js';
 import {seg, cap, some, row, opener, kept, keep} from './kit.js';
-import {analyser, screen, stage, curve, curveWords, stats, past} from './meters.js';
+import {analyser, screen, stage, curve, curveWords, stats, past, SAY_MS} from './meters.js';
 import {recent} from './light.js';
 import {views, freezer, own} from './views.js';
 import {profiles, controls, chips, hold, tries, saving, route} from './look.js';
@@ -25,7 +25,7 @@ export default function tuning(shell) {
   let byHand = kept('tuning.curve', 'seen') === 'hand';
   const drawn = views(eyes, {ratio: () => .62}), bend = curve(0), words = el('p', {class: 'cap'});
   const light = past(0, s => act('seekto', Math.round(s))), undo = steps(), some = chips(shell), told = profiles(node, now => paint(now));
-  eyes.add(bend, {show: now => set(words, {text: curveWords(now)})});
+  eyes.add(bend, {every: SAY_MS, show: now => set(words, {text: curveWords(now)})});
   // (the curve by hand takes the place of the measured one, for who asks for it)
   const have = hands(), mine = byPoints(have, eyes, told.now, 0), reason = because(shell, told.now), why = el('div');
   const said = el('p', {class: 'cap', role: 'status', text: t('hand.spot.how')});

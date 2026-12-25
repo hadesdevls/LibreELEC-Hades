@@ -36,10 +36,12 @@ export function steps() {
   }};
 }
 
+const EVERY_MS = 500; // a finger that moves a control changes it many times a second: what there is of it is read twice, and at the end
+
 /** A category whole; id: the setting to go to. Picture tuning has the same, one beside the other */
 export function category(name, id) {
   const node = el('div', {class: 'cat'}), more = el('div', {class: 'more', hidden: true});
-  let shown = [], asked = null, everything = false, ready = null;
+  let shown = [], asked = null, at = -Infinity, everything = false, ready = null;
   const paint = told => {
     const beyond = told.groups.flatMap(g => g.s).filter(s => s.l > told.level).length;
     const wanted = id && told.groups.some(g => g.s.some(s => s.id === id && s.l > told.level));
@@ -76,9 +78,10 @@ export function category(name, id) {
   return {nodes: [node, more], told: fn => ready = fn, async update() {
     // (asked for again when a setting is another, from here or from the TV)
     const now = `${state.set?.n}`;
-    if (asked === now || state.lost)
-      return;
+    if (asked === now || state.lost || performance.now() - at < EVERY_MS)
+      return; // (the page comes here every half a second)
     asked = now;
+    at = performance.now();
     const told = await pull('settings', [name]);
     if (told?.groups)
       paint(told);
@@ -90,12 +93,13 @@ export function category(name, id) {
 /** Some of a category, called as people do: names: {id: [name, help]}. For a section that is about something else, too */
 export function only(name, names) {
   const node = el('div', {class: 'group sets'});
-  let shown = [], asked = null;
+  let shown = [], asked = null, at = -Infinity;
   return {node, async update() {
     const now = `${state.set?.n}`;
-    if (asked === now || state.lost)
+    if (asked === now || state.lost || performance.now() - at < EVERY_MS)
       return;
     asked = now;
+    at = performance.now();
     const told = await pull('settings', [name]);
     if (!told?.groups)
       return asked = null;

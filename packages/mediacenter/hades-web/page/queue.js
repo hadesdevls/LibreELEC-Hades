@@ -18,8 +18,9 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const find = (list, id, place, but = -1) => list.reduce((best, one, i) => one.id === id && i !== but &&
   (best < 0 || Math.abs(i - place) < Math.abs(best - place)) ? i : best, -1);
 
-/** {node, update()}. What the section Library has for each film: cover(one), line(one), title(one), and act(op, what) */
-export function upNext({cover, line, title, act}) {
+/** {node, update()}. What the section Library has for each film: cover(one), line(one), title(one), act(op, what), and
+ *  opens(one): that it is going to play */
+export function upNext({cover, line, title, act, opens}) {
   const guest = level() < 2, node = el('div'), says = el('p', {class: 'sr', role: 'status'});
   let sorting = false, held = false;
   let mine = null; // {list, seen, until}: the order that was just given here, and what Kodi said when it was
@@ -47,7 +48,7 @@ export function upNext({cover, line, title, act}) {
         ...list.map((one, i) => el('div', {class: 'row', 'data-at': i}, cover(one), line(one), ...guest ? [] : sorting
           ? [el('span', {class: 'sorts'}, step('up', i, i - 1, list), step('down', i, i + 1, list),
             el('span', {class: 'grip', on: {pointerdown: e => drag(e, i)}}, icon('grip')))]
-          : [small(t('lib.now', {name: title(one)}), 'play', `play ${one.id}`, () => act('queueplay', one)),
+          : [small(t('lib.now', {name: title(one)}), 'play', `play ${one.id}`, async () => await act('queueplay', one) === 'done' && opens(one)),
             small(t('remove.this', {name: title(one)}), 'x', `out ${one.id}`, () => act('queueout', one))])),
         !list.length && !asks.length && el('div', {class: 'row'}, el('span', {class: 'm soft', text: t('lib.queue.none')}))))) && was)
       node.querySelector(`[data-k="${was}"]`)?.focus({preventScroll: true});

@@ -3,8 +3,9 @@
 //
 // The panels of what plays: its sound track, its subtitles (choosing, looking for others, one of this phone, when they
 // appear), when to turn off by itself, and turning off now. They are opened from Now, and from where else they fit.
-import {el, fill, button, sheet, shut, say, hide} from './dom.js';
-import {state, watch, level, order, send, clock} from './link.js';
+import {el, set, fill, button, sheet, shut, say, hide} from './dom.js';
+import {state, watch, level, order, expect, send, clock} from './link.js';
+import {why} from './act.js';
 import {radio, radios, row, stepper, sure, cap, num, signed, pickFile} from './kit.js';
 import {hour, plays} from './now.js';
 import {t, locale} from './text.js';
@@ -39,27 +40,40 @@ export function follow(node, run) {
   const stop = watch(() => node.isConnected ? run() : stop());
   run();
 }
-/** A panel that follows what the player tells while it is open; make(): what is in it, again when key() is another */
-function live(title, key, make) {
+/** A panel that follows what the player tells while it is open; make(): what is in it, again when key() is another; then
+ *  is(): what may change in what is there */
+function live(title, key, make, is = () => {}) {
   const inside = el('div');
   sheet(title, [inside]);
-  follow(inside, () => fill(inside, key(), make));
+  follow(inside, () => {
+    fill(inside, key(), make);
+    is();
+  });
   return inside;
 }
 
-const said = came => came !== 'done' && say(came === 'level' ? t('no.level') : came === 'busy' ? t('no.busy') : came === 'nothing' ? t('now.none')
-  : t('lost'));
+const said = came => {
+  const word = came === 'nothing' ? t('now.none') : why(came, '');
+  if (word)
+    say(word);
+};
+const TRACK_MS = 6000; // a track may take a moment to change: the TV may have to agree on another sound with what plays it
+/** It is marked at once, and goes back if the player does not take it */
+const track = (op, name, n) => () => expect('tracks', {...state.tracks, [name]: n}, order(op, n), TRACK_MS).then(said);
+/** Which one is marked, where they are: to make them again would take the focus from who uses the keyboard, or hears the page */
+const marked = (list, n) => list.forEach((one, i) => set(one, {'aria-checked': String(i === n)}));
 
 export function audio(shell) {
-  live(t('track.audio'), () => [state.tracks?.audio, state.tracks?.a], () => {
+  let list = [];
+  live(t('track.audio'), () => [state.tracks?.audio], () => {
     const {audio: all = [], a} = state.tracks || {};
-    return [radios(t('track.audio'), all.map((one, i) => radio({name: tongue(one), help: about(one), on: i === a,
-      run: () => order('audio', i).then(said)}))),
+    list = all.map((one, i) => radio({name: tongue(one), help: about(one), on: i === a, run: track('audio', 'a', i)}));
+    return [radios(t('track.audio'), list),
       level() >= 3 && shell && button({name: t('sound.more'), class: 'link', run: () => {
         shut();
         shell.open('sound');
       }})];
-  });
+  }, () => marked(list, state.tracks?.a));
 }
 
 const seconds = v => t('seconds', {n: signed(v, Math.abs(v * 10 % 1) > .01 ? 2 : 1)});
@@ -101,20 +115,27 @@ export async function addSubtitle(file, name) {
 }
 
 export function subtitles(shell) {
-  const late = delay('subtitle');
-  const inside = live(t('track.subs'), () => [state.tracks?.subs, state.tracks?.s, level()], () => {
+  const late = delay('subtitle'), when = el('div', {}, el('h3', {class: 'apart', text: t('subs.when')}), late.node);
+  let list = [];
+  live(t('track.subs'), () => [state.tracks?.subs, level()], () => {
     const {subs: all = [], s = -1} = state.tracks || {};
-    return [radios(t('track.subs'), [radio({name: t('subs.off'), on: s < 0, run: () => order('subtitle', -1).then(said)}),
-      ...all.map((one, i) => radio({name: tongue(one), help: about(one), on: i === s, run: () => order('subtitle', i).then(said)}))]),
+    list = [radio({name: t('subs.off'), on: s < 0, run: track('subtitle', 's', -1)}),
+      ...all.map((one, i) => radio({name: tongue(one), help: about(one), on: i === s, run: track('subtitle', 's', i)}))];
+    return [radios(t('track.subs'), list),
     el('div', {class: 'acts'}, button({name: t('subs.search'), icon: 'search', class: 'btn', run: () => search(shell)}),
       level() >= 3 && button({name: t('subs.own'), icon: 'send', class: 'btn', run: () => pickFile('.srt,.ass,.ssa,.vtt', 2 << 20, addSubtitle)}),
       level() >= 3 && button({name: t('subs.look'), icon: 'tune', class: 'btn', run: () => {
         shut();
         shell.open('settings', 'player.subtitles');
-      }})), s >= 0 && el('h3', {class: 'apart', text: t('subs.when')}), s >= 0 && late.node];
+      }})), when];
+  }, () => {
+    const s = state.tracks?.s ?? -1;
+    marked(list, s + 1);
+    hide(when, s < 0);
+    late.update();
   });
-  follow(inside, late.update);
 }
+
 
 function search(shell) {
   let mine = null, first = state.subs?.n;
@@ -130,9 +151,14 @@ function search(shell) {
     el('div', {class: 'group', hidden: !found.length}, ...found.map((one, i) => row({name: one.n || one.l, value: '', go: false,
       icon: fresh.taking === i ? 'timer' : 'subs',
       help: [one.l, one.by, one.sync && t('subs.sync'), one.deaf && t('track.deaf')].filter(Boolean).join(' · '), run: async () => {
-        const came = await order('subtitletake', i);
-        say(came === 'done' ? t('subs.added') : t('subs.not'));
-        if (came === 'done')
+        const comes = taken(s.n, i), came = await order('subtitletake', i);
+        if (came !== 'done')
+          return comes.stop(), came === 'nothing' ? say(t('subs.not')) : said(came);
+        // (it comes from a site in the Internet, and the player says how it ended)
+        const good = await comes;
+        if (good !== null)
+          say(good ? t('subs.added') : t('subs.not'));
+        if (good && inside.isConnected)
           shut();
       }}).node)), button({name: t('back'), icon: 'left', class: 'btn', run: () => subtitles(shell)})];
   });
@@ -141,6 +167,31 @@ function search(shell) {
     if (inside.isConnected && came !== 'done')
       fill(inside, came, () => el('p', {class: 'soft', text: came === 'nothing' ? t('now.none') : t('no.busy')}));
   });
+}
+
+/** Whether the one that was taken is in the film: null where that is not known: another search began, or another film */
+function taken(search, i) {
+  let end;
+  const came = new Promise(done => {
+    // (the same one, taken again after it failed: how that ended is still in the state)
+    let went = false, other = state.subs?.took !== i;
+    const late = setTimeout(() => end(false), 90000), stop = watch(() => {
+      const s = state.subs || {};
+      went ||= s.taking === i;
+      other ||= went || s.took !== i;
+      if (s.n !== search || went && s.taking !== i && s.took !== i)
+        end(null);
+      else if (s.took === i && s.taking !== i && (other || s.good))
+        end(s.good);
+    });
+    end = good => {
+      clearTimeout(late);
+      stop();
+      done(good);
+    };
+  });
+  came.stop = () => end(null);
+  return came;
 }
 
 // ------------------------------------------------------------------------------------------- turning off

@@ -7,7 +7,7 @@
 import {el, set, fill, hide, button} from './dom.js';
 import {state, order} from './link.js';
 import {seg, pills, slider, toggle, part, note, cap, num, drawing, last, INK} from './kit.js';
-import {analyser, screen} from './meters.js';
+import {analyser, screen, READ_MS} from './meters.js';
 import {failed} from './display.js';
 import {help} from './setting.js';
 import {t} from './text.js';
@@ -100,7 +100,7 @@ export function fit(shell, node, have) {
     x.lineWidth = 2.5;
     x.strokeRect(x1 + 1.25, y1 + 1.25, Math.max(0, x2 - x1 - 2.5), Math.max(0, y2 - y1 - 2.5));
   });
-  eyes.add({show: one => {
+  eyes.add({every: READ_MS, show: one => {
     place = one?.at || null;
     paint();
   }});

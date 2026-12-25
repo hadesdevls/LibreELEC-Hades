@@ -37,9 +37,29 @@ export function fill(node, key, make) {
   const now = typeof key === 'string' ? key : JSON.stringify(key);
   if (shows.get(node) === now)
     return false;
-  shows.set(node, now);
-  node.replaceChildren(...[make()].flat(9).filter(one => one));
+  const inside = [make()].flat(9).filter(one => one);
+  shows.set(node, now); // (after it is made: what could not be is tried again)
+  node.replaceChildren(...inside);
   return true;
+}
+const lists = new WeakMap();
+/** A list, one by one: what is there already and has not changed stays as it is, with its picture, its focus and its place */
+export function each(node, items, make) {
+  const had = lists.get(node) || new Map(), now = new Map();
+  for (const one of items) {
+    let key = JSON.stringify(one);
+    while (now.has(key))
+      key += ' '; // (the same one twice)
+    now.set(key, had.get(key) || make(one));
+  }
+  lists.set(node, now);
+  const left = node.scrollLeft, made = [...now.values()];
+  for (const one of [...node.children])
+    if (!made.includes(one))
+      one.remove();
+  made.forEach((one, i) => node.children[i] !== one && node.insertBefore(one, node.children[i] || null));
+  if (node.scrollLeft !== left)
+    node.scrollLeft = left;
 }
 /**
  * Names that have a place of a size: where a language has a word that is wider than its place, the letters of all of them
@@ -163,13 +183,33 @@ export function icon(name) {
   return svg('svg', {class: 'i', 'data-icon': name, viewBox: '0 0 24 24', 'aria-hidden': 'true'}, ...shapes);
 }
 
+const GOES_MS = 250; // what is there sooner needs no word
+const goes = new WeakMap(); // how many things each one is waiting for
+/** What does something: while what it does is on its way, and that takes longer than a moment, it is seen in it (page.css) */
+export const runs = run => e => {
+  const node = e.currentTarget, came = run(e);
+  if (!came?.finally)
+    return;
+  let seen = false;
+  const count = by => goes.set(node, (goes.get(node) || 0) + by).get(node), late = setTimeout(() => {
+    seen = true;
+    count(1);
+    node.dataset.goes = '';
+  }, GOES_MS);
+  came.finally(() => {
+    clearTimeout(late);
+    if (seen && !count(-1))
+      delete node.dataset.goes;
+  });
+};
 /** A button: an icon with its name under it, beside it, or only for who does not see it (bare) */
 export function button({name, icon: drawn, bare = false, run, ...more}) {
+  const press = runs(run);
   return el('button', {type: 'button', 'aria-label': bare && name, ...more, on: {click: e => {
     // (a click with a pointer does not keep the keyboard for this button: the arrows and the space stay the TV's)
     if (e.detail > 0)
       e.currentTarget.blur();
-    run(e);
+    press(e);
   }}}, drawn && icon(drawn), !bare && el('span', {text: name}));
 }
 
@@ -212,23 +252,29 @@ export function shut() {
   drop();
   if (from?.isConnected && from !== document.body)
     from.focus({preventScroll: true});
-  if (history.state?.over) {
+  if (history.state?.over && !leaving) {
     leaving = true;
     history.back();
   }
 }
 addEventListener('popstate', () => {
-  if (leaving)
-    leaving = false;
-  else
-    shut();
+  if (!leaving)
+    return shut();
+  leaving = false;
+  // (what was opened just after the other one was closed had no place of its own yet: Back would leave the page)
+  if (top && !history.state?.over)
+    history.pushState({over: true}, '');
 });
 
-/** A panel with a title and its way out */
+/** A panel with a title and its way out. A touch beside it closes it: one that began there, and not over something written */
 export function sheet(title, inside, closed) {
   const head = el('h2', {text: title, id: 'sheet-title'});
-  const node = el('div', {class: 'veil', on: {click: e => e.target === node && shut()}},
-    el('div', {class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'sheet-title'},
+  let beside = false, written = false;
+  const node = el('div', {class: 'veil', on: {
+    pointerdown: e => beside = e.target === node,
+    input: e => written ||= !e.target.matches('[type=search], [type=range], [type=file]'),
+    click: e => e.target === node && beside && !written && shut(),
+  }}, el('div', {class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'sheet-title'},
       el('div', {class: 'top'}, head, button({name: t('close'), icon: 'x', bare: true, class: 'round x', run: shut})),
       ...inside));
   over(node, closed);
