@@ -16,6 +16,7 @@ typedef long long s64;
 #define BIT(n) (1U << (n))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, y) ((x) = (y))
+#define min(a, b) ((a) < (b) ? (a) : (b))
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define time_before(a, b) ((long)((a) - (b)) < 0)
 #define time_after(a, b) time_before(b, a)
@@ -46,6 +47,7 @@ typedef long long s64;
 #define SCDC_SCRAMBLING_ENABLE 1
 #define SCDC_TMDS_BIT_CLOCK_RATIO_BY_40 2
 #define connector_status_connected 1
+#define CEC_PHYS_ADDR_INVALID 0xffff
 #define ktime_get() (jiffies)
 #define ktime_to_ms(t) ((s64)(t))
 
@@ -55,8 +57,9 @@ static int drm_scdc_readb(struct i2c_adapter *ddc, int reg, u8 *value);
 
 struct intel_display { void *drm; };
 struct drm_modeset_acquire_ctx { int unused; };
+struct drm_display_mode { int crtc_clock, crtc_htotal, crtc_vtotal; };
 struct intel_crtc_state {
-	struct { bool active; } hw;
+	struct { bool active; struct drm_display_mode adjusted_mode; } hw;
 	bool hdmi_high_tmds_clock_ratio, hdmi_scrambling;
 	int port_clock;
 };
@@ -73,7 +76,9 @@ struct intel_connector {
 		const char *name;
 		struct i2c_adapter *ddc;
 		int status;
+		struct { unsigned short source_physical_address; } display_info;
 	} base;
+	struct { int port_clock, dot_clock, htotal, vtotal; } output_off_link;
 	bool hdmi_resumed, hpd_held, hpd_down, hpd_back, hpd_back_said;
 	bool output_set_up, output_off, relinked, relink_off_due;
 	bool relink_repair_due, hdmi_scdc_deferred;
@@ -137,6 +142,7 @@ static void enable(bool restored)
 	struct intel_atomic_state state = {restored};
 
 	intel_hdmi_relink_off(&sink);
+	intel_hdmi_mode_change_off(&sink, &mode);
 	record_enable(&sink, &state, &mode);
 	intel_hdmi_descrambling_set_up(&sink, &mode);
 }
@@ -148,7 +154,7 @@ static int intel_modeset_commit_pipes(struct intel_display *display, unsigned in
 	commits++;
 	if (modeset_result)
 		return modeset_result;
-	record_disable(&sink);
+	record_disable(&sink, &mode);
 	jiffies += spent_off;
 	enable(false);
 	return 0;
@@ -158,7 +164,7 @@ static void start(unsigned int policy, bool restored, unsigned long now)
 {
 	jiffies = now;
 	sink = (struct intel_connector){0};
-	mode = (struct intel_crtc_state){{true}, true, true, 594000};
+	mode = (struct intel_crtc_state){{true, {594000, 4400, 2250}}, true, true, 594000};
 	connection = (struct drm_connector_state){&crtc, NULL};
 	bus = (struct i2c_adapter){0};
 	sink.base.state = &connection;
@@ -170,6 +176,7 @@ static void start(unsigned int policy, bool restored, unsigned long now)
 	scdc_recheck = true;
 	scdc_settle_ms = 500;
 	hdmi_relink_off_ms = 300;
+	hdmi_change_off_ms = -1;
 	hpd_hold_ms = 3000;
 	hdmi_descrambling = DRM_HDMI_DESCRAMBLING_DECLARED;
 	enable(restored);
@@ -440,13 +447,93 @@ static void descrambling(void)
 	puts("PASS: descrambling lost with the TMDS config kept");
 }
 
+/* The output goes from one mode to another in one commit, @between ms apart: how long it waited */
+static unsigned int change(const struct drm_display_mode *from, int from_khz,
+			   const struct drm_display_mode *to, int to_khz, unsigned long between)
+{
+	unsigned int before;
+
+	mode = (struct intel_crtc_state){{true, *from}, false, false, from_khz};
+	enable(false);
+	before = waits;
+	jiffies += 20000;
+	record_disable(&sink, &mode);
+	jiffies += between;
+	mode = (struct intel_crtc_state){{true, *to}, false, false, to_khz};
+	enable(false);
+	return waits - before;
+}
+
+/*
+ * Issue #78: 3840x2160 at 30 and 23.976 Hz through an AV receiver (EDID 2.5.0.0), 297000 and
+ * 296703 kHz: the port off for 300 ms in all, and nothing of that anywhere else
+ */
+static void changes(void)
+{
+	static const struct drm_display_mode p60 = {594000, 4400, 2250}, p30 = {297000, 4400, 2250},
+		p24 = {297000, 5500, 2250}, p23 = {296703, 5500, 2250}, p1080 = {148352, 2200, 1125};
+	unsigned int same;
+
+	puts("change:");
+	fflush(stdout);
+	start(0, false, ULONG_MAX - 30000);
+	sink.base.display_info.source_physical_address = 0x2500;
+	same = waits;
+	assert(change(&p30, 297000, &p23, 296703, 12) == 288);
+	assert(change(&p23, 296703, &p30, 297000, 12) == 288);
+	assert(change(&p30, 297000, &p24, 297000, 299) == 1);
+	assert(change(&p30, 297000, &p23, 296703, 300) == 0);
+	/* turned off, and on again much later in another mode */
+	assert(change(&p30, 297000, &p23, 296703, 4000000) == 0);
+	/* (more ms than an unsigned int holds, 49.7 days) */
+	assert(change(&p30, 297000, &p23, 296703, UINT_MAX + 6UL) == 0);
+	/* the same timing: Dolby Vision or HDR that comes or goes; another depth; another clock */
+	assert(change(&p23, 296703, &p23, 296703, 12) == 0);
+	assert(change(&p23, 296703, &p23, 370879, 12) == 0);
+	assert(change(&p60, 594000, &p23, 296703, 12) == 0);
+	assert(change(&p60, 594000, &p23, 370879, 12) == 0);
+	assert(change(&p1080, 148352, &p23, 296703, 12) == 0);
+	/* the TV right behind the PC, an EDID without the address, and one without HDMI data */
+	sink.base.display_info.source_physical_address = 0x2000;
+	assert(change(&p30, 297000, &p23, 296703, 12) == 0);
+	sink.base.display_info.source_physical_address = 0;
+	assert(change(&p30, 297000, &p23, 296703, 12) == 0);
+	sink.base.display_info.source_physical_address = CEC_PHYS_ADDR_INVALID;
+	assert(change(&p30, 297000, &p23, 296703, 12) == 0);
+	/* chosen: at each mode set, or never */
+	hdmi_change_off_ms = 500;
+	assert(change(&p23, 296703, &p23, 296703, 12) == 488);
+	hdmi_change_off_ms = 60000;
+	assert(change(&p60, 594000, &p23, 296703, 0) == INTEL_HDMI_RELINK_OFF_MAX_MS);
+	hdmi_change_off_ms = 0;
+	sink.base.display_info.source_physical_address = 0x2500;
+	assert(change(&p30, 297000, &p23, 296703, 12) == 0);
+	assert(waits > same);
+
+	/* a relink that kept the port off already: not once more */
+	start(2, true, 0);
+	sink.base.display_info.source_physical_address = 0x2500;
+	mode = (struct intel_crtc_state){{true, p30}, false, false, 297000};
+	enable(true);
+	jiffies += 5000;
+	sink.hpd_back_at = jiffies;
+	sink.relink_off_due = true;
+	record_disable(&sink, &mode);
+	mode = (struct intel_crtc_state){{true, p23}, false, false, 296703};
+	waits = 0;
+	enable(false);
+	assert(waits == 300);
+	puts("PASS: the off time at a change of mode");
+}
+
 int main(void)
 {
 	assert(hdmi_resume_relink == 0 && scdc_recheck && hpd_hold_ms == 3000);
-	assert(hdmi_relink_off_ms == 300 && scdc_settle_ms == 500);
+	assert(hdmi_relink_off_ms == 300 && scdc_settle_ms == 500 && hdmi_change_off_ms == -1);
 	receiver();
 	limits();
 	control();
 	descrambling();
+	changes();
 	return 0;
 }

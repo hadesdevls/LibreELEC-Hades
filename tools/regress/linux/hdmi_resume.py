@@ -69,7 +69,7 @@ def extract(folder):
           "Resume must be marked at system restore only")
     check("bool resume_outputs;" in types and "bool hdmi_resumed;" in types,
           "Missing resume state")
-    check("module_param(hdmi_resume_relink, uint, 0444);" in ddi,
+    check("module_param(hdmi_resume_relink, uint, 0644);" in ddi and "resume = intel_hdmi_resume_relink(READ_ONCE(hdmi_resume_relink)," in ddi,
           "Unexpected resume parameter")
     detect = fn(hdmi, "intel_hdmi_detect")
     check("WRITE_ONCE(connector->hdmi_resumed, false);" in detect,
@@ -80,6 +80,9 @@ def extract(folder):
     en = fn(ddi, "intel_ddi_enable_hdmi")
     check(en.index("intel_hdmi_relink_off(") < en.index("intel_hdmi_handle_sink_scrambling("),
           "Keep the port off before programming the link")
+    check(en.index("intel_hdmi_relink_off(") < en.index("intel_hdmi_mode_change_off(") <
+          en.index("intel_hdmi_handle_sink_scrambling("),
+          "A change of mode counts what a relink kept the port off")
     check(en.index("intel_hdmi_handle_sink_scrambling(") <
           en.index("intel_hdmi_descrambling_set_up("), "Ask the sink once the link is sent")
     check(ddi.count("drm_hdmi_descrambling_hotplug(&connector->hdmi_descrambling);") == 1,
@@ -87,9 +90,11 @@ def extract(folder):
     enable = one(en, r"^\tWRITE_ONCE\(to_intel_connector\(connector\)->hdmi_resumed,.*?"
                      r"output_set_up, true\);")
     disable = one(fn(ddi, "intel_ddi_post_disable_hdmi"),
-                  r"^\t\tWRITE_ONCE\(connector->hdmi_resumed, false\);.*?output_off, true\);")
+                  r"^\t\tWRITE_ONCE\(connector->hdmi_resumed, false\);.*?output_off, true\);.*?"
+                  r"^\t\tconnector->output_off_link\.vtotal = [^;]*;")
     parts = [one(ddi, r"^static unsigned int hdmi_resume_relink;"),
              one(ddi, r"^static unsigned int hdmi_relink_off_ms = \d+;"),
+             one(ddi, r"^static int hdmi_change_off_ms = -?\d+;"),
              one(ddi, r"^static unsigned int scdc_settle_ms = \d+;"),
              one(ddi, r"^static bool scdc_recheck = true;"),
              one(ddi, r"^static unsigned int hdmi_descrambling = [^;]*;"),
@@ -97,7 +102,7 @@ def extract(folder):
              one(ddi, r"^#define HDMI_SCDC_LOOKS\s+\d+"),
              one(ddi, r"^#define HDMI_SCDC_DEFERRED_LOOKS\s+\d+")]
     parts.extend(fn(ddi, name) for name in
-                 ("intel_hdmi_since_relink", "intel_hdmi_relink_off", "hdmi_scdc_look_again",
+                 ("intel_hdmi_since_relink", "intel_hdmi_relink_off", "intel_hdmi_mode_change_off", "hdmi_scdc_look_again",
                   "intel_hdmi_scdc_settle", "intel_hdmi_relink_repair",
                   "intel_hdmi_descrambling_set_up", "intel_hdmi_descrambling_lost",
                   "intel_hdmi_reset_link"))
@@ -105,12 +110,35 @@ def extract(folder):
                  ("intel_hdmi_hpd_low", "intel_hdmi_hpd_hold", "intel_hdmi_hpd_high"))
     parts.extend(("static void record_rise(struct intel_connector *connector)\n{\n" +
                   "\tstruct intel_display *display = to_intel_display(connector);\n" + rise + "\n}",
-                  "static void record_disable(struct intel_connector *connector)\n{\n" +
+                  "static void record_disable(struct intel_connector *connector,\n"
+                  "        const struct intel_crtc_state *old_crtc_state)\n{\n" +
                   disable + "\n}",
                   "static void record_enable(struct intel_connector *connector,\n"
                   "        const struct intel_atomic_state *state, const struct intel_crtc_state *crtc_state)"
                   "\n{\n" + enable + "\n}"))
     return "\n\n".join(parts) + "\n"
+
+
+# The other way (issue #78): what the off time at a change of mode must not be, each caught by a scenario
+MUTANTS = {
+    "never": ("link.inc", "\tmsleep(off - since);\n", ""),
+    "whole-again": ("link.inc", "\tmsleep(off - since);\n", "\tmsleep(off);\n"),
+    "any-display": ("intel_hdmi_scdc_settle.h",
+                    "phys_addr == INTEL_HDMI_NO_PHYS_ADDR || !(phys_addr & 0x0fff)", "phys_addr > 0x20000"),
+    "no-address": ("intel_hdmi_scdc_settle.h", "phys_addr == INTEL_HDMI_NO_PHYS_ADDR || ", ""),
+    "same-timing": ("intel_hdmi_scdc_settle.h", "same_timing || from_khz", "from_khz"),
+    "any-clock": ("intel_hdmi_scdc_settle.h", " || apart >= to_khz / 100", ""),
+    "off-long-ago": ("link.inc", "!READ_ONCE(connector->output_off) ||\n"
+                     "\t    time_after_eq(jiffies, off_at + msecs_to_jiffies(off))", "0"),
+    "clock-not-kept": ("link.inc", "output_off_link.port_clock = old_crtc_state->port_clock",
+                       "output_off_link.port_clock = 594000 + 0 * old_crtc_state->port_clock"),
+}
+
+
+def build(tmp, folder, out, warnings=("-Wall", "-Wextra", "-Werror")):
+    subprocess.run(["gcc", "-std=c11", *warnings, "-O2", "-I", str(tmp),
+                    "-I", str(folder), "-I", str(tmp / "include"),
+                    str(HERE / "hdmi_resume_test.c"), "-o", str(out)], check=True)
 
 
 def main():
@@ -119,11 +147,19 @@ def main():
         folder = restore(Path(os.environ["RG_TREE"]), Path(sys.argv[1]), tmp)
         (tmp / "link.inc").write_text(extract(folder))
         binary = tmp / "hdmi"
-        subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror",
-                        "-O2", "-I", str(tmp), "-I", str(folder),
-                        "-I", str(tmp / "include"),
-                        str(HERE / "hdmi_resume_test.c"), "-o", str(binary)], check=True)
+        build(tmp, folder, binary)
         subprocess.run([str(binary)], check=True, timeout=10)
+        for name, (path, old, new) in MUTANTS.items():
+            path = (tmp if path == "link.inc" else folder) / path
+            text = path.read_text()
+            check(text.count(old) == 1, f"mutant {name} does not apply")
+            path.write_text(text.replace(old, new))
+            build(tmp, folder, binary, ("-w",))
+            run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            path.write_text(text)
+            check(run.returncode < 0 and "Assertion" in run.stderr and "change:" in run.stdout,
+                  f"mutant {name} not caught by the changes of mode")
+        print(f"{len(MUTANTS)} mutants of the off time at a change of mode caught")
     print("PASS: Intel HDMI resume")
 
 

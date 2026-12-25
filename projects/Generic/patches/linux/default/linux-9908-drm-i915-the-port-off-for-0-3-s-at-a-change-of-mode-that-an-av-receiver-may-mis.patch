@@ -1,0 +1,236 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 19:27:07 +0000
+Subject: [PATCH] drm/i915: the port off for 0.3 s at a change of mode that an
+ AV receiver may miss
+
+Issue #78: a Denon AVR-X1800H between a Core Ultra 5 225 and an LG G6, on
+an HDMI link at 297 MHz. In 2 of 50 starts of a film, the change from
+3840x2160 at 30 Hz to 23.976 Hz left the TV with no signal and the
+receiver with no sound. The kernel's log is the same as in the 48 that
+went well, the receiver says over SCDC that it has the clock and the three
+channels, and HPD never moves; only choosing the receiver's input again
+brings both back. The two TMDS clocks are 0.1 % apart (297000 and
+296703 kHz).
+
+A mode set turns the port off and on in one commit, as short a time apart
+as the PLL and the transcoder take, and it does so in Linux without the
+patches of Hades as well. A receiver has to notice it, let its output go
+and set it up again. The Anthem AVM 90 of issue #28 did that at some of
+its set ups only, and at every one where the port stayed off for 0.3 s
+(linux-9882).
+
+So a change of mode now keeps the port off for 300 ms in all where that
+may matter: the source physical address of the EDID says that something
+is between the PC and the display (2.5.0.0: input 5 of what is on input 2
+of the TV), the video timing is another one, and the TMDS clock is less
+than 1 % away. The cost is up to 0.3 s more of a black screen that is
+there anyway. Everything else is as before: a display right behind the PC,
+an EDID without the address, Dolby Vision or HDR that comes or goes in the
+same mode, and a change to a clock far from the one before (4K at 60 Hz to
+24 Hz).
+
+i915.hdmi_change_off_ms (xe.hdmi_change_off_ms), which can be changed
+while the system runs: -1, the default, is that rule; 0 never keeps the
+port off; 1 to 2000 is for each mode set, with any display. The kernel log
+says each time that it does it, and for how long.
+
+KUnit (drm_hdmi_scdc_settle), and the functions themselves on the host
+with a clock (tools/regress, linux intelhdmi).
+
+Not tried on hardware, and that the short time off is what the Denon
+misses is not proven: the two failures leave no trace in the PC.
+---
+ drivers/gpu/drm/i915/display/intel_ddi.c      | 47 +++++++++++++++++++
+ .../drm/i915/display/intel_display_types.h    |  8 ++++
+ .../drm/i915/display/intel_hdmi_scdc_settle.h | 41 ++++++++++++++++
+ .../gpu/drm/tests/drm_hdmi_scdc_settle_test.c | 26 ++++++++++
+ 4 files changed, 122 insertions(+)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_ddi.c b/drivers/gpu/drm/i915/display/intel_ddi.c
+index 4686ba3..275d5d8 100644
+--- a/drivers/gpu/drm/i915/display/intel_ddi.c
++++ b/drivers/gpu/drm/i915/display/intel_ddi.c
+@@ -3273,6 +3273,11 @@ static void intel_ddi_post_disable_hdmi(struct intel_atomic_state *state,
+ 		WRITE_ONCE(connector->hdmi_resumed, false);
+ 		WRITE_ONCE(connector->output_off_at, jiffies);
+ 		WRITE_ONCE(connector->output_off, true);
++		/* ... and what was on, for i915.hdmi_change_off_ms */
++		connector->output_off_link.port_clock = old_crtc_state->port_clock;
++		connector->output_off_link.dot_clock = old_crtc_state->hw.adjusted_mode.crtc_clock;
++		connector->output_off_link.htotal = old_crtc_state->hw.adjusted_mode.crtc_htotal;
++		connector->output_off_link.vtotal = old_crtc_state->hw.adjusted_mode.crtc_vtotal;
+ 	}
+ }
+ 
+@@ -3541,6 +3546,46 @@ static void intel_hdmi_relink_off(struct intel_connector *connector)
+ 			 since_off + wait, off);
+ }
+ 
++/*
++ * Hades: how long the port is off at a change of mode (intel_hdmi_scdc_settle.h); -1: 300 ms where a
++ * receiver is between the PC and the display and the TMDS clock hardly changes
++ */
++static int hdmi_change_off_ms = -1;
++module_param(hdmi_change_off_ms, int, 0644);
++MODULE_PARM_DESC(hdmi_change_off_ms,
++	"HDMI: ms that the port is off in all when the output changes mode (default -1: 300 where the "
++	"display's EDID says that a receiver, a sound bar or a switch is in between and the TMDS clock "
++	"changes by less than 1 %, else as short as the change makes it; 0: always as short; "
++	"1 to 2000: at each mode set, with any display)");
++
++/* Hades: i915.hdmi_change_off_ms, before intel_ddi_enable_hdmi() sets the link up */
++static void intel_hdmi_mode_change_off(struct intel_connector *connector,
++				       const struct intel_crtc_state *crtc_state)
++{
++	struct intel_display *display = to_intel_display(connector);
++	const struct drm_display_mode *mode = &crtc_state->hw.adjusted_mode;
++	const int from = connector->output_off_link.port_clock;
++	const bool same = connector->output_off_link.dot_clock == mode->crtc_clock &&
++			  connector->output_off_link.htotal == mode->crtc_htotal &&
++			  connector->output_off_link.vtotal == mode->crtc_vtotal;
++	const unsigned int off =
++		intel_hdmi_change_off(READ_ONCE(hdmi_change_off_ms),
++				      connector->base.display_info.source_physical_address, same,
++				      from, crtc_state->port_clock);
++	const unsigned long off_at = READ_ONCE(connector->output_off_at);
++	unsigned int since;
++
++	if (!off || !READ_ONCE(connector->output_off) ||
++	    time_after_eq(jiffies, off_at + msecs_to_jiffies(off)))
++		return;
++	since = min(jiffies_to_msecs(jiffies - off_at), off);
++	msleep(off - since);
++	drm_info(display->drm,
++		 "[CONNECTOR:%d:%s] Change of mode, TMDS clock %d to %d kHz: the port was kept off %u ms more, %u ms in all (hdmi_change_off_ms)\n",
++		 connector->base.base.id, connector->base.name, from, crtc_state->port_clock,
++		 off - since, off);
++}
++
+ /*
+  * Hades: the output was set up. A display that says now that it descrambles the link fills the
+  * register in, and is one whose loss of it is known later (drm_hdmi_descrambling.h).
+@@ -3578,6 +3623,8 @@ static void intel_ddi_enable_hdmi(struct intel_atomic_state *state,
+ 
+ 	/* Hades: the port kept off a moment first, after a drop of HPD (i915.hdmi_relink_off_ms) */
+ 	intel_hdmi_relink_off(to_intel_connector(connector));
++	/* ... and at a change of mode that a receiver in between may miss (i915.hdmi_change_off_ms) */
++	intel_hdmi_mode_change_off(to_intel_connector(connector), crtc_state);
+ 
+ 	if (!intel_hdmi_handle_sink_scrambling(encoder, connector,
+ 					       crtc_state->hdmi_high_tmds_clock_ratio,
+diff --git a/drivers/gpu/drm/i915/display/intel_display_types.h b/drivers/gpu/drm/i915/display/intel_display_types.h
+index 666dab8..196871a 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_types.h
++++ b/drivers/gpu/drm/i915/display/intel_display_types.h
+@@ -674,6 +674,14 @@ struct intel_connector {
+ 	bool relink_off_due;
+ 	bool output_off;
+ 	unsigned long output_off_at;
++	/*
++	 * Hades: i915.hdmi_change_off_ms: the link and the video timing that were on when the port
++	 * was last turned off (intel_ddi_post_disable_hdmi())
++	 */
++	struct {
++		int port_clock, dot_clock;
++		int htotal, vtotal;
++	} output_off_link;
+ 	/*
+ 	 * Hades: i915.hdmi_relink_off_ms after a relink (INTEL_HDMI_RELINK_WATCH_MS): the output was
+ 	 * last set up after its port was kept off at relinked_at (relinked, intel_hdmi_relink_off()),
+diff --git a/drivers/gpu/drm/i915/display/intel_hdmi_scdc_settle.h b/drivers/gpu/drm/i915/display/intel_hdmi_scdc_settle.h
+index f391f87..c6d771d 100644
+--- a/drivers/gpu/drm/i915/display/intel_hdmi_scdc_settle.h
++++ b/drivers/gpu/drm/i915/display/intel_hdmi_scdc_settle.h
+@@ -164,4 +164,45 @@ static inline bool intel_hdmi_relink_repair_due(unsigned int off_ms, long since_
+ 	return off_ms && intel_hdmi_relink_watching(since_relink_ms);
+ }
+ 
++/*
++ * i915.hdmi_change_off_ms (xe.hdmi_change_off_ms), issue #78: a Denon AVR-X1800H between an Arrow
++ * Lake-S and an LG G6 lost picture and sound at 2 of 50 changes between 3840x2160 at 30 Hz and at
++ * 23.976 Hz, whose TMDS clocks are 0.1 % apart (297000 and 296703 kHz). It said all the while over
++ * SCDC that it had the clock and the three channels, and only choosing its input again brought them
++ * back. A change of mode turns the port off and on in one commit, some ms apart: a receiver that has
++ * to follow the link and pass it on has little to tell the new one by. It is the same want as the
++ * AVM 90's above, which a clock stopped for 0.3 s met every time.
++ *
++ * So a change of mode keeps the port off for INTEL_HDMI_CHANGE_OFF_MS in all where the display's
++ * EDID says that a receiver, a sound bar or a switch is between it and the PC (a source physical
++ * address past the first input: 2.5.0.0 is input 5 of what is on input 2 of the TV), the video
++ * timing is another one and the TMDS clock is less than 1 % away. Every other change of mode is as
++ * before. A number of ms is for each time that the output is set up, with any display.
++ */
++#define INTEL_HDMI_CHANGE_OFF_MS	300
++#define INTEL_HDMI_NO_PHYS_ADDR		0xffff	/* CEC_PHYS_ADDR_INVALID */
++
++/*
++ * How long the port is off in all when the output goes from one mode to another (0: as short as the
++ * mode set makes it):
++ * @setting: i915.hdmi_change_off_ms (negative: by the rule above)
++ * @phys_addr: the source physical address of the EDID
++ * @same_timing: the video timing is the one that was on
++ * @from_khz, @to_khz: the TMDS clock of the link that was on, and of the one that comes
++ */
++static inline unsigned int intel_hdmi_change_off(int setting, unsigned int phys_addr,
++						 bool same_timing, int from_khz, int to_khz)
++{
++	const int apart = from_khz > to_khz ? from_khz - to_khz : to_khz - from_khz;
++
++	if (setting >= 0)
++		return setting > INTEL_HDMI_RELINK_OFF_MAX_MS ? INTEL_HDMI_RELINK_OFF_MAX_MS :
++								setting;
++	if (phys_addr == INTEL_HDMI_NO_PHYS_ADDR || !(phys_addr & 0x0fff))
++		return 0;
++	if (same_timing || from_khz <= 0 || to_khz <= 0 || apart >= to_khz / 100)
++		return 0;
++	return INTEL_HDMI_CHANGE_OFF_MS;
++}
++
+ #endif /* __INTEL_HDMI_SCDC_SETTLE_H__ */
+diff --git a/drivers/gpu/drm/tests/drm_hdmi_scdc_settle_test.c b/drivers/gpu/drm/tests/drm_hdmi_scdc_settle_test.c
+index ebfa75e..c2ec97b 100644
+--- a/drivers/gpu/drm/tests/drm_hdmi_scdc_settle_test.c
++++ b/drivers/gpu/drm/tests/drm_hdmi_scdc_settle_test.c
+@@ -154,12 +154,38 @@ static void drm_test_scdc_relink_repair(struct kunit *test)
+ 			0);
+ }
+ 
++/* i915.hdmi_change_off_ms: how long the port is off at a change of mode (issue #78) */
++static void drm_test_change_off(struct kunit *test)
++{
++	const unsigned int none = INTEL_HDMI_NO_PHYS_ADDR;
++
++	/* the change of the report, both ways, and 4K at 24.000 Hz, whose clock is that of 30 Hz */
++	KUNIT_EXPECT_EQ(test, intel_hdmi_change_off(-1, 0x2500, false, 297000, 296703), 300);
++	KUNIT_EXPECT_EQ(test, intel_hdmi_change_off(-1, 0x2500, false, 296703, 297000), 300);
++	KUNIT_EXPECT_EQ(test, intel_hdmi_change_off(-1, 0x1100, false, 297000, 297000), 300);
++	/* the TV right behind the PC, or no address: as before */
++	KUNIT_EXPECT_EQ(test, intel_hdmi_change_off(-1, 0x2000, false, 297000, 296703), 0);
++	KUNIT_EXPECT_EQ(test, intel_hdmi_change_off(-1, 0x0000, false, 297000, 296703), 0);
++	KUNIT_EXPECT_EQ(test, intel_hdmi_change_off(-1, none, false, 297000, 296703), 0);
++	/* the same timing (Dolby Vision or HDR that comes or goes), or another clock */
++	KUNIT_EXPECT_EQ(test, intel_hdmi_change_off(-1, 0x2500, true, 297000, 297000), 0);
++	KUNIT_EXPECT_EQ(test, intel_hdmi_change_off(-1, 0x2500, false, 594000, 296703), 0);
++	KUNIT_EXPECT_EQ(test, intel_hdmi_change_off(-1, 0x2500, false, 297000, 300000), 0);
++	KUNIT_EXPECT_EQ(test, intel_hdmi_change_off(-1, 0x2500, false, 0, 296703), 0);
++	/* chosen: at each mode set, or never */
++	KUNIT_EXPECT_EQ(test, intel_hdmi_change_off(0, 0x2500, false, 297000, 296703), 0);
++	KUNIT_EXPECT_EQ(test, intel_hdmi_change_off(500, none, true, 594000, 297000), 500);
++	KUNIT_EXPECT_EQ(test, intel_hdmi_change_off(60000, none, true, 594000, 297000),
++			INTEL_HDMI_RELINK_OFF_MAX_MS);
++}
++
+ static struct kunit_case drm_hdmi_scdc_settle_tests[] = {
+ 	KUNIT_CASE(drm_test_scdc_settle_answers),
+ 	KUNIT_CASE(drm_test_scdc_settle_waits),
+ 	KUNIT_CASE(drm_test_scdc_settle_looks),
+ 	KUNIT_CASE(drm_test_scdc_relink_off),
+ 	KUNIT_CASE(drm_test_scdc_relink_repair),
++	KUNIT_CASE(drm_test_change_off),
+ 	{ }
+ };
+ 
+-- 
+2.53.0
+

@@ -14,7 +14,9 @@
 #           before 1.3, the two functions of DCN 6.0 must be found.
 #   intelhdmi  Check HDMI audio setup and pin encoding on a simulated codec (linux-9894, 9895 and 9903).
 #           Exercise the display driver's HPD, SCDC and
-#           port timing on a system resume, a normal mode change and an input change (linux-9902).
+#           port timing on a system resume, a normal mode change and an input change (linux-9902), and how long
+#           the port is off at a change of mode through an AV receiver, and at every other one (linux-9908), with 8
+#           mutants of that.
 #   converterlayout  the sound of a Tiger Lake port through a converter to HDMI (linux-9845): the steps of issues 56 and 76
 #                 on a model of the display that stops for good when the layout changes while it sends, what is left
 #                 as it was, the display turned off and on when it stopped all the same, and 27 variants that the test catches
@@ -81,7 +83,9 @@
 #           on the host over a fake register file (dce/t_main.c, dce/build.sh): without the tunnel, the same register writes, in the same order and from
 #           the same functions, as the same source without linux-9281 (found by its content); with it, the registers of
 #           the tunnel through each input path of amdgpu.dvbridge_dce_input, the way out, the InfoFrames, the read back,
-#           the CRC and the checks of amdgpu_dm. And the other way: each mutation of dce/mutate.py, on a copy of the
+#           the CRC and the checks of amdgpu_dm; the way in and out on a pipe that DC keeps from the mode before (the
+#           dynamic expansion of the formatter, linux-9906), and what a bad read back refuses, and until when
+#           (linux-9907). And the other way: each mutation of dce/mutate.py, on a copy of the
 #           source, caught by the ordinary scenarios or by the checks of the tunnel.
 #   sealrules  the seal of the disk of the system (hades_seal_rules.h, made by linux-9820 and read by 9820 to 9829 and
 #           9836 to 9839, and 9930 to 9933): the header, which only the patches make, from every part of them for it in the order of
@@ -244,6 +248,8 @@ stage_intelhdmi() {
   if [ "$(rg_exit "$L")" = 0 ] && [ "$(rg_last "$L")" = 'PASS: Intel HDMI resume' ] &&
      grep -qx '288 combinations: pulse length, both TMDS bits, policy and resume' "$L" &&
      grep -qx 'PASS: retries, caps, independent links and cleanup' "$L" &&
+     grep -qx 'PASS: the off time at a change of mode' "$L" &&
+     grep -qx '8 mutants of the off time at a change of mode caught' "$L" &&
      [ "$(grep -c '^policy [0-3]: reads [12], repairs 1, additional time off [0-9]* ms$' "$L")" = 4 ] &&
      ! grep -aq '^FAIL' "$L"; then
     rg_item intelresume PASSED "Intel HDMI hotplug and repair after system resume"
@@ -805,7 +811,7 @@ stage_dcetunnel() {
   ( cd "$D/new" && find . -type f -print0 | sort -z | xargs -0 sha256sum -- ) > "$D/after.sha256" &&
     cmp -s "$D/before.sha256" "$D/after.sha256" || rg_fail "DCE reference changed"
   sha256sum "$D/after.sha256" >> "$RG_W/logs/dcetunnel-build.log"
-  if [ "$total" -ge 106 ] && [ "$caught" = "$total" ]; then
+  if [ "$total" -ge 115 ] && [ "$caught" = "$total" ]; then
     rg_item dcetunnel.mutants PASSED "$caught of $total mutations caught"
   else
     rg_item dcetunnel.mutants FAILED "$caught of $total mutations caught; not caught:${missed:- none}"
