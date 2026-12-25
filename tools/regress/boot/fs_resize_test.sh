@@ -33,6 +33,9 @@
 #   18 a storage already used: the answers as they were
 #   19 the power cut at each command from mke2fs on (a copy leaves half of its file): the answers whole, or a file that the
 #      settings add-on does not take, and never another one beside it, which nobody would remove
+# (3.0.1) And with the boot menus of a new installation: HDR over HDMI on Intel HD and UHD 6xx is turned on there, once:
+#   20 a new storage: asked of internal-disks once, with the boot partition read-only again, before the restart, and said
+#      in the kernel log; where the partition of the storage is not known too; 21 a storage already used: not asked
 # Then each mutation of the scripts (below) must fail a check: "mutation Fn caught", or "MUTATION Fn ... not caught".
 # The last line: "fs-resize: N checks passed, M failed".
 set -u
@@ -60,6 +63,7 @@ mount() {
       echo "mount $*" >> $TC/events
       [ ! -e $TC/no-mount ] || return 1
       rm -rf "$4"; ln -s $TC/newfs "$4" ;;
+    -o) echo "${2#remount,}" > $TC/flash-is ;;
   esac
   return 0
 }
@@ -126,6 +130,7 @@ case_new() { # <name> <how>
   echo "/dev/sdc2 $TC/storage ext4 rw,noatime 0 0" > "$TC/proc/mounts"
   printf '%s\n' 'hidecursor() { :; }' 'screen_new() { :; }' 'screen_line() { :; }' 'screen_on() { :; }' 'StartProgress() { [ "$1" = spinner ] && [ -n "${3:-}" ] && eval "$3"; return 0; }' > "$TC/lib/functions"
   : > "$TC/lib/hades-bootnext"
+  printf '%s\n' 'echo "$* $(cat $TC/flash-is)" >> $TC/menus' 'echo on' > "$TC/lib/internal-disks"
   cp "$W/first-setup" "$TC/lib/hades-first-setup"
   [ -n "$2" ] && echo "$2" > "$TC/dev/.hades_drive_how"
   : > "$TC/events"
@@ -248,6 +253,14 @@ wifi-key=not a real one
   done
   check "19 the power cut at each command: the answers whole or not taken, nothing beside them; one in the copy; whole with no cut" \
     "none yes yes yes" "${bad:-none} $half $([ $n -gt 6 ] && [ $n -lt 60 ] && echo yes) $([ "$(md5sum < "$f/answers" 2>/dev/null)" = "$x" ] && echo yes)"
+
+  case_new c20 proven; run
+  x="$(cat "$TC/menus" 2>/dev/null) $(grep -c '^hades: HDR over HDMI on Intel .*: on $' "$TC/kmsg")"
+  case_new c20b proven; rm "$TC/sys/class/block/sdc2"; run
+  check "20 a new installation: HDR on Intel turned on once, the boot partition read-only; the partition not known too" \
+    "option i915.hdmi_hdr_gmp on ro 1 option i915.hdmi_hdr_gmp on ro" "$x $(cat "$TC/menus" 2>/dev/null)"
+  case_new c21 proven; mkdir "$TC/storage/.kodi"; run
+  check "21 a storage already used: as it was" none "$(cat "$TC/menus" 2>/dev/null || echo none)"
 }
 
 checks "$SRC" "$SETUP"
@@ -284,6 +297,9 @@ F9|s/^               dd if=\/dev\/zero of=\$DRIVE_NEW bs=69632 count=1 conv=fsyn
 F10|/hades-first-setup take$/d
 F11|/hades-first-setup put \$PART$/d
 F12|s/of=\$DRIVE_NEW bs=69632 count=1 /of=$DRIVE_NEW bs=4096 count=17 /
+F13|/^  new_installation$/d
+F14|s/^  mount -o remount,ro \/flash$/  new_installation; &/
+F15|s/^  LOG=\/flash\/fs-resize.log$/&; new_installation/
 S1|s/^      wipe \$SLOT$/      :/
 S2|s/ \&\& \[ ! -L \$SLOT \]//
 S3|s/ \&\& \[ ! -L \/storage\/.hades-setup \]//
