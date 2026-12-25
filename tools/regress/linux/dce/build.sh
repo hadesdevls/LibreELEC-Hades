@@ -59,6 +59,12 @@ void t_program_surface_visibility(struct dc *dc, struct pipe_ctx *pipe_ctx)
 {
 	program_surface_visibility(dc, pipe_ctx);
 }
+/* the dynamic expansion of the formatter, as dce110_apply_single_controller_ctx_to_hw() sets it (linux-9859) */
+void t_set_stream_dyn_expansion(struct output_pixel_processor *opp, const struct dc_stream_state *stream);
+void t_set_stream_dyn_expansion(struct output_pixel_processor *opp, const struct dc_stream_state *stream)
+{
+	dce110_set_stream_dyn_expansion(opp, stream);
+}
 EOF2
 for v in 112 120; do
 cat > "$O/tu_dce$v.c" <<EOF2

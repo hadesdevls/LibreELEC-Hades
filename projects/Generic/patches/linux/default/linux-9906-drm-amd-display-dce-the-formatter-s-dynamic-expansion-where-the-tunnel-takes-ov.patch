@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 19:06:29 +0000
+Subject: [PATCH] drm/amd/display: DCE: the formatter's dynamic expansion where
+ the tunnel takes over a mode
+
+A byte tunnel (Dolby Vision, HDR over the tunnel) that goes on with the
+timing of the stream before it keeps that one's pipe: pipe_need_reprogram()
+finds nothing to program, dce110_apply_single_controller_ctx_to_hw() does
+not run, and the registers that change come with the update of the stream
+and its plane. The dynamic expansion of the formatter
+(FMT_DYNAMIC_EXP_CNTL) came with neither. The desktop had left it on, the
+tunnel went out through it, the read back said "dynamic expansion on, not
+off as asked", and every frame of the tunnel was refused from then on: no
+HDR10 and no Dolby Vision until the next start of the PC. The way out was
+as wrong the other way round: a tunnel that had been set up whole left the
+expansion off for a desktop of the same mode.
+
+It takes a video at the refresh rate and depth of the menus, so it was
+seen (issue #79, a Radeon RX 560 at 60 Hz) where Kodi was told not to
+change the refresh rate for videos.
+
+dce110_program_front_end_for_pipe(), which runs for every plane of a
+stream, now sets the expansion where the pipe does not have it as its
+stream asks: once on the way in and once on the way out. The formatter
+keeps what it was last asked for. A pipe that never carried a tunnel gets
+no write that it did not get before, and nothing of DCN is touched. The
+truncation, the clamp and the pixel encoding of the formatter already come
+with the update of the stream (dither_option), in both directions.
+---
+ .../amd/display/dc/hwss/dce110/dce110_hwseq.c | 19 ++++++++++++++++++-
+ drivers/gpu/drm/amd/display/dc/inc/hw/opp.h   |  5 +++++
+ 2 files changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/amd/display/dc/hwss/dce110/dce110_hwseq.c b/drivers/gpu/drm/amd/display/dc/hwss/dce110/dce110_hwseq.c
+index 858a332..c7b0075 100644
+--- a/drivers/gpu/drm/amd/display/dc/hwss/dce110/dce110_hwseq.c
++++ b/drivers/gpu/drm/amd/display/dc/hwss/dce110/dce110_hwseq.c
+@@ -1644,6 +1644,12 @@ static void program_scaler(const struct dc *dc,
+ 		&pipe_ctx->plane_res.scl_data);
+ }
+ 
++/* Hades: a byte tunnel that asks for the dynamic expansion of the formatter off */
++static bool dce110_stream_no_dyn_expansion(const struct dc_stream_state *stream)
++{
++	return stream->byte_tunnel && stream->byte_tunnel_no_expansion;
++}
++
+ /*
+  * Hades: the dynamic expansion of the formatter of a stream (FMT_DYNAMIC_EXP_CNTL), as DC sets it
+  * for its depth, except for a byte tunnel that asks for it off (dc_stream_state.byte_tunnel_no_expansion):
+@@ -1655,7 +1661,8 @@ static void dce110_set_stream_dyn_expansion(struct output_pixel_processor *opp,
+ {
+ 	enum dc_color_depth depth = stream->timing.display_color_depth;
+ 
+-	if (stream->byte_tunnel && stream->byte_tunnel_no_expansion)
++	opp->byte_tunnel_no_expansion = dce110_stream_no_dyn_expansion(stream);
++	if (opp->byte_tunnel_no_expansion)
+ 		depth = COLOR_DEPTH_UNDEFINED;
+ 	opp->funcs->opp_set_dyn_expansion(opp, COLOR_SPACE_YCBCR601, depth, stream->signal);
+ }
+@@ -3256,6 +3263,16 @@ static void dce110_program_front_end_for_pipe(
+ 	if (pipe_ctx->plane_state->update_bits.full_update || tunnel_moves)
+ 		hwss_set_output_transfer_func(dc, pipe_ctx);
+ 
++	/*
++	 * Hades: a stream that takes over the timing of the one before keeps its pipe as that one
++	 * programmed it (pipe_need_reprogram()): dce110_apply_single_controller_ctx_to_hw() does not
++	 * run, and the formatter goes on expanding under a byte tunnel, or not expanding after it.
++	 * Its other registers come with the stream update (dither_option); this one has none.
++	 */
++	if (pipe_ctx->stream_res.opp->byte_tunnel_no_expansion !=
++	    dce110_stream_no_dyn_expansion(pipe_ctx->stream))
++		dce110_set_stream_dyn_expansion(pipe_ctx->stream_res.opp, pipe_ctx->stream);
++
+ 	DC_LOG_SURFACE(
+ 			"Pipe:%d %p: addr hi:0x%x, "
+ 			"addr low:0x%x, "
+diff --git a/drivers/gpu/drm/amd/display/dc/inc/hw/opp.h b/drivers/gpu/drm/amd/display/dc/inc/hw/opp.h
+index 8bb1074..592606c 100644
+--- a/drivers/gpu/drm/amd/display/dc/inc/hw/opp.h
++++ b/drivers/gpu/drm/amd/display/dc/inc/hw/opp.h
+@@ -228,6 +228,11 @@ struct output_pixel_processor {
+ 	bool mpcc_disconnect_pending[MAX_PIPES];
+ 	const struct opp_funcs *funcs;
+ 	uint32_t dyn_expansion;
++	/*
++	 * Hades: DCE: the dynamic expansion was left off for a byte tunnel
++	 * (dce110_set_stream_dyn_expansion())
++	 */
++	bool byte_tunnel_no_expansion;
+ };
+ 
+ enum fmt_stereo_action {
+-- 
+2.53.0
+

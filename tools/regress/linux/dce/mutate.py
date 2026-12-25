@@ -342,6 +342,25 @@ M = {
                       '''		REG_UPDATE_2(FMT_CRC_CNTL, FMT_CRC_EN, 0, FMT_CRC_CONT_EN, 0);'''),
     'crc-swap': (DC + 'dce/dce_opp.c', '''	REG_GET_2(FMT_CRC_SIG_RED_GREEN, FMT_CRC_SIG_RED, r_cr, FMT_CRC_SIG_GREEN, g_y);''',
                  '''	REG_GET_2(FMT_CRC_SIG_RED_GREEN, FMT_CRC_SIG_RED, g_y, FMT_CRC_SIG_GREEN, r_cr);'''),
+    # linux-9906: the dynamic expansion of a pipe that DC kept
+    'kept-no-call': (DC + 'hwss/dce110/dce110_hwseq.c', '''	if (pipe_ctx->stream_res.opp->byte_tunnel_no_expansion !=
+	    dce110_stream_no_dyn_expansion(pipe_ctx->stream))''', '''	if (0)'''),
+    'kept-way-in-only': (DC + 'hwss/dce110/dce110_hwseq.c', '''	if (pipe_ctx->stream_res.opp->byte_tunnel_no_expansion !=
+	    dce110_stream_no_dyn_expansion(pipe_ctx->stream))''',
+                         '''	if (!pipe_ctx->stream_res.opp->byte_tunnel_no_expansion &&
+	    dce110_stream_no_dyn_expansion(pipe_ctx->stream))'''),
+    'kept-every-frame': (DC + 'hwss/dce110/dce110_hwseq.c', '''	if (pipe_ctx->stream_res.opp->byte_tunnel_no_expansion !=
+	    dce110_stream_no_dyn_expansion(pipe_ctx->stream))''', '''	if (pipe_ctx->stream->byte_tunnel)'''),
+    'kept-normal': (DC + 'hwss/dce110/dce110_hwseq.c', '''	if (pipe_ctx->stream_res.opp->byte_tunnel_no_expansion !=
+	    dce110_stream_no_dyn_expansion(pipe_ctx->stream))''', '''	if (1)'''),
+    # linux-9907: what follows a bad read back
+    'verdict-for-good': (DM + 'amdgpu_dm_connector.c', '''	if (kept && dm->dvbridge_readback <= DVBRIDGE_READBACK_KEPT_BAD) {''', '''	if (0) {'''),
+    'verdict-never-for-good': (DM + 'amdgpu_dm_connector.c', '''	if (kept && dm->dvbridge_readback <= DVBRIDGE_READBACK_KEPT_BAD) {''',
+                               '''	if (kept) {'''),
+    'verdict-frames-go-on': (DM + 'amdgpu_dm_connector.c', '''		return !goes_on;''', '''		return false;'''),
+    'verdict-not-whole': (DM + 'amdgpu_dm_connector.c', '''		stream->link->link_state_valid = false;''', ''),
+    'verdict-whole-once': (DM + 'amdgpu_dm_connector.c', '''	if (dm->dvbridge_readback != DVBRIDGE_READBACK_KEPT_BAD &&
+	    dm->dvbridge_readback != DVBRIDGE_READBACK_WHOLE)''', '''	if (dm->dvbridge_readback != DVBRIDGE_READBACK_KEPT_BAD)'''),
     'crc-reg-112': (DC + 'resource/dce112/dce112_resource.c', '''	OPP_DCE_112_TUNNEL_REG_LIST(id) /* Hades */\\''', '''\\'''),
 }
 

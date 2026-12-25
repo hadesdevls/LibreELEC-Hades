@@ -6,7 +6,9 @@
  * tunnel, and the read back of every stage up to the HDMI encoder) and linux-9889 (the CRC of the
  * tunnel taken by the formatter), and linux-9280 and linux-9281 (the graphics input path: the prescale at
  * unity, the legacy input gamma LUT as the identity, or the prescale of an 8-bit surface, as
- * amdgpu.dvbridge_dce_input asks).
+ * amdgpu.dvbridge_dce_input asks). For issue 79, linux-9906 (the dynamic expansion of the formatter where the
+ * tunnel takes over the timing of the stream before it, whose pipe DC keeps) and linux-9907 (what a bad read
+ * back of such a pipe refuses, and until when).
  *
  * The display core's own files are built here, unchanged (dce_ipp.c, dce_transform.c, dce_opp.c,
  * dce_mem_input.c, dce_stream_encoder.c, dce110_hwseq.c, dce112/dce120_hwseq.c, dc_resource.c,
@@ -71,6 +73,7 @@ struct stream_encoder *t120_se(struct dc_context *ctx);
 struct timing_generator *t120_tg(struct dc_context *ctx);
 void t_program_front_end_for_pipe(struct dc *dc, struct pipe_ctx *pipe_ctx);
 void t_program_surface_visibility(struct dc *dc, struct pipe_ctx *pipe_ctx);
+void t_set_stream_dyn_expansion(struct output_pixel_processor *opp, const struct dc_stream_state *stream);
 void dce112_hw_sequencer_construct(struct dc *dc);
 void dce120_hw_sequencer_construct(struct dc *dc);
 
@@ -1267,6 +1270,185 @@ static void check_no_input(const struct layout *l)
  * Hades (linux-9905): who offers the tunnel. DCE 11.2 (Polaris) by itself; DCE 11.22, 12.0 and 12.1 (Vega M, Vega) only
  * where a person asked; a choice, on or off, goes first on each; and the parameter reads what holds.
  */
+/*
+ * linux-9906 (issue 79): the tunnel at the timing of the desktop, both ways. DC keeps the pipe then
+ * (pipe_need_reprogram(), dc_resource.c): dce110_apply_single_controller_ctx_to_hw() does not run, and what
+ * reaches the registers is the update of the plane (the front end, the blender) and that of the stream
+ * (dither_option: opp_program_fmt(); the InfoFrames), as amdgpu_dm sends them. no_expansion: as
+ * amdgpu.dvbridge_dce_expansion=0, the default, asks.
+ */
+static void kept_program(struct rig *r)
+{
+	struct dc_stream_state *st = r->pipe.stream;
+
+	t_program_front_end_for_pipe(r->dc, &r->pipe);
+	t_program_surface_visibility(r->dc, &r->pipe);
+	r->opp->funcs->opp_program_fmt(r->opp, &st->bit_depth_params, &st->clamping);
+	r->se->funcs->update_hdmi_info_packets(r->se, &r->pipe.stream_res.encoder_info_frame);
+}
+
+/* ... and a pipe set up whole: the same, and what dce110_apply_single_controller_ctx_to_hw() sets */
+static void whole_program(struct rig *r)
+{
+	t_set_stream_dyn_expansion(r->opp, r->pipe.stream);
+	kept_program(r);
+}
+
+static void kept_build(struct rig *r, const struct scen *s, bool no_expansion, bool full_update)
+{
+	rig_build(r, s, full_update);
+	/* (as amdgpu_dm_dvbridge_fill_stream(): set on the tunnel's streams only) */
+	r->pipe.stream->byte_tunnel_no_expansion = s->tunnel && no_expansion;
+}
+
+static void kept_sequence(const struct layout *l, bool no_expansion, bool tunnel_whole)
+{
+	static uint32_t img_desk[FAKE_REGS];
+	const uint32_t want = no_expansion ? 0 : 1;
+	struct dc_byte_tunnel_readback rb;
+	struct pipe_ctx before;
+	uint32_t diff[64];
+	char what[160], why[512];
+	struct rig r;
+	int nd, i;
+
+	snprintf(what, sizeof(what), "the tunnel %s at the timing of the desktop, the expansion asked %s",
+		 tunnel_whole ? "set up whole" : "taking over the pipe", no_expansion ? "off" : "on");
+	rig_make(&r, l);
+	fake_reset();
+	fake_regs[TO_DCE_IPP(r.ipp)->regs->INPUT_CSC_CONTROL] = 2;
+	vbios_presets(&r);
+	fake_watch_addr = TO_DCE110_OPP(r.opp)->regs->FMT_DYNAMIC_EXP_CNTL;
+	kept_build(&r, &desktop_4k, no_expansion, true);
+	whole_program(&r);
+	snapshot(img_desk);
+	CHECK(OPPF(&r, FMT_DYNAMIC_EXP_CNTL, FMT_DYNAMIC_EXP_EN) == 1, "%s, %s: the desktop is not expanded", l->name, what);
+	fake_watch_n = 0;
+	kept_build(&r, &desktop_4k, no_expansion, false);
+	kept_program(&r);
+	CHECK(fake_watch_n == 0, "%s, %s: a frame of the desktop writes the expansion", l->name, what);
+	before = r.pipe;
+
+	kept_build(&r, &tunnel_4k, no_expansion, false);
+	r.link->link_state_valid = true;
+	CHECK(!pipe_need_reprogram(&before, &r.pipe), "%s, %s: DC does not keep the pipe", l->name, what);
+	if (tunnel_whole)
+		whole_program(&r);
+	else
+		kept_program(&r);
+	CHECK(OPPF(&r, FMT_DYNAMIC_EXP_CNTL, FMT_DYNAMIC_EXP_EN) == want, "%s, %s: the expansion of the tunnel is %u, not %u",
+	      l->name, what, OPPF(&r, FMT_DYNAMIC_EXP_CNTL, FMT_DYNAMIC_EXP_EN), want);
+	CHECK(OPPF(&r, FMT_BIT_DEPTH_CONTROL, FMT_TRUNCATE_EN) == 1 && OPPF(&r, FMT_BIT_DEPTH_CONTROL, FMT_TRUNCATE_DEPTH) == 1 &&
+	      OPPF(&r, FMT_BIT_DEPTH_CONTROL, FMT_SPATIAL_DITHER_EN) == 0 &&
+	      OPPF(&r, FMT_BIT_DEPTH_CONTROL, FMT_TEMPORAL_DITHER_EN) == 0 &&
+	      OPPF(&r, FMT_CLAMP_CNTL, FMT_CLAMP_DATA_EN) == 0 && OPPF(&r, FMT_CONTROL, FMT_PIXEL_ENCODING) == 0,
+	      "%s, %s: the truncation, the clamp or the encoding is not the tunnel's", l->name, what);
+	check_infoframes(&r, what);
+	dc_stream_read_byte_tunnel(r.dc, r.pipe.stream, &rb);
+	CHECK(!amdgpu_dm_dvbridge_dce_readback_why(&rb, why, sizeof(why)), "%s, %s: refused after its read back (%s)",
+	      l->name, what, why);
+	/* the frames of the video */
+	fake_watch_n = 0;
+	for (i = 0; i < 3; i++) {
+		kept_build(&r, &tunnel_4k, no_expansion, false);
+		kept_program(&r);
+	}
+	CHECK(fake_watch_n == 0, "%s, %s: %u writes of the expansion in three frames of the tunnel", l->name, what, fake_watch_n);
+
+	/* and back to the desktop in the same mode */
+	kept_build(&r, &desktop_4k, no_expansion, false);
+	kept_program(&r);
+	nd = image_diff(img_desk, fake_regs, diff, ARRAY_SIZE(diff));
+	for (i = 0; i < nd && i < (int)ARRAY_SIZE(diff); i++)
+		CHECK(generic_packet_register(&r, diff[i], img_desk[diff[i]], fake_regs[diff[i]]) ||
+		      (t_input == DC_BYTE_TUNNEL_INPUT_LUT_IDENTITY && lut_register(&r, diff[i])),
+		      "%s, %s: register %#x is %#x back on the desktop, %#x before the tunnel", l->name, what, diff[i],
+		      fake_regs[diff[i]], img_desk[diff[i]]);
+	fake_watch_n = 0;
+	kept_build(&r, &desktop_4k, no_expansion, false);
+	kept_program(&r);
+	CHECK(fake_watch_n == 0, "%s, %s: a frame of the desktop after the tunnel writes the expansion", l->name, what);
+	fake_watch_addr = 0;
+}
+
+/*
+ * linux-9907: what a bad read back refuses. Of a pipe that DC kept: the frames of that tunnel, and no longer the next
+ * tunnel, whose output is set up whole (the link not valid: pipe_need_reprogram()); of one set up whole: every commit
+ * of the tunnel, for good. A commit without the tunnel is never refused.
+ */
+void *t_readback_make(void);
+bool t_readback_refuses(void *driver, struct dc_stream_state *before, struct dc_stream_state *after);
+void t_readback_commits(void *driver);
+const char *t_readback_bad(void *driver);
+
+static void check_readback_verdict(const struct layout *l)
+{
+	struct dc_stream_state *desk, *video, *other;
+	struct pipe_ctx p_desk, p_video;
+	void *driver;
+	struct rig r;
+	int i;
+
+	rig_make(&r, l);
+	rig_build(&r, &desktop_4k, true);
+	desk = r.pipe.stream;
+	p_desk = r.pipe;
+	rig_build(&r, &tunnel_4k, true);
+	video = r.pipe.stream;
+	p_video = r.pipe;
+	rig_build(&r, &limited_1080, true);
+	other = r.pipe.stream;
+#define TURN(before, after, refused, whole, label) do { \
+	r.link->link_state_valid = true; \
+	CHECK(t_readback_refuses(driver, before, after) == (refused), "%s, read back, %s: %s", l->name, label, \
+	      (refused) ? "not refused" : "refused"); \
+	if (!(refused)) { \
+		t_readback_commits(driver); \
+		CHECK(r.link->link_state_valid == !(whole), "%s, read back, %s: the output is %sset up whole", l->name, label, \
+		      (whole) ? "not " : ""); \
+	} } while (0)
+
+	/* nothing bad: every tunnel takes over the pipe */
+	driver = t_readback_make();
+	for (i = 0; i < 2; i++) {
+		TURN(desk, video, false, false, "a tunnel over the timing of the desktop");
+		CHECK(!pipe_need_reprogram(&p_desk, &p_video), "%s, read back: DC does not keep the pipe", l->name);
+		TURN(video, video, false, false, "a frame of it");
+		TURN(video, desk, false, false, "its end");
+	}
+	/* bad, of a pipe that was kept */
+	TURN(desk, video, false, false, "the tunnel whose read back is bad");
+	CHECK(strstr(t_readback_bad(driver), "kept"), "%s, read back: a kept pipe is not said to be one", l->name);
+	/* (both lines of the DCE log can say that it was bad) */
+	CHECK(strstr(t_readback_bad(driver), "kept"), "%s, read back: the second line of the log gives the tunnel up", l->name);
+	TURN(video, video, true, false, "a frame of the tunnel after a bad read back");
+	TURN(video, desk, false, false, "the way out of it");
+	TURN(desk, desk, false, false, "a frame of the desktop after it");
+	for (i = 0; i < 2; i++) {
+		TURN(desk, video, false, true, "the next tunnel");
+		CHECK(pipe_need_reprogram(&p_desk, &p_video), "%s, read back: DC keeps the pipe of a link that is not valid", l->name);
+		TURN(video, video, false, false, "a frame of the next tunnel");
+		TURN(video, desk, false, false, "the end of the next tunnel");
+	}
+	/* bad again, set up whole: for good */
+	TURN(desk, video, false, true, "the tunnel whose whole set up is bad");
+	CHECK(strstr(t_readback_bad(driver), "loaded again"), "%s, read back: a bad whole set up is not the last word", l->name);
+	TURN(video, video, true, false, "a frame after the last word");
+	TURN(video, desk, false, false, "the way out after the last word");
+	TURN(desk, video, true, false, "a tunnel after the last word");
+	TURN(NULL, video, true, false, "a tunnel from an output that was off after the last word");
+	/* bad at once, in another mode than the one before it, or from an output that was off: DC kept nothing */
+	for (i = 0; i < 2; i++) {
+		driver = t_readback_make();
+		TURN(i ? NULL : other, video, false, false, "a tunnel that changes the mode");
+		CHECK(strstr(t_readback_bad(driver), "loaded again"), "%s, read back: a mode set up whole is said to be kept", l->name);
+		TURN(video, video, true, false, "a frame of a tunnel that changed the mode");
+		TURN(video, desk, false, false, "the way out of it");
+		TURN(desk, video, true, false, "the next tunnel after a mode set up whole");
+	}
+#undef TURN
+}
+
 int t_dce_offer(struct dc *dc, const char *val, bool *offered, bool *by_itself, char *reads);
 
 static void check_offer(void)
@@ -1356,6 +1538,10 @@ static int run_tunnel(void)
 					}
 		for (li = 0; li < ARRAY_SIZE(layouts); li++)
 			suspend_sequence(&layouts[li]);
+		for (li = 0; li < ARRAY_SIZE(layouts); li++)
+			for (in = 0; in < 2; in++)
+				for (out = 0; out < 2; out++)
+					kept_sequence(&layouts[li], in, out);
 		printf("tunnel, input path %s: %d checks so far, %d failures\n", t_input_name[t_input], checks, failures);
 	}
 	t_input = DC_BYTE_TUNNEL_INPUT_PRESCALE_UNITY;
@@ -1363,6 +1549,8 @@ static int run_tunnel(void)
 		check_no_input(&layouts[li]);
 	for (li = 0; li < ARRAY_SIZE(layouts); li++)
 		check_fmt_crc(&layouts[li]);
+	for (li = 0; li < ARRAY_SIZE(layouts); li++)
+		check_readback_verdict(&layouts[li]);
 	check_offer();
 	check_dcn_untouched();
 	CHECK(fake_out_of_range == 0, "%lu register accesses out of range", fake_out_of_range);

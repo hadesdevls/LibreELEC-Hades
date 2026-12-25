@@ -133,6 +133,72 @@ int t_dce_offer(struct dc *dc, const char *val, bool *offered, bool *by_itself, 
 	return ret;
 }
 ''')
+# Hades (linux-9907): what follows a bad read back (its state is an enum without a name in struct amdgpu_display_manager),
+# with the little of an atomic commit that it reads, and doors for the test (t_main.c, check_readback_verdict())
+dm_h = read('amdgpu_dm/amdgpu_dm.h')
+m = re.search(r'^\tenum \{\n\t\tDVBRIDGE_READBACK_FINE,.*?^\t\} dvbridge_readback;\n', dm_h, re.M | re.S)
+if not m:
+    sys.exit('the state of the read back is not in the tree')
+parts.append('/* --- the state of the read back, cut from the tree --- */\nstruct amdgpu_display_manager {\n' + m.group(0) + '''};
+struct drm_crtc { int id; };
+struct drm_crtc_state { bool active, modeset; };
+struct dm_crtc_state { struct drm_crtc_state base; struct dc_stream_state *stream; };
+struct drm_atomic_commit { struct drm_crtc *crtc; struct dm_crtc_state before, after; };
+#define to_dm_crtc_state(x) container_of(x, struct dm_crtc_state, base)
+#define for_each_new_crtc_in_state(state, crtc_, new_, i) \\
+	for ((i) = 0; (i) < 1 && ((crtc_) = (state)->crtc, (new_) = &(state)->after.base, true); (i)++)
+static struct drm_crtc_state *drm_atomic_get_old_crtc_state(struct drm_atomic_commit *state, struct drm_crtc *crtc)
+{
+	return crtc == state->crtc ? &state->before.base : NULL;
+}
+static bool drm_atomic_crtc_needs_modeset(const struct drm_crtc_state *state)
+{
+	return state->modeset;
+}
+static bool amdgpu_dm_dvbridge_stream_active(const struct dc_stream_state *stream)
+{
+	return stream && stream->byte_tunnel;
+}
+''')
+for name in ('amdgpu_dm_dvbridge_readback_bad', 'amdgpu_dm_dvbridge_readback_refuses', 'amdgpu_dm_dvbridge_goes_on',
+             'amdgpu_dm_dvbridge_kept', 'amdgpu_dm_dvbridge_set_up_whole'):
+    parts.append(func(conn, name))
+parts.append('''/* a driver just loaded, and one commit of its CRTC: from a stream (NULL: off) to another, or a frame of the same one */
+struct t_readback { struct amdgpu_display_manager dm; struct drm_crtc crtc; struct drm_atomic_commit commit; };
+void *t_readback_make(void);
+void *t_readback_make(void)
+{
+	return calloc(1, sizeof(struct t_readback));
+}
+/* 1: the check of the commit refuses it (what amdgpu_dm_dvbridge_check_scanout() asks) */
+bool t_readback_refuses(void *driver, struct dc_stream_state *before, struct dc_stream_state *after);
+bool t_readback_refuses(void *driver, struct dc_stream_state *before, struct dc_stream_state *after)
+{
+	struct t_readback *t = driver;
+
+	t->commit = (struct drm_atomic_commit){ &t->crtc, { { before != NULL, false }, before },
+						{ { after != NULL, before != after }, after } };
+	return amdgpu_dm_dvbridge_readback_refuses(&t->dm, after != NULL, after,
+						   amdgpu_dm_dvbridge_goes_on(&t->commit, &t->crtc));
+}
+/* what amdgpu_dm_commit_streams() does of that commit before dc_commit_streams() */
+void t_readback_commits(void *driver);
+void t_readback_commits(void *driver)
+{
+	struct t_readback *t = driver;
+
+	amdgpu_dm_dvbridge_set_up_whole(&t->dm, &t->commit);
+}
+/* its read back is bad: what the kernel log says of it */
+const char *t_readback_bad(void *driver);
+const char *t_readback_bad(void *driver)
+{
+	struct t_readback *t = driver;
+
+	return amdgpu_dm_dvbridge_readback_bad(&t->dm, amdgpu_dm_dvbridge_kept(&t->commit, &t->crtc,
+									       t->commit.after.stream));
+}
+''')
 with open(OUT, 'w', encoding='utf-8') as f:
     f.write('\n'.join(parts))
 print('cut.py: %d functions' % (len(parts) - 1))
