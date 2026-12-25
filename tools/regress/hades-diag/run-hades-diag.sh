@@ -11,6 +11,8 @@
 #                its key and how often it is tried, what the kernel log says of it, the displays that take Dolby
 #                Vision), built the same way, failing exactly its number of checks
 #                of DCE
+#   giveback     what that check sets on the connector is given back as it was found, at its end (give_back_test.c, with
+#                the program's own requests on a connector modelled in place of libdrm), and mutants
 # The scripts of the diagnostics are checked in the group boot (notreturned, codecs, sleepreport, wake, logfilter,
 # netaccess).
 # usage: run-hades-diag.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
@@ -66,6 +68,63 @@ stage_outputcheck() {
   rg_rm "$T" "$O"
 }
 
+# (3.0.1, issue #79) the connector as the check found it. The headers of libdrm are those of the build folder.
+stage_giveback() {
+  local T=$RG_W/gb-tree O=$RG_W/giveback L v m old new n w
+  local inc=$REGRESS_LE_BUILD/toolchain/x86_64-libreelec-linux-gnu/sysroot/usr/include
+  rg_le_tree "$T" $S
+  rg_fresh "$O"
+  [ -f "$inc/xf86drmMode.h" ] || { rg_item give-back FAILED "no headers of libdrm in the build folder"; return 1; }
+  mkdir "$O/inc" && ln -s "$inc"/xf86drm.h "$inc"/xf86drmMode.h "$O/inc" || return 1
+  for m in reference not-given-back given-back-as-set picture-left-on tunnel-left-on; do
+    old='' new='' w=-w
+    case $m in
+      reference) w="-Wall -Wextra -Werror -Wno-unused-function -Wno-format-truncation" ;;
+      not-given-back) old='	for (i = 0; i < CONNECTOR_OWN; i++)
+		if (prop_value(' new='	for (i = 0; i < 0; i++)
+		if (prop_value(' n=9 ;;
+      given-back-as-set) old='connector_own[i].name, v);
+	return req;' new='connector_own[i].name, connector_own[i].value);
+	return req;' n=8 ;;
+      picture-left-on) old='"ACTIVE", 0);
+	add(req, o->connector_id, &o->cprops, TUNNEL_PROP, 0);' new='"ACTIVE", 1);
+	add(req, o->connector_id, &o->cprops, TUNNEL_PROP, 0);' n=2 ;;
+      tunnel-left-on) old='&o->cprops, TUNNEL_PROP, 0);' new='&o->cprops, TUNNEL_PROP, 1);' n=2 ;;
+    esac
+    rg_fresh "$O/$m"
+    cp "$T/$S/output-check.c" "$T/$S/output-check.h" "$O/$m"
+    if [ -n "$old" ] && ! $RG_PY - "$O/$m/output-check.c" "$old" "$new" <<'PY'
+import sys
+p, old, new = sys.argv[1:4]
+t = open(p, encoding='utf-8').read()
+if t.count(old) != 1:
+    sys.exit(1)
+open(p, 'w', encoding='utf-8').write(t.replace(old, new))
+PY
+    then
+      rg_item "give-back.mut.$m" FAILED "not applied"; return 1
+    fi
+    L=$RG_W/logs/give-back.$m.log
+    # (only the requests run: the rest of the program is linked without the functions of libdrm that it calls)
+    if ! rg_log "$L" gcc $CF $w -I"$O/$m" -isystem "$O/inc" \
+        -isystem "$inc/libdrm" -no-pie -Wl,--unresolved-symbols=ignore-all -o "$O/$m/t" "$HERE/give_back_test.c" \
+        "$T/$S/output-check-analysis.c" -lm; then
+      rg_item "give-back.$m" FAILED "not built: $(rg_last "$L")"; return 1
+    fi
+    rg_log "$L" "$O/$m/t"
+    if [ "$m" = reference ]; then
+      v=$(rg_pass "$L" '^[0-9]+ checks, 0 failures$')
+      # (and the program does it wherever it ends once the mode was changed)
+      [ "$(grep -c '^\s*give_back(&o);' "$T/$S/output-check.c")" = 2 ] || v="FAILED give_back() is not called in the two ends"
+      rg_item give-back "$(rg_say "$v")" "$(rg_rest "$v")"
+    else
+      v=$(rg_fails "$L" "$n" '^FAIL' '^FAIL give back')
+      rg_item "give-back.mut.$m" "$(rg_say "$v")" "$(rg_rest "$v")"
+    fi
+  done
+  rg_rm "$T" "$O"
+}
+
 # Never share editable sources or the test executable between workers.
 output_mutant() {
   local m=$1 src=$2 dir=$3 n v L=$RG_W/logs/output-check.mut.$1.log
@@ -86,4 +145,4 @@ output_mutant() {
   [ "$(rg_say "$v")" = PASSED ]
 }
 
-rg_main "outputcheck" "$@"
+rg_main "outputcheck giveback" "$@"

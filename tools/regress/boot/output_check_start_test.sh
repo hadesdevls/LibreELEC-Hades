@@ -46,13 +46,23 @@ echo "disks $*" >> "$T/calls"
 [ $# = 3 ] && echo "$3" > "$T/option"
 exit 0
 EOF
-chmod +x "$W/bb/sleep" "$W/check" "$W/picture" "$W/disks"
+# systemd: the picture of the start is on its way for as many questions as $T/drawing says
+cat > "$W/systemctl" <<'EOF'
+#!/bin/sh
+[ "$*" = "show --value -p Job hades-boot-picture.service" ] || { echo "systemctl $*" >> "$T/calls"; exit 1; }
+n=$(cat "$T/drawing" 2>/dev/null || echo 0)
+[ "$n" -gt 0 ] || { echo; exit 0; }
+echo $((n - 1)) > "$T/drawing"; echo 41
+[ "$n" -gt 1 ] || echo "drawn" >> "$T/calls"
+EOF
+rm -f "$W/bb/usleep"; printf '#!/bin/sh\nexit 0\n' > "$W/bb/usleep"
+chmod +x "$W/bb/sleep" "$W/bb/usleep" "$W/check" "$W/picture" "$W/disks" "$W/systemctl"
 
 place() {
   sed -e "s#/sys/#$T/sys/#g" -e "s#/storage/#$T/storage/#g" -e "s#/run/#$T/run/#g" -e "s#/dev/tty1#$T/tty1#g" \
     -e "s#/usr/bin/hades-picture#$W/picture#g" -e "s#/usr/lib/libreelec/internal-disks#$W/disks#g" \
     -e "s#/usr/lib/libreelec/functions#$T/functions#g" -e "s#/usr/lib/hades-diag/hades-output-check#$W/check#g" \
-    -e "s#^L=/usr/lib/hades-diag#L=$T/lib#" -e "s#/usr/share/hades-picture#$T/kit#g" -e "s#/flash#$T/flash#g" "$1" > "$2"
+    -e "s#^L=/usr/lib/hades-diag#L=$T/lib#" -e "s#/usr/share/hades-picture#$T/kit#g" -e "s#/usr/bin/systemctl#$W/systemctl#g" -e "s#/flash#$T/flash#g" "$1" > "$2"
 }
 
 # A PC: $1 what the kernel says of the option (Y, N, - no amdgpu), $2 what the boot menus have
@@ -95,6 +105,18 @@ all() {
   check "the display could not be taken: no window" "$(new)" "no window"
   pc Y default; echo 0 > "$T/due"; echo "no a display with no mode" > "$T/shows"; start
   check "no picture can be drawn: the console says it" "$(grep -c '    en_gb title$\|    en_gb line$' "$T/tty1")" 2
+  # the picture of the start still on its way: only who is going to use the screen waits for it
+  pc Y default; echo 0 > "$T/due"; echo 3 > "$T/drawing"; printf 'result: exact\n' > "$T/makes"; start
+  check "the picture of the start on its way: the notice after it" "$(calls)" "$DUE|drawn|$MADE|$ASK|$RESTORE|"
+  echo 1 > "$T/due"; echo 3 > "$T/drawing"; start
+  check "nothing to check: Kodi does not wait for the picture of the start" "$(calls)$(cat "$T/drawing")" "$DUE|$RESTORE|3"
+  pc - default; mkdir -p "$O"; : > "$O/request"; echo 3 > "$T/drawing"; printf 'result: exact\n' > "$T/makes"; start
+  check "asked for in the settings, the picture of the start on its way: after it" "$(calls)" \
+    "drawn|picture release|check --out result.txt --fn-out function.txt|$BACK|"
+  pc - default; mkdir -p "$O"; : > "$O/request"; echo 400 > "$T/drawing"; start
+  check "a picture of the start that never ends: 35 s, and the check goes on" "$(cat "$T/drawing")" 225
+  check "the unit, and Kodi with it, does not wait for the picture of the start" \
+    "$(sed -n 's/^After=//p' "$UNIT" | tr '\n' ' ')" "graphical.target hades-diag.service "
   # a card without the option, or with it off
   pc - default; start
   check "another card: nothing" "$(calls)" ""
@@ -197,4 +219,17 @@ mutation M17 "the console says nothing" "$OC" '        screen_say "${told}" 3484
 ' ''
 mutation M18 "the old file stays" "$OC" '  rm -f $C/auto
 ' ''
+mutation M19 "every start waits for the picture of the start" "$UN" 'After=graphical.target hades-diag.service' \
+  'After=graphical.target hades-diag.service hades-boot-picture.service'
+mutation M20 "the notice does not wait for the picture of the start" "$OC" '  picture_drawn
+  notice
+' '  notice
+'
+mutation M21 "a check asked for does not wait for it" "$OC" '  picture_drawn
+  # (it takes' '  # (it takes'
+mutation M22 "waits for it without an end" "$OC" '[ $n -lt 175 ] && ' ''
+mutation M23 "a start with nothing to check waits for it too" "$OC" 'ran=
+if [ -e' 'ran=
+picture_drawn
+if [ -e'
 exit $r

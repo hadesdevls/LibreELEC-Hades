@@ -1051,6 +1051,55 @@ static int gamma_blob(struct output *o, const char *kind, uint32_t *blob)
 	return r;
 }
 
+/* What the check sets on the connector for its test pictures (an entry of an enum, or a number), and gives back as it was
+ * found at its end: nothing else puts it back. The console sets a mode and no such property, and Kodi leaves what it
+ * finds, so that a display which needs limited range got "Full" for the whole start (issue #79). */
+static const struct {
+	const char *name;
+	const char *entry;
+	uint64_t value;
+} connector_own[] = {
+	{"max bpc", NULL, 8},
+	{"Colorspace", "Default", 0},
+	{"Broadcast RGB", "Full", 0},
+	{"underscan", "off", 0},
+	{"underscan hborder", NULL, 0},
+	{"underscan vborder", NULL, 0},
+	{"scaling mode", "None", 0},
+};
+#define CONNECTOR_OWN (sizeof(connector_own) / sizeof(connector_own[0]))
+
+/* The request that gives the output back at the end of the check: the output off, without the tunnel and its test
+ * picture, and the connector as it was found (o->cprops, read before the check set anything). The HDR metadata found is
+ * a blob that may be gone since: none. The console, or Kodi, turns the output on in the mode it wants. */
+static drmModeAtomicReqPtr give_back_request(struct output *o)
+{
+	drmModeAtomicReqPtr req = drmModeAtomicAlloc();
+	uint64_t v;
+	unsigned int i;
+
+	if (!req)
+		return NULL;
+	add(req, o->crtc_id, &o->crtcprops, "ACTIVE", 0);
+	add(req, o->connector_id, &o->cprops, TUNNEL_PROP, 0);
+	add(req, o->connector_id, &o->cprops, LOW_LATENCY_PROP, 0);
+	add(req, o->connector_id, &o->cprops, "HDR_OUTPUT_METADATA", 0);
+	for (i = 0; i < CONNECTOR_OWN; i++)
+		if (prop_value(&o->cprops, connector_own[i].name, &v))
+			add(req, o->connector_id, &o->cprops, connector_own[i].name, v);
+	return req;
+}
+
+static void give_back(struct output *o)
+{
+	drmModeAtomicReqPtr req = give_back_request(o);
+	int n = req ? drmModeAtomicCommit(o->fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL) : -ENOMEM;
+
+	drmModeAtomicFree(req);
+	if (n)
+		say("the output was not given back as it was found: %s\n", strerror(-n));
+}
+
 /* The request that sets the mode, the tunnel and the first buffer. Every setting the tunnel needs to be byte
  * exact (amdgpu_dm_dvbridge_check_scanout(), the i915 rule): "max bpc" 8, the default colorimetry, no HDR
  * metadata, full range, no underscan, no CTM, no LUT, no VRR, the primary plane alone, unscaled. */
@@ -1069,19 +1118,12 @@ static drmModeAtomicReqPtr mode_request(struct output *o, uint32_t mode_blob, ui
 		add(req, o->connector_id, &o->cprops, TUNNEL_PROP, 1);
 		add(req, o->connector_id, &o->cprops, LOW_LATENCY_PROP, o->low_latency ? 1 : 0);
 	}
-	if (prop_find(&o->cprops, "max bpc") >= 0)
-		add(req, o->connector_id, &o->cprops, "max bpc", 8);
-	if (prop_enum(&o->cprops, "Colorspace", "Default", &v))
-		add(req, o->connector_id, &o->cprops, "Colorspace", v);
 	add(req, o->connector_id, &o->cprops, "HDR_OUTPUT_METADATA", 0);
-	if (prop_enum(&o->cprops, "Broadcast RGB", "Full", &v))
-		add(req, o->connector_id, &o->cprops, "Broadcast RGB", v);
-	if (prop_enum(&o->cprops, "underscan", "off", &v))
-		add(req, o->connector_id, &o->cprops, "underscan", v);
-	add(req, o->connector_id, &o->cprops, "underscan hborder", 0);
-	add(req, o->connector_id, &o->cprops, "underscan vborder", 0);
-	if (prop_enum(&o->cprops, "scaling mode", "None", &v))
-		add(req, o->connector_id, &o->cprops, "scaling mode", v);
+	for (i = 0; i < CONNECTOR_OWN; i++) {
+		v = connector_own[i].value;
+		if (!connector_own[i].entry || prop_enum(&o->cprops, connector_own[i].name, connector_own[i].entry, &v))
+			add(req, o->connector_id, &o->cprops, connector_own[i].name, v);
+	}
 	for (i = 0; i < o->n_clones; i++) {
 		struct props cp;
 
@@ -2447,6 +2489,7 @@ next:
 		       "the CRC of the output could not be opened",
 		       errno == EPERM ? "the kernel's lockdown refused it." : "the driver refused it.");
 		say("open %s: %s\n", path, strerror(errno));
+		give_back(&o);
 		return done();
 	}
 	{
@@ -2489,7 +2532,7 @@ next:
 				    dl.input_seen ? dl.asked : "", dl.input_seen ? ")" : "");
 				if (dl.not_as_needed)
 					say("input path %s: the kernel read the pipe back not as the tunnel needs, and refuses "
-					    "the tunnel until the driver is loaded again (the next start)\n", name);
+					    "the tunnel with it (its line says until when)\n", name);
 				if (!t[k].set) {
 					head_set(&h[k], "not-judged", "incomplete",
 						 "the kernel did not set the input path of the card that the check asked for",
@@ -2641,9 +2684,10 @@ next:
 		close(kfd);
 	if (r.crc_fd >= 0)
 		close(r.crc_fd);
+	give_back(&o);
 	for (i = 0; i < BUFFERS; i++)
 		buffer_free(o.fd, &r.buf[i]);
-	/* closing the device gives the display back: the console takes it, without the tunnel */
+	/* closing the device gives the display back: the console takes it */
 	close(o.fd);
 	return done();
 }

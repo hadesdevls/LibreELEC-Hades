@@ -76,8 +76,9 @@
 #   outputstart  the check of the output for Dolby Vision that the start makes by itself on a Radeon RX 400 or RX 500
 #                (output-check.sh of packages/sysutils/hades-diag/scripts): only where it is due, after a notice, the
 #                picture of the start back after it, what a person chose, also in 2.0.1 and where the boot menus lost it,
-#                the safe picture of Kodi, and how the unit ends (output_check_start_test.sh, with the busybox of the
-#                image); each of its 18 mutations must fail a check
+#                the safe picture of Kodi, that only who uses the screen waits for the picture of the start, and how the
+#                unit ends (output_check_start_test.sh, with the busybox of the image); each of its 23 mutations must
+#                fail a check
 #   wake         what may wake the PC from sleep (wake.sh of packages/sysutils/hades-wake, which udev, the sleep hook and
 #                the setting "Wake from sleep" run) on a /sys of files with the USB devices of issue 32 and others (a
 #                Media Center IR receiver, a mouse, a game pad, a TV tuner with IR, an IR receiver on the board), each
@@ -905,7 +906,7 @@ stage_outputstart() {
     "$T/$D/system.d/hades-output-check.service"
   v=$(rg_pass "$L" '^output-check-start: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
   rg_item output-check-start "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 M14 M15 M16 M17 M18; do
+  for m in M{1..23}; do
     if grep -a -q "^mutation $m caught" "$L"; then rg_item output-check-start.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
     else rg_item output-check-start.mut.$m FAILED "$(grep -a -m1 "MUTATION $m" "$L" || echo 'no line of it')"; fi
   done
@@ -2004,7 +2005,7 @@ stage_fsresize() {
   rg_log "$L" bash "$HERE/fs_resize_test.sh" "$bb" "$RG_W/le-fsresize/$F" "$RG_W/fs-resize"
   v=$(rg_pass "$L" '^fs-resize: [1-9][0-9]* checks passed, 0 failed$' '^FAIL |^MUTATION ')
   rg_item fs-resize "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in F{1..12} S{1..9}; do
+  for m in F{1..15} S{1..9}; do
     if grep -a -q "^mutation $m caught" "$L"; then rg_item fs-resize.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
     else rg_item fs-resize.mut.$m FAILED "$(grep -a -m1 "MUTATION $m " "$L" || echo 'no line of it')"; fi
   done

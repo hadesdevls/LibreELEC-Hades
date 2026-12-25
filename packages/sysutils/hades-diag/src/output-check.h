@@ -422,8 +422,9 @@ const char *oc_dce_input_name(unsigned int i);
 struct oc_dce_log {
 	bool input_seen;	/* "[CRTC:<id>:...] Dolby Vision tunnel, DCE <v>: input path <held> (asked for: <asked>, ..." */
 	char held[32], asked[32];
-	bool not_as_needed;	/* its pipe read back not as the tunnel needs, or not read back: the kernel refuses the
-				   tunnel from then on, until the driver is loaded again */
+	bool not_as_needed;	/* its pipe read back not as the tunnel needs, or not read back: the kernel refuses this
+				   tunnel, and every other one until the driver is loaded again where its output had been
+				   set up whole (linux-9907) */
 };
 /* One record of the kernel log (as /dev/kmsg gives it) into log, where it is one of those of CRTC crtc_id */
 void oc_dce_log_line(const char *line, uint32_t crtc_id, struct oc_dce_log *log);

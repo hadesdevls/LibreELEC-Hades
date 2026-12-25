@@ -45,6 +45,15 @@ picture_back() {
   /usr/bin/hades-picture show fit kodi $SPLASH > /dev/null 2>&1
 }
 
+# The picture of the start may still be on its way (hades-boot-picture.service), and would be drawn over the check: it is
+# waited for here, just before the screen is used, 35 s at most, and never by a start that has nothing to check
+picture_drawn() {
+  n=0
+  while [ $n -lt 175 ] && [ -n "$(/usr/bin/systemctl show --value -p Job hades-boot-picture.service 2>/dev/null)" ]; do
+    n=$((n + 1)); usleep 200000
+  done
+}
+
 # What the screen is going to do, on every display, long enough to be read; on the console where no picture can be drawn
 notice() {
   . /usr/lib/libreelec/functions
@@ -107,6 +116,7 @@ ran=
 if [ -e $C/request ]; then
   rm -f $C/request $C/new $C/function.txt
   mkdir -p $C
+  picture_drawn
   # (it takes the display, which a picture of the start may hold until Kodi starts)
   /usr/bin/hades-picture release
   # (the tool stops itself after 90 s, and the function of each component, where it measures it, 180 s after that; on
@@ -123,6 +133,7 @@ elif [ -n "$DCE" ] && [ -z "$off" ] && ! safe_picture && mkdir -p $C &&
   $L/hades-output-check --boot --due --out $C/result.txt --marker $C/by-itself > /dev/null 2>&1; then
   # (--due: 0 where the check by itself is due, counted from then on, without taking the display)
   before=$(result_now)
+  picture_drawn
   notice
   $L/hades-output-check --boot --out $C/result.txt --marker $C/by-itself --fn-out $C/function.txt > /dev/null 2>&1
   rc=$?
