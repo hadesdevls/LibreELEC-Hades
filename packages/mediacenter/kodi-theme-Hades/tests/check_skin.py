@@ -829,6 +829,43 @@ def check_search_page(page, rows):
           "the button of a row that is asked")
 
 
+def check_home_rows(home, rows, settings):
+    """The places for the rows of add-ons: Kodi finds them by their number (windows/HomeShelves.cpp)."""
+    sections = ["movies", "tvshows", "videos", "own1", "own2", "own3"]
+    found = {}
+    for call in [*home.iter("include"), *rows.iter("include")]:
+        if call.get("content") in ("HadesAddonRows", "HadesAddonSection"):
+            values = {param.get("name"): param.get("value") for param in call.findall("param")}
+            if "$" not in values["section"]:
+                check(values["section"] not in found, "one place for each section")
+                found[values["section"]] = values["number"]
+    check(found == {name: str(number) for number, name in enumerate(sections, 1)}, f"sections of rows {found}")
+    places = rows.findall("./include[@name='HadesAddonRows']/definition/include")
+    for slot, place in enumerate(places, 1):
+        values = {param.get("name"): param.get("value") for param in place.findall("param")}
+        check(values["n"] == str(slot) and values["id"] == f"3$PARAM[number]{slot:02}" and
+              place.get("condition") == "Integer.IsGreater(Window(home).Property(Hades.Home.$PARAM[section].Slots),"
+              f"{slot - 1})", f"place {slot} of a section")
+    check(len(places) == 12, "twelve rows in a section")
+    row = rows.find("./include[@name='HadesAddonRow']/definition")
+    kinds = {node.get("id"): node.get("type") for node in row.iter("control") if node.get("id")}
+    check([kinds.get(f"$PARAM[id]{part}") for part in range(1, 5)] == ["panel", "panel", "panel", "button"],
+          "posters, landscape, tiles and the button of a row")
+    check(all(node.get("id") for node in row.findall("control")),
+          "an id for each part of a row, or the arrows of the remote stop there")
+    name = next(node for node in row.find("control") if node.tag == "control")
+    check(name.get("type") == "label" and name.findtext("visible") == "false" and
+          name.findtext("label").startswith("$PARAM[title] · $INFO["), "the name of a row for the page of the phone")
+    # What is new is found in the settings of the skin, and not on the Home of who does not use it.
+    offers = [node.text for node in home.iter("onclick") if node.text and "Skin.HadesHome(" in node.text and
+              node.text not in ("Skin.HadesHome(search)", "Skin.HadesHome(open)", "Skin.HadesHome(retry)",
+                                "Skin.HadesHome(back)", "Skin.HadesHome(next)", "Skin.HadesHome(previous)")]
+    group = next(node for node in home.iter("control") if any(child.get("id") == "28117" for child in node))
+    check(offers == ["Skin.HadesHome(edit)"] and group.findtext("visible") == "$EXP[HadesHomeActive]" and
+          [node.text for node in settings.iter("onclick") if node.text and "HadesHome" in node.text] ==
+          ["Skin.HadesHome(edit)"], f"where the rows are offered {offers}")
+
+
 def check_home_sections(home, includes, settings):
     def control(key, root=home):
         matches = root.findall(f".//control[@id='{key}']")
@@ -1009,6 +1046,28 @@ def exercise(tmp, estuary, system, before):
                       ET.parse(skin / "xml/Includes_HadesSearch.xml").getroot())
     check_home_sections(home, ET.parse(skin / "xml/Includes.xml"),
                         ET.parse(skin / "xml/SkinSettings.xml"))
+    rows = ET.parse(skin / "xml/Includes_HadesRows.xml").getroot()
+    settings = ET.parse(skin / "xml/SkinSettings.xml").getroot()
+    check_home_rows(home, rows, settings)
+    for path, name, value in (("./include[@name='HadesAddonRows']/definition/include[12]/param[@name='id']", "value",
+                               "3$PARAM[number]11"),
+                              ("./include[@name='HadesAddonRow']/definition//control[@id='$PARAM[id]4']", "id",
+                               "$PARAM[id]9")):
+        cut = copy.deepcopy(rows)
+        cut.find(path).set(name, value)
+        rejected(lambda: check_home_rows(home, cut, settings))
+    cut = copy.deepcopy(rows)
+    del cut.find("./include[@name='HadesAddonRow']/definition/control[@id='$PARAM[id]9']").attrib["id"]
+    rejected(lambda: check_home_rows(home, cut, settings))
+    cut = copy.deepcopy(home)
+    next(node for node in cut.iter("param") if node.get("value") == "tvshows" and
+         node.get("name") == "section").set("value", "movies")
+    rejected(lambda: check_home_rows(cut, rows, settings))
+    cut = copy.deepcopy(home)
+    next(node for node in cut.iter("control") if any(child.get("id") == "28117" for child in node)
+         ).find("visible").text = "true"
+    rejected(lambda: check_home_rows(cut, rows, settings))
+    print("OK places for the rows of add-ons, and nothing of them on Home by default")
     check_home_search(ET.parse(skin / "xml/Custom_1107_SearchDialog.xml"),
                       ET.parse(skin / "xml/Includes.xml"))
     print("OK Home section navigation, labels, optional search and native list binding")

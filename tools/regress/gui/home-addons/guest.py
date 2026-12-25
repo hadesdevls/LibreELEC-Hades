@@ -14,10 +14,13 @@ import time
 LOGS = '/storage/.kodi/temp'
 CATALOG = 'plugin.video.hades.catalog'
 OTHER = 'plugin.video.hades.other'
+SHELVES = 'plugin.video.hades.shelves'
 HOME = 'Window(Home).Property(Hades.Home.%s)'
 PAGE = 'Window(hadessearch).Property(Hades.Search.%s)'
+ROWS = 'Window(hadesrows).Property(Hades.Rows.%s)'
+LINE = 'Container(28300).ListItem.%s'
 DIALOG = 'System.HasActiveModalDialog'
-ASKS = 'This folder asks what to search. Add it to Hades search instead.'
+FIRST = 'Home · Row of titles'
 slowest = 0.0
 failed = total = 0
 
@@ -167,29 +170,76 @@ def ask():
         key('Select', 0.8)
 
 
-def add(*path, kind='Row of titles', addon='Test Catalogue'):
-    do('Skin.HadesHome(edit)', 0.8)
-    pick('Add')
-    pick('Show a folder of an add-on on Home' if kind else 'Use an add-on in Hades search')
+def rows_page(how='add'):
+    """The page where the rows of Home are chosen, as from the settings of the skin."""
+    do(f'Skin.HadesHome({how})', 0.8)
+    if not until(lambda: true('Window.IsActive(hadesrows)') and info(ROWS % 'Page'), 8):
+        check('the page of the rows', False)
+        raise SystemExit
+
+
+def line(label):
+    """Go to a line of that page."""
+    for _ in range(45):
+        if info(LINE % 'Label') == label:
+            return True
+        key('Down', 0.15)
+    return False
+
+
+def press(*labels):
+    """Press lines of that page, one after the other, and wait for what the add-on says of each."""
+    good = True
+    for label in labels:
+        good = line(label) and good
+        key('Select', 0.4)
+        good = until(lambda: info(ROWS % 'Waits') == '' and info(LINE % 'Property(State)') != 'waits', 20) and good
+    return good
+
+
+def save():
+    do('SetFocus(28301)', 0.3)
+    key('Select', 0.8)
+
+
+def add(*path, kind=FIRST, addon='Test Catalogue'):
+    """A folder of an add-on on Home, or for the search, with the page of the rows."""
+    rows_page()
+    if not press(addon, *path):
+        check(f'the lines {path}', False)
+    if kind is None:
+        key('Select')  # (one that asks what to search is not ticked before the user knows it)
+    save()
+    if kind:
+        pick(kind)
+    until(lambda: info(ROWS % 'Page') == 'rows', 5)
+    key('Back', 1)
+
+
+def add_search(*path, addon='Test Catalogue'):
+    """The walk through an add-on to the entry that asks: some of them open no folder."""
+    rows_page('edit')
+    do('SetFocus(28302)', 0.3)
+    key('Select', 0.8)
     pick(addon)
     for step in path:
         pick(step)
-    if kind:
-        pick(kind)
+    # (the keyboard of an add-on that asks for something stays as it is, for who called)
+    if until(lambda: info(ROWS % 'Page') == 'rows' and not true(DIALOG), 5):
+        key('Back', 1)
 
 
-def place(label, notice=False):
-    """Put a folder on Home from its menu, in the add-on, without going into it. Kodi lists it once
-    for that, and adds one that does not answer in 30 s all the same."""
+def place(label, where=FIRST):
+    """Put a folder on Home from its menu, in the add-on, without going into it. Kodi lists it for that,
+    and after 10 s it asks for the place all the same."""
+    folder = info('Container.FolderPath')
     good = focus(label) and menu('Show on Home')
     if good:
-        pick('Row of titles')
-    if good and notice:
-        good = until(lambda: true('Window.IsActive(okdialog)'), 10)
-        key('Select', 1)
-    time.sleep(1)  # (Kodi shows that it waits after 0.2 s)
-    check(f'the menu of {label}', good and until(lambda: not true(DIALOG), 40) and
-          info('Container.FolderPath') == f'plugin://{CATALOG}/')
+        good = until(lambda: true('Window.IsActive(selectdialog)'), 20)
+        pick(where)
+    time.sleep(1)
+    check(f'the menu of {label}', good and until(lambda: not true(DIALOG), 10) and
+          info('Container.FolderPath') == folder)
 
 
 def home():
@@ -214,18 +264,18 @@ def reaches(state, seconds):
 
 
 def setup():
-    for addon in (CATALOG, OTHER, 'skin.hades'):
+    for addon in (CATALOG, OTHER, SHELVES, 'skin.hades'):
         rpc('Addons.SetAddonEnabled', addonid=addon, enabled=True)
     with open(f'{LOGS}/kodi.log', encoding='utf-8', errors='replace') as file:
         skins = re.findall(r'load skin from: \S*/(skin\.\w+)/', file.read())
     check('the skin', skins[-1:] == ['skin.hades'] and rpc(
         'Settings.GetSettingValue', setting='lookandfeel.skin').get('value') == 'skin.hades', skins)
-    check('the add-ons', all(true(f'System.AddonIsEnabled({addon})') for addon in (CATALOG, OTHER)))
+    check('the add-ons', all(true(f'System.AddonIsEnabled({addon})') for addon in (CATALOG, OTHER, SHELVES)))
 
 
 def folders():
     check('nothing is asked before anybody chooses', not log() and not info(HOME % 'Count'))
-    add('Films', 'Use this folder')
+    add('Films')
     check('a folder of the add-on on Home', info(HOME % 'Count') == '1' and
           log()[:2] == ['run root', 'run films'])
     check('its row', show('Films') and reaches('ready', 10) and
@@ -253,11 +303,9 @@ def trouble():
     for label in ('Slow', 'Broken', 'Refused', 'Empty', 'Stuck'):
         place(label)
     label = 'Search with the keyboard'
-    if focus(label) and menu('Show on Home'):
-        pick('Row of titles')
-    check('a folder that asks what to search is no row', until(
-        lambda: true('Window.IsActive(selectdialog)') and
-        info('Container(3).ListItem.Label') == ASKS, 10) and
+    check('a folder that asks what to search is no row', focus(label) and menu('Show on Home') and until(
+        lambda: true('Window.IsActive(selectdialog)') and info('Container(3).NumItems') == '2' and
+        info('Container(3).ListItem.Label') == 'Use in Hades search', 10) and
         not true('Window.IsActive(virtualkeyboard)') and log()[-1] == "words ''", log()[-3:])
     key('Back', 1)
     home()
@@ -281,13 +329,11 @@ def trouble():
     check('its time limit', show('Stuck') and reaches('failed', 65))
     # The last one, so that nothing goes past it.
     do(f'ActivateWindow(Videos,plugin://{CATALOG}/,return)', 2)
-    place('Notice', True)
+    place('Notice')
     home()
     do('Skin.HadesHome(previous)', 0.3)
-    check('a message of the add-on', info(HOME % 'Label').endswith('Notice') and
-          until(lambda: true('Window.IsActive(okdialog)'), 10))
-    key('Select', 1)
-    check('goes away as always', until(lambda: info(HOME % 'State') == 'ready', 10))
+    check('a message of the add-on does not open over Home', info(HOME % 'Label').endswith('Notice') and
+          reaches('ready', 10) and not true(DIALOG) and info('Container(28113).NumItems') == '2')
     check('Kodi never stopped', slowest < 1.0, f'{slowest:.2f} s')
     print(f'# the slowest answer of Kodi in all that: {slowest:.2f} s')
 
@@ -326,7 +372,7 @@ def search():
 
     # The other ways to ask: a keyboard, an entry that opens no folder, and another add-on.
     add('Search with the keyboard', kind=None)
-    add('Searches', 'New search', kind=None)
+    add_search('Searches', 'New search')
     add('Search with a dialog', kind=None, addon='Other Catalogue')
     runs, other = len(log()), len(log(OTHER))
     check('an entry is not run to choose it', 'run new' not in log())
@@ -389,11 +435,7 @@ def search():
     home()
 
     # What must not get the words
-    do('Skin.HadesHome(edit)', 0.8)
-    pick('Add')
-    pick('Use an add-on in Hades search')
-    pick('Test Catalogue')
-    pick('Password')
+    add_search('Password')
     check('a password is asked on the screen', until(lambda: true('Window.IsActive(virtualkeyboard)'), 10))
     key('Back', 1.5)
     do('Dialog.Close(all,true)', 1)
@@ -422,6 +464,142 @@ def started():
     check('off Home from its menu', focus('Films') and menu('Remove from Home'))
     home()
     check('gone from Home', int(info(HOME % 'Count')) == int(places) - 1)
+
+    # Its rows have what they had, although their add-on fails now.
+    check('no row asks its add-on either', not log(SHELVES), log(SHELVES))
+    section(1)
+    check('the rows are there at once', row(1, 'State') == 'ready' and count(1) == '21' and count(3) == '18')
+    check('and stay', until(lambda: 'run films trending' in log(SHELVES), 8) and time.sleep(2) is None and
+          row(1, 'State') == 'ready' and count(1) == '21')
+    shot('16-from-the-copy')
+
+
+def mode(name):
+    with open(f'{LOGS}/shelves.mode', 'w', encoding='utf-8') as file:
+        file.write(name)
+
+
+def section(number):
+    """Home, on an entry of its main menu."""
+    home()
+    do(f'SetFocus(9000,{number},absolute)', 1)
+
+
+def row(slot, what, of='movies'):
+    return info(HOME % f'{of}.{slot}.{what}')
+
+
+def count(slot):
+    return info(f'Container({31000 + slot * 10 + {"poster": 1, "landscape": 2, "tiles": 3}[row(slot, "Look")]}).NumItems')
+
+
+def rows():
+    """The lists of an add-on inside the sections of Home."""
+    global slowest
+    slowest = 0.0
+    mode('')
+    home()
+    check('Home as it is without them', not info(HOME % 'movies.Count') and not log(SHELVES))
+    rows_page()
+    check('an add-on is asked only for what is pressed', press('Night Cinema') and log(SHELVES) == ['run root'])
+    check('its lists', press('Movies', 'Trending', 'Recently added') and info(LINE % 'Property(Mark)') == 'on' and
+          info(LINE % 'Label2') == 'Movies' and log(SHELVES) ==
+          ['run root', 'run movies', 'run films trending', 'run films recent'], log(SHELVES))
+    check('genres', press('Genres') and info(LINE % 'Label') == 'Genres' and info(LINE % 'Property(Open)') == 'yes')
+    key('Down')
+    key('Select', 0.6)
+    check('as tiles', info(LINE % 'Label') == 'All of these, as tiles' and info(LINE % 'Property(Mark)') == 'on')
+    check('one that wants to sign in opens nothing', press('Only for members') and not true(DIALOG) and
+          info(LINE % 'Label2') == 'The add-on has a question' and true('Window.IsActive(hadesrows)') and
+          log(SHELVES)[-1] == 'members end', log(SHELVES)[-6:])
+    shot('11-choose')
+    save()
+    pick('Each one in its section: Movies, TV shows or Videos')
+    check('all of them in one go', until(lambda: info(ROWS % 'Page') == 'rows', 5) and
+          all([line(label) and info(LINE % 'Label2') == 'Night Cinema' for label in ('Trending', 'Recently added', 'Genres')]))
+    shot('12-chosen')
+    key('Back', 1)
+
+    section(1)
+    check('in the section of the films', until(lambda: [row(n, 'State') for n in (1, 2, 3)] == ['ready'] * 3, 15) and
+          [row(n, 'Label') for n in (1, 2, 3)] == ['Trending', 'Recently added', 'Genres'] and
+          row(1, 'AddOn') == 'Night Cinema')
+    check('twenty titles, and the rest behind the last', [count(n) for n in (1, 2, 3)] == ['21', '21', '18'] and
+          info('Container(31011).ListItemAbsolute(20).Label') == 'See all' and
+          'Next page (2)' not in [info(f'Container(31011).ListItemAbsolute({n}).Label') for n in (0, 19)])
+    key('Down')
+    key('Right')
+    key('Right')
+    check('with the keys of a remote', true('Control.HasFocus(31011)') and
+          info('Container(31011).ListItem.Label') == 'Paper Lanterns')
+    shot('13-movies')
+    runs = len(log(SHELVES))
+    key('Select', 1)
+    check('it plays', until(lambda: true('Player.HasVideo'), 15) and 'run play 2' in log(SHELVES)[runs:])
+    until(lambda: float(rpc('Player.GetProperties', playerid=1, properties=['percentage']).get('percentage', 0)) > 3, 15)
+    runs = len(log(SHELVES))
+    do('ActivateWindow(home)', 4)
+    check('nothing is asked while it plays', len(log(SHELVES)) == runs, log(SHELVES)[runs:])
+    do('PlayerControl(Stop)', 1)
+    check('back on the same title', until(lambda: true('Window.IsActive(home) + Control.HasFocus(31011)'), 8) and
+          info('Container(31011).ListItem.Label') == 'Paper Lanterns')
+    check('and its marks are asked for again', until(lambda: 'run films trending' in log(SHELVES)[runs:], 8))
+    key('Down')
+    key('Down')
+    key('Right')
+    genre = info('Container(31033).ListItem.Label')
+    key('Select', 2)
+    check('a genre opens its films, in the column where one was', genre == 'Comedy' and until(
+        lambda: info('Container.FolderPath') == f'plugin://{SHELVES}/?go=films&list={genre}', 10))
+    key('Back', 1.5)
+    check('and back to it', until(lambda: true('Window.IsActive(home) + Control.HasFocus(31033)'), 5) and
+          info('Container(31033).ListItem.Label') == genre)
+
+    # One that fails, from the menu of its folder
+    do(f'ActivateWindow(Videos,plugin://{SHELVES}/,return)', 2)
+    place('Broken list', 'Movies')
+    section(1)
+    do('SetFocus(31033)', 0.5)
+    check('it says so, with a way to try again', until(lambda: row(4, 'State') == 'failed', 15) and
+          row(4, 'Message') == 'This row could not be loaded' and row(4, 'Action') == 'Try again')
+    key('Down', 0.6)
+    shot('14-failed')
+    runs = len(log(SHELVES))
+    good = true('Control.HasFocus(31044)')
+    key('Select', 1)
+    check('and it does', good and until(lambda: log(SHELVES)[runs:] == ['run broken'], 5) and
+          until(lambda: row(4, 'State') == 'failed', 8))
+    do(f'ActivateWindow(Videos,plugin://{SHELVES}/,return)', 2)
+    check('off Home from the same menu', focus('Broken list') and menu('Remove from Home'))
+    section(1)
+    check('and gone', info(HOME % 'movies.Count') == '3' and not row(4, 'State'))
+
+    rpc('Addons.SetAddonEnabled', addonid=SHELVES, enabled=False)
+    check('an add-on that goes takes its rows', until(lambda: not info(HOME % 'movies.Count'), 5) and
+          true('Window.IsActive(home)'))
+    shot('15-without')
+    rpc('Addons.SetAddonEnabled', addonid=SHELVES, enabled=True)
+    check('and they come back with it', until(lambda: [row(n, 'State') for n in (1, 2, 3)] == ['ready'] * 3, 20))
+    check('Kodi never stopped with the rows', slowest < 1.0, f'{slowest:.2f} s')
+    print(f'# the slowest answer of Kodi with the rows: {slowest:.2f} s')
+    home()
+    mode('fail')
+
+
+def film():
+    """(3.0.1) The button of the film goes with it: the one that takes the focus then is the menu."""
+    home()
+    rpc('Player.Open', item={'file': '/storage/.kodi/addons/plugin.video.hades.shelves/clip.avi'})
+    until(lambda: true('Player.HasVideo'), 10)
+    rpc('Player.SetRepeat', playerid=1, repeat='one')
+    do('ActivateWindow(home)', 1)
+    do('SetFocus(803)', 0.5)
+    check('the button of the film', true('Control.HasFocus(803)'))
+    key('Select', 1)
+    check('goes back to it', true('Window.IsActive(fullscreenvideo)'))
+    do('PlayerControl(Stop)', 1.5)
+    check('after the film, the menu has the focus', until(lambda: true('Window.IsActive(home) + Control.HasFocus(9000)'), 5),
+          info('System.CurrentControlID'))
 
 
 def hostile():

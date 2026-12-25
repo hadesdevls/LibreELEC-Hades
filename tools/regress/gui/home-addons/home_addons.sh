@@ -1,10 +1,11 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
-# LibreELEC Hades: the folders of add-ons on Home and the search in several add-ons, with made-up add-ons that behave
-# well or badly (addon/), driven with the keys of a remote in QEMU/KVM (vm.sh) against a given image.
+# LibreELEC Hades: the lists of add-ons in the sections of Home and on its first page, and the search in several
+# add-ons, with made-up add-ons that behave well or badly (addon/, and shelves/ with its catalogues of films and
+# series), driven with the keys of a remote in QEMU/KVM (vm.sh) against a given image.
 # Usage: home_addons.sh <image.img.gz> [<kernel file>]        (kernel: <image without .img.gz>.kernel)
-# One VM, no network; about 10 minutes. Files: GUI_W (the work folder), its out/ kept: result.txt, the pictures and the
+# One VM, no network; about 12 minutes. Files: GUI_W (the work folder), its out/ kept: result.txt, the pictures and the
 # logs. The add-ons, the script and the plain search page of this folder are never part of an image.
 # HOME_KODI=<folder>: its kodi.bin and its share/ go over the ones of the image (a tree that has no image yet).
 # HOME_SKIN=<folder>: the skin of a tree, assembled, instead of the one of the image.
@@ -15,7 +16,7 @@ KERNEL=${2:-${IMGGZ%.img.gz}.kernel}
 W=${GUI_W:-${HADES_REGRESS:-$HOME/hades-regress}/gui-home-addons}
 HERE=$(cd "$(dirname "$0")" && pwd)
 KIT=$(cd "$HERE/.." && pwd)
-PARTS=${HOME_PARTS:-folders hostile trouble search}
+PARTS=${HOME_PARTS:-film folders hostile trouble search rows}
 export LC_ALL=C PATH=$PATH:/usr/sbin:/sbin
 mkdir -p "$W" && cd "$W" || exit 2
 W=$(pwd)
@@ -30,6 +31,10 @@ cp -r "$HERE/addon" pay/addons/plugin.video.hades.catalog
 cp -r "$HERE/addon" pay/addons/plugin.video.hades.other
 sed -i 's/plugin\.video\.hades\.catalog/plugin.video.hades.other/; s/\[B\]Test\[\/B\] Catalogue/Other Catalogue/' \
   pay/addons/plugin.video.hades.other/addon.xml
+cp -r "$HERE/shelves" pay/addons/plugin.video.hades.shelves
+python3 -I "$HERE/shelves/make_art.py" pay/addons/plugin.video.hades.shelves \
+  "$HERE/../../../../packages/mediacenter/kodi/brand/src/Jost-VariableFont_wght.ttf" &&
+  python3 -I "$KIT/gen_clip.py" pay/addons/plugin.video.hades.shelves/clip.avi 60 > /dev/null || vm_fail "cannot make the pictures"
 if [ -n "${HOME_KODI:-}" ]; then
   cp "$HOME_KODI/kodi.bin" pay/kodi.bin && cp -r "$HOME_KODI/share/." pay/share/ || vm_fail "cannot copy $HOME_KODI"
   echo "# Kodi $(sha256sum pay/kodi.bin | cut -c1-16)... over the one of the image"
@@ -71,7 +76,7 @@ guest() { # <seconds> <parts>: until its last line is there
   return 1
 }
 guest 60 setup
-guest 900 "$PARTS"
+guest 1300 "$PARTS"
 if [ -z "${HOME_PARTS:-}" ]; then
   vm_g "rm -f /storage/.kodi/temp/plugin.video.hades.*.log; cp /storage/.kodi/temp/kodi.log /storage/shots/kodi-1.log; systemctl restart --no-block kodi" > /dev/null
   sleep 5
