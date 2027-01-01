@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 02:15:43 +0000
+Subject: [PATCH] wifi: mt76: mt7921, mt7925: do not keep a join's channel for
+ later
+
+The driver keeps the channel of an association (its ROC) until the
+station is authorized, so that it covers the 4-way handshake, and notes
+it in mgd_complete_tx(). On a network without a password mac80211
+authorizes the station in ieee80211_assoc_success(), before that call:
+the event that gives the channel back finds nothing noted, the ROC goes
+on until its time ends, about a second, and the note stays. What it says
+is then no longer true, and leaving the network aborts whatever ROC there
+is, also one that another user of the radio has.
+
+Note it as the channel is granted, in mgd_prepare_tx(), and only then: a
+ROC refused because another has the channel is not the join's. The note
+goes when the ROC ends by itself. A join asked for twice keeps the first
+one's. Nothing changes on a network with a password.
+
+mt7925_roc_work() cleared the bit of the ROC before it took the mutex: a
+join that starts in between was granted the channel, and the work then
+ended it. It takes the mutex first, as mt7921_roc_work() does.
+
+Read in Linux 7.4 and tested on the host with the code of both drivers
+(tools/regress/linux, joinroc); not tried on the hardware.
+---
+ .../net/wireless/mediatek/mt76/mt7921/main.c  | 32 ++++++++-----
+ .../net/wireless/mediatek/mt76/mt7925/main.c  | 45 ++++++++++++-------
+ drivers/net/wireless/mediatek/mt76/mt792x.h   |  2 +-
+ 3 files changed, 51 insertions(+), 28 deletions(-)
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7921/main.c b/drivers/net/wireless/mediatek/mt76/mt7921/main.c
+index 09574d4..f584640 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7921/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7921/main.c
+@@ -365,6 +365,7 @@ static void mt7921_roc_iter(void *priv, u8 *mac,
+ 	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
+ 	struct mt792x_phy *phy = priv;
+ 
++	mvif->roc_join_held = false;
+ 	mt7921_mcu_abort_roc(phy, mvif, phy->roc_token_id);
+ }
+ 
+@@ -1432,6 +1433,17 @@ mt7921_change_chanctx(struct ieee80211_hw *hw,
+ 	mt792x_mutex_release(phy->dev);
+ }
+ 
++/* The join ROC is kept until the station is authorized, so that it covers the
++ * 4-way handshake: mt7921_mac_sta_event() releases it.
++ */
++static bool mt7921_roc_of_join(struct ieee80211_vif *vif,
++				  struct ieee80211_prep_tx_info *info)
++{
++	return vif->type == NL80211_IFTYPE_STATION &&
++	       (info->subtype == IEEE80211_STYPE_ASSOC_REQ ||
++		info->subtype == IEEE80211_STYPE_REASSOC_REQ);
++}
++
+ static void mt7921_mgd_prepare_tx(struct ieee80211_hw *hw,
+ 				  struct ieee80211_vif *vif,
+ 				  struct ieee80211_prep_tx_info *info)
+@@ -1442,8 +1454,14 @@ static void mt7921_mgd_prepare_tx(struct ieee80211_hw *hw,
+ 		       jiffies_to_msecs(HZ);
+ 
+ 	mt792x_mutex_acquire(dev);
+-	mt7921_set_roc(mvif->phy, mvif, mvif->bss_conf.mt76.ctx->def.chan, duration,
+-		       MT7921_ROC_REQ_JOIN);
++	/* Said here and not when the join is complete: on a network without a
++	 * password mac80211 authorizes the station before that. A ROC that was
++	 * not granted leaves it as it is (the join tried again, its ROC there).
++	 */
++	if (!mt7921_set_roc(mvif->phy, mvif,
++			    mvif->bss_conf.mt76.ctx->def.chan, duration,
++			    MT7921_ROC_REQ_JOIN))
++		mvif->roc_join_held = mt7921_roc_of_join(vif, info);
+ 	mt792x_mutex_release(dev);
+ }
+ 
+@@ -1453,16 +1471,10 @@ static void mt7921_mgd_complete_tx(struct ieee80211_hw *hw,
+ {
+ 	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
+ 
+-	/* Keep the join ROC until the station is authorized, so that it
+-	 * covers the 4-way handshake. mt7921_mac_sta_event() releases it.
+-	 */
+-	if (vif->type == NL80211_IFTYPE_STATION && info->success &&
+-	    (info->subtype == IEEE80211_STYPE_ASSOC_REQ ||
+-	     info->subtype == IEEE80211_STYPE_REASSOC_REQ)) {
+-		mvif->roc_join_held = true;
++	if (info->success && mt7921_roc_of_join(vif, info))
+ 		return;
+-	}
+ 
++	mvif->roc_join_held = false;
+ 	mt7921_abort_roc(mvif->phy, mvif);
+ }
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7925/main.c b/drivers/net/wireless/mediatek/mt76/mt7925/main.c
+index 8d591f2..492275b 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7925/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7925/main.c
+@@ -510,6 +510,7 @@ static void mt7925_roc_iter(void *priv, u8 *mac,
+ 	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
+ 	struct mt792x_phy *phy = priv;
+ 
++	mvif->roc_join_held = false;
+ 	mt7925_mcu_abort_roc(phy, &mvif->bss_conf, phy->roc_token_id);
+ }
+ 
+@@ -537,10 +538,11 @@ void mt7925_roc_work(struct work_struct *work)
+ 	phy = (struct mt792x_phy *)container_of(work, struct mt792x_phy,
+ 						roc_work);
+ 
+-	if (!test_and_clear_bit(MT76_STATE_ROC, &phy->mt76->state))
+-		return;
+-
+ 	mt792x_mutex_acquire(phy->dev);
++	if (!test_and_clear_bit(MT76_STATE_ROC, &phy->mt76->state)) {
++		mt792x_mutex_release(phy->dev);
++		return;
++	}
+ 	ieee80211_iterate_active_interfaces(phy->mt76->hw,
+ 					    IEEE80211_IFACE_ITER_RESUME_ALL,
+ 					    mt7925_roc_iter, phy);
+@@ -2090,6 +2092,19 @@ mt7925_change_chanctx(struct ieee80211_hw *hw,
+ 	mt792x_mutex_release(phy->dev);
+ }
+ 
++/* The join ROC is kept until the station is authorized, so that it covers the
++ * 4-way handshake: mt7925_mac_sta_event() releases it.
++ * On MLD, the active ROC is the MLO ROC, which must be released before the
++ * link activation work sets its own.
++ */
++static bool mt7925_roc_of_join(struct ieee80211_vif *vif,
++				  struct ieee80211_prep_tx_info *info)
++{
++	return vif->type == NL80211_IFTYPE_STATION && !ieee80211_vif_is_mld(vif) &&
++	       (info->subtype == IEEE80211_STYPE_ASSOC_REQ ||
++		info->subtype == IEEE80211_STYPE_REASSOC_REQ);
++}
++
+ static void mt7925_mgd_prepare_tx(struct ieee80211_hw *hw,
+ 				  struct ieee80211_vif *vif,
+ 				  struct ieee80211_prep_tx_info *info)
+@@ -2100,9 +2115,14 @@ static void mt7925_mgd_prepare_tx(struct ieee80211_hw *hw,
+ 		       jiffies_to_msecs(HZ);
+ 
+ 	mt792x_mutex_acquire(dev);
+-	mt7925_set_roc(mvif->phy, &mvif->bss_conf,
+-		       mvif->bss_conf.mt76.ctx->def.chan, duration,
+-		       MT7925_ROC_REQ_JOIN);
++	/* Said here and not when the join is complete: on a network without a
++	 * password mac80211 authorizes the station before that. A ROC that was
++	 * not granted leaves it as it is (the join tried again, its ROC there).
++	 */
++	if (!mt7925_set_roc(mvif->phy, &mvif->bss_conf,
++			    mvif->bss_conf.mt76.ctx->def.chan, duration,
++			    MT7925_ROC_REQ_JOIN))
++		mvif->roc_join_held = mt7925_roc_of_join(vif, info);
+ 	mt792x_mutex_release(dev);
+ }
+ 
+@@ -2112,19 +2132,10 @@ static void mt7925_mgd_complete_tx(struct ieee80211_hw *hw,
+ {
+ 	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
+ 
+-	/* Keep the join ROC until the station is authorized, so that it
+-	 * covers the 4-way handshake. mt7925_mac_sta_event() releases it.
+-	 * On MLD, the active ROC is the MLO ROC, which must be released
+-	 * before the link activation work sets its own.
+-	 */
+-	if (vif->type == NL80211_IFTYPE_STATION && !ieee80211_vif_is_mld(vif) &&
+-	    info->success &&
+-	    (info->subtype == IEEE80211_STYPE_ASSOC_REQ ||
+-	     info->subtype == IEEE80211_STYPE_REASSOC_REQ)) {
+-		mvif->roc_join_held = true;
++	if (info->success && mt7925_roc_of_join(vif, info))
+ 		return;
+-	}
+ 
++	mvif->roc_join_held = false;
+ 	mt7925_abort_roc(mvif->phy, &mvif->bss_conf);
+ }
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt792x.h b/drivers/net/wireless/mediatek/mt76/mt792x.h
+index a7d71e0..fad383d 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt792x.h
++++ b/drivers/net/wireless/mediatek/mt76/mt792x.h
+@@ -192,7 +192,7 @@ struct mt792x_vif {
+ 	struct mt792x_sta *wep_sta;
+ 
+ 	struct mt792x_phy *phy;
+-	bool roc_join_held; /* join ROC kept until the STA is authorized */
++	bool roc_join_held; /* the ROC is that of a join, kept until the STA is authorized */
+ 	u16 valid_links;
+ 	u8 deflink_id;
+ 	enum mt792x_mlo_pm_state mlo_pm_state;
