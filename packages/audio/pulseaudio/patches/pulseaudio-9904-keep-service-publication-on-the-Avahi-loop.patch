@@ -1,0 +1,242 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 00:57:53 +0000
+Subject: [PATCH] zeroconf: publish the server on the Avahi client thread
+
+Publish on the running client before requesting the device list.
+A delayed request in the audio loop must never register an entry on a
+client that has since disconnected. Read the native server list only
+on the audio loop, passing the resulting port to the worker.
+
+Keep icon lookup off the shared audio bus and retain the last good
+value if a request fails. Route a failed reconnect through the same
+shutdown request as a failed first connection.
+
+Reported by Tyler Feldstein in CoreELEC commit 93885522f10c.
+---
+ src/modules/module-zeroconf-publish.c | 92 ++++++++++++++++-----------
+ 1 file changed, 55 insertions(+), 37 deletions(-)
+
+diff --git a/src/modules/module-zeroconf-publish.c b/src/modules/module-zeroconf-publish.c
+index b39afaf..d1be941 100644
+--- a/src/modules/module-zeroconf-publish.c
++++ b/src/modules/module-zeroconf-publish.c
+@@ -35,6 +35,7 @@
+ #include <pulse/util.h>
+ #include <pulse/thread-mainloop.h>
+ 
++#include <pulsecore/atomic.h>
+ #include <pulsecore/parseaddr.h>
+ #include <pulsecore/sink.h>
+ #include <pulsecore/source.h>
+@@ -47,7 +48,7 @@
+ #include <pulsecore/protocol-native.h>
+ 
+ #ifdef HAVE_DBUS
+-#include <pulsecore/dbus-shared.h>
++#include <dbus/dbus.h>
+ 
+ #define HOSTNAME_DBUS_INTERFACE "org.freedesktop.hostname1"
+ #define HOSTNAME_DBUS_PATH "/org/freedesktop/hostname1"
+@@ -146,6 +147,8 @@ struct userdata {
+     pa_hook_slot *sink_new_slot, *source_new_slot, *sink_unlink_slot, *source_unlink_slot, *sink_changed_slot, *source_changed_slot;
+ 
+     pa_native_protocol *native;
++    pa_hook_slot *servers_changed_slot;
++    pa_atomic_t port;
+ 
+     bool shutting_down; /* Used in the main thread. */
+     bool client_freed; /* Used in the Avahi thread. */
+@@ -277,6 +280,14 @@ static uint16_t compute_port(struct userdata *u) {
+     return PA_NATIVE_DEFAULT_PORT;
+ }
+ 
++/* The native protocol's address list belongs to the audio main loop.
++ * The worker needs only the current port when it builds a record. */
++static pa_hook_result_t servers_changed_cb(void *hook_data, void *call_data, void *userdata) {
++    struct userdata *u = userdata;
++    pa_atomic_store(&u->port, compute_port(u));
++    return PA_HOOK_OK;
++}
++
+ /* Runs in Avahi mainloop context */
+ static void publish_service(pa_mainloop_api *api PA_GCC_UNUSED, void *service) {
+     struct service *s = (struct service *) service;
+@@ -338,7 +349,7 @@ static void publish_service(pa_mainloop_api *api PA_GCC_UNUSED, void *service) {
+                 s->service_type,
+                 NULL,
+                 NULL,
+-                compute_port(s->userdata),
++                pa_atomic_load(&s->userdata->port),
+                 txt) < 0) {
+ 
+         pa_log("avahi_entry_group_add_service_strlst(): %s", avahi_strerror(avahi_client_errno(s->userdata->client)));
+@@ -551,7 +562,7 @@ static int publish_main_service(struct userdata *u) {
+                 SERVICE_TYPE_SERVER,
+                 NULL,
+                 NULL,
+-                compute_port(u),
++                pa_atomic_load(&u->port),
+                 txt) < 0) {
+ 
+         pa_log("avahi_entry_group_add_service_strlst() failed: %s", avahi_strerror(avahi_client_errno(u->client)));
+@@ -572,10 +583,9 @@ fail:
+ }
+ 
+ /* Runs in PA mainloop context */
+-static int publish_all_services(struct userdata *u) {
++static void publish_devices(struct userdata *u) {
+     pa_sink *sink;
+     pa_source *source;
+-    int r = -1;
+     uint32_t idx;
+ 
+     pa_assert(u);
+@@ -595,14 +605,6 @@ static int publish_all_services(struct userdata *u) {
+             pa_mainloop_api_once(u->api, publish_service, get_service(u, PA_OBJECT(source)));
+             pa_threaded_mainloop_unlock(u->mainloop);
+         }
+-
+-    if (publish_main_service(u) < 0)
+-        goto fail;
+-
+-    r = 0;
+-
+-fail:
+-    return r;
+ }
+ 
+ /* Runs in Avahi mainloop context */
+@@ -650,7 +652,7 @@ static int avahi_process_msg(pa_msgobject *o, int code, void *data, int64_t offs
+ 
+     switch (code) {
+         case AVAHI_MESSAGE_PUBLISH_ALL:
+-            publish_all_services(u);
++            publish_devices(u);
+             break;
+ 
+         case AVAHI_MESSAGE_SHUTDOWN_START:
+@@ -665,35 +667,27 @@ static int avahi_process_msg(pa_msgobject *o, int code, void *data, int64_t offs
+ }
+ 
+ #ifdef HAVE_DBUS
+-static char *get_icon_name(pa_module*m) {
++static char *query_icon_name(DBusConnection *conn) {
+     const char *interface = HOSTNAME_DBUS_INTERFACE;
+     const char *property = HOSTNAME_DBUS_ICON_PROPERTY;
+     char *icon_name = NULL;
+-    pa_dbus_connection *bus;
+     DBusError error;
+     DBusMessageIter args;
+     DBusMessage *msg = NULL;
+     DBusMessage *reply = NULL;
+-    DBusConnection *conn = NULL;
+     DBusMessageIter sub;
+ 
+     dbus_error_init(&error);
+ 
+-    if (!(bus = pa_dbus_bus_get(m->core, DBUS_BUS_SYSTEM, &error))) {
+-        pa_log("Failed to get system bus connection: %s", error.message);
+-        dbus_error_free(&error);
+-        goto out;
+-    }
+-
+-    conn = pa_dbus_connection_get(bus);
+-
+     msg = dbus_message_new_method_call(HOSTNAME_DBUS_INTERFACE,
+                                        HOSTNAME_DBUS_PATH,
+                                        DBUS_INTERFACE_PROPERTIES,
+                                        "Get");
+-    dbus_message_append_args(msg, DBUS_TYPE_STRING, &interface, DBUS_TYPE_STRING, &property, DBUS_TYPE_INVALID);
++    if (!msg || !dbus_message_append_args(msg, DBUS_TYPE_STRING, &interface,
++                                          DBUS_TYPE_STRING, &property, DBUS_TYPE_INVALID))
++        goto out;
+ 
+-    if ((reply = dbus_connection_send_with_reply_and_block(conn, msg, -1, &error)) == NULL) {
++    if ((reply = dbus_connection_send_with_reply_and_block(conn, msg, 1000, &error)) == NULL) {
+         pa_log("Failed to send: %s:%s", error.name, error.message);
+         dbus_error_free(&error);
+         goto out;
+@@ -722,11 +716,30 @@ out:
+     if (msg)
+         dbus_message_unref(msg);
+ 
+-    if (bus)
+-        pa_dbus_connection_unref(bus);
+-
+     return icon_name;
+ }
++
++/* The worker must not register watches on the audio main loop. */
++static void refresh_server_icon(struct userdata *u) {
++    DBusError error = DBUS_ERROR_INIT;
++    DBusConnection *worker = dbus_bus_get_private(DBUS_BUS_SYSTEM, &error);
++    char *replacement;
++
++    if (!worker) {
++        pa_log_debug("Cannot refresh the server icon: %s", error.message);
++        dbus_error_free(&error);
++        return;
++    }
++
++    dbus_connection_set_exit_on_disconnect(worker, false);
++    replacement = query_icon_name(worker);
++    dbus_connection_close(worker);
++    dbus_connection_unref(worker);
++    if (replacement) {
++        pa_xfree(u->icon_name);
++        u->icon_name = replacement;
++    }
++}
+ #endif
+ 
+ /* Runs in Avahi mainloop context */
+@@ -740,14 +753,13 @@ static void client_callback(AvahiClient *c, AvahiClientState state, void *userda
+ 
+     switch (state) {
+         case AVAHI_CLIENT_S_RUNNING:
+-            /* Collect all sinks/sources, and publish them */
+-            pa_asyncmsgq_post(u->thread_mq.outq, PA_MSGOBJECT(u->msg), AVAHI_MESSAGE_PUBLISH_ALL, u, 0, NULL, NULL);
+-
++            /* This callback already owns the live client. Publish the server
++             * here so a queued device scan cannot publish on a later client. */
++            publish_main_service(u);
+ #ifdef HAVE_DBUS
+-            /* Request icon name through D-BUS */
+-            u->icon_name = get_icon_name(u->module);
++            refresh_server_icon(u);
+ #endif
+-
++            pa_asyncmsgq_post(u->thread_mq.outq, PA_MSGOBJECT(u->msg), AVAHI_MESSAGE_PUBLISH_ALL, u, 0, NULL, NULL);
+             break;
+ 
+         case AVAHI_CLIENT_S_COLLISION:
+@@ -766,7 +778,8 @@ static void client_callback(AvahiClient *c, AvahiClientState state, void *userda
+ 
+                 if (!(u->client = avahi_client_new(u->avahi_poll, AVAHI_CLIENT_NO_FAIL, client_callback, u, &error))) {
+                     pa_log("avahi_client_new() failed: %s", avahi_strerror(error));
+-                    pa_module_unload_request(u->module, true);
++                    pa_asyncmsgq_post(u->thread_mq.outq, PA_MSGOBJECT(u->msg),
++                                      AVAHI_MESSAGE_SHUTDOWN_START, u, 0, NULL, NULL);
+                 }
+             }
+ 
+@@ -821,6 +834,9 @@ int pa__init(pa_module*m) {
+     u->core = m->core;
+     u->module = m;
+     u->native = pa_native_protocol_get(u->core);
++    pa_atomic_store(&u->port, compute_port(u));
++    u->servers_changed_slot = pa_hook_connect(&pa_native_protocol_hooks(u->native)[PA_NATIVE_HOOK_SERVERS_CHANGED],
++                                              PA_HOOK_NORMAL, servers_changed_cb, u);
+ 
+     u->rtpoll = pa_rtpoll_new();
+     u->mainloop = pa_threaded_mainloop_new();
+@@ -925,6 +941,8 @@ void pa__done(pa_module*m) {
+     if (u->source_unlink_slot)
+         pa_hook_slot_free(u->source_unlink_slot);
+ 
++    if (u->servers_changed_slot)
++        pa_hook_slot_free(u->servers_changed_slot);
+     if (u->native)
+         pa_native_protocol_unref(u->native);
+ 
