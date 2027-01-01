@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 06:26:08 +0000
+Subject: [PATCH] inet: Cable before Wi-Fi in the network that both are in
+
+Two interfaces in one network have two routes to it, that the kernel makes
+with the addresses and with the same metric: it uses the one that came
+first. A PC that had Wi-Fi before its cable then reads a NAS through
+Wi-Fi, although PreferredTechnologies has the cable first and the rest of
+its traffic takes it.
+
+Give the address a metric for that route: the place of its technology in
+PreferredTechnologies. The first one, and all of them without that list,
+have none, as before. An address that is alone in its network is used as
+before too.
+
+That the routes of the two were the same was noted by pannal in CoreELEC.
+---
+ src/connman.h  |  3 +++
+ src/inet.c     | 50 +++++++++++++++++++++++++++++++++++++++++++++-----
+ src/ipconfig.c | 30 ++++++++++++++++++++++++++++--
+ 3 files changed, 76 insertions(+), 7 deletions(-)
+
+diff --git a/src/connman.h b/src/connman.h
+index 7ebda7a..3e92761 100644
+--- a/src/connman.h
++++ b/src/connman.h
+@@ -168,6 +168,9 @@ int __connman_inet_modify_address(int cmd, int flags, int index, int family,
+ 				unsigned char prefixlen,
+ 				const char *broadcast,
+ 				bool is_p2p);
++int __connman_inet_set_address_with_metric(int index,
++				struct connman_ipaddress *ipaddress,
++				uint32_t metric);
+ int __connman_inet_get_interface_address(int index, int family, void *address);
+ int __connman_inet_get_interface_ll_address(int index, int family, void *address);
+ int __connman_inet_get_interface_mac_address(int index, uint8_t *mac_address);
+diff --git a/src/inet.c b/src/inet.c
+index 54c283f..960aaee 100644
+--- a/src/inet.c
++++ b/src/inet.c
+@@ -75,17 +75,21 @@ int __connman_inet_rtnl_addattr_l(struct nlmsghdr *n, size_t max_length,
+ 	return 0;
+ }
+ 
+-int __connman_inet_modify_address(int cmd, int flags,
++static int modify_address(int cmd, int flags,
+ 				int index, int family,
+ 				const char *address,
+ 				const char *peer,
+ 				unsigned char prefixlen,
+ 				const char *broadcast,
+-				bool is_p2p)
++				bool is_p2p,
++				uint32_t metric)
+ {
+ 	uint8_t request[NLMSG_ALIGN(sizeof(struct nlmsghdr)) +
+ 			NLMSG_ALIGN(sizeof(struct ifaddrmsg)) +
+ 			RTA_LENGTH(sizeof(struct in6_addr)) +
++			RTA_LENGTH(sizeof(struct in6_addr)) +
++			RTA_LENGTH(sizeof(struct in_addr)) +
++			RTA_LENGTH(sizeof(metric)) +
+ 			RTA_LENGTH(sizeof(struct in6_addr))];
+ 
+ 	struct nlmsghdr *header;
+@@ -178,6 +182,16 @@ int __connman_inet_modify_address(int cmd, int flags,
+ 			return err;
+ 	}
+ 
++	if (metric) {
++		err = __connman_inet_rtnl_addattr_l(header,
++						sizeof(request),
++						IFA_RT_PRIORITY,
++						&metric,
++						sizeof(metric));
++		if (err < 0)
++			return err;
++	}
++
+ 	sk = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_ROUTE);
+ 	if (sk < 0)
+ 		return -errno;
+@@ -197,6 +211,18 @@ done:
+ 	return err;
+ }
+ 
++int __connman_inet_modify_address(int cmd, int flags,
++				int index, int family,
++				const char *address,
++				const char *peer,
++				unsigned char prefixlen,
++				const char *broadcast,
++				bool is_p2p)
++{
++	return modify_address(cmd, flags, index, family, address, peer,
++				prefixlen, broadcast, is_p2p, 0);
++}
++
+ static bool is_addr_unspec(int family, struct sockaddr *addr)
+ {
+ 	struct sockaddr_in *in4;
+@@ -501,6 +527,18 @@ int connman_inet_set_ipv6_address(int index,
+ }
+ 
+ int connman_inet_set_address(int index, struct connman_ipaddress *ipaddress)
++{
++	return __connman_inet_set_address_with_metric(index, ipaddress, 0);
++}
++
++/*
++ * The metric is that of the route to the network of the address, which the
++ * kernel adds and removes with it. Where two interfaces are in one network,
++ * the one with the lowest metric is used.
++ */
++int __connman_inet_set_address_with_metric(int index,
++				struct connman_ipaddress *ipaddress,
++				uint32_t metric)
+ {
+ 	int err;
+ 	unsigned char prefix_len;
+@@ -516,11 +554,13 @@ int connman_inet_set_address(int index, struct connman_ipaddress *ipaddress)
+ 	peer = ipaddress->peer;
+ 	is_p2p = ipaddress->is_p2p;
+ 
+-	DBG("index %d address %s prefix_len %d", index, address, prefix_len);
++	DBG("index %d address %s prefix_len %d metric %u", index, address,
++		prefix_len, metric);
+ 
+-	err = __connman_inet_modify_address(RTM_NEWADDR,
++	err = modify_address(RTM_NEWADDR,
+ 				NLM_F_REPLACE | NLM_F_ACK, index, AF_INET,
+-				address, peer, prefix_len, broadcast, is_p2p);
++				address, peer, prefix_len, broadcast, is_p2p,
++				metric);
+ 	if (err < 0) {
+ 		connman_error("%s: %s", __func__, strerror(-err));
+ 		return err;
+diff --git a/src/ipconfig.c b/src/ipconfig.c
+index 3915bf4..3840a55 100644
+--- a/src/ipconfig.c
++++ b/src/ipconfig.c
+@@ -1654,6 +1654,31 @@ enum connman_ipconfig_method __connman_ipconfig_get_method(
+ 	return ipconfig->method;
+ }
+ 
++/*
++ * With a cable and Wi-Fi in one network, the kernel sends what goes to that
++ * network through the interface that had its address first. Its route has the
++ * place of the technology in PreferredTechnologies as metric, so that it goes
++ * the same way as the rest of the traffic. The first one, and all of them
++ * without that list, have none, as before.
++ */
++static uint32_t network_route_metric(int index)
++{
++	unsigned int *techs = connman_setting_get_uint_list(
++						"PreferredTechnologies");
++	struct connman_service *service =
++				__connman_service_lookup_from_index(index);
++	uint32_t place;
++
++	if (!techs || !service)
++		return 0;
++
++	for (place = 0; techs[place]; place++)
++		if (techs[place] == connman_service_get_type(service))
++			break;
++
++	return place;
++}
++
+ int __connman_ipconfig_address_add(struct connman_ipconfig *ipconfig)
+ {
+ 	switch (ipconfig->method) {
+@@ -1665,8 +1690,9 @@ int __connman_ipconfig_address_add(struct connman_ipconfig *ipconfig)
+ 	case CONNMAN_IPCONFIG_METHOD_DHCP:
+ 	case CONNMAN_IPCONFIG_METHOD_MANUAL:
+ 		if (ipconfig->type == CONNMAN_IPCONFIG_TYPE_IPV4)
+-			return connman_inet_set_address(ipconfig->index,
+-							ipconfig->address);
++			return __connman_inet_set_address_with_metric(
++					ipconfig->index, ipconfig->address,
++					network_route_metric(ipconfig->index));
+ 		else if (ipconfig->type == CONNMAN_IPCONFIG_TYPE_IPV6)
+ 			return connman_inet_set_ipv6_address(
+ 					ipconfig->index, ipconfig->address);

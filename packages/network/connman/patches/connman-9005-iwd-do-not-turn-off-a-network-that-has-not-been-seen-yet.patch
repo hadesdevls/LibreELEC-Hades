@@ -1,0 +1,82 @@
+From bf8ce6952ed8bafe7b229d373a622d2c55a638f3 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 06:39:49 +0000
+Subject: [PATCH] iwd: do not turn off a network that has not been seen yet
+
+The plugin keeps iwd's AutoConnect of a known network the same as the
+autoconnect of its service, which it learns when the network appears in
+a scan. Until then its copy is false, which means nothing: nobody has
+told.
+
+iwd sends the value of every known network when it starts, before its
+first scan. When ConnMan is running already, the plugin compared it with
+that false and turned AutoConnect off. The first scan, a tenth of a
+second later and only of the last channels, found the access point, and
+iwd did not connect to it: "Operation not permitted". ConnMan turned it
+on again when it saw the network, too late for that scan, so the PC
+waited for the scan of every channel, and with a bad turn for the next
+one, ten seconds later.
+
+Compare only once the service has said what it wants.
+---
+ plugins/iwd.c | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/plugins/iwd.c b/plugins/iwd.c
+--- a/plugins/iwd.c
++++ b/plugins/iwd.c
+@@ -145,6 +145,12 @@ struct iwd_known_network {
+ 	 * See Note [Managing autoconnect state] for more details.
+ 	 */
+ 	bool cm_autoconnect;
++
++	/*
++	 * Set once cm_autoconnect says what the service wants. Until its
++	 * iwd_network appears nobody has told, and false means nothing.
++	 */
++	bool cm_autoconnect_told;
+ };
+ 
+ struct iwd_station {
+@@ -636,6 +642,7 @@ static int cm_network_set_autoconnect(st
+ 		return -ENOENT;
+ 
+ 	iwdkn->cm_autoconnect = cm_autoconnect;
++	iwdkn->cm_autoconnect_told = true;
+ 
+ 	return update_auto_connect(iwdkn);
+ }
+@@ -1296,6 +1303,7 @@ static void network_property_change(GDBu
+ 		if (iwdkn) {
+ 			/* See Note [Managing autoconnect state] */
+ 			iwdkn->cm_autoconnect = iwdn->cm_autoconnect;
++			iwdkn->cm_autoconnect_told = true;
+ 			update_auto_connect(iwdkn);
+ 		}
+ 	}
+@@ -1880,7 +1888,13 @@ static void known_network_property_chang
+ 
+ 		DBG("%s iwd_auto_connect %d", path, iwdkn->iwd_auto_connect);
+ 
+-		update_auto_connect(iwdkn);
++		/*
++		 * iwd says this also when it has just started, before its
++		 * first scan. There is no iwd_network then, so there is
++		 * nothing to compare with yet.
++		 */
++		if (iwdkn->cm_autoconnect_told)
++			update_auto_connect(iwdkn);
+ 	}
+ }
+ 
+@@ -1903,6 +1917,7 @@ static void init_auto_connect(struct iwd
+ 			continue;
+ 
+ 		iwdkn->cm_autoconnect = iwdn->cm_autoconnect;
++		iwdkn->cm_autoconnect_told = true;
+ 		update_auto_connect(iwdkn);
+ 		return;
+ 	}
+-- 
+2.53.0
+
